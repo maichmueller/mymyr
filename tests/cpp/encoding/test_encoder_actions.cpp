@@ -89,7 +89,7 @@ std::shared_ptr<Expanded> expand_rows(const rl::TaskTable& table, const test::Ro
 FlatOptions action_options()
 {
     FlatOptions options = test::encoder_options();
-    options.targets = {TargetSource::Action};
+    options.targets = {NodeKind::Action};
     return options;
 }
 
@@ -571,7 +571,8 @@ TEST(EncoderVirtualNodes, OneNodePerUsedPredicateInOrderOfTheirNames)
         FlatOptions options = action_options();
         options.predicate_virtual_nodes = true;
         options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
-        options.targets = {TargetSource::Goal, TargetSource::Action};
+        options.targets = {NodeKind::Goal, NodeKind::Action};
+        options.goal_node_in = GoalNodeIn::Plain;
         const auto encoder = FlatEncoder::create(table, options);
         const EncodingSchema& schema = encoder->schema();
         const test::Rows rows = test::random_walk(*table, 0, 64, 21);

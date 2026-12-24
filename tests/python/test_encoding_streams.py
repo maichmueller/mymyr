@@ -87,7 +87,8 @@ def options_of(variant, layout, index_dtype="int32"):
     goals, actions, _ = variant
     targets = (("goal",) if goals else ()) + (("action",) if actions else ())
     return dict(goal_derivations=("plain", "satisfied", "unsatisfied") if goals else (), include_actions=actions,
-                target_sources=targets, predicate_virtual_nodes=actions, layout=layout, index_dtype=index_dtype)
+                targets=targets, goal_node_in="plain", predicate_virtual_nodes=actions, layout=layout,
+                index_dtype=index_dtype)
 
 
 def pools():
@@ -203,7 +204,8 @@ def test_state_objects_stream_like_arrays():
     task = text_task("blocks__probBLOCKS-8-0")
     table = rl.as_table(task)
     states = walk(task, steps=7, walks=2)
-    options = dict(goal_derivations=("plain", "satisfied"), target_sources=("goal", "action"), predicate_virtual_nodes=True)
+    options = dict(goal_derivations=("plain", "satisfied"), targets=("goal", "action"), goal_node_in="plain",
+                   predicate_virtual_nodes=True)
     encoder = encoding.FlatRelationEncoder(task, **options)
     stream = encoder.stream()
     for chunk in (states[:4], states[4:5], states[5:]):

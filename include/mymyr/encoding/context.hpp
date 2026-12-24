@@ -27,8 +27,8 @@ struct LeanProgram;
 
 /// What bounds the 32-bit counters of a graph that a call's inputs size: its entity count (GraphTotals::entities) and
 /// the tuples of each of its cells. A graph has at most `entities` entities (its objects, the auxiliary entity, the
-/// targets of its goal and subgoal cells, its predicate virtual nodes) plus one per expansion row, `constant_entities`
-/// per constant literal of its row and `step_entities` per history step it uses (the step and its history targets).
+/// nodes of its goal and subgoal literals, its predicate virtual nodes) plus one per expansion row, `constant_entities`
+/// per constant literal of its row and `step_entities` per history step it uses (the step and its history nodes).
 /// One cell has at most `step_cell` tuples per history step (a history cell, built in or declared), `item_cell[k]` per
 /// retained item of input k of the context's program() (an item cell), and otherwise a bound of the context's own
 /// (the slots of a mask, an int32 count of rows or items).
@@ -44,6 +44,8 @@ struct CounterBounds
 
 static_assert(detail::k_role_object == static_cast<u8>(EntityRole::Object));
 static_assert(detail::k_role_auxiliary == static_cast<u8>(EntityRole::Auxiliary));
+// a node cell holds roles and target groups in a byte each, and k_no_code for none
+static_assert(k_entity_role_names.size() < detail::k_no_code && k_target_group_names.size() < detail::k_no_code);
 
 class EncodingContext
 {
@@ -96,7 +98,9 @@ public:
     /// relation. With history or subgoal levels in the schema, an instance has twelve more lists (columns k_ext_lists
     /// of inst): the four lists plus the cells of the subgoal layers (the relations of the levels above 0 over each
     /// predicate's slots), of the history steps (the history relations), or of both, which a graph with such rows uses
-    /// (detail::cell_list). Every instance has a cell for each action relation of the schema, whose tuples come from
+    /// (detail::cell_list). With goal or subgoal nodes that the goal relations share (EncodingSchema::has_goal_nodes)
+    /// the node cells of a list follow its cells: one per predicate, sign and goal level whose literals have nodes
+    /// (detail::Cell::node). Every instance has a cell for each action relation of the schema, whose tuples come from
     /// the expansion rows of a graph and not from its state, and a cell for each numeric relation whose function has
     /// numeric slots in the instance (one tuple per slot: the same tuples in every graph of the instance).
     ///
@@ -139,10 +143,10 @@ public:
     /// history inputs of a call are the sequence `history` of program(), its steps the collection `history`.
     [[nodiscard]] bool declares_history() const noexcept { return m_declares_history; }
     /// The context of `context`'s table and schema that the device encoders execute. The history of a preset with
-    /// the relation arrays as its only output, repeated statics and no numeric relation runs there as declarations:
-    /// a context made once, on the first call, with EncodingSpec::preset_history bound as its program() and the
-    /// built-in history cells beside it (declares_history). For any other schema it is `context`. The host passes
-    /// encode the built-in history cells of `context`; both give the same bytes.
+    /// the relation arrays as its only output, repeated statics, no numeric relation and history nodes for its targets
+    /// alone runs there as declarations: a context made once, on the first call, with EncodingSpec::preset_history as
+    /// its program() and the built-in history cells beside it (declares_history). For any other schema it is `context`.
+    /// The host passes encode the built-in history cells of `context`; both give the same bytes.
     [[nodiscard]] static std::shared_ptr<const EncodingContext> for_device(
         const std::shared_ptr<const EncodingContext>& context);
     /// Whether a custom schema's program() uses the native blocks of history steps or history targets (a graph's

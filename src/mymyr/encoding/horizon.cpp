@@ -534,7 +534,7 @@ HPass make_pass(const EncodeInput& in, Scratch& s, const EncodingContext& contex
                  context.schema().schema_relations().data(),
                  context.schema().emits_simple(),
                  SimpleParams{static_cast<u32>(context.schema().num_relations()), context.schema().simple_max_arity(),
-                              context.schema().simple_constants()},
+                              context.schema().simple_constants(), context.schema().simple_roles()},
                  one_schema_per_relation(context.schema())};
 }
 }  // namespace

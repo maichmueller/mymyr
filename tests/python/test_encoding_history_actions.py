@@ -13,6 +13,7 @@ import mymyr
 from mymyr import _pickle, encoding, rl
 from conftest import text_task, walk
 from test_encoding_simple import expect_simple_of
+from encoding_options import UNDIVIDED
 
 BLOCKS = "blocks__probBLOCKS-8-0"
 HISTORY_TARGET_ROLE = 6
@@ -31,7 +32,7 @@ LIGHTS_PROBLEM = """(define (problem p) (:domain lights)
 
 
 def make(task, **options):
-    options = {"history": True, "history_actions": True, "target_sources": ("goal", "history"), **options}
+    options = {"history": True, "history_actions": True, "targets": ("goal", "history"), **UNDIVIDED, **options}
     return encoding.FlatRelationEncoder(task, **options)
 
 
@@ -81,7 +82,7 @@ def relations_of(encoder, batch, graph=0):
 # ------------------------------------------------------------------------------------------------ the catalog
 def test_each_action_schema_has_a_history_relation_only_with_the_option():
     task = text_task(BLOCKS)
-    plain = encoding.FlatRelationEncoder(task, history=True, target_sources=("history",))
+    plain = make(task, history_actions=False)
     encoder = make(task)
     assert not any(n.endswith("[hist]") and not n.startswith("[") for n in plain.relation_names)
     assert plain.schema.schema_history_relations == []
@@ -134,7 +135,7 @@ def test_the_binding_of_a_step_is_the_canonical_one_of_its_action_relation():
     it the tuple holds them all."""
     for collapse, press in ((True, ()), (False, ("s1", "r3"))):
         task = lights(collapse)
-        encoder = make(task, include_actions=True, target_sources=(), nullary="arity0")
+        encoder = make(task, include_actions=True, targets=(), nullary="arity0")
         table = rl.as_table(task)
         expansion = rl.expand(table, [task.initial_state])
         row = next(j for j in range(len(expansion)) if str(expansion.action(j)).startswith("(press"))
@@ -173,7 +174,7 @@ def test_a_steps_action_is_a_tuple_of_its_target_step_and_objects():
         [f"history:-2#0:[+]{held}", f"history:-2#0:({schema} {' '.join(objects)})",
          f"history:0#2:(put-down {objects[0]})"])
     # without targets a step's action is the step and the objects
-    bare = make(task, target_sources=())
+    bare = make(task, targets=())
     tuples = relations_of(bare, bare.encode([state], history=encoding.history_masks(bare, [steps])))
     assert tuples[f"{schema}[hist]"] == (("history:-2#0", *objects),)
 
@@ -181,7 +182,7 @@ def test_a_steps_action_is_a_tuple_of_its_target_step_and_objects():
 def test_the_order_relation_needs_two_steps():
     task = text_task(BLOCKS)
     states = walk(task, steps=3, walks=1)[:4]
-    encoder = make(task, history_actions=False, history_order=True, target_sources=())
+    encoder = make(task, history_actions=False, history_order=True, targets=())
     history = [[], [(0, [])], [(-1, []), (0, [])], [(-2, []), (-1, []), (0, [])]]
     batch = encoder.encode(states, history=encoding.history_masks(encoder, history))
     relation = encoder.relation_names.index("_hist_next_")
@@ -237,7 +238,7 @@ def test_only_the_newest_steps_and_their_actions_are_encoded():
     state = task.initial_state
     actions = [a for a in state.applicable_actions()][:4]
     steps = [(k - 3, [], action) for k, action in enumerate(actions)]
-    encoder = make(task, history_max_steps=2, target_sources=())
+    encoder = make(task, history_max_steps=2, targets=())
     batch = encoder.encode([state], history=encoding.history_masks(encoder, [steps]))
     assert batch.history_dt.tolist() == [-1, 0]
     described = relations_of(encoder, batch)
@@ -284,7 +285,7 @@ def test_single_rows_batches_and_streams_agree(layout):
 def test_the_simple_graph_holds_the_action_tuples():
     task = text_task(BLOCKS)
     states, history = walked_histories(task, random.Random(3), 8, 4)
-    options = {"history": True, "history_actions": True, "history_order": True, "target_sources": ("history",)}
+    options = {"history": True, "history_actions": True, "history_order": True, "targets": ("history",)}
     both = encoding.FlatRelationEncoder(task, outputs=("relations", "simple"), **options)
     simple = encoding.SimpleEncoder(task, **options)
     hist = encoding.history_masks(both, history)
@@ -300,7 +301,7 @@ def test_the_suite_encoder_gives_each_domain_its_rows_history():
     table = rl.as_table(task)
     states, history = walked_histories(task, random.Random(9), 6, 3)
     suite = rl.TaskSuite([table])
-    options = {"history": True, "history_actions": True, "target_sources": ("history",)}
+    options = {"history": True, "history_actions": True, "targets": ("history",)}
     encoder = encoding.SuiteEncoder(suite, **options)
     hist = encoding.history_masks(encoder.encoders[0], history)
     rows = np.asarray(task.encode(states))
@@ -394,7 +395,7 @@ def test_the_masks_of_an_encoder_without_history_actions_refuse_a_step_with_an_a
     state = task.initial_state
     action = state.applicable_actions()[0]
     atom = str(next(iter(state.atoms())))
-    plain = make(task, history_actions=False, target_sources=("goal",))
+    plain = make(task, history_actions=False, targets=("goal",), **UNDIVIDED)
     with pytest.raises(ValueError, match=r"has an action, but the encoder has no history actions \(history_actions\)"):
         encoding.history_masks(plain, [[(-1, [atom], None), (0, [], action)]])
     # triples without actions are steps of literals: the form of pairs, which the encoder takes
@@ -442,25 +443,20 @@ def test_streams_refuse_invalid_actions_and_keep_their_rows():
 
 
 # ------------------------------------------------------------------------------------------------ pickling
-def test_a_pickled_encoder_keeps_the_options_and_an_older_pickle_loads():
+def test_a_pickled_encoder_keeps_the_options():
     task = text_task(BLOCKS)
     states, history = walked_histories(task, random.Random(17), 5, 3)
     for cls in (encoding.FlatRelationEncoder, encoding.SimpleEncoder):
-        encoder = cls(task, history=True, history_actions=True, history_order=True, target_sources=("history",))
+        encoder = cls(task, history=True, history_actions=True, history_order=True, targets=("history",))
         loaded = pickle.loads(pickle.dumps(encoder))
         assert loaded.options == encoder.options and loaded.schema_fingerprint == encoder.schema_fingerprint
         hist = encoding.history_masks(encoder, history)
         same(loaded.encode(states, history=hist), encoder.encode(states, history=hist))
-    # the options of an encoder pickled without the history options of actions and order are those switched off
-    plain = encoding.FlatRelationEncoder(task, history=True, target_sources=("history",))
+    # a pickle whose options lack those of the actions and of the order has them off
+    plain = encoding.FlatRelationEncoder(task, history=True, targets=("history",))
     options = {k: v for k, v in plain.options.items() if k not in ("history_actions", "history_order")}
     restored = _pickle._restore_flat_encoder("FlatRelationEncoder", task, options, plain.schema_fingerprint)
     assert restored.options == plain.options
-    # and an encoder pickles them only while they are on, so that a build without them loads its pickle
-    assert plain.__reduce__()[1][2] == options
-    ordered = encoding.FlatRelationEncoder(task, history=True, history_order=True)
-    assert "history_actions" not in ordered.__reduce__()[1][2] and ordered.__reduce__()[1][2]["history_order"]
-    assert pickle.loads(pickle.dumps(ordered)).options == ordered.options
 
 
 def test_the_options_off_leave_the_schema_and_its_batches_unchanged():
@@ -469,7 +465,7 @@ def test_the_options_off_leave_the_schema_and_its_batches_unchanged():
     atoms = list(task.initial_state.atoms())
     history = [[(-1, [literal(atoms[k % len(atoms)])]), (0, [literal(atoms[(k + 1) % len(atoms)], False)])]
                for k in range(len(states))]
-    for options in ({}, {"history": True}, {"history": True, "target_sources": ("history",)}):
+    for options in ({}, {"history": True}, {"history": True, "targets": ("history",)}):
         a = encoding.FlatRelationEncoder(task, **options)
         b = encoding.FlatRelationEncoder(task, **options, **({"history_actions": False, "history_order": False}
                                                               if options else {}))

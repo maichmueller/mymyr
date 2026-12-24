@@ -21,7 +21,7 @@ import numpy as np
 
 from encoding_parity import (
     AUXILIARY, Context, Difference, Graph, base_predicate, compare_exactly, fixture_cases, fixture_graph, load, native_graph,
-    read, record_context, replay,
+    read, record_context, replay, with_reference_goals,
 )
 
 SYMBOL = "_symbol_"
@@ -31,11 +31,11 @@ TARGET = re.compile(r"^target:\d+\|")
 ATOM_NAME = re.compile(r"^(\[[+-]\])?(.+?)((?:\[[^\[\]]+\])*)$")
 
 # Whether the config compares the action relations (the reference was given the actions of its record).
-HGRAPH_CONFIGS = {
+HGRAPH_CONFIGS = {config: with_reference_goals(options) for config, options in {
     "C9A": dict(layout="relation", nullary="omit", include_actions=False),
     "C9B": dict(layout="relation", nullary="auxiliary", include_actions=False),
-    "C9C": dict(layout="relation", nullary="omit", include_actions=True, target_sources=("action",)),
-}
+    "C9C": dict(layout="relation", nullary="omit", include_actions=True, targets=("action",)),
+}.items()}
 # The lanes of the native catalog that the configs have relations of (no subgoal layers, no history)
 HGRAPH_LANES = ("fluent", "static", "derived", "goal", "goal_derivation", "action")
 

@@ -110,8 +110,8 @@ bool same_input(const EncodeInput& a, const EncodeInput& b)
            a.inputs == b.inputs && a.num_inputs == b.num_inputs;
 }
 
-/// Pass two of a member: the positions (relation-major) and the contents of its graphs.
-template<class I, bool Layered, bool Lanes>
+/// Pass two of a member: the positions (relation-major) and the contents of its graphs. `Nodes` as in count_range.
+template<class I, bool Layered, bool Lanes, bool Nodes>
 void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -158,11 +158,11 @@ void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
         entity_offsets[g] = static_cast<I>(entity);
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
         if (p.relation_major)
-            detail::fill_graph_relation_major<I, Layered>(v, row, g, entity, totals, out, target, virtual_scratch,
-                                                          graph_counts, history);
+            detail::fill_graph_relation_major<I, Layered, Nodes>(v, row, g, entity, totals, out, target,
+                                                                 virtual_scratch, graph_counts, history);
         else
-            detail::fill_graph<I, Layered>(v, row, g, tuple, arg, entity, totals, out, target, virtual_scratch,
-                                           graph_counts, history, numeric);
+            detail::fill_graph<I, Layered, true, Nodes>(v, row, g, tuple, arg, entity, totals, out, target,
+                                                        virtual_scratch, graph_counts, history, numeric);
         if constexpr (Lanes)
             if (p.simple)
                 detail::simple_fill_graph<I>(p.simple_params, simple, out, p.cells_of<Layered>(v, g), graph_counts,
@@ -178,8 +178,7 @@ void fill_range(const FlatPass& p, const FlatBuffers& b, u32 t)
         if constexpr (Layered)
             history += totals.history_steps;
     };
-    const auto cells_of = [&](u64 g)
-    { return p.cells_of<Layered>(detail::instance_view(p.view, p.instance_of(g)), g); };
+    const auto cells_of = [&](u64 g) { return p.cells_of<Layered>(views.of(p.instance_of(g)), g); };
     detail::fill_member<I>(m, {p.graphs, p.R, p.relation_major, p.s.arity.data()}, lo, hi, out.relation_offsets,
                            out.relation_arg_offsets, fill_one, cells_of);
 }
@@ -498,17 +497,10 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         {
             if (pass.custom)
                 detail::count_custom_range(pass, t);
-            else if (pass.lanes)
-            {
-                if (pass.layered)
-                    count_range<true, true>(pass, t);
-                else
-                    count_range<false, true>(pass, t);
-            }
-            else if (pass.layered)
-                count_range<true, false>(pass, t);
             else
-                count_range<false, false>(pass, t);
+                detail::with_flags([&](auto layered, auto lanes, auto nodes)
+                                   { count_range<layered, lanes, nodes>(pass, t); },
+                                   pass.layered, pass.lanes, pass.view.goal_nodes);
         });
     u64 bad_id = k_none, narrow = k_none, bad_bits = k_none, narrow_goal = k_none, bad_goal_bits = k_none;
     u64 bad_slice = k_none, bad_action_order = k_none, bad_action_label = k_none, bad_constants = k_none;
@@ -800,21 +792,13 @@ void FlatEncoder::fill(const EncodeInput& in, const FlatSizes& sizes, const Flat
             run(pool, members,
                 [&pass, &work, wide = options.index == IndexType::I64](u32 t)
                 {
-                    if (pass.lanes)
-                    {
-                        if (pass.layered)
-                            wide ? fill_range<i64, true, true>(pass, work, t)
-                                 : fill_range<i32, true, true>(pass, work, t);
-                        else
-                            wide ? fill_range<i64, false, true>(pass, work, t)
-                                 : fill_range<i32, false, true>(pass, work, t);
-                    }
-                    else if (pass.layered)
-                        wide ? fill_range<i64, true, false>(pass, work, t)
-                             : fill_range<i32, true, false>(pass, work, t);
-                    else
-                        wide ? fill_range<i64, false, false>(pass, work, t)
-                             : fill_range<i32, false, false>(pass, work, t);
+                    detail::with_flags(
+                        [&](auto layered, auto lanes, auto nodes)
+                        {
+                            wide ? fill_range<i64, layered, lanes, nodes>(pass, work, t)
+                                 : fill_range<i32, layered, lanes, nodes>(pass, work, t);
+                        },
+                        pass.layered, pass.lanes, pass.view.goal_nodes);
                 });
     }
     auto close = [&]<class I>(I)

@@ -556,6 +556,14 @@ TEST(WlTuples, TheRoundsOfTheHashAreVersionOne)
 
 // ------------------------------------------------------------------------------------------------ level 1
 
+/// The configurations whose rows have subgoal layers or history steps, also those with goal nodes in several relations.
+std::vector<em::Config> layered_configs()
+{
+    auto out = em::layered_configs();
+    out.append_range(em::layered_node_configs());
+    return out;
+}
+
 /// Every configuration of the matrix over every table of the corpus.
 void for_each_batch(const std::function<void(const em::Corpus&, const em::Batch&, const em::Config&)>& f)
 {
@@ -564,9 +572,10 @@ void for_each_batch(const std::function<void(const em::Corpus&, const em::Batch&
         const bool wide = std::string_view(c.name) == "wide";
         auto batch = em::make_batch(c.table, wide ? 6 : 20, c.walk, 13);
         em::add_layered_rows(batch, 3, 4, 14);
-        for (const em::Config& config : em::configs())
-            f(c, batch, config);
-        for (em::Config config : em::layered_configs())
+        for (const auto& configs : {em::configs(), em::node_configs()})
+            for (const em::Config& config : configs)
+                f(c, batch, config);
+        for (em::Config config : layered_configs())
         {
             config.inputs.constants = false;
             f(c, batch, config);
@@ -871,8 +880,9 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
         const bool wide = std::string_view(c.name) == "wide";
         auto rows = em::make_batch(c.table, wide ? 4 : 10, c.walk, 5);
         em::add_layered_rows(rows, 3, 4, 6);
-        auto configs = em::layered_configs();
+        auto configs = layered_configs();
         configs.push_back(em::configs()[4]);
+        configs.append_range(em::node_configs());
         for (const em::Config& config : configs)
         {
             FlatOptions options = config.options;
@@ -1149,7 +1159,8 @@ TEST(WlTuples, TheUpperLevelsHaveTheClassesOfExactRefinement)
         auto rows = em::make_batch(em::table_of(name, problems), 8, true, 13);
         em::add_layered_rows(rows, 1, 2, 14);
         auto configs = em::configs();
-        for (const em::Config& config : em::layered_configs())
+        configs.append_range(em::node_configs());
+        for (const em::Config& config : layered_configs())
             if (config.options.max_goal_level <= 1)
                 configs.push_back(config);
         for (const em::Config& config : configs)
@@ -2234,8 +2245,8 @@ TEST(WlRule, SchemasOfOneFingerprintGiveOneRule)
         schemas[schema->fingerprint()].push_back(std::move(schema));
     };
     auto configs = em::configs();
-    for (const em::Config& config : em::layered_configs())
-        configs.push_back(config);
+    configs.append_range(em::node_configs());
+    configs.append_range(layered_configs());
     for (const auto& [name, problem, predicate] :
          {std::array{"blocks", "smedium", "on"}, std::array{"blocks", "probBLOCKS-8-0", "on"},
           std::array{"gripper", "p01", "at"}, std::array{"gripper", "p02", "at"}})

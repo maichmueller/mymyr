@@ -26,6 +26,7 @@ from mymyr import encoding, rl
 from conftest import ROOT, assert_same
 from test_rl_table import gpu_device
 from test_rl_torch_obs import CAPS
+from encoding_options import GOAL_FORMS, UNDIVIDED
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -52,9 +53,9 @@ def table_of(name):
             "linking+beacons": rl.TaskSuite([rl.TaskTable(linking), rl.TaskTable(beacons)])}[name]
 
 
-def encoders(table):
+def encoders(table, division=UNDIVIDED):
     tables = list(table.tables) if isinstance(table, rl.TaskSuite) else [table]
-    return [encoding.FlatRelationEncoder(t, target_sources=("action", "goal")) for t in tables]
+    return [encoding.FlatRelationEncoder(t, targets=("action", "goal"), **division) for t in tables]
 
 
 def caps():
@@ -87,15 +88,16 @@ def test_the_fast_path_runs_device_axioms(name):
     assert env.views.shape[1] == env.core.cache_view_words > 0
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("name", NAMES)
 @pytest.mark.jax_on_cpu
-def test_captured_rollout_equals_eager_general_cpu_and_pool(name):
+def test_captured_rollout_equals_eager_general_cpu_and_pool(name, division):
     dev = gpu_device()
     table = table_of(name)
     n, K, R = 48, 4, 3
     ids = np.arange(n, dtype=np.int32) % len(table)  # every instance, kept through resets
     common = dict(seed=7, **CFG)
-    obs = dict(observation=encoders(table), obs_actions=True, obs_capacities=caps(), track_visited=True)
+    obs = dict(observation=encoders(table, division), obs_actions=True, obs_capacities=caps(), track_visited=True)
     captured = rt.BatchedEnv(table, n, device=dev, task_ids=ids, **common, **obs)
     eager = rt.BatchedEnv(table, n, device=dev, task_ids=ids, **common, **obs)
     general = rt.BatchedEnv(table, n, device=dev, path="general", task_ids=ids, track_visited=True, **common)
@@ -137,15 +139,17 @@ def test_captured_rollout_equals_eager_general_cpu_and_pool(name):
         env.check_errors()
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("name", ["linking", "linking+beacons"])
-def test_observations_without_the_compiled_helpers_are_captured(name):
+def test_observations_without_the_compiled_helpers_are_captured(name, division):
     """Encoders with include_derived="domain" (linking's compiled helpers left out, beacons' :derived kept) observe
     captured steps equal to the CPU environment's, with their action rows."""
     dev = gpu_device()
     table = table_of(name)
     tables = list(table.tables) if isinstance(table, rl.TaskSuite) else [table]
-    obs = [encoding.FlatRelationEncoder(t, include_derived="domain", target_sources=("action", "goal")) for t in tables]
-    full = encoders(table)
+    obs = [encoding.FlatRelationEncoder(t, include_derived="domain", targets=("action", "goal"),
+                                        **division) for t in tables]
+    full = encoders(table, division)
     for e, f in zip(obs, full, strict=True):
         assert set(f.relation_names) - set(e.relation_names) == {
             r for r, c in zip(f.relation_names, f.relation_compiled) if c}

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace mymyr::encoding::detail
@@ -41,7 +42,8 @@ struct FlatPass
     bool lanes = simple || in.states.numeric_words != 0;
     // the dtype of the batch's numeric values
     NumericDtype numeric_dtype = context.schema().options().numeric_dtype;
-    detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants()};
+    detail::SimpleParams simple_params{R, context.schema().simple_max_arity(), context.schema().simple_constants(),
+                                       context.schema().simple_roles()};
     // a custom schema: its definition's cells, inputs and collections
     bool custom = context.schema().custom();
     const detail::SpecCall& call = s.call;
@@ -222,11 +224,26 @@ inline bool refuse_inputs(const detail::SpecCall& call, const detail::InstanceVi
     return false;
 }
 
+/// Calls `fn` with a std::bool_constant for each of the flags: the flags of a pass as template arguments of its range
+/// functions.
+template<class Fn>
+void with_flags(Fn&& fn)
+{
+    fn();
+}
+template<class Fn, class... Flags>
+void with_flags(Fn&& fn, bool flag, Flags... flags)
+{
+    const auto bind = [&](auto first)
+    { with_flags([&](auto... others) { fn(first, others...); }, flags...); };
+    flag ? bind(std::true_type{}) : bind(std::false_type{});
+}
+
 /// Pass one of a member: validates its graphs, evaluates their derived words, counts them, and (relation-major) tallies
-/// the tuples per relation. An invalid graph is recorded by kind and counts as empty. `Custom`: the schema binds a
-/// definition, whose inputs are checked before anything is read from them and whose custom cells and collections are
-/// counted beside the native cells.
-template<bool Layered, bool Lanes, bool Custom = false>
+/// the tuples per relation. An invalid graph is recorded by kind and counts as empty. `Nodes`: the goal cells of the
+/// context share nodes (ContextView::goal_nodes). `Custom`: the schema binds a definition, whose inputs are checked
+/// before anything is read from them and whose custom cells and collections are counted beside the native cells.
+template<bool Layered, bool Lanes, bool Nodes, bool Custom = false>
 void count_range(const FlatPass& p, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -239,7 +256,8 @@ void count_range(const FlatPass& p, u32 t)
     m.bad_history_action = k_none;
     m.bad_slice = m.bad_action_order = m.bad_action_label = m.omitted = k_none;
     m.virtual_scratch.resize(p.view.num_virtual);
-    const bool keep_counts = Custom || p.relation_major || p.view.num_virtual != 0 || p.layered || p.simple;
+    const bool keep_counts = Custom || p.relation_major || p.view.num_virtual != 0 || p.view.goal_nodes || p.layered ||
+                             p.simple;
     if constexpr (Custom)
     {
         m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0, 0});
@@ -330,7 +348,7 @@ void count_range(const FlatPass& p, u32 t)
             cell_counts = m.cell_counts.data() + at;
         }
         detail::GraphTotals& totals = m.totals[g - lo];
-        totals = detail::count_graph<Layered>(v, input, cell_counts, m.virtual_scratch.data());
+        totals = detail::count_graph<Layered, Nodes>(v, input, cell_counts, m.virtual_scratch.data());
         if constexpr (Custom)
         {
             // the custom cells and collections, and what they add to the native blocks

@@ -346,7 +346,7 @@ std::pair<BatchView<I>, std::vector<FieldView<I>>> view_of(const EncodingSchema&
         v.node_label = static_cast<const i32*>(array("node_label").data);
         v.edge_offsets = indices("edge_offsets");
         v.relation_args = indices("edge_index");
-        v.first_label = static_cast<i32>(k_entity_role_names.size());
+        v.first_label = static_cast<i32>(schema.simple_roles());
     }
     else
     {

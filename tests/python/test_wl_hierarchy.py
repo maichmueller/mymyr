@@ -104,7 +104,7 @@ def test_a_hierarchy_is_brute_force_over_all_pairs(arena, of, neighbors):  # noq
     if of == "target":
         task = logistics(TWO_PLANES)
         states = space(task)[0][::5]
-        encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+        encoder = encoding.FlatRelationEncoder(task, targets=("action",))
         batches = [encoder.encode(x, actions=expanded(task, x)) for x in (states[:9], states[9:])]
     else:
         graphs = [random_graph(rng, 5) for _ in range(120)]
@@ -314,7 +314,7 @@ def test_only_the_colors_of_the_items_are_computed(arena, monkeypatch):  # noqa:
         monkeypatch.setattr(_encoding_wl, name, watch(getattr(_encoding_wl, name)))
     task = text_task(BLOCKS)
     states = rows(task)
-    acting = encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(states,
+    acting = encoding.FlatRelationEncoder(task, targets=("action",)).encode(states,
                                                                                    actions=expanded(task, states))
     cycles = arena.encode([(3, False, [("e", (i, (i + 1) % 3)) for i in range(3)])] * 2, ARITIES)
     # the entities of the states with actions all differ at the first step above level 1
@@ -773,7 +773,7 @@ def test_one_label_per_action():
     states, distance = space(task)
     where = {row.tobytes(): i for i, row in enumerate(states)}
     actions = expanded(task, states)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     batch = encoder.encode(states, actions=actions)
     after = distance[[where[row.tobytes()] for row in np.asarray(actions.succ)[encoding.action_rows(batch, actions)]]]
     good = after < np.repeat(distance, np.diff(batch.target_offsets))

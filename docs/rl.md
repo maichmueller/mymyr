@@ -443,7 +443,7 @@ assert torch.all((chosen >= 0) | trapped)
 ```
 
 Encoded observations carry the mask for the policy's action targets. With `obs_actions=True` and an encoder whose
-`target_sources` list targets, `Observation.action_visited` and `StepResult.action_visited` (bool `[targets]`,
+`targets` name some, `Observation.action_visited` and `StepResult.action_visited` (bool `[targets]`,
 aligned with the batch's `target_entity`; over a suite of several domains a tuple, one mask per domain batch) say for
 each target whether it is an action entity whose successor (its `actions.succ_hash`) is in the environment's table.
 Targets that are not action entities, the unused tail of a capacity batch and the targets of an overflowed
@@ -455,7 +455,7 @@ holds one mask per step in `action_visited`.
 ```python needs-torch
 from mymyr import encoding
 
-visit_encoder = encoding.FlatRelationEncoder(rl.TaskTable([visit_task]), target_sources=("action", "goal"))
+visit_encoder = encoding.FlatRelationEncoder(rl.TaskTable([visit_task]), targets=("action", "goal"))
 seen_env = BatchedEnv(visit_task, 4, max_steps=20, track_visited=True, observation=visit_encoder, obs_actions=True)
 seen_step = seen_env.step()
 targets = torch.as_tensor(seen_step.obs.as_dict("torch")["target_entity"])
@@ -785,7 +785,11 @@ The [relational encoder](encoding.md) reads the arrays of a `CpuEnvPool` batch w
 `goals=True` carries the goal of every environment as masks (`goal_pos`, `goal_neg`), and the expansion of the batch's
 states, which `rl.expand` makes, is what the policy's actions index. Goals of the caller's own, such as a manager's
 subgoals decoded as literals, become such masks with `encoding.goal_masks(table, literals, task_ids)`
-([Goals](encoding.md#goals)). One call encodes all of it:
+([Goals](encoding.md#goals)), and the goal targets that a manager picks in its own graphs with
+`encoding.goal_masks_of(table, encoding.goal_of_target(batch, slots), task_ids, fluent_only=True)`
+([Goals a policy chooses](encoding.md#goals-a-policy-chooses)). The goals of every environment are masks over the fluent
+atoms, so a goal over a derived predicate can be encoded (`encode(goals=)`) but not given to an environment:
+`fluent_only=True` refuses it, where its fluent masks alone would be the empty goal. One call encodes all of it:
 
 ```python
 import numpy as np
@@ -794,7 +798,7 @@ from mymyr import encoding, rl
 
 task = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
 table = rl.as_table(task)
-encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+encoder = encoding.FlatRelationEncoder(task, targets=("action",))
 pool = rl.CpuEnvPool(task, num_envs=4, seed=0, max_steps=20, goals=True)
 step = pool.reset()
 
@@ -818,7 +822,7 @@ when the pool moves on.
 ### Action entities
 
 With action relations (`include_actions=True`, the default) and `actions=`, every distinct action of a state is an
-entity of its graph, listed as a target when the encoder has `target_sources=("action",)`. A policy that scores the
+entity of its graph, listed as a target when the encoder has `targets=("action",)`. A policy that scores the
 action targets chooses a target of each graph, and `mymyr.encoding` maps it to the action and back:
 
 - `encoding.action_of_target(batch, slots)` is the action of target `slots[g]` of each graph `g`: the position among the
@@ -927,7 +931,7 @@ rows; `device_graphs` counts each batch's live prefix and `rows[d]` is padded wi
 
 ```python
 suite = rl.TaskSuite.group([task, mymyr.Task.from_text("tests/data/tasks/blocks__probBLOCKS-8-0.txt")])
-suite_encoder = encoding.SuiteEncoder(suite, target_sources=("action",))
+suite_encoder = encoding.SuiteEncoder(suite, targets=("action",))
 initial = [np.pad(np.asarray(t.encode([t.initial_state])), ((0, 0), (0, suite.words - t.words))) for t in suite.tasks]
 rows = np.concatenate([initial[1], initial[0], initial[1]])      # a row of the second domain, the first, the second
 result = suite_encoder.encode(rows, np.array([1, 0, 1], np.int32), actions=True)
@@ -999,16 +1003,20 @@ standard Gymnasium space holds sets of atoms. `Text` would reduce the atoms to s
 edges, not atoms of any arity. Its `contains` checks the fields and that the atoms are fluent atoms. Its `sample`
 returns the initial observation of a random instance.
 
-The graph mode builds observations with the native encoder (with `goal_derivations=()`, `include_actions=False`,
-`emit_counts=False` and `entity_arrays="auto"` by default; `graph_options=` passes other encoder options), so the
-arrays are the ones that [native encoding](encoding.md) documents. The space is a `Dict` of `Box` for the arrays of
-fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends on the state, such as
-`relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each collection's
-`<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds` for the
-providers' capacities) and `<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium `Graph`
-space has nodes and binary edges, while the encoder's relations have any arity. It
-supports the classical tasks of one domain. The bits mode gives a fixed-size vector for standard networks; slot `i` is
-atom slot `i` of the current instance, and the instances of a table number their atoms independently.
+The graph mode builds observations with the native encoder (with `include_actions=False`, `emit_counts=False` and
+`entity_arrays="auto"` by default; `graph_options=` passes other encoder options), so the arrays are the ones that
+[native encoding](encoding.md) documents. The graph holds the instance's goal, split into the literals that hold in the
+state and those that do not; `graph_options={"targets": ("goal",)}` gives every goal literal a node and lists it as a
+target (`"goal_unsatisfied"`: the open ones alone), and `{"goal_derivations": ()}` leaves the goal out. An observation
+holds the state and the goal, not the state's applicable actions: with `include_actions=True` its action relations are
+empty and `"action"` among the targets lists none, and `env.applicable_actions()` has the actions. The space is a `Dict`
+of `Box` for the arrays of fixed length and of `Sequence(..., stack=True)` for the arrays whose length depends on the
+state, such as `relation_args`. With a relation definition (`graph_options={"spec": spec}`) it also holds each
+collection's `<name>_offsets` (a `Box`), `<name>_entity` (batch-global entity ids up to the encoder's `capacity_bounds`
+for the providers' capacities) and `<name>_<field>` (int32 values), and the batch's size words `sizes`. A Gymnasium
+`Graph` space has nodes and binary edges, while the encoder's relations have any arity. It supports the classical tasks
+of one domain. The bits mode gives a fixed-size vector for standard networks; slot `i` is atom slot `i` of the current
+instance, and the instances of a table number their atoms independently.
 
 ### Actions
 
@@ -1246,8 +1254,8 @@ derived atoms whose axioms the device encoder cannot evaluate (an environment do
   encoded too, with the instances and goal masks they were reached in: torch `StepResult.final_obs` (with
   `final=True`) and JAX `info["final_obs"]` (with `final_state=True`), for bootstrapping truncated episodes. Without
   autoreset the final observation is the observation itself.
-- **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for target sources; `graphs=` defaults to
-  the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
+- **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for a schema with targets; `graphs=` defaults
+  to the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
   captured with the step (`CapturedRollout`, `torch.cuda.graph`, `torch.compile`, `jax.jit`, `lax.scan`). The true
   sizes are in the batch's `device_sizes` (`sizes` reads them on the host); a batch that does not fit is all zero with
   its overflow flag set (a torch [`Rollout`](#rollouts-with-a-policy) stacks these words in `obs_sizes`). Without
@@ -1263,11 +1271,12 @@ derived atoms whose axioms the device encoder cannot evaluate (an environment do
   `BatchedEnv(..., obs_actions=True)` adds them from the expansion of the observed states: on the CPU, and on a device
   with or without `obs_capacities`. Exact device expansion waits for its total, and the encoding waits for its
   sizes. Capacity observations allocate bounded action buffers and keep the total and status on the device; they
-  wait for nothing and capture with the step. The buffers have the rows that the entity capacity's action entities
-  can stand for (`entities` times the largest number of schemas that share an action relation): they bound the kept
-  rows. `obs_capacities["successors"]` bounds the successors before `obs_drop_noops` drops the no-op rows (default:
-  the same rows), so with the drop set it to the most successors an observed state batch has; it is at most
-  2**31 - 1, and with the drop a device holds that many working rows of about `38 + 8 * label_width` bytes each.
+  wait for nothing and capture with the step. The buffers have the rows that the most actions of the batch can stand
+  for (`entities` action entities, or for actions without nodes as many as `args` has arguments for, times the largest
+  number of schemas that share an action relation): they bound the kept rows. `obs_capacities["successors"]` bounds
+  the successors before `obs_drop_noops` drops the no-op rows (default: the same rows), so with the drop set it to the
+  most successors an observed state batch has; it is at most 2**31 - 1, and with the drop a device holds that many
+  working rows of about `38 + 8 * label_width` bytes each.
   More kept rows or more successors is an overflow, and the CPU environment reports it as a device does, for the same
   capacities: the capacity overflow flag, every output array and the batch's sizes zero (the encoding does not run).
   This requires a table whose expansion runs asynchronously on the device; tables needing host expansion are rejected
@@ -1358,7 +1367,7 @@ import torch
 
 floortile = Path("tests/data/ipc/floortile-ipc/train")
 tiles = mymyr.Task.from_pddl(floortile / "domain.pddl", floortile / "p01.pddl", atoms="dense")
-tile_encoder = encoding.FlatRelationEncoder(tiles, target_sources=("action",))
+tile_encoder = encoding.FlatRelationEncoder(tiles, targets=("action",))
 tile_env = BatchedEnv(tiles, 4, seed=1, observation=tile_encoder, obs_actions=True, obs_drop_noops=True)
 observation = tile_env.observation()
 batch, rows = observation.encoding, observation.actions
@@ -1373,7 +1382,7 @@ assert torch.equal(mymyr.hash_rows(step.final_states), reached)
 Action observations use the same capacity form, including the reached states before an autoreset:
 
 ```python skip-if-no-cuda needs-torch
-encoder_actions = encoding.FlatRelationEncoder(table, target_sources=("action",))
+encoder_actions = encoding.FlatRelationEncoder(table, targets=("action",))
 action_env = BatchedEnv(table, 8, device=torch.device("cuda", 0), seed=3, max_steps=4,
                         observation=encoder_actions, obs_actions=True,
                         obs_capacities=dict(entities=4096, args=16384, targets=4096))
@@ -1415,7 +1424,7 @@ whose successor the episode has [visited](#revisit-avoidance):
 ```python needs-jax
 import jax.numpy as jnp
 
-actor_encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+actor_encoder = encoding.FlatRelationEncoder(table, targets=("action",))
 capacities = actor_encoder.capacity_bounds(table, 8)            # no observation of 8 environments exceeds them
 actor_env = Env(table, device="cpu", max_steps=16, observation=actor_encoder, obs_capacities=capacities,
                 obs_actions=True, track_visited=True)
@@ -1767,7 +1776,7 @@ The scores of an encoding's action targets are segments of `target_offsets`. The
 ```python needs-torch
 from mymyr import encoding
 
-target_encoder = encoding.FlatRelationEncoder(blocks, target_sources=("action",))
+target_encoder = encoding.FlatRelationEncoder(blocks, targets=("action",))
 target_env = BatchedEnv(blocks, 8, seed=0, observation=target_encoder, obs_actions=True)
 arrays = target_env.observation().encoding.as_dict("torch")
 target_offsets, target_entity = arrays["target_offsets"], arrays["target_entity"]

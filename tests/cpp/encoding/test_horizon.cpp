@@ -235,10 +235,13 @@ std::vector<std::string> expected_tuples(const EncodingSchema& schema, const rl:
                     continue;
                 if (d == GoalDerivation::Satisfied || d == GoalDerivation::Unsatisfied)
                 {
+                    // the unsatisfied goals of a full horizon are those of its root unless the options ask for more
+                    const bool every_node =
+                        d == GoalDerivation::Satisfied || o.horizon.unsatisfied_at == UnsatisfiedAt::States;
                     std::vector<u32> scope;
                     if (!r.state_anchored)
                         scope.push_back(0);
-                    if (r.state_anchored || (full && !split))
+                    if (every_node && (r.state_anchored || (full && !split)))
                         for (u32 node = 1; node < nodes; ++node)
                             scope.push_back(node);
                     for (const u32 node : scope)
@@ -466,6 +469,8 @@ TEST(Horizon, MatchesTheReference)
                         for (const bool statics : {false, true})
                     {
                         FlatOptions options = horizon_options(mode, root);
+                        const auto open_goals = parent == statics ? UnsatisfiedAt::Root : UnsatisfiedAt::States;
+                        options.horizon.unsatisfied_at = open_goals;
                         options.include_static = statics;
                         options.horizon.parent_relation = parent;
                         options.horizon.sibling_relation = parent;
@@ -474,7 +479,9 @@ TEST(Horizon, MatchesTheReference)
                         options.index = parent ? IndexType::I64 : IndexType::I32;
                         SCOPED_TRACE(std::string(c.domain) + " " + std::string(to_string(mode)) + " " +
                                      std::string(to_string(root)) + (parent ? " parent" : "") +
-                                     (layout == Layout::Relation ? " relation-major" : "") + (statics ? " statics" : ""));
+                                     (layout == Layout::Relation ? " relation-major" : "") +
+                                     (statics ? " statics" : "") + " unsatisfied at " +
+                                     std::string(to_string(open_goals)));
                         const auto encoder = FlatEncoder::create(table, options);
                         expect_reference(*encoder, h, *encoder->encode(h.input()));
                     }

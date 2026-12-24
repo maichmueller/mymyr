@@ -16,6 +16,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, assert_same, no_host_waits, text_task, walk
+from encoding_options import THREE_GOALS
 from python_children import run_code
 from test_encoding_action_maps import TASKS, Loops, check, task_of
 from test_rl_table import mixed_batch, sets  # noqa: F401
@@ -322,11 +323,11 @@ task = text_task("gripper__prob05")
 table = rl.TaskTable([task])
 words, ids = np.asarray(task.encode([task.initial_state] * 3)), np.zeros(3, np.int32)
 rows = words.view(np.uint32)
-spec = encoding.EncodingSpec.preset(target_sources=("action",))
+spec = encoding.EncodingSpec.preset(targets=("action",))
 events = spec.input.sequence("events", keep_last=2)
 spec.entities("moment", each=events, ref=events.source_index, fields={"dt": events.field("dt")})
 custom = encoding.FlatRelationEncoder(table, spec=spec)
-encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+encoder = encoding.FlatRelationEncoder(table, targets=("action",))
 arrays = np.array([1, 2, 0], np.int32), np.array([1, 0, 0], np.int32), np.arange(6, dtype=np.int32).reshape(3, 2)
 host = {"events": encoding.SequenceRing(arrays[0], arrays[1], dt=arrays[2])}
 far = lambda x: jax.device_put(x, second)
@@ -476,7 +477,7 @@ def test_encoded_actions_whose_expansion_waits_run_where_their_states_are(sets, 
     tasks = sets["miconic-simpleadl"][:3]
     table = rl.TaskTable(tasks)
     states, ids = mixed_batch(table, tasks, per=2)
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",))
     exact = encoder.encode(states, ids, actions=True)
     caps = {"graphs": len(states), **capacities(exact)}
     want = encoder.encode(states, ids, actions=True, capacities=caps)
@@ -494,8 +495,8 @@ def test_encoded_actions_whose_expansion_waits_run_where_their_states_are(sets, 
 def test_an_encoding_runs_where_its_rows_are(definition, dev, default):
     """Whatever JAX's default device: a call in a jitted function, an eager one and one mapped over batches."""
     table, states, ids = rows_of("table", 8)
-    encoder = (definition_of(table, target_sources=SOURCES)[0] if definition else
-               encoding.FlatRelationEncoder(table, target_sources=SOURCES))
+    encoder = (definition_of(table, targets=SOURCES)[0] if definition else
+               encoding.FlatRelationEncoder(table, targets=SOURCES))
     host = {"inputs": {"previous": states}} if definition else {}
     exact = encoder.encode(states, ids, actions=True, **host)
     caps = {"graphs": len(states), **capacities(exact)}
@@ -627,7 +628,7 @@ def definition_of(table, layout="graph", **options):
 @pytest.mark.parametrize("name", CASES)
 def test_encoded_actions_are_the_hosts(name, layout, dev):
     table, states, ids = rows_of(name)
-    encoder = encoding.FlatRelationEncoder(table, layout=layout, target_sources=SOURCES)
+    encoder = encoding.FlatRelationEncoder(table, layout=layout, targets=SOURCES)
     x, i = put(halves(states), dev), put(ids, dev)
     for options in (dict(), dict(drop_noops=True), dict(witness_pruning=True)):
         expansion = rl.expand(table, states, ids, **options)
@@ -659,12 +660,58 @@ def test_encoded_actions_are_the_hosts(name, layout, dev):
         assert int(eager.action_rows.status[0]) == 0
 
 
+# actions beside goal nodes of both parts and of one, as targets of their parts, and actions without nodes of their own
+GOAL_NODES = {
+    "parts": {"targets": ("goal_unsatisfied", "action"), "nodes": ("object", "goal", "action")},
+    "three relations": {"goal_derivations": THREE_GOALS, "targets": ("goal_satisfied", "action"), "layout": "relation"},
+    "bare actions": {"targets": ("goal_unsatisfied",), "nodes": ("object", "goal_unsatisfied"), "layout": "relation"},
+}
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("form", GOAL_NODES)
+def test_encoded_actions_beside_goal_nodes_are_the_hosts(form, dev):
+    from mymyr.encoding._device_actions import action_capacity, actions_bound
+
+    table, states, ids = rows_of("table")
+    encoder = encoding.FlatRelationEncoder(table, **GOAL_NODES[form])
+    expansion = rl.expand(table, states, ids)
+    exact = encoder.encode(states, ids, actions=True)
+    caps = {"graphs": len(states), **capacities(exact, 9)}
+    want = encoder.encode(states, ids, actions=True, capacities=caps)
+    assert not want.sizes["overflow"] and want.sizes["targets"]
+    x, i = put(halves(states), dev), put(ids, dev)
+    with jax.default_device(jax.devices("gpu" if dev == "cuda" else dev)[0]):
+        run = jax.jit(lambda s, t: ej.encode(encoder, s, t, actions=True, capacities=caps))
+        got = settled(run, x, i, when=dev == "cuda")
+        same_batch(got, want)
+        most = actions_bound(encoder, caps)
+        same_labels(got.action_rows, expansion, encoder, most)
+        assert (most == caps["entities"]) == ("action" in encoder.options["nodes"])
+        slots = np.zeros(len(states), np.int32)
+        for helper in (encoding.target_tuples, encoding.target_graph, lambda b: encoding.goal_of_target(b, slots),
+                       lambda b: encoding.target_mask(b, encoder.options["targets"][0])):
+            np.testing.assert_array_equal(helper(got), helper(want))
+        if "action" in encoder.options["nodes"]:
+            np.testing.assert_array_equal(encoding.action_rows(got)[: want.sizes["targets"]],
+                                          encoding.action_rows(want, expansion)[: want.sizes["targets"]])
+        # one successor more than the actions of the arguments can stand for
+        fewest = next(a for a in range(caps["args"]) if action_capacity(encoder, actions_bound(
+            encoder, {**caps, "args": a, "entities": a})) >= int(expansion.total))
+        for less in (0, 1):
+            tight = {**caps, "args": fewest - less, "entities": fewest - less}
+            wanted = encoder.encode(states, ids, actions=True, capacities=tight)
+            batch = ej.encode(encoder, x, i, actions=True, capacities=tight)
+            same_batch(batch, wanted)
+            assert batch.sizes["capacity_overflow"] and int(batch.action_rows.status[0]) == less
+
+
 @pytest.mark.parametrize("dev", devices())
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("name", ["gripper", "split", "table"])
 def test_encoded_actions_of_a_definition_are_the_hosts(name, layout, dev):
     table, states, ids = rows_of(name)
-    encoder, _ = definition_of(table, layout, target_sources=SOURCES)
+    encoder, _ = definition_of(table, layout, targets=SOURCES)
     assert encoder.options["layout"] == layout
     inputs = {"previous": states}
     exact = encoder.encode(states, ids, actions=True, inputs=inputs)
@@ -688,8 +735,8 @@ def test_encoded_actions_of_a_definition_are_the_hosts(name, layout, dev):
 def test_encoded_actions_of_label_arrays_are_those_of_their_action_rows(definition, dev):
     """``actions=(schema, binding, offsets)`` is the ActionRows of these arrays: eager, jitted, exact, with room."""
     table, states, ids = rows_of("table")
-    encoder = (definition_of(table, target_sources=SOURCES)[0] if definition else
-               encoding.FlatRelationEncoder(table, target_sources=SOURCES))
+    encoder = (definition_of(table, targets=SOURCES)[0] if definition else
+               encoding.FlatRelationEncoder(table, targets=SOURCES))
     host = {"inputs": {"previous": states}} if definition else {}
     exact = encoder.encode(states, ids, actions=True, **host)
     caps = {"graphs": len(states), **capacities(exact)}
@@ -714,7 +761,7 @@ def test_encoded_actions_of_label_arrays_are_those_of_their_action_rows(definiti
 @pytest.mark.parametrize("dev", devices())
 def test_encoded_actions_past_a_capacity_or_of_an_invalid_row(dev):
     table, states, ids = rows_of("table")
-    encoder = encoding.FlatRelationEncoder(table, target_sources=SOURCES)
+    encoder = encoding.FlatRelationEncoder(table, targets=SOURCES)
     exact = encoder.encode(states, ids, actions=True)
     caps = {"graphs": len(states), **capacities(exact)}
     total = int(rl.expand(table, states, ids).total)
@@ -750,7 +797,7 @@ def test_encoded_actions_past_a_capacity_or_of_an_invalid_row(dev):
 @pytest.mark.parametrize("dev", devices())
 def test_encoded_actions_of_live_rows_under_scan_and_vmap(dev):
     table, states, ids = rows_of("table", 8)
-    encoder = encoding.FlatRelationEncoder(table, target_sources=SOURCES)
+    encoder = encoding.FlatRelationEncoder(table, targets=SOURCES)
     exact = encoder.encode(states, ids, actions=True)
     caps = {"graphs": 8, **capacities(exact)}
     x, i = put(halves(states), dev), put(ids, dev)
@@ -785,7 +832,7 @@ def test_encoded_actions_of_live_rows_under_scan_and_vmap(dev):
 def test_the_maps_take_jitted_batches(dev):
     for name in ("split", "table"):
         table, states, ids = rows_of(name, 5)
-        encoder = encoding.FlatRelationEncoder(table, target_sources=SOURCES)
+        encoder = encoding.FlatRelationEncoder(table, targets=SOURCES)
         for drop in (False, True):
             host = encoder.encode(states, ids, actions=True, drop_noops=drop)
             caps = {"graphs": len(states), **capacities(host)}
@@ -803,8 +850,8 @@ def test_the_maps_take_jitted_batches(dev):
 def test_encoded_actions_of_no_rows_need_no_task_ids(definition, dev):
     """Over a table of several instances, too, as the host's encode: exact and with capacities, eager and jitted."""
     table, states, _ = rows_of("table")
-    encoder = (definition_of(table, target_sources=SOURCES)[0] if definition else
-               encoding.FlatRelationEncoder(table, target_sources=SOURCES))
+    encoder = (definition_of(table, targets=SOURCES)[0] if definition else
+               encoding.FlatRelationEncoder(table, targets=SOURCES))
     caps = dict(graphs=0, entities=40, args=40, targets=4)
     x = put(halves(states[:0]), dev)
     with jax.default_device(jax.devices("gpu" if dev == "cuda" else dev)[0]):
@@ -894,7 +941,7 @@ OBS_CAPS = dict(entities=4000, args=16000, targets=2000)
 @pytest.mark.parametrize("drop", [False, True])
 @pytest.mark.parametrize("witness", [False, True])
 def test_observed_actions_are_the_expansion_of_the_states(gripper, dev, drop, witness):
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     env = rj.Env(gripper, device=dev, max_steps=3, observation=encoder, obs_capacities=OBS_CAPS, obs_actions=True,
                  obs_drop_noops=drop, witness_pruning=witness)
     state, obs = env.reset(jax.random.key(0), 6)
@@ -909,7 +956,7 @@ def test_observed_actions_are_the_expansion_of_the_states(gripper, dev, drop, wi
 
 @pytest.mark.parametrize("dev", devices())
 def test_exact_observed_actions(gripper, dev):
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     env = rj.Env(gripper, device=dev, max_steps=3, observation=encoder, obs_actions=True, track_visited=True)
     state, obs = env.reset(jax.random.key(0), 5)
     for t in range(3):
@@ -923,7 +970,7 @@ def test_exact_observed_actions(gripper, dev):
 @pytest.mark.parametrize("drop", [False, True])
 def test_observed_actions_of_a_definition(gripper, dev, drop):
     """The observation of a definition passes the expansion rows and the providers' arrays in one call."""
-    encoder, previous = definition_of(gripper, target_sources=("action",))
+    encoder, previous = definition_of(gripper, targets=("action",))
     env = rj.Env(gripper, device=dev, max_steps=3, observation=encoder, obs_capacities=OBS_CAPS, obs_actions=True,
                  obs_drop_noops=drop, obs_inputs={previous: rl.PreviousObservation()}, track_visited=True)
     state, obs = env.reset(jax.random.key(0), 6)
@@ -948,7 +995,7 @@ def test_observed_actions_of_a_definition(gripper, dev, drop):
 @pytest.mark.parametrize("drop", [False, True])
 def test_observed_actions_over_a_suite(sets, dev, exact, drop):  # noqa: F811
     suite = rl.TaskSuite([rl.TaskTable(sets["gripper"][:2]), rl.TaskTable(sets["blocks"][:2])])
-    encoders = [encoding.FlatRelationEncoder(t, target_sources=("action",)) for t in suite.tables]
+    encoders = [encoding.FlatRelationEncoder(t, targets=("action",)) for t in suite.tables]
     env = rj.Env(suite, device=dev, max_steps=4, observation=encoders, obs_actions=True, obs_drop_noops=drop,
                  obs_capacities=None if exact else OBS_CAPS, track_visited=True)
     state, obs = env.reset(jax.random.key(0), jnp.asarray([0, 3, 1, 2, 0, 3], jnp.int32))
@@ -973,11 +1020,11 @@ def test_observed_actions_over_a_suite(sets, dev, exact, drop):  # noqa: F811
 
 @pytest.mark.parametrize("dev", devices())
 def test_visited_targets_are_those_of_the_tables(gripper, dev):
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("goal", "action"))
     env = rj.Env(gripper, device=dev, max_steps=12, observation=encoder, obs_capacities=OBS_CAPS, obs_actions=True,
                  track_visited=32)
     plain = rj.Env(gripper, device=dev, max_steps=12, observation=encoding.FlatRelationEncoder(
-        gripper, target_sources=("goal",)), obs_capacities=OBS_CAPS, obs_actions=True, track_visited=32)
+        gripper, targets=("goal",)), obs_capacities=OBS_CAPS, obs_actions=True, track_visited=32)
     state, obs = env.reset(jax.random.key(3), 6)
     step, seen = jax.jit(env.step), 0
     for t in range(10):
@@ -995,7 +1042,7 @@ def test_visited_targets_are_those_of_the_tables(gripper, dev):
 @pytest.mark.parametrize("dev", devices())
 @pytest.mark.parametrize("options", [{}, dict(obs_drop_noops=True), dict(witness_pruning=True)], ids=str)
 def test_stepping_an_observed_action_reaches_its_successor(gripper, dev, options):
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     env = rj.Env(gripper, device=dev, observation=encoder, obs_capacities=OBS_CAPS, obs_actions=True, autoreset=False,
                  **options)
     state, obs = env.reset(jax.random.key(0), 4)
@@ -1026,7 +1073,7 @@ def test_stepping_an_observed_action_reaches_its_successor(gripper, dev, options
 @pytest.mark.parametrize("dev", devices())
 def test_a_scanned_rollout_with_a_masked_policy_over_the_targets(gripper, dev):
     """Observe, encode, score, sample and step in one compiled loop of 64 steps, whose policy avoids visited states."""
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     env = rj.Env(gripper, device=dev, max_steps=16, observation=encoder, obs_capacities=OBS_CAPS, obs_actions=True,
                  track_visited=True)
     key = jax.random.key(7)
@@ -1054,7 +1101,7 @@ def test_a_scanned_rollout_with_a_masked_policy_over_the_targets(gripper, dev):
 def test_a_loss_over_a_scanned_rollout_has_the_gradient_of_its_observations(gripper, dev):
     """Differentiated through the loop that acts, encodes and steps, a loss of the policy's log-probabilities has the
     gradient of the same loss over the observations and actions that the loop collected."""
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     env = rj.Env(gripper, device=dev, max_steps=8, observation=encoder, obs_capacities=OBS_CAPS, obs_actions=True)
     key, steps = jax.random.key(2), 6
 
@@ -1093,7 +1140,7 @@ def test_a_search_with_a_prior_over_the_observed_actions(gripper, dev):
     """mctx's prior scores the action targets of a node's observation: the same search as with the scores of the
     actions' labels from an expansion."""
     mctx = pytest.importorskip("mctx")
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     slots, key = 12, jax.random.key(0)
     weight = jnp.asarray(np.linspace(-1, 1, len(gripper.schema_names)), jnp.float32)
     plain = rj.Env(gripper, device=dev, autoreset=False)
@@ -1129,7 +1176,7 @@ def test_a_search_with_a_prior_over_the_observed_actions(gripper, dev):
 def test_cpu_and_cuda_observed_actions_are_equal(gripper):
     if "cuda" not in devices():
         pytest.skip("no visible CUDA device for JAX")
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     out = []
     for dev in ("cpu", "cuda"):
         env = rj.Env(gripper, device=dev, max_steps=3, observation=encoder, obs_actions=True, obs_drop_noops=True,
@@ -1175,7 +1222,7 @@ import mymyr.rl.jax as rj
 assert jax.default_backend() == "cpu"
 table = rl.TaskTable([text_task("gripper__prob05")])
 rows = np.ascontiguousarray(np.asarray(table.tasks[0].encode(walk(table.tasks[0], steps=6)))).view(np.uint32)
-encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+encoder = encoding.FlatRelationEncoder(table, targets=("action",))
 caps = dict(graphs=len(rows), entities=1000, args=4000, targets=800)
 out = []
 for device in (jax.devices("gpu")[0], jax.devices("cpu")[0]):
@@ -1216,7 +1263,7 @@ from mymyr.rl.jax import _expand
 table = rl.TaskTable([text_task("gripper__prob05")])
 rows = np.ascontiguousarray(np.asarray(table.tasks[0].encode(walk(table.tasks[0], steps=30, walks=4)))).view(np.uint32)
 steps = rows[:96].reshape(3, 32, -1)
-encoder = encoding.FlatRelationEncoder(table, target_sources=("goal", "action"))
+encoder = encoding.FlatRelationEncoder(table, targets=("goal", "action"))
 caps = dict(graphs=32, entities=4000, args=16000, targets=3000)
 leaves = jax.tree_util.tree_leaves
 

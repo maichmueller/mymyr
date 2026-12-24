@@ -30,8 +30,7 @@ class RelationCountModel:
         self.encoder = encoding.FlatRelationEncoder(table)
         names = self.encoder.schema.relation_names
         self.weights = np.zeros(len(names))
-        self.weights[names.index("[+]at[g]")] = 2.0        # goal atoms
-        self.weights[names.index("[+]at[g][sat]")] = -2.0  # ... that hold
+        self.weights[names.index("[+]at[g][unsat]")] = 2.0  # the goal atoms that do not hold
         self.weights[names.index("carry")] = -1.0
         self.calls = 0
         self.states = 0

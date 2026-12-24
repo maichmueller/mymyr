@@ -148,8 +148,8 @@ def test_the_graph_is_the_incidence_graph_of_the_tuples_in_both_layouts(name, in
     actions = rl.expand(rl.as_table(task), states)
     for options in (
         {"include_actions": False},
-        {"goal_derivations": GOALS, "target_sources": ("goal",), "include_actions": False},
-        {"goal_derivations": GOALS, "target_sources": ("goal", "action")},
+        {"goal_derivations": GOALS, "targets": ("goal",), "goal_node_in": "plain", "include_actions": False},
+        {"goal_derivations": GOALS, "targets": ("goal", "action"), "goal_node_in": "plain"},
         {"nullary": "omit", "equality": True, "include_static": False, "include_derived": False},
     ):
         given = actions if options.get("include_actions", True) else None
@@ -202,7 +202,7 @@ def tuples_of_the_graph(batch, g):
 def test_the_core_tuples_are_recovered_from_the_graph_alone(layout):
     task = text_task("blocks__probBLOCKS-8-0")
     states = walk(task, steps=8, walks=2)
-    encoder = both(task, layout=layout, goal_derivations=GOALS, target_sources=("goal", "action"))
+    encoder = both(task, layout=layout, goal_derivations=GOALS, targets=("goal", "action"), goal_node_in="plain")
     batch = encoder.encode(states, actions=rl.expand(rl.as_table(task), states))
     assert batch.relation_offsets[-1] > 0
     for g in range(batch.num_graphs):
@@ -217,7 +217,7 @@ def test_layers_and_history_are_nodes_and_edges_like_the_other_tuples():
     for layout in ("graph", "relation"):
         encoder = both(
             task, layout=layout, max_goal_level=2, history=True, include_actions=False, goal_derivations=GOALS,
-            target_sources=("goal", "subgoal", "history"))
+            targets=("goal", "subgoal", "history"), goal_node_in="plain")
         batch = encoder.encode(
             states, subgoals=encoding.subgoal_masks(encoder, layers), history=encoding.history_masks(encoder, history))
         expect_simple_of(batch)
@@ -231,7 +231,7 @@ def test_layers_and_history_are_nodes_and_edges_like_the_other_tuples():
 def test_the_simple_encoder_is_the_simple_output_of_the_relation_encoder():
     task = text_task("blocks__probBLOCKS-8-0")
     states = walk(task, steps=10, walks=2)
-    options = {"goal_derivations": GOALS, "target_sources": ("goal", "action")}
+    options = {"goal_derivations": GOALS, "targets": ("goal", "action"), "goal_node_in": "plain"}
     actions = rl.expand(rl.as_table(task), states)
     simple = encoding.SimpleEncoder(task, **options)
     full = both(task, **options)

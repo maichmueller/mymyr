@@ -35,6 +35,12 @@ bool is_plain_state_relation(const Relation& relation)
     return state_lane && relation.sign == 0 && !relation.level && !relation.derivation && !relation.state_anchored;
 }
 
+/// Whether the objects are the only things the options name that have nodes.
+bool only_objects(const FlatOptions& options)
+{
+    return options.nodes == std::vector{NodeName{NodeKind::Object}} && !options.predicate_virtual_nodes;
+}
+
 /// The predicates every domain has for its types; they have no goal relations.
 bool is_top_type(std::string_view name) { return name == "object" || name == "number"; }
 
@@ -51,6 +57,23 @@ std::string_view derivation_suffix(GoalDerivation derivation)
     case GoalDerivation::AddedUnsatisfied: return "[sat-]";
     }
     return "";
+}
+
+/// The kinds of node of the target groups Goal, Subgoal, Action and History.
+constexpr std::array k_group_kinds = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::Action, NodeKind::History};
+
+/// Whether the nodes of the normalized options differ from what the groups of the targets say with goal nodes in the
+/// plain relations alone: one node per target, actions with their relations.
+bool names_more_nodes(const FlatOptions& options)
+{
+    if (options.horizon.mode != HorizonMode::None)
+        return false;
+    for (NodeKind kind : {NodeKind::Goal, NodeKind::Subgoal})
+        if (const GoalNodes goals = goal_nodes(options, kind);
+            goals.nodes != 0 && (options.goal_node_in == GoalNodeIn::Every || goals.targets == 0))
+            return true;
+    return options.include_actions != names_node(options, NodeKind::Action) ||
+           names_node(options, NodeKind::History) != names_target(options, NodeKind::History);
 }
 
 struct Pending
@@ -151,6 +174,10 @@ void Catalog::add_predicate(u32 predicate, Lane lane, const Key& key, std::initi
 void Catalog::add_action(u32 schema, bool split, std::initializer_list<SlotRole> lead)
 {
     const DomainSignature::ActionSchema& source = m_domain.schemas[schema];
+    // without a node, a schema without parameters is encoded as a nullary predicate is
+    const bool bare = lead.size() == 0 && source.arity == 0;
+    if (bare && m_options.nullary == Nullary::Omit)
+        return;
     Pending pending;
     pending.relation.name = action_relation_name(source, split);
     pending.relation.lane = Lane::Action;
@@ -158,6 +185,8 @@ void Catalog::add_action(u32 schema, bool split, std::initializer_list<SlotRole>
     pending.relation.logical_arity = source.arity;
     pending.roles.assign(lead.begin(), lead.end());
     pending.roles.insert(pending.roles.end(), source.arity, SlotRole::Argument);
+    if (bare && m_options.nullary == Nullary::Auxiliary)
+        pending.roles.push_back(SlotRole::Auxiliary);
     add(std::move(pending));
 }
 
@@ -172,7 +201,7 @@ void Catalog::add_history_action(u32 schema, bool split)
     pending.relation.lane = Lane::History;
     pending.relation.schema = static_cast<i32>(schema);
     pending.relation.logical_arity = source.arity;
-    if (m_options.targets.contains(TargetSource::History))
+    if (names_node(m_options, NodeKind::History))
         pending.roles.push_back(SlotRole::HistoryTarget);
     pending.roles.push_back(SlotRole::History);
     if (source.arity == 0)
@@ -213,31 +242,30 @@ void Catalog::build_flat(u32 predicate, bool state_relation, bool top)
     if (!top)
         for (u32 level = 0; level <= o.max_goal_level; ++level)
         {
-            const bool target = level == 0 ? o.targets.contains(TargetSource::Goal)
-                                           : o.targets.contains(TargetSource::Subgoal);
-            const SlotRole target_role = level == 0 ? SlotRole::GoalTarget : SlotRole::SubgoalTarget;
+            const GoalClasses nodes = goal_nodes(o, level == 0 ? NodeKind::Goal : NodeKind::Subgoal).nodes;
+            const SlotRole node = level == 0 ? SlotRole::GoalTarget : SlotRole::SubgoalTarget;
             for (i8 sign : {i8{1}, i8{-1}})
                 for (GoalDerivation derivation : o.goal_derivations.members())
                 {
+                    const bool plain = derivation == GoalDerivation::Plain;
                     Key goal = key(sign, static_cast<u8>(level));
-                    if (derivation == GoalDerivation::Plain)
-                    {
-                        if (target)
-                            add_predicate(predicate, Lane::Goal, goal, {target_role});
-                        else
-                            add_predicate(predicate, Lane::Goal, goal, {});
-                    }
-                    else
-                    {
+                    if (!plain)
                         goal.derivation = derivation;
-                        add_predicate(predicate, Lane::GoalDerivation, goal, {});
-                    }
+                    // the relation carries the nodes of its literals when every one of them has a node
+                    const bool carries = nodes != 0 && (o.goal_node_in == GoalNodeIn::Plain
+                                                            ? plain
+                                                            : (goal_classes(derivation) & ~nodes) == 0);
+                    const Lane lane = plain ? Lane::Goal : Lane::GoalDerivation;
+                    if (carries)
+                        add_predicate(predicate, lane, goal, {node});
+                    else
+                        add_predicate(predicate, lane, goal, {});
                 }
         }
     for (i8 sign : {i8{1}, i8{-1}})
     {
         const Key hist = key(sign, {}, {}, "[hist]");
-        if (o.targets.contains(TargetSource::History))
+        if (names_node(o, NodeKind::History))
             add_predicate(predicate, Lane::History, hist, {SlotRole::HistoryTarget, SlotRole::History});
         else
             add_predicate(predicate, Lane::History, hist, {SlotRole::History});
@@ -284,7 +312,9 @@ void Catalog::build_horizon(u32 predicate, bool state_relation, bool top)
                     continue;
                 goal.derivation = derivation;
                 add_root(Lane::GoalSatisfaction, goal);
-                if (split)
+                // the root alone lists the goals that do not hold, unless the options ask for them at every state
+                if (split && (derivation == GoalDerivation::Satisfied ||
+                              o.horizon.unsatisfied_at == UnsatisfiedAt::States))
                 {
                     Key anchored = goal;
                     anchored.anchored = true;
@@ -340,8 +370,10 @@ void Catalog::build()
             const bool split = arities[source.name].size() > 1;
             if (!seen.insert(action_relation_name(source, split)).second)
                 continue;
-            if (o.include_actions)
+            if (o.include_actions && (horizon || names_node(o, NodeKind::Action)))
                 add_action(schema, split, {horizon ? SlotRole::State : SlotRole::Action});
+            else if (o.include_actions)
+                add_action(schema, split, {});
             if (o.history_actions)
                 add_history_action(schema, split);
         }
@@ -451,6 +483,11 @@ DomainSignature DomainSignature::of(const rl::TaskTable& table)
     return domain;
 }
 
+std::string goal_relation_name(std::string_view predicate, bool negative, u32 level)
+{
+    return std::string(negative ? "[-]" : "[+]").append(predicate).append(k_level_suffix.at(level));
+}
+
 std::string_view to_string(Lane lane) noexcept
 {
     switch (lane)
@@ -519,8 +556,7 @@ std::shared_ptr<const EncodingSchema> EncodingSchema::create(const DomainSignatu
     SchemaBuilder::assemble(*schema, domain, catalog.take());
     SchemaBuilder::set_role_names(*schema);
     const FlatOptions& o = schema->m_options;
-    schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && o.targets.empty() &&
-                                  !o.predicate_virtual_nodes && !o.include_actions && !o.history &&
+    schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && only_objects(o) && !o.history &&
                                   o.horizon.mode == HorizonMode::None;
     SchemaBuilder::hash_legacy(*schema, domain);
     return schema;
@@ -574,7 +610,10 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
         const bool split = std::ranges::any_of(domain.schemas, [&](const auto& other)
                                                { return other.name == action.name && other.arity != action.arity; });
         if (schema->m_options.include_actions)
-            schema->m_schema_relation.push_back(static_cast<i32>(*schema->find(action_relation_name(action, split))));
+        {
+            const std::optional<u32> id = schema->find(action_relation_name(action, split));
+            schema->m_schema_relation.push_back(id ? static_cast<i32>(*id) : -1);
+        }
         if (schema->m_options.history_actions)
         {
             const std::optional<u32> id = schema->find(action_relation_name(action, split) + "[hist]");
@@ -624,6 +663,8 @@ void SchemaBuilder::assemble(EncodingSchema& target, const DomainSignature& doma
     const FlatOptions& o = schema->m_options;
     schema->m_constants = domain.constants;
     schema->m_constants_fault = domain.constants_fault;
+    schema->m_goal_nodes = o.goal_node_in == GoalNodeIn::Every && (goal_nodes(o, NodeKind::Goal).nodes != 0 ||
+                                                                   goal_nodes(o, NodeKind::Subgoal).nodes != 0);
     for (const Relation& relation : schema->m_relations)
     {
         schema->m_simple_max_arity = std::max(schema->m_simple_max_arity, relation.arity);
@@ -660,7 +701,24 @@ void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& d
         hasher.text("repeated literals");
         hasher.integer(static_cast<u64>(o.repeated_literals));
     }
-    hasher.integer(o.targets.bits());
+    {
+        u32 groups = 0;
+        for (TargetGroup group : {TargetGroup::Goal, TargetGroup::Subgoal, TargetGroup::Action, TargetGroup::History})
+            groups |= names_target(o, k_group_kinds[static_cast<usize>(group)]) ? 1u << static_cast<u32>(group) : 0;
+        hasher.integer(groups);
+    }
+    // the nodes are hashed where the groups of the targets do not determine them
+    if (names_more_nodes(o))
+    {
+        hasher.text("nodes");
+        hasher.text(to_string(o.goal_node_in));
+        for (const std::vector<NodeName>* names : {&*o.nodes, &o.targets})
+        {
+            hasher.integer(names->size());
+            for (const NodeName& name : *names)
+                hasher.text(name.str());
+        }
+    }
     if (o.history)
     {
         hasher.text("history");
@@ -678,6 +736,9 @@ void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& d
     }
     hasher.integer(static_cast<u64>(o.horizon.mode));
     hasher.integer(o.horizon.mode == HorizonMode::None ? 0 : static_cast<u64>(o.horizon.root));
+    if (o.horizon.mode == HorizonMode::Full && o.goal_derivations.contains(GoalDerivation::Unsatisfied) &&
+        o.horizon.unsatisfied_at == UnsatisfiedAt::Root)
+        hasher.text("unsatisfied goals at the root");
     if (o.outputs != Outputs{Output::Relations})
     {
         hasher.text("outputs");
@@ -705,9 +766,15 @@ void SchemaBuilder::hash_legacy(EncodingSchema& target, const DomainSignature& d
 
 void SchemaBuilder::set_role_names(EncodingSchema& schema)
 {
-    schema.m_entity_role_names.assign(k_entity_role_names.begin(), k_entity_role_names.end());
-    schema.m_slot_role_names.assign(k_slot_role_names.begin(), k_slot_role_names.end());
-    schema.m_target_group_names.assign(k_target_group_names.begin(), k_target_group_names.end());
+    schema.m_parts = has_goal_parts(schema.m_options);
+    const auto listed = [&](std::span<const std::string_view> names, u32 basic)
+    {
+        const std::span<const std::string_view> all = schema.m_parts ? names : names.first(basic);
+        return std::vector<std::string_view>(all.begin(), all.end());
+    };
+    schema.m_entity_role_names = listed(k_entity_role_names, k_basic_entity_roles);
+    schema.m_slot_role_names = listed(k_slot_role_names, k_basic_slot_roles);
+    schema.m_target_group_names = listed(k_target_group_names, k_basic_target_groups);
     if (!schema.m_spec)
         return;
     // the custom names are stored first: the views point into the storage, which does not change afterwards. A
@@ -751,9 +818,9 @@ void SchemaBuilder::set_role_names(EncodingSchema& schema)
             invalid("the schema has " + std::to_string(codes) + " " + std::string(what) + ", more than the " +
                     std::to_string(k_max_role_codes) + " that a u8 code holds");
     };
-    limit("entity roles", k_entity_role_names.size() + entities.size());
-    limit("slot roles", k_slot_role_names.size() + slots.size());
-    limit("target groups", k_target_group_names.size() + groups.size());
+    limit("entity roles", schema.m_entity_role_names.size() + entities.size());
+    limit("slot roles", schema.m_slot_role_names.size() + slots.size());
+    limit("target groups", schema.m_target_group_names.size() + groups.size());
     schema.m_entity_role_names.insert(schema.m_entity_role_names.end(), entities.begin(), entities.end());
     schema.m_slot_role_names.insert(schema.m_slot_role_names.end(), slots.begin(), slots.end());
     schema.m_target_group_names.insert(schema.m_target_group_names.end(), groups.begin(), groups.end());
@@ -784,6 +851,22 @@ std::pair<u8, u8> EncodingSchema::target_roles(u8 group) const
     case static_cast<u8>(TargetGroup::History): return pair(EntityRole::HistoryTarget, SlotRole::HistoryTarget);
     case static_cast<u8>(TargetGroup::State): return pair(EntityRole::State, SlotRole::State);
     default: break;
+    }
+    if (m_parts && group < k_target_group_names.size())
+    {
+        // the parts have the codes of their names in both tables, the atoms of the state their own slot roles
+        const auto code = [](std::span<const std::string_view> names, std::string_view name)
+        { return static_cast<u8>(std::ranges::find(names, name) - names.begin()); };
+        const std::string_view part = k_target_group_names[group];
+        const bool goal = part.starts_with("goal_"), subgoal = part.starts_with("subgoal_");
+        const bool divided = goal_nodes(m_options, goal ? NodeKind::Goal : NodeKind::Subgoal).node_parts;
+        if (goal)
+            return {divided ? code(k_entity_role_names, part) : static_cast<u8>(EntityRole::Goal),
+                    static_cast<u8>(SlotRole::GoalTarget)};
+        if (subgoal)
+            return {divided ? code(k_entity_role_names, part) : static_cast<u8>(EntityRole::Subgoal),
+                    static_cast<u8>(SlotRole::SubgoalTarget)};
+        return {code(k_entity_role_names, part), code(k_slot_role_names, std::string(part) + "_slot")};
     }
     const std::string name(m_target_group_names.at(group));
     const auto code = [](std::span<const std::string_view> names, const std::string& role)
@@ -1032,6 +1115,7 @@ FlatOptions no_preset_options()
 {
     FlatOptions o;
     o.goal_derivations = {};
+    o.nodes = std::vector{NodeName{NodeKind::Object}};
     o.include_static = false;
     o.include_derived = DerivedRelations::None;
     o.include_numeric = false;
@@ -1160,7 +1244,7 @@ std::shared_ptr<const EncodingSchema> SchemaBuilder::bind(const DomainSignature&
     // under the preset's rule
     schema->m_own_targets = targets;
     schema->m_implicit_entities = o.entity_arrays == EntityArrays::Auto && program->collections.empty() && !targets &&
-                                  o.targets.empty() && !o.predicate_virtual_nodes && !o.include_actions && !o.history;
+                                  only_objects(o) && !o.history;
 
     Hasher hasher;
     hasher.text("mymyr.encoding.custom_schema");
@@ -1257,7 +1341,7 @@ std::vector<std::string> EncodingSchema::simple_label_names() const
 {
     std::vector<std::string> names;
     names.reserve(simple_node_labels());
-    for (const std::string_view role : k_entity_role_names)
+    for (const std::string_view role : std::span(k_entity_role_names).first(simple_roles()))
         names.emplace_back(role);
     for (const Relation& relation : m_relations)
         names.push_back(relation.name);

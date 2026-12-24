@@ -1,5 +1,6 @@
 #include "mymyr/encoding/capacity.hpp"
 
+#include "mymyr/encoding/detail/goal_bounds.hpp"
 #include "mymyr/encoding/detail/lanes.hpp"
 #include "mymyr/encoding/detail/relations.hpp"
 #include "mymyr/heuristics/relaxed_task.hpp"
@@ -52,6 +53,7 @@ u64 history_steps(const EncodingSchema& schema, u64 given)
         invalid("the schema encodes every history step: give the most steps one row's history has");
     return given;
 }
+
 }  // namespace
 
 CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBoundsOptions& options)
@@ -117,19 +119,22 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
             const ed::CellList list = ed::cell_list(inst, row_goals, actions, levels, history);
             u64 graph_args = 0, graph_targets = 0, extra_entities = 0;
             bool nullary = false;
-            u32 action_arity = 0;         // the widest history action cell that can hold a step's action
-            bool action_targets = false;  // whether such a cell has history targets
+            u32 action_arity = 0;  // the widest history action cell that can hold a step's action
+            u32 action_node = 0;   // what the tuples of such a cell start with (Cell::node)
             for (u32 c = 0; c < list.count; ++c)
             {
                 const ed::Cell& cell = list.cells[c];
                 u64 n = 0;
                 if (ed::is_action_op(cell.op))
                 {
-                    // one tuple, one action entity and, with action targets, one target per distinct ground action
+                    // one tuple and, with action nodes, one entity (and target) per distinct ground action
                     for (u32 k = cell.a; k < cell.b; ++k)
                         n = sat_add(n, ground ? (*ground)[inst.action_schemas[k]] : k_unbounded);
-                    extra_entities = sat_add(extra_entities, n);
-                    if (cell.op == static_cast<u32>(ed::CellOp::ActionTarget))
+                    if (cell.node != 0)
+                        extra_entities = sat_add(extra_entities, n);
+                    else
+                        nullary = nullary || (n != 0 && cell.logical_arity == 0);
+                    if (cell.node == ed::k_own_target)
                         graph_targets = sat_add(graph_targets, n);
                 }
                 else if (ed::is_history_action_op(cell.op))
@@ -141,8 +146,8 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                     inexact[cell.relation] = 1;
                     if (n != 0)
                     {
-                        action_arity = std::max(action_arity, cell.arity);
-                        action_targets = action_targets || ed::history_cell_target(cell);
+                        action_arity = std::max<u32>(action_arity, cell.arity);
+                        action_node = std::max(action_node, cell.node);
                         nullary = nullary || cell.logical_arity == 0;
                     }
                     continue;
@@ -152,23 +157,23 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                     // every step may hold a literal in each slot of the cell; the order relation holds one pair per
                     // step after the first
                     n = ed::is_history_op(cell.op) ? sat_mul(steps, cell.b - cell.a) : steps > 0 ? steps - 1 : 0;
-                    if (ed::history_cell_target(cell))
-                    {
-                        graph_targets = sat_add(graph_targets, n);
+                    if (ed::history_cell_nodes(cell))
                         extra_entities = sat_add(extra_entities, n);
-                    }
+                    if (cell.node == ed::k_own_target)
+                        graph_targets = sat_add(graph_targets, n);
                     nullary = nullary || (n != 0 && cell.logical_arity == 0 && !ed::is_history_order_op(cell.op));
+                }
+                else if (ed::is_goal_op(cell.op))
+                {
+                    // the graph's goal literals are bounded together (goal_bounds, after the loop)
+                    n = cell.b - cell.a + ed::fixed_goal_literals<false>(inst, cell, row_goals);
+                    inexact[cell.relation] = 1;
+                    tuples[cell.relation] = std::max(tuples[cell.relation], n);
+                    continue;
                 }
                 else
                 {
-                    // a goal cell of the instance's goal also lists the goal's literals of fixed truth
-                    const bool instance_goal = ed::is_goal_op(cell.op) && !row_goals && ed::goal_op_level(cell.op) == 0;
-                    n = u64{cell.b - cell.a} + (instance_goal ? cell.d - cell.c : 0u);
-                    if (ed::is_goal_op(cell.op) && ed::goal_op_mode(cell.op) == ed::GoalMode::PlainTarget)
-                    {
-                        graph_targets = sat_add(graph_targets, n);
-                        extra_entities = sat_add(extra_entities, n);
-                    }
+                    n = cell.b - cell.a;
                     nullary = nullary || (ed::cell_present(cell, static_cast<u32>(n)) && cell.logical_arity == 0);
                 }
                 const bool fixed = cell.op == static_cast<u32>(ed::CellOp::Static) || ed::is_numeric_op(cell.op);
@@ -176,18 +181,23 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                 tuples[cell.relation] = std::max(tuples[cell.relation], n);
                 graph_args = sat_add(graph_args, sat_mul(n, cell.arity));
             }
+            const ed::GoalLiteralBound goals =
+                ed::goal_bounds(schema, inst, row_goals, actions, levels, history, false).graph;
+            graph_args = sat_add(graph_args, goals.args);
+            extra_entities = sat_add(extra_entities, goals.nodes);
+            graph_targets = sat_add(graph_targets, goals.targets);
+            nullary = nullary || goals.nullary;
             // each step has at most one action, in one history action cell
             if (action_arity != 0)
             {
                 graph_args = sat_add(graph_args, sat_mul(steps, action_arity));
-                if (action_targets)
-                {
-                    graph_targets = sat_add(graph_targets, steps);
+                if (action_node != 0)
                     extra_entities = sat_add(extra_entities, steps);
-                }
+                if (action_node == ed::k_own_target)
+                    graph_targets = sat_add(graph_targets, steps);
             }
-            // objects, the auxiliary entity, the predicate virtual nodes, one entity per history step, and the
-            // target and action entities
+            // objects, the auxiliary entity, the predicate virtual nodes, one entity per history step, and the goal,
+            // action and history nodes
             u64 graph_entities = u64{inst.num_objects} + inst.num_virtual + steps;
             graph_entities += nullary && inst.nullary_auxiliary ? 1 : 0;
             graph_entities = sat_add(graph_entities, extra_entities);

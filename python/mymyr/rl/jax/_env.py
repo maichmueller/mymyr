@@ -242,7 +242,7 @@ class Env:
     and a step with ``final_state=True`` the encoding of the reached states before the autoreset, with the instances
     and goal masks they were reached in (``info["final_obs"]``; the observation's encoding without autoreset). The goal
     relations hold the per-env goal masks with ``goals=True``. ``obs_capacities`` (``dict(entities=, args=)``, plus
-    ``targets=`` for target sources and ``graphs=``, by default the number of environments) gives the arrays static
+    ``targets=`` if it has targets and ``graphs=``, by default the number of environments) gives the arrays static
     shapes, which ``jax.jit`` and ``lax.scan`` need; the true sizes are in ``encoding.device_sizes``, and a batch that
     does not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives
     one per domain. Without capacities the encodings are exact (eager calls only). An encoder whose batches JAX does
@@ -259,14 +259,15 @@ class Env:
     ``mymyr.encoding.action_of_target(obs.encoding, slots)`` gives the action of a target that a policy chose. With
     ``track_visited`` and an encoder that lists targets, ``Observation.action_visited`` marks the targets whose
     successor is in the environment's visited table, the table after the step and its autoreset.
-    ``obs_drop_noops=True`` leaves out the actions whose successor equals the state (unless every successor of the
-    state is one): their action entities are absent, the others keep their successor index as ``entity_ref``. With
-    capacities the entity capacity bounds the kept action rows (``entities`` times the largest number of schemas that
-    share an action relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
-    rows; with ``obs_drop_noops`` set it to the most successors the observed states have); more of either is an
-    overflow, reported by the batch's flags and ``Observation.actions.status``. On a CUDA device such an observation
-    waits for nothing, except over a table for which :func:`mymyr.rl.jax.expand_unsupported` gives a reason.
-    ``info["final_obs"]`` holds the actions of the reached states as well.
+    ``obs_drop_noops=True`` leaves out the actions whose successor equals the state (unless every successor of the state
+    is one): their action entities are absent, the others keep their successor index as ``entity_ref``. With capacities
+    the kept action rows are bounded by the most actions of the batch (``entities`` action entities, or for actions
+    without nodes as many as ``args`` has arguments for) times the largest number of schemas that share an action
+    relation, and ``obs_capacities['successors']`` the successors before the drop (default: the same rows; with
+    ``obs_drop_noops`` set it to the most successors the observed states have); more of either is an overflow, reported
+    by the batch's flags and ``Observation.actions.status``. On a CUDA device such an observation waits for nothing,
+    except over a table for which :func:`mymyr.rl.jax.expand_unsupported` gives a reason. ``info["final_obs"]`` holds
+    the actions of the reached states as well.
     """
 
     def __init__(
@@ -440,7 +441,7 @@ class Env:
         encoding, actions = self._encode(state.states, state.task_id, state.goal_pos, state.goal_neg, arrays)
         visited = None
         if actions is not None and self.visited_capacity and all(
-                e.options["target_sources"] for e in self.observation_encoders):
+                e.options["targets"] for e in self.observation_encoders):
             visited = self._action_visited(encoding, actions, state)
         return Observation(state.states, state.count, state.task_id, state.goal_pos, state.goal_neg, state.at_goal,
                            encoding, actions, visited, arrays)
@@ -893,7 +894,7 @@ def _targets_visited(batch: Any, rows: ActionRows, state: EnvState, owner: Any) 
     if batch.implicit_entities:  # no action entities
         return jnp.zeros((0,), jnp.bool_)
     targets = batch.target_entity.shape[0]
-    if "action" not in batch.schema.options["target_sources"] or not rows.parent.shape[0]:
+    if "action" not in batch.schema.options["targets"] or not rows.parent.shape[0]:
         return jnp.zeros((targets,), jnp.bool_)
     row = action_rows(batch, rows)
     at = jnp.maximum(row, 0)

@@ -13,9 +13,10 @@ from test_encoding_goals import fluent_masks
 from test_encoding_pool import arrays_equal
 from test_rl_task_suite import suite_batch, suite_of
 from test_rl_table import sets  # noqa: F401  (a fixture: the table instances of several domains)
+from encoding_options import UNDIVIDED
 
 GRIPPER = ROOT / "tests/data/pddl/gripper"
-OPTIONS = dict(target_sources=("action", "goal"))
+OPTIONS = dict(targets=("action", "goal"), **UNDIVIDED)
 ENCODING_ARRAYS = {"entity_offsets", "entity_role", "entity_ref", "relation_args", "relation_offsets",
                    "relation_arg_offsets", "relation_counts", "target_entity", "goal_complete"}
 
@@ -106,7 +107,7 @@ def test_rows_with_goals_of_their_own_are_encoded_with_them(layout):
     assert len({p.tobytes() + q.tobytes() for p, q in zip(pos, neg)}) == len(rows)
     assert not any(np.array_equal(p, instance_pos) and np.array_equal(q, instance_neg) for p, q in zip(pos, neg))
     dataset = datasets.StateRows(rows, goals=(pos, neg))
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal",), **UNDIVIDED)
     collate = datasets.EncodingCollate(encoder)
     chosen = [5, 0, 13, 13, 2]
 
@@ -313,7 +314,7 @@ def test_batches_loaded_in_chunks_collate_into_the_encoding_of_all_rows(layout, 
     ids = np.concatenate([np.full(len(e), i, np.int32) for i, e in enumerate(encoded)])
     order = np.random.default_rng(2).permutation(len(ids))
     dataset = datasets.StateRows(rows[order], ids[order])
-    encoder = encoding.FlatRelationEncoder(table, layout=layout, statics=statics, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(table, layout=layout, statics=statics, targets=("goal",), **UNDIVIDED)
     collate = datasets.EncodingCollate(encoder)
     # chunks that hold one instance, the other or both
     chunks = [np.arange(k, min(k + 5, len(dataset))) for k in range(0, len(dataset), 5)]
@@ -321,7 +322,7 @@ def test_batches_loaded_in_chunks_collate_into_the_encoding_of_all_rows(layout, 
     arrays_equal(encoding.collate(loaded), encoder.encode(dataset.rows, dataset.task_ids))
     # the native checks of collation hold for loaded batches: another table's batch is refused
     other = encoding.FlatRelationEncoder(rl.TaskTable(tasks[:1]), layout=layout, statics=statics,
-                                         target_sources=("goal",))
+                                         targets=("goal",), **UNDIVIDED)
     foreign = datasets.EncodingCollate(other)(datasets.StateRows(rows[ids == 0][:2]))
     with pytest.raises(ValueError, match="different tables"):
         encoding.collate([loaded[0], foreign.graphs])

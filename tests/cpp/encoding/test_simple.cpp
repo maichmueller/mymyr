@@ -33,7 +33,7 @@ void check_cell_incidence()
     for (const u32 arity : {0u, 1u, 2u, 3u, 4u, 5u, 6u})
         for (const u32 n : {0u, 1u, 15u, 16u, 17u, 63u})
         {
-            const encoding::detail::SimpleParams params{8, 6, 0};
+            const encoding::detail::SimpleParams params{8, 6, 0, 9};
             const encoding::detail::SimpleGraph graph{13, 7, 17, n + 5u, 23, n * arity + 13u};
             std::vector<I> args(static_cast<usize>(n) * arity);
             for (usize i = 0; i < args.size(); ++i)
@@ -45,7 +45,7 @@ void check_cell_incidence()
             for (u32 tuple = 0; tuple < n; ++tuple)
             {
                 const u64 atom = graph.entity_base + graph.tuple_base + graph.entities + 2 + tuple;
-                expected_nodes[atom] = static_cast<i32>(encoding::detail::k_simple_roles + 3);
+                expected_nodes[atom] = static_cast<i32>(params.roles + 3);
                 for (u32 slot = 0; slot < arity; ++slot)
                 {
                     const u64 edge = 2 * graph.arg_base + 5 + static_cast<u64>(tuple) * arity + slot;
@@ -334,7 +334,8 @@ std::vector<Config> configs()
          [all](FlatOptions& o)
          {
              o.goal_derivations = all;
-             o.targets = {TargetSource::Goal};
+             o.targets = {NodeKind::Goal};
+             o.goal_node_in = GoalNodeIn::Plain;
          }},
         {"no_extras",
          [](FlatOptions& o)
@@ -348,14 +349,16 @@ std::vector<Config> configs()
          {
              o.equality = true;
              o.goal_derivations = all;
-             o.targets = {TargetSource::Goal, TargetSource::Action};
+             o.targets = {NodeKind::Goal, NodeKind::Action};
+             o.goal_node_in = GoalNodeIn::Plain;
          }},
         {"layers",
          [all](FlatOptions& o)
          {
              o.goal_derivations = all;
              o.max_goal_level = 2;
-             o.targets = {TargetSource::Goal, TargetSource::Subgoal};
+             o.targets = {NodeKind::Goal, NodeKind::Subgoal};
+             o.goal_node_in = GoalNodeIn::Plain;
          },
          2, 0},
         {"history",
@@ -364,7 +367,8 @@ std::vector<Config> configs()
              o.goal_derivations = {GoalDerivation::Plain};
              o.history = true;
              o.history_max_steps = 3;
-             o.targets = {TargetSource::Goal, TargetSource::History};
+             o.targets = {NodeKind::Goal, NodeKind::History};
+             o.goal_node_in = GoalNodeIn::Plain;
          },
          0, 4},
         {"layers_and_history",

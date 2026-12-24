@@ -63,6 +63,15 @@ struct EncodingHorizonMode
 struct EncodingRootPolicy
 {
 };
+struct EncodingNodes
+{
+};
+struct EncodingGoalNodeIn
+{
+};
+struct EncodingUnsatisfiedAt
+{
+};
 struct EncodingGoals
 {
 };
@@ -332,6 +341,21 @@ struct type_caster<mymyr::python::ann::EncodingRootPolicy>
 {
     static constexpr auto Name = const_name("typing.Literal['include', 'exclude', 'encode_only']");
 };
+template<>
+struct type_caster<mymyr::python::ann::EncodingNodes>
+{
+    static constexpr auto Name = const_name("collections.abc.Sequence[str] | None");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingGoalNodeIn>
+{
+    static constexpr auto Name = const_name("typing.Literal['every', 'plain']");
+};
+template<>
+struct type_caster<mymyr::python::ann::EncodingUnsatisfiedAt>
+{
+    static constexpr auto Name = const_name("typing.Literal['root', 'states']");
+};
 }
 
 namespace mymyr::python
@@ -500,16 +524,32 @@ auto choice(nb::handle value, const char* name, Parse parse, const std::string& 
     return *parsed;
 }
 
-/// The enumerators named by an iterable of strings (a single string is not a collection of options).
-template<class E, class Parse>
-encoding::EnumSet<E> choice_set(nb::handle value, const char* name, Parse parse, const std::string& allowed)
+/// Refuses a value that is no collection of options (a single string is none).
+void check_collection(nb::handle value, const char* name)
 {
     if (nb::isinstance<nb::str>(value) || !PyObject_HasAttrString(value.ptr(), "__iter__"))
         throw nb::type_error(("mymyr: encoding: " + std::string(name) + " must be a collection of strings").c_str());
+}
+
+/// The enumerators named by an iterable of strings.
+template<class E, class Parse>
+encoding::EnumSet<E> choice_set(nb::handle value, const char* name, Parse parse, const std::string& allowed)
+{
+    check_collection(value, name);
     encoding::EnumSet<E> out;
     for (nb::handle item : value)
         out.insert(choice(item, name, parse, allowed));
     return out;
+}
+
+/// The names of nodes= and targets=, in the order given.
+std::vector<encoding::NodeName> node_names(nb::handle value, const char* name)
+{
+    check_collection(value, name);
+    std::vector<std::string> texts;
+    for (nb::handle item : value)
+        texts.push_back(text_of(item, name));
+    return encoding::parse_node_names(name, texts);
 }
 
 /// include_derived: True (every derived predicate), False (none) or "domain" (the declared ones).
@@ -524,22 +564,27 @@ encoding::DerivedRelations derived_relations(nb::handle value)
                               .c_str());
 }
 
-encoding::FlatOptions schema_options(nb::handle max_goal_level, nb::handle repeated_literals, bool include_static,
-                                     nb::handle include_derived, bool include_numeric, nb::handle nullary, bool equality,
-                                     bool predicate_virtual_nodes, bool include_actions,
-                                     nb::handle goal_derivations, nb::handle target_sources, nb::handle layout,
-                                     nb::handle index_dtype, nb::handle numeric_dtype, bool emit_counts,
-                                     nb::handle entity_arrays, nb::handle statics, nb::handle outputs, bool constant_labels,
+encoding::FlatOptions schema_options(nb::handle goal_derivations, nb::handle nodes, nb::handle targets,
+                                     nb::handle goal_node_in, nb::handle max_goal_level, nb::handle repeated_literals,
+                                     bool include_static, nb::handle include_derived, bool include_numeric,
+                                     nb::handle nullary, bool equality, bool predicate_virtual_nodes,
+                                     bool include_actions, nb::handle layout, nb::handle index_dtype,
+                                     nb::handle numeric_dtype, bool emit_counts, nb::handle entity_arrays,
+                                     nb::handle statics, nb::handle outputs, bool constant_labels,
                                      nb::handle horizon_mode, nb::handle root_policy, bool parent_relation,
-                                     bool sibling_relation, bool cousin_relation, bool history,
-                                     nb::handle history_max_steps, bool history_actions, bool history_order,
-                                     bool horizon_optional)
+                                     bool sibling_relation, bool cousin_relation, nb::handle unsatisfied_at,
+                                     bool history, nb::handle history_max_steps, bool history_actions,
+                                     bool history_order, bool horizon_optional)
 {
     using namespace encoding;
     FlatOptions options;
     options.goal_derivations = choice_set<GoalDerivation>(
         goal_derivations, "goal_derivations", parse_goal_derivation,
         "'plain', 'satisfied', 'unsatisfied', 'added_satisfied', 'added_unsatisfied'");
+    if (!nodes.is_none())
+        options.nodes = node_names(nodes, "nodes");
+    options.targets = node_names(targets, "targets");
+    options.goal_node_in = choice(goal_node_in, "goal_node_in", parse_goal_node_in, "'every', 'plain'");
     const i64 level = int_arg<i64>(max_goal_level, "max_goal_level");
     if (level < 0 || level > 3)
         throw nb::value_error(("mymyr: encoding: max_goal_level must be in [0, 3], got " + std::to_string(level)).c_str());
@@ -553,8 +598,6 @@ encoding::FlatOptions schema_options(nb::handle max_goal_level, nb::handle repea
     options.equality = equality;
     options.predicate_virtual_nodes = predicate_virtual_nodes;
     options.include_actions = include_actions;
-    options.targets = choice_set<TargetSource>(target_sources, "target_sources", parse_target_source,
-                                               "'goal', 'subgoal', 'action', 'history'");
     options.layout = choice(layout, "layout", parse_layout, "'graph', 'relation'");
     options.index = choice(index_dtype, "index_dtype", parse_index_type, "'int32', 'int64'");
     options.numeric_dtype = choice(numeric_dtype, "numeric_dtype", parse_numeric_dtype, "'float32', 'float64'");
@@ -576,6 +619,8 @@ encoding::FlatOptions schema_options(nb::handle max_goal_level, nb::handle repea
     options.horizon.parent_relation = parent_relation;
     options.horizon.sibling_relation = sibling_relation;
     options.horizon.cousin_relation = cousin_relation;
+    options.horizon.unsatisfied_at =
+        choice(unsatisfied_at, "unsatisfied_at", parse_unsatisfied_at, "'root', 'states'");
     options.history = history;
     options.history_max_steps = opt_int_arg<u32>(history_max_steps, "history_max_steps", 1);
     options.history_actions = history_actions;
@@ -592,10 +637,21 @@ nb::list texts_of(const std::vector<E>& values)
     return out;
 }
 
+nb::tuple node_texts(const std::vector<encoding::NodeName>& names)
+{
+    nb::list out;
+    for (const encoding::NodeName& name : names)
+        out.append(name.str());
+    return nb::tuple(out);
+}
+
 nb::dict options_dict(const encoding::FlatOptions& o)
 {
     nb::dict out;
     out["goal_derivations"] = nb::tuple(texts_of(o.goal_derivations.members()));
+    out["nodes"] = o.nodes ? nb::object(node_texts(*o.nodes)) : nb::none();
+    out["targets"] = node_texts(o.targets);
+    out["goal_node_in"] = std::string(encoding::to_string(o.goal_node_in));
     out["max_goal_level"] = o.max_goal_level;
     out["repeated_literals"] = std::string(encoding::to_string(o.repeated_literals));
     out["include_static"] = o.include_static;
@@ -610,7 +666,6 @@ nb::dict options_dict(const encoding::FlatOptions& o)
     out["equality"] = o.equality;
     out["predicate_virtual_nodes"] = o.predicate_virtual_nodes;
     out["include_actions"] = o.include_actions;
-    out["target_sources"] = nb::tuple(texts_of(o.targets.members()));
     out["layout"] = std::string(encoding::to_string(o.layout));
     out["index_dtype"] = std::string(encoding::to_string(o.index));
     out["numeric_dtype"] = std::string(encoding::to_string(o.numeric_dtype));
@@ -625,6 +680,7 @@ nb::dict options_dict(const encoding::FlatOptions& o)
     out["parent_relation"] = o.horizon.parent_relation;
     out["sibling_relation"] = o.horizon.sibling_relation;
     out["cousin_relation"] = o.horizon.cousin_relation;
+    out["unsatisfied_at"] = std::string(encoding::to_string(o.horizon.unsatisfied_at));
     out["history"] = o.history;
     out["history_max_steps"] = o.history_max_steps ? nb::object(nb::cast(*o.history_max_steps)) : nb::none();
     out["history_actions"] = o.history_actions;
@@ -633,9 +689,22 @@ nb::dict options_dict(const encoding::FlatOptions& o)
 }
 
 constexpr const char* k_option_doc =
-    "goal_derivations: the variants of the goal relations (plain, satisfied, unsatisfied; added_satisfied and "
-    "added_unsatisfied for the delta horizon). max_goal_level: subgoal levels beyond the goal (0 to 3): the "
-    "relations `[sg]`, `[ssg]`, `[sssg]` of each level hold the literals of the `subgoals` layers of a row. "
+    "goal_derivations: which literals the goal relations list. By default a goal literal that holds in the encoded "
+    "state is a tuple of its 'satisfied' relation `[+]p[g][sat]` / `[-]p[g][sat]`, one that does not hold a tuple of "
+    "its 'unsatisfied' relation `[+]p[g][unsat]` / `[-]p[g][unsat]`. 'plain' has one relation `[+]p[g]` / `[-]p[g]` "
+    "with every goal literal, beside the others if they are listed too. 'added_satisfied' and 'added_unsatisfied' "
+    "list what a node of the delta horizon changes. nodes: what has an entity of its own, a collection of 'object', "
+    "'goal', 'subgoal', 'action' and 'history'; 'object' is required. A relation starts with the node of its item when "
+    "every item of the relation has one, so `[+]at[g][sat]` is (goal, ball, room) with goal nodes and (ball, room) "
+    "without. 'goal' gives every goal literal a node with the role of the part it is in, goal_satisfied or "
+    "goal_unsatisfied (role goal if goal_derivations has 'plain'); 'goal_satisfied' and 'goal_unsatisfied' give a node "
+    "to one part, and 'goal_plain' to every goal in one undivided group; 'subgoal' likewise for the subgoal levels. "
+    "None: the objects, the actions with include_actions, and what targets needs. targets: which nodes a batch lists "
+    "as targets, a collection of the same names without 'object': 'goal' is every goal, in the groups its nodes have, "
+    "'goal_satisfied' and 'goal_unsatisfied' one group. goal_node_in: 'every' puts the node of a goal into each goal "
+    "relation all of whose literals have nodes; 'plain' puts it into the plain relation alone (for undivided goals), "
+    "and its entity_ref is then the position of its tuple. max_goal_level: subgoal levels beyond the goal (0 to 3): "
+    "the relations `[sg]`, `[ssg]`, `[sssg]` of each level hold the literals of the `subgoals` layers of a row. "
     "repeated_literals: 'every' keeps a literal at every listing level, 'lowest' at its lowest, 'highest' at its "
     "highest (the goal is level 0); each cell contains unique tuples. history: "
     "the history relations `[+]p[hist]` / `[-]p[hist]` hold the literals of the `history` steps of a row; "
@@ -660,19 +729,17 @@ constexpr const char* k_option_doc =
     "is empty, a goal or history tuple holds only its leading slots; nullary numeric functions likewise, and no graph "
     "has an auxiliary entity), 'omit' leaves them out (a nullary numeric function keeps its tuple over the auxiliary "
     "entity). equality: relations of the equality predicate `=`. predicate_virtual_nodes: a predicate "
-    "slot in the predicate relations' tuples: a graph gets a virtual entity (role predicate_virtual) for each predicate that "
-    "has a tuple in it, numbered by ascending predicate name, and none for the others; its entity_ref is the id of the "
-    "predicate's key relation (its plain state relation, else its first relation). include_actions: one relation per action schema. target_sources: "
-    "which of goal, subgoal, action and history literals become entities that tuples refer to (goal and subgoal "
-    "targets need the plain goal derivation, subgoal targets max_goal_level > 0, action targets include_actions, "
-    "history targets history). layout, "
-    "index_dtype: how the indices of a batch are stored; layout='relation' stores the tuples relation by relation across the graphs "
-    "(cell (g, r) is segment r * G + g instead of g * R + r). emit_counts=False omits relation_counts (the tuples of "
-    "a segment are the difference of two relation_offsets). entity_arrays='auto' omits entity_role and entity_ref "
-    "when every entity is an object or the auxiliary entity (no target_sources, predicate_virtual_nodes, "
-    "include_actions, history or horizon_mode). statics='shared' leaves the static relations empty in the graphs and "
-    "stores the static tuples of each instance once per batch (static_task_ids, static_offsets, static_arg_offsets, "
-    "static_args, static_relations; the entity ids in static_args are graph-local); the device "
+    "slot in the predicate relations' tuples: a graph gets a virtual entity (role predicate_virtual) for each "
+    "predicate that has a tuple in it, numbered by ascending predicate name, and none for the others; its entity_ref "
+    "is the id of the predicate's key relation (its plain state relation, else its first relation). include_actions: "
+    "one relation per action schema; its tuples start with the action's node unless `nodes` leaves the actions out. "
+    "layout, index_dtype: how the indices of a batch are stored; layout='relation' stores the tuples relation by "
+    "relation across the graphs (cell (g, r) is segment r * G + g instead of g * R + r). emit_counts=False omits "
+    "relation_counts (the tuples of a segment are the difference of two relation_offsets). entity_arrays='auto' omits "
+    "entity_role and entity_ref when every entity is an object or the auxiliary entity (`nodes` holds the objects "
+    "alone, no predicate_virtual_nodes, history or horizon_mode). statics='shared' leaves the static relations empty "
+    "in the graphs and stores the static tuples of each instance once per batch (static_task_ids, static_offsets, "
+    "static_arg_offsets, static_args, static_relations; the entity ids in static_args are graph-local); the device "
     "does not encode it, and horizon encoders and the Simple graph refuse it. outputs: what a batch stores, a "
     "collection of 'relations' (the relation_* arrays) and 'simple' (the Simple graph: node_offsets, node_label, "
     "edge_offsets, edge_index and edge_label; it needs entity_arrays='always', no predicate_virtual_nodes and "
@@ -685,6 +752,12 @@ constexpr const char* k_horizon_option_doc =
     " horizon_mode, root_policy, parent_relation, sibling_relation, cousin_relation: the horizon variants "
     "(root_policy defaults to 'include' and needs a horizon_mode for any other value; None for either of the two "
     "choices means no horizon and the default policy; see FlatHorizonEncoder).";
+
+constexpr const char* k_unsatisfied_at_doc =
+    " unsatisfied_at: with horizon_mode 'full', where the unsatisfied goal relations list the goal literals that do "
+    "not hold: 'root' at the root alone, which shows the whole goal once (the satisfied relations show at every node "
+    "which of it holds there; with root_policy 'exclude' the graph has the root's unsatisfied goals without a state), "
+    "'states' at every node. A horizon has its state nodes as entities and targets and takes no `nodes` and `targets`.";
 
 /// Which options of the horizon a class that is built from a table takes, and their defaults: EncodingSchema takes
 /// them all and none is required; FlatRelationEncoder takes none; FlatHorizonEncoder requires `horizon_mode`;
@@ -703,29 +776,33 @@ enum class HorizonArgs
 
 // the options other than the horizon's, in the order of the signatures
 #define MYMYR_ENCODING_ARGS_BASE                                                                                      \
-    TableArg table, TextSequenceArg goal_derivations, IntArg max_goal_level,                                          \
-        Arg<ann::EncodingRepeatedLiterals> repeated_literals, bool include_static,                                     \
-        Arg<ann::EncodingIncludeDerived> include_derived, bool include_numeric, Arg<ann::EncodingNullary> nullary,   \
-        bool equality, bool predicate_virtual_nodes,                                                                  \
-        bool include_actions, TextSequenceArg target_sources, Arg<ann::EncodingLayout> layout,                        \
-        Arg<ann::EncodingIndexDtype> index_dtype,                                                                     \
-        Arg<ann::EncodingNumericDtype> numeric_dtype, bool emit_counts, Arg<ann::EncodingEntityArrays> entity_arrays, \
-        Arg<ann::EncodingStatics> statics
+    TextSequenceArg goal_derivations, Arg<ann::EncodingNodes> nodes, TextSequenceArg targets,                         \
+        Arg<ann::EncodingGoalNodeIn> goal_node_in, IntArg max_goal_level,                                             \
+        Arg<ann::EncodingRepeatedLiterals> repeated_literals, bool include_static,                                    \
+        Arg<ann::EncodingIncludeDerived> include_derived, bool include_numeric, Arg<ann::EncodingNullary> nullary,    \
+        bool equality, bool predicate_virtual_nodes, bool include_actions, Arg<ann::EncodingLayout> layout,           \
+        Arg<ann::EncodingIndexDtype> index_dtype, Arg<ann::EncodingNumericDtype> numeric_dtype, bool emit_counts,     \
+        Arg<ann::EncodingEntityArrays> entity_arrays, Arg<ann::EncodingStatics> statics
 #define MYMYR_ENCODING_ARGS MYMYR_ENCODING_ARGS_BASE, TextSequenceArg outputs, bool constant_labels
 #define MYMYR_ENCODING_PASS_BASE                                                                                      \
-    table, goal_derivations, max_goal_level, repeated_literals, include_static, include_derived, include_numeric,     \
-        nullary, equality, predicate_virtual_nodes, include_actions, target_sources, layout, index_dtype, numeric_dtype,\
-        emit_counts, entity_arrays, statics
+    goal_derivations, nodes, targets, goal_node_in, max_goal_level, repeated_literals, include_static,                \
+        include_derived, include_numeric, nullary, equality, predicate_virtual_nodes, include_actions, layout,        \
+        index_dtype, numeric_dtype, emit_counts, entity_arrays, statics
 #define MYMYR_ENCODING_PASS MYMYR_ENCODING_PASS_BASE, outputs, constant_labels
 #define MYMYR_ENCODING_DEFAULTS_BASE                                                                                  \
-    "goal_derivations"_a = nb::make_tuple("plain", "satisfied"), "max_goal_level"_a = 0,                              \
+    "goal_derivations"_a = nb::tuple(texts_of(encoding::k_default_goal_derivations.members())),                       \
+    "nodes"_a = nb::none(), "targets"_a = nb::tuple(),                                                                \
+    "goal_node_in"_a = std::string(encoding::to_string(encoding::GoalNodeIn::Every)), "max_goal_level"_a = 0,         \
     "repeated_literals"_a = std::string(encoding::to_string(encoding::k_default_repeated_literals)),                  \
     "include_static"_a = true, "include_derived"_a = true, "include_numeric"_a = true,                                \
     "nullary"_a = std::string(encoding::to_string(encoding::Nullary::Auxiliary)),                                     \
     "equality"_a = false, "predicate_virtual_nodes"_a = false, "include_actions"_a = true,                            \
-    "target_sources"_a = nb::tuple(), "layout"_a = "graph", "index_dtype"_a = "int32", "numeric_dtype"_a = "float32", \
-    "emit_counts"_a = true, "entity_arrays"_a = "always", "statics"_a = "repeat"
-#define MYMYR_ENCODING_DEFAULTS MYMYR_ENCODING_DEFAULTS_BASE, "outputs"_a = nb::make_tuple("relations"), "constant_labels"_a = false
+    "layout"_a = "graph", "index_dtype"_a = "int32", "numeric_dtype"_a = "float32", "emit_counts"_a = true,           \
+    "entity_arrays"_a = "always", "statics"_a = "repeat"
+#define MYMYR_ENCODING_DEFAULTS                                                                                       \
+    MYMYR_ENCODING_DEFAULTS_BASE, "outputs"_a = nb::make_tuple("relations"), "constant_labels"_a = false
+#define MYMYR_ENCODING_UNSATISFIED_AT                                                                                 \
+    "unsatisfied_at"_a = std::string(encoding::to_string(encoding::UnsatisfiedAt::Root))
 
 /// The physical options of the keyword arguments: the ones that a relation definition (spec=) leaves to the encoder.
 constexpr std::string_view k_physical_option_names =
@@ -738,10 +815,10 @@ constexpr std::string_view k_physical_option_names =
 template<HorizonArgs H, class Py, class... Extra, class Make>
 void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
 {
-    auto construct = [make](Py* self, MYMYR_ENCODING_ARGS, nb::handle horizon_mode, nb::handle root_policy,
-                            bool parent_relation, bool sibling_relation, bool cousin_relation, bool history,
-                            nb::handle history_max_steps, bool history_actions, bool history_order,
-                            const encoding::EncodingSpec* spec)
+    auto construct = [make](Py* self, TableArg table, MYMYR_ENCODING_ARGS, nb::handle horizon_mode,
+                            nb::handle root_policy, bool parent_relation, bool sibling_relation, bool cousin_relation,
+                            nb::handle unsatisfied_at, bool history, nb::handle history_max_steps, bool history_actions,
+                            bool history_order, const encoding::EncodingSpec* spec)
     {
         nb::object source = nb::borrow(table);
         if constexpr (H == HorizonArgs::Absent || H == HorizonArgs::Simple || H == HorizonArgs::Optional)
@@ -754,12 +831,8 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
                 "mymyr: encoding: a horizon encoder needs a horizon_mode ('full', 'delta' or 'action'); "
                 "FlatRelationEncoder encodes states without a horizon");
         const encoding::FlatOptions options = schema_options(
-            max_goal_level, repeated_literals, include_static, include_derived, include_numeric, nullary, equality,
-            predicate_virtual_nodes,
-            include_actions, goal_derivations, target_sources, layout, index_dtype, numeric_dtype, emit_counts,
-            entity_arrays, statics, outputs, constant_labels, horizon_mode, root_policy, parent_relation,
-            sibling_relation, cousin_relation, history, history_max_steps, history_actions, history_order,
-            H == HorizonArgs::Optional);
+            MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation, cousin_relation,
+            unsatisfied_at, history, history_max_steps, history_actions, history_order, H == HorizonArgs::Optional);
         if constexpr (H == HorizonArgs::Optional || H == HorizonArgs::Absent)
         {
             if (spec && !(encoding::logical_options(options) == encoding::logical_options(encoding::FlatOptions{})))
@@ -774,33 +847,37 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
         if constexpr (H == HorizonArgs::Absent || H == HorizonArgs::Simple)
             self->pickle_source = nb::borrow(table);
     };
+    // what the classes without the argument pass for unsatisfied_at
+    const auto root = [] { return nb::str(encoding::to_string(encoding::UnsatisfiedAt::Root).data()); };
     if constexpr (H == HorizonArgs::Optional)
     {
         cls.def(
             "__init__",
-            [construct](Py* self, MYMYR_ENCODING_ARGS, Arg<ann::EncodingHorizonMode> horizon_mode,
+            [construct](Py* self, TableArg table, MYMYR_ENCODING_ARGS, Arg<ann::EncodingHorizonMode> horizon_mode,
                         Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation, bool sibling_relation,
-                        bool cousin_relation, bool history, IntArg history_max_steps, bool history_actions,
-                        bool history_order, std::optional<encoding::EncodingSpec> spec)
+                        bool cousin_relation, Arg<ann::EncodingUnsatisfiedAt> unsatisfied_at, bool history,
+                        IntArg history_max_steps, bool history_actions, bool history_order,
+                        std::optional<encoding::EncodingSpec> spec)
             {
-                construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, history, history_max_steps, history_actions, history_order,
-                          spec ? &*spec : nullptr);
+                construct(self, table, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation,
+                          sibling_relation, cousin_relation, unsatisfied_at, history, history_max_steps,
+                          history_actions, history_order, spec ? &*spec : nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "horizon_mode"_a = nb::none(),
             "root_policy"_a = nb::none(), "parent_relation"_a = false, "sibling_relation"_a = false,
-            "cousin_relation"_a = false, "history"_a = false, "history_max_steps"_a.none() = nb::none(),
-            "history_actions"_a = false, "history_order"_a = false, "spec"_a.none() = nb::none(), doc);
+            "cousin_relation"_a = false, MYMYR_ENCODING_UNSATISFIED_AT, "history"_a = false,
+            "history_max_steps"_a.none() = nb::none(), "history_actions"_a = false, "history_order"_a = false,
+            "spec"_a.none() = nb::none(), doc);
     }
     else if constexpr (H == HorizonArgs::Absent)
     {
         cls.def(
             "__init__",
-            [construct](Py* self, MYMYR_ENCODING_ARGS, bool history, IntArg history_max_steps, bool history_actions,
-                        bool history_order, std::optional<encoding::EncodingSpec> spec)
+            [construct, root](Py* self, TableArg table, MYMYR_ENCODING_ARGS, bool history, IntArg history_max_steps,
+                              bool history_actions, bool history_order, std::optional<encoding::EncodingSpec> spec)
             {
-                construct(self, MYMYR_ENCODING_PASS, nb::none(), nb::none(), false, false, false, history,
-                          history_max_steps, history_actions, history_order, spec ? &*spec : nullptr);
+                construct(self, table, MYMYR_ENCODING_PASS, nb::none(), nb::none(), false, false, false, root(),
+                          history, history_max_steps, history_actions, history_order, spec ? &*spec : nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "history"_a = false, "history_max_steps"_a.none() = nb::none(),
             "history_actions"_a = false, "history_order"_a = false, "spec"_a.none() = nb::none(), doc);
@@ -809,12 +886,12 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
     {
         cls.def(
             "__init__",
-            [construct](Py* self, MYMYR_ENCODING_ARGS_BASE, bool constant_labels, bool history,
-                        IntArg history_max_steps, bool history_actions, bool history_order)
+            [construct, root](Py* self, TableArg table, MYMYR_ENCODING_ARGS_BASE, bool constant_labels, bool history,
+                              IntArg history_max_steps, bool history_actions, bool history_order)
             {
-                construct(self, MYMYR_ENCODING_PASS_BASE, TextSequenceArg(nb::make_tuple("simple")), constant_labels,
-                          nb::none(), nb::none(), false, false, false, history, history_max_steps, history_actions,
-                          history_order, nullptr);
+                construct(self, table, MYMYR_ENCODING_PASS_BASE, TextSequenceArg(nb::make_tuple("simple")),
+                          constant_labels, nb::none(), nb::none(), false, false, false, root(), history,
+                          history_max_steps, history_actions, history_order, nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS_BASE, "constant_labels"_a = false, "history"_a = false,
             "history_max_steps"_a.none() = nb::none(), "history_actions"_a = false, "history_order"_a = false, doc);
@@ -824,86 +901,66 @@ void define_init(nb::class_<Py, Extra...>& cls, Make make, const char* doc)
         cls.def(
             "__init__",
             [construct](Py* self, TableArg table, Arg<ann::EncodingHorizonModeRequired> horizon_mode,
-                        TextSequenceArg goal_derivations, IntArg max_goal_level,
-                        Arg<ann::EncodingRepeatedLiterals> repeated_literals, bool include_static, Arg<ann::EncodingIncludeDerived> include_derived,
-                        bool include_numeric, Arg<ann::EncodingNullary> nullary, bool equality,
-                        bool predicate_virtual_nodes,
-                        bool include_actions, TextSequenceArg target_sources, Arg<ann::EncodingLayout> layout,
-                        Arg<ann::EncodingIndexDtype> index_dtype, Arg<ann::EncodingNumericDtype> numeric_dtype,
-                        bool emit_counts, Arg<ann::EncodingEntityArrays> entity_arrays,
-                        Arg<ann::EncodingStatics> statics, TextSequenceArg outputs, bool constant_labels,
-                        Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation, bool sibling_relation,
-                        bool cousin_relation)
+                        MYMYR_ENCODING_ARGS, Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation,
+                        bool sibling_relation, bool cousin_relation, Arg<ann::EncodingUnsatisfiedAt> unsatisfied_at)
             {
-                construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, false, nb::none(), false, false, nullptr);
+                construct(self, table, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation,
+                          sibling_relation, cousin_relation, unsatisfied_at, false, nb::none(), false, false, nullptr);
             },
             "table"_a, nb::kw_only(), "horizon_mode"_a.none(), MYMYR_ENCODING_DEFAULTS, "root_policy"_a = nb::none(),
-            "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false, doc);
+            "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false,
+            MYMYR_ENCODING_UNSATISFIED_AT, doc);
     }
     else if constexpr (H == HorizonArgs::Rooted)
     {
         cls.def(
             "__init__",
             [construct](Py* self, TableArg table, Arg<ann::EncodingHorizonModeRequired> horizon_mode,
-                        TextSequenceArg goal_derivations, IntArg max_goal_level,
-                        Arg<ann::EncodingRepeatedLiterals> repeated_literals, bool include_static, Arg<ann::EncodingIncludeDerived> include_derived,
-                        bool include_numeric, Arg<ann::EncodingNullary> nullary, bool equality,
-                        bool predicate_virtual_nodes,
-                        bool include_actions, TextSequenceArg target_sources, Arg<ann::EncodingLayout> layout,
-                        Arg<ann::EncodingIndexDtype> index_dtype, Arg<ann::EncodingNumericDtype> numeric_dtype,
-                        bool emit_counts, Arg<ann::EncodingEntityArrays> entity_arrays,
-                        Arg<ann::EncodingStatics> statics, TextSequenceArg outputs, bool constant_labels,
-                        Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation, bool sibling_relation,
-                        bool cousin_relation)
+                        MYMYR_ENCODING_ARGS, Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation,
+                        bool sibling_relation, bool cousin_relation, Arg<ann::EncodingUnsatisfiedAt> unsatisfied_at)
             {
-                construct(self, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
-                          cousin_relation, false, nb::none(), false, false, nullptr);
+                construct(self, table, MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation,
+                          sibling_relation, cousin_relation, unsatisfied_at, false, nb::none(), false, false, nullptr);
             },
             "table"_a, nb::kw_only(), "horizon_mode"_a.none() = "full", MYMYR_ENCODING_DEFAULTS,
             "root_policy"_a = "encode_only", "parent_relation"_a = true, "sibling_relation"_a = false,
-            "cousin_relation"_a = false, doc);
+            "cousin_relation"_a = false, MYMYR_ENCODING_UNSATISFIED_AT, doc);
     }
     else
     {
         cls.def(
             "__init__",
-            [construct](Py* self, MYMYR_ENCODING_ARGS, Arg<ann::EncodingRootPolicy> root_policy,
-                              bool parent_relation)
+            [construct](Py* self, TableArg table, MYMYR_ENCODING_ARGS, Arg<ann::EncodingRootPolicy> root_policy,
+                        bool parent_relation, Arg<ann::EncodingUnsatisfiedAt> unsatisfied_at)
             {
                 const nb::str fixed_mode(H == HorizonArgs::Transition ? "full" : "delta");
-                construct(self, MYMYR_ENCODING_PASS, fixed_mode, root_policy, parent_relation, false, false, false,
-                          nb::none(), false, false, nullptr);
+                construct(self, table, MYMYR_ENCODING_PASS, fixed_mode, root_policy, parent_relation, false, false,
+                          unsatisfied_at, false, nb::none(), false, false, nullptr);
             },
             "table"_a, nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "root_policy"_a = "exclude", "parent_relation"_a = false,
-            doc);
+            MYMYR_ENCODING_UNSATISFIED_AT, doc);
     }
 }
+
 /// EncodingSpec.preset: the definition of the catalog of the keyword options of EncodingSchema (without a table).
 void define_spec_preset(nb::module_& module)
 {
     module.def(
         "_spec_preset",
-        [](TextSequenceArg goal_derivations, IntArg max_goal_level, Arg<ann::EncodingRepeatedLiterals> repeated_literals,
-           bool include_static, Arg<ann::EncodingIncludeDerived> include_derived, bool include_numeric,
-           Arg<ann::EncodingNullary> nullary, bool equality, bool predicate_virtual_nodes, bool include_actions,
-           TextSequenceArg target_sources, Arg<ann::EncodingLayout> layout, Arg<ann::EncodingIndexDtype> index_dtype,
-           Arg<ann::EncodingNumericDtype> numeric_dtype, bool emit_counts, Arg<ann::EncodingEntityArrays> entity_arrays,
-           Arg<ann::EncodingStatics> statics, TextSequenceArg outputs, bool constant_labels,
-           Arg<ann::EncodingHorizonMode> horizon_mode, Arg<ann::EncodingRootPolicy> root_policy, bool parent_relation,
-           bool sibling_relation, bool cousin_relation, bool history, IntArg history_max_steps, bool history_actions,
+        [](MYMYR_ENCODING_ARGS, Arg<ann::EncodingHorizonMode> horizon_mode, Arg<ann::EncodingRootPolicy> root_policy,
+           bool parent_relation, bool sibling_relation, bool cousin_relation,
+           Arg<ann::EncodingUnsatisfiedAt> unsatisfied_at, bool history, IntArg history_max_steps, bool history_actions,
            bool history_order)
         {
-            return encoding::EncodingSpec::preset(schema_options(
-                max_goal_level, repeated_literals, include_static, include_derived, include_numeric, nullary, equality,
-                predicate_virtual_nodes, include_actions, goal_derivations, target_sources, layout, index_dtype,
-                numeric_dtype, emit_counts, entity_arrays, statics, outputs, constant_labels, horizon_mode, root_policy,
-                parent_relation, sibling_relation, cousin_relation, history, history_max_steps, history_actions,
-                history_order, true));
+            return encoding::EncodingSpec::preset(
+                schema_options(MYMYR_ENCODING_PASS, horizon_mode, root_policy, parent_relation, sibling_relation,
+                               cousin_relation, unsatisfied_at, history, history_max_steps, history_actions,
+                               history_order, true));
         },
         nb::kw_only(), MYMYR_ENCODING_DEFAULTS, "horizon_mode"_a = nb::none(), "root_policy"_a = nb::none(),
-        "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false, "history"_a = false,
-        "history_max_steps"_a.none() = nb::none(), "history_actions"_a = false, "history_order"_a = false,
+        "parent_relation"_a = false, "sibling_relation"_a = false, "cousin_relation"_a = false,
+        MYMYR_ENCODING_UNSATISFIED_AT, "history"_a = false, "history_max_steps"_a.none() = nb::none(),
+        "history_actions"_a = false, "history_order"_a = false,
         "The definition of the catalog of the keyword options (EncodingSpec.preset).");
 }
 
@@ -913,6 +970,7 @@ void define_spec_preset(nb::module_& module)
 #undef MYMYR_ENCODING_PASS
 #undef MYMYR_ENCODING_DEFAULTS_BASE
 #undef MYMYR_ENCODING_DEFAULTS
+#undef MYMYR_ENCODING_UNSATISFIED_AT
 
 // ------------------------------------------------------------------------------------------------ the catalog
 
@@ -994,7 +1052,7 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                     });
             },
             "The goal derivation of each relation (satisfied, unsatisfied, added_satisfied, added_unsatisfied), None "
-            "for plain goal relations and relations without a goal.")
+            "for plain goal relations (every goal literal) and relations without a goal.")
         .def_prop_ro(
             "relation_predicates",
             [schema_of](const Py& self)
@@ -1038,7 +1096,9 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                 return std::vector<i32>(ids.begin(), ids.end());
             },
             "The relation id of each action schema of the domain (empty without action relations). Action schemas "
-            "of one name and arity share a relation; a name with several arities has one relation `name#arity` each.")
+            "of one name and arity share a relation; a name with several arities has one relation `name#arity` each. "
+            "-1 for a schema without parameters under nullary='omit' when `nodes` leaves the actions out, which has "
+            "none.")
         .def_prop_ro(
             "schema_history_relations",
             [schema_of](const Py& self)
@@ -1065,7 +1125,8 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
             },
             "The roles of the entities of a graph; the role of an entity is its index. The auxiliary role is used by "
             "the nullary relations under nullary='auxiliary', and by the nullary numeric functions under "
-            "nullary='auxiliary' and nullary='omit'.")
+            "nullary='auxiliary' and nullary='omit'. The roles of the parts of the goals (goal_satisfied, "
+            "goal_unsatisfied, subgoal_satisfied, subgoal_unsatisfied) exist when `nodes` or `targets` name parts.")
         .def_prop_ro(
             "simple_label_names",
             [schema_of](const Py& self) { return schema_of(self).simple_label_names(); },
@@ -1108,7 +1169,8 @@ void define_schema_properties(nb::class_<Py>& cls, SchemaOf schema_of)
                 const auto names = schema_of(self).target_group_names();
                 return std::vector<std::string>(names.begin(), names.end());
             },
-            "The target groups: the group code of a target is its index.")
+            "The target groups: the group code of a target is its index. The groups of the parts of the goals exist "
+            "when `nodes` or `targets` name parts.")
         .def_prop_ro(
             "target_group_roles",
             [schema_of](const Py& self)
@@ -2623,8 +2685,11 @@ constexpr std::pair<const char*, const char*> k_batch_arrays[] = {
      "uint8 [E]: the role of each entity, an index into entity_role_names. Absent when the entity arrays are implicit "
      "(FlatBatch.implicit_entities)."},
     {"entity_ref",
-     "index [E]: an object's instance-local id; a goal, subgoal or history target entity's tuple (its index among the "
-     "graph's tuples in graph-major order); an action entity's canonical successor index: its first row among its "
+     "index [E]: an object's instance-local id; a goal or subgoal entity's literal key, 16 * slot + 4 * level + 2 * "
+     "derived + negative, the slot that of its atom among the instance's fluent or derived atoms (a literal of fixed "
+     "truth: -2 - its row among the literals of fixed truth of its graph and level), or, with goal_node_in='plain', "
+     "its tuple (its index among the graph's tuples in graph-major order); a history entity's tuple; "
+     "an action entity's canonical successor index: its first row among its "
      "graph's rows of the expansion given as `actions` (the expansion row is actions.offsets[g] + entity_ref), or that "
      "row's actions.index for an expansion with drop_noops; a history step's index among the valid "
      "steps of its row (step entity_ref of the row's `history`); a predicate virtual node's key (the id of its "
@@ -2643,13 +2708,14 @@ constexpr std::pair<const char*, const char*> k_batch_arrays[] = {
      "out by the options (a nullary literal with nullary='omit'), always for a goal given with `goals`. Absent when the "
      "schema has no goal relations."},
     {"target_offsets",
-     "index [G + 1]: graph g's targets are [target_offsets[g], target_offsets[g + 1]). Absent without target_sources."},
+     "index [G + 1]: graph g's targets are [target_offsets[g], target_offsets[g + 1]). Absent without `targets`."},
     {"target_entity",
      "index [T]: the entity of each target (goal, subgoal, action, then history target entities), graph after graph in "
      "entity order. Absent like target_offsets."},
     {"target_group",
      "uint8 [T]: the group of each target, an index into target_group_names (0: goal, 1: subgoal, 2: action, 3: "
-     "history). Absent like target_offsets."},
+     "history, 4: state; 5: goal_satisfied, 6: goal_unsatisfied, 11: subgoal_satisfied, 12: subgoal_unsatisfied). "
+     "Absent like target_offsets."},
     {"history_offsets",
      "index [G + 1]: graph g's history steps are [history_offsets[g], history_offsets[g + 1]). Absent without "
      "history."},
@@ -2661,8 +2727,9 @@ constexpr std::pair<const char*, const char*> k_batch_arrays[] = {
      "index [G + 1]: graph g's Simple nodes are [node_offsets[g], node_offsets[g + 1]): its entities in entity order, "
      "then one node per tuple in graph-major tuple order. Absent without the Simple output."},
     {"node_label",
-     "int32 [V]: the label of each Simple node: an entity's role, 9 + r for an atom of relation r (9 + R + j for the j-th "
-     "constant with constant_labels); schema.simple_label_names names them. Absent like node_offsets."},
+     "int32 [V]: the label of each Simple node: an entity's role, K + r for an atom of relation r, K the entity roles "
+     "(K + R + j for the j-th constant with constant_labels); schema.simple_label_names names them. Absent like "
+     "node_offsets."},
     {"edge_offsets",
      "index [G + 1]: graph g's Simple edges are [edge_offsets[g], edge_offsets[g + 1]): all its forward edges in (tuple, "
      "position) order, then all its reverse edges in the same order. Absent like node_offsets."},
@@ -2953,8 +3020,7 @@ void define_reduce(nb::class_<Py, Extra...>& cls, const char* class_name)
         "__reduce__",
         [class_name](Py& self)
         {
-            const encoding::FlatOptions& o = self.encoder->schema().options();
-            nb::dict options = options_dict(o);
+            nb::dict options = options_dict(self.encoder->schema().options());
             if (self.encoder->schema().custom())
             {
                 // a custom encoder: its definition and the physical options
@@ -2965,12 +3031,6 @@ void define_reduce(nb::class_<Py, Extra...>& cls, const char* class_name)
                 physical["spec"] = self.spec.is_valid() ? self.spec : spec_of(self.encoder->schema());
                 options = physical;
             }
-            // the options of history actions are left out while they are off, so that the pickle of an encoder
-            // without them loads in a build that does not have them
-            if (!o.history_actions && options.contains("history_actions"))
-                nb::del(options["history_actions"]);
-            if (!o.history_order && options.contains("history_order"))
-                nb::del(options["history_order"]);
             return nb::make_tuple(nb::module_::import_("mymyr._pickle").attr("_restore_flat_encoder"),
                                   nb::make_tuple(class_name,
                                                  self.pickle_source.is_valid() ? self.pickle_source : self.reference.obj,
@@ -3010,9 +3070,9 @@ void define_encoder_common(nb::class_<Py, Extra...>& cls, const char* class_name
             "`[+](on a b)[sg]` (`[ssg]`, `[sssg]` for the higher levels), an action entity `(unstack a b)`, a history "
             "step `history:<dt>#<i>` (i counts the graph's history steps from 0), a history target "
             "`history:<dt>#<i>:[+](on a b)`, a state entity of a horizon graph `target:<k>` (k is the index of its node "
-            "in the graph; the root is `target:0`), a predicate virtual node `predicate:on`. Entities of a graph that carry the same name (an object called "
-            "`auxiliary`, a goal literal that two relations list) are told apart by position only. The names are built "
-            "from the batch's arrays and the task; nothing is stored in the batch.")
+            "in the graph; the root is `target:0`), a predicate virtual node `predicate:on`. Entities of a graph that "
+            "carry the same name (an object called `auxiliary` and the auxiliary entity) are told apart by position "
+            "only. The names are built from the batch's arrays and the task; nothing is stored in the batch.")
         .def(
             "describe",
             [](nb::handle self, nb::typed<nb::handle, PyFlatBatch> batch, IntArg graph)
@@ -4026,6 +4086,36 @@ void bind_encoding(nb::module_& parent)
         "source"_a, "The columns of a constant literal of the source's encodings (3 + the context's max_arity).");
     module.def("_literal_slots", &literal_slots, "source"_a, "predicates"_a, "objects"_a, "task_ids"_a.none(),
                "(kind uint8 [N], slot int32 [N]) of N literals given as arrays (mymyr.encoding.literal_slots).");
+    module.def(
+        "_literal_slot_counts",
+        [](LiteralSourceArg source)
+        {
+            const LiteralSource s = literal_source(source);
+            const encoding::detail::ContextView view = s.context->view();
+            std::vector<i32> out;
+            out.reserve(usize{view.num_instances} * 2);
+            for (u32 i = 0; i < view.num_instances; ++i)
+            {
+                const encoding::detail::InstanceView v = encoding::detail::instance_view(view, i);
+                out.push_back(static_cast<i32>(v.fluent_slots));
+                out.push_back(static_cast<i32>(v.derived_slots));
+            }
+            return nb::typed<nb::object, ann::Any>(numpy_array(std::move(out), {usize{view.num_instances}, 2}));
+        },
+        "source"_a, "int32 [instances, 2]: the fluent and the derived slots of each instance of the source.");
+    module.def(
+        "_literal_texts",
+        [](LiteralSourceArg source, I32Vector keys, i64 task)
+        {
+            const LiteralSource s = literal_source(source);
+            std::vector<std::string> out;
+            out.reserve(keys.shape(0));
+            for (const i32 key : span_of(keys))
+                out.push_back(key == -1 ? std::string() : encoding::literal_text(*s.context, task, key));
+            return out;
+        },
+        "source"_a, "keys"_a, "task"_a,
+        "The literals that literal keys name in instance `task` (mymyr.encoding.literal_text).");
     module.def("_literal_masks", &literal_masks, "source"_a, "predicates"_a, "objects"_a, "positive"_a, "rows"_a,
                "num_rows"_a, "task_ids"_a.none(), "layers"_a.none(), "num_layers"_a, "fixed"_a,
                "instance_constants"_a = false,
@@ -4068,7 +4158,7 @@ void bind_encoding(nb::module_& parent)
         "instances, so tables over the same domain agree on the relation ids.");
     static const std::string schema_doc =
         std::string("The catalog of the domain of `table` (a Task, TaskHandle or TaskTable) under the options. ") +
-        k_option_doc + k_horizon_option_doc;
+        k_option_doc + k_horizon_option_doc + k_unsatisfied_at_doc;
     define_init<HorizonArgs::Optional>(
         schema_class,
         [](PyEncodingSchema* self, const TableRef& reference, const encoding::FlatOptions& options,
@@ -4409,7 +4499,7 @@ void bind_encoding(nb::module_& parent)
              "pools of that size (calls running at once each take one), rebuilt when the count changes. pool: a "
              "mymyr.rl.ThreadPool to use instead (it takes precedence over threads; one batch at a time runs on it). "
              "The result does not depend on either. "
-             "capacities: a dict with the keys 'graphs', 'entities', 'args' (and 'targets' with target_sources, "
+             "capacities: a dict with the keys 'graphs', 'entities', 'args' (and 'targets' with `targets`, "
              "'history' with history, 'numeric' with numeric values, 'static_instances' and 'static_args' with "
              "statics='shared'); the batch then has relation_args, the entity arrays, the target arrays, the "
              "history arrays and numeric_values of exactly the capacities' sizes (the first sizes['entities'] / sizes['args'] / "
@@ -4514,12 +4604,13 @@ void bind_encoding(nb::module_& parent)
         "networks consume: one graph per state with a node for each entity (an object, the auxiliary entity, a goal, "
         "action or history entity, ...) and a node for each tuple of the relational encoding, and, for every position of "
         "a tuple, an edge from the entity at that position to the tuple's node and one back. A node's label is the role of "
-        "its entity (0 to 8) or 9 + the relation of its tuple; an edge's label is its position k, or K + k for the reverse "
-        "edge, K the largest arity of a relation. The graph is exactly the relational encoding's tuples: nothing is merged "
-        "or renumbered, and a graph holds nothing that its state and instance do not have. A batch has the arrays "
-        "node_offsets, node_label, edge_offsets, edge_index and edge_label next to task_ids, num_objects, entity_offsets, "
-        "entity_role and entity_ref, and no relation arrays. It is a FlatRelationEncoder with outputs=('simple',): encode, "
-        "stream and the capacity form are the same, on the host and on the device.");
+        "its entity or, after the roles, the relation of its tuple (schema.simple_label_names); an edge's label is its "
+        "position k, or K + k for the reverse edge, K the largest arity of a relation. The graph is exactly the "
+        "relational encoding's tuples: nothing is merged or renumbered, and a graph holds nothing that its state and "
+        "instance do not have. A batch has the arrays node_offsets, node_label, edge_offsets, edge_index and "
+        "edge_label next to task_ids, num_objects, entity_offsets, entity_role and entity_ref, and no relation arrays. "
+        "It is a FlatRelationEncoder with outputs=('simple',): encode, stream and the capacity form are the same, on "
+        "the host and on the device.");
     static const std::string simple_doc =
         std::string("The Simple encoder of a Task, TaskHandle or one-domain TaskTable under the options of "
                     "FlatRelationEncoder, except outputs, which is fixed. A layout other than 'graph' and emit_counts=False "
@@ -4547,7 +4638,7 @@ void bind_encoding(nb::module_& parent)
     static const std::string horizon_doc =
         std::string("The horizon encoder of a Task, TaskHandle or one-domain TaskTable. horizon_mode ('full', 'delta' or "
                     "'action') is required; `history` is not an option of a horizon. ") +
-        k_option_doc + k_horizon_option_doc;
+        k_option_doc + k_horizon_option_doc + k_unsatisfied_at_doc;
     define_init<HorizonArgs::Required>(
         horizon_class,
         [](PyFlatHorizonEncoder* self, const TableRef& reference, const encoding::FlatOptions& options)
@@ -4570,10 +4661,10 @@ void bind_encoding(nb::module_& parent)
         "schema does not read may be None. task_ids: the instance of each graph [G] (required for a table of several "
         "instances). derived: the derived atom words of each node row [M, D] (default: evaluated here). goals, "
         "subgoals: as in FlatRelationEncoder.encode, but per graph [G, ...] (or one row shared by all graphs). "
-        "framework, threads, pool and capacities are as in FlatRelationEncoder.encode (capacities' 'graphs' bounds the horizons, not the node rows, and it needs the key "
-        "'targets': the candidate nodes). A state entity's `entity_ref` is the node's index in its graph, so the row of "
-        "the node in `nodes` is node_offsets[g] + entity_ref. Raises ValueError (\"mymyr: encoding: ...\", naming the "
-        "graph) for invalid input.");
+        "framework, threads, pool and capacities are as in FlatRelationEncoder.encode (capacities' 'graphs' bounds the "
+        "horizons, not the node rows, and it needs the key 'targets': the candidate nodes). A state entity's "
+        "`entity_ref` is the node's index in its graph, so the row of the node in `nodes` is node_offsets[g] + "
+        "entity_ref. Raises ValueError (\"mymyr: encoding: ...\", naming the graph) for invalid input.");
 
     nb::class_<PyFlatRootedHorizonEncoder, PyFlatHorizonEncoder> rooted_class(
         module, "FlatRootedHorizonEncoder",
@@ -4588,7 +4679,7 @@ void bind_encoding(nb::module_& parent)
         "'encode_only', parent_relation True.");
     static const std::string rooted_doc =
         std::string("The rooted horizon encoder of a Task, TaskHandle or one-domain TaskTable. ") + k_option_doc +
-        k_horizon_option_doc;
+        k_horizon_option_doc + k_unsatisfied_at_doc;
     define_init<HorizonArgs::Rooted>(
         rooted_class,
         [](PyFlatRootedHorizonEncoder* self, const TableRef& reference, const encoding::FlatOptions& options)
@@ -4616,7 +4707,7 @@ void bind_encoding(nb::module_& parent)
         std::string("The transition encoder of a Task, TaskHandle or one-domain TaskTable under the options of "
                     "EncodingSchema. root_policy ('exclude', 'encode_only' or 'include') says how the state takes part "
                     "and parent_relation adds a `_parent_` tuple for each successor; the horizon mode is fixed. ") +
-        k_option_doc;
+        k_option_doc + k_unsatisfied_at_doc;
     define_init<HorizonArgs::Transition>(
         transition_class,
         [](PyFlatTransitionEncoder* self, const TableRef& reference, const encoding::FlatOptions& options)
@@ -4636,7 +4727,8 @@ void bind_encoding(nb::module_& parent)
     static const std::string effects_doc =
         std::string("The transition effects encoder of a Task, TaskHandle or one-domain TaskTable under the options of "
                     "EncodingSchema. The goal derivations 'added_satisfied' and 'added_unsatisfied' are the goal literals "
-                    "that a transition adds. ") +
+                    "that a transition adds. unsatisfied_at changes nothing here: only the full mode lists the "
+                    "unsatisfied goals at every node. ") +
         k_option_doc;
     define_init<HorizonArgs::TransitionEffects>(
         effects_class,

@@ -250,10 +250,11 @@ def test_numeric_environment_rows_on_the_general_device_path(name, layout, index
         equal(host, encoder.encode(env.states))
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_numeric_values_with_subgoal_history_and_virtual_nodes(numeric_cases, layout, index, dtype):
+def test_numeric_values_with_subgoal_history_and_virtual_nodes(numeric_cases, layout, index, dtype, node_in):
     torch = cuda()
     if "mixed" not in numeric_cases:
         pytest.skip("PDDL front end required")
@@ -265,7 +266,7 @@ def test_numeric_values_with_subgoal_history_and_virtual_nodes(numeric_cases, la
     subgoals = (pos, neg)
     encoder = encoding.FlatRelationEncoder(case.table, layout=layout, index_dtype=index, numeric_dtype=dtype,
         max_goal_level=1, history=True, predicate_virtual_nodes=True,
-        goal_derivations=("plain", "satisfied"), target_sources=("goal", "subgoal", "history"))
+        goal_derivations=("plain", "satisfied"), targets=("goal", "subgoal", "history"), goal_node_in=node_in)
     expected = encoder.encode(rows, ids, subgoals=subgoals, history=history)
     equal(expected, encoder.encode(tensor(torch, rows), tensor(torch, ids),
         subgoals=tuple(tensor(torch, a) for a in subgoals), history=tuple(tensor(torch, a) for a in history)))

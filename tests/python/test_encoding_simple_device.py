@@ -42,9 +42,11 @@ def capacities(batch, factor=1):
 
 OPTIONS = [
     dict(include_actions=False),
-    dict(include_actions=False, goal_derivations=GOALS, target_sources=("goal",)),
+    dict(include_actions=False, goal_derivations=GOALS, targets=("goal",), goal_node_in="plain"),
     dict(nullary="omit", equality=True, include_static=False, include_derived=False),
-    dict(goal_derivations=GOALS, target_sources=("goal",)),
+    dict(goal_derivations=GOALS, targets=("goal",), goal_node_in="plain"),
+    dict(targets=("goal",)),
+    dict(goal_derivations=GOALS, nodes=("object", "goal", "action"), targets=("goal_unsatisfied",)),
 ]
 
 
@@ -86,13 +88,14 @@ def test_simple_nullary_arity0_nodes_fit_capacities_with_more_tuples_than_argume
         assert h.sizes == d.sizes
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("form", ["graph", "relation", "simple"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-def test_simple_capacities_goals_layers_history_and_overflow(form, index):
+def test_simple_capacities_goals_layers_history_and_overflow(form, index, node_in):
     dev = gpu()
     case = make_case("mixed_derived")
     encoder = encoder_of(case.source, form, index_dtype=index, max_goal_level=3, history=True,
-                         goal_derivations=GOALS, target_sources=("goal", "subgoal", "history"))
+                         goal_derivations=GOALS, targets=("goal", "subgoal", "history"), goal_node_in=node_in)
     subgoals, history = layered_rows(case)
     goals = (*fluent_goals(case), case.derived.copy(), np.zeros_like(case.derived))
     kwargs = dict(goals=goals, subgoals=subgoals, history=history)
@@ -113,16 +116,18 @@ def test_simple_capacities_goals_layers_history_and_overflow(form, index):
     same_batch(h, d)
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.needs_gil
 @pytest.mark.parametrize("form", ["graph", "relation", "simple"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.torch_compile
-def test_simple_op_compiles_and_captured_graph_replays(form, index):
+def test_simple_op_compiles_and_captured_graph_replays(form, index, node_in):
     dev = gpu()
     torch = pytest.importorskip("torch")
     from mymyr.rl import torch as rt
     case = make_case("mixed_blocks")
-    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, target_sources=("goal",))
+    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, targets=("goal",),
+                         goal_node_in=node_in)
     host = host_encode(encoder, case)
     caps = capacities(host, 2)
     args = op_inputs(case, dev)
@@ -131,6 +136,7 @@ def test_simple_op_compiles_and_captured_graph_replays(form, index):
         def run(rows):
             return call_op(handle, rows, *args[1:], caps)
         eager = run(args[0])
+        torch._dynamo.reset()
         compiled = torch.compile(run, backend="eager", fullgraph=True)
         compiled_out = compiled(args[0])
         for a, b in zip(eager, compiled_out, strict=True):
@@ -159,12 +165,14 @@ def test_simple_op_compiles_and_captured_graph_replays(form, index):
         rt.unregister(handle)
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("form", ["graph", "relation", "simple"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-def test_simple_device_stream_and_collation(form, index):
+def test_simple_device_stream_and_collation(form, index, node_in):
     dev = gpu()
     case = make_case("mixed_blocks")
-    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, target_sources=("goal",))
+    encoder = encoder_of(case.source, form, index_dtype=index, goal_derivations=GOALS, targets=("goal",),
+                         goal_node_in=node_in)
     host = host_encode(encoder, case)
     caps = capacities(host, 2)
     ring = encoder.device_stream(case.n + 3, device=dev)
@@ -311,17 +319,18 @@ def test_simple_horizons_are_refused_before_any_launch(outputs):
     assert torch.cuda.memory_allocated(dev) <= before
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("name", ["philosophers__p03-phil4", "mixed_blocks"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.parametrize("form", ["graph", "relation", "simple"])
 @pytest.mark.parametrize("targets", [(), ("goal", "action")], ids=["actions", "action_targets"])
-def test_simple_with_action_relations_and_targets_without_expansion_rows(name, index, form, targets):
+def test_simple_with_action_relations_and_targets_without_expansion_rows(name, index, form, targets, node_in):
     """Action relations and action targets without supplied expansions have no tuples and no targets; the Simple fill
     then runs over the wide scans and the relation-major cell entries that action relations take."""
     dev = gpu()
     case = make_case(name)
-    encoder = encoder_of(case.source, form, index_dtype=index, include_actions=True, target_sources=targets,
-                         goal_derivations=GOALS)
+    encoder = encoder_of(case.source, form, index_dtype=index, include_actions=True, targets=targets,
+                         goal_node_in=node_in, goal_derivations=GOALS)
     host = host_encode(encoder, case)
     same_batch(host, device_encode(encoder, case, dev))
     caps = capacities(host, 2)

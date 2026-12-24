@@ -411,7 +411,7 @@ encoding::FlatOptions options_of(const HistoryOptions& o)
     if (o.max_steps)
         options.history_max_steps = o.max_steps;
     if (o.targets)
-        options.targets.insert(encoding::TargetSource::History);
+        options.targets.push_back(encoding::NodeKind::History);
     options.layout = o.layout;
     options.index = o.index;
     return options;
@@ -557,9 +557,13 @@ TEST(DeviceHistory, RandomPresetOptionsDeclareTheHistoryWithTheBytesOfTheBuiltIn
         if (rng() % 2)
             o.history_max_steps = 1 + static_cast<u32>(rng() % 3);
         if (rng() % 2)
-            o.targets.insert(encoding::TargetSource::History);
+            o.targets.push_back(encoding::NodeKind::History);
         if (rng() % 3 == 0)
-            o.targets.insert(encoding::TargetSource::Goal);
+        {
+            o.goal_derivations = {encoding::GoalDerivation::Plain, encoding::GoalDerivation::Satisfied};
+            o.targets.push_back(encoding::NodeKind::Goal);
+            o.goal_node_in = encoding::GoalNodeIn::Plain;
+        }
         else if (rng() % 2)
             o.goal_derivations = {};
         o.nullary = k_nullary[rng() % 3];
@@ -587,7 +591,7 @@ TEST(DeviceHistory, RandomPresetOptionsDeclareTheHistoryWithTheBytesOfTheBuiltIn
         o.history_actions = actions;
         o.history_order = actions;
         if (actions)
-            o.targets.insert(encoding::TargetSource::History);
+            o.targets.push_back(encoding::NodeKind::History);
         check(counters, all.size(), o);
     }
 }

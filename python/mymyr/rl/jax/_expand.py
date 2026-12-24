@@ -335,20 +335,20 @@ def _labels(flat: FlatExpansion, rows: int) -> ActionRows:
                       take(flat.noop), take(flat.index), status)
 
 
-def bounded_rows(encoder: Any, table: Any, states: Any, ids: Any, entities: int, *, successors: Optional[int] = None,
+def bounded_rows(encoder: Any, table: Any, states: Any, ids: Any, actions: int, *, successors: Optional[int] = None,
                  live: Any = None, hashes: bool = False, noops: bool = False, drop_noops: bool = False,
                  witness_pruning: bool = False, device: Any = None) -> ActionRows:
-    """The rows of the expansion that an encoding with the entity capacity ``entities`` encodes, in arrays of
-    ``action_capacity(encoder, entities)`` rows. ``successors`` bounds the successors before ``drop_noops`` drops any
-    (default: the rows of the arrays). ``table`` holds the encoder's instances; the order is canonical, as an encoding
+    """The rows of the expansion that an encoding of at most ``actions`` actions (``actions_bound`` of its capacities)
+    encodes, in arrays of ``action_capacity(encoder, actions)`` rows. ``successors`` bounds the successors before
+    ``drop_noops`` drops any (default: the rows of the arrays). ``table`` holds the encoder's instances; the order is canonical, as an encoding
     needs it."""
     from mymyr.encoding._device_actions import action_capacity, expansion_rows
 
     flat = expand_flat(table, _own_words(table, states, ids), ids,
-                       capacity=expansion_rows(encoder, entities, successors, drop_noops), live=live, rows=False,
+                       capacity=expansion_rows(encoder, actions, successors, drop_noops), live=live, rows=False,
                        hashes=hashes, noops=noops, drop_noops=drop_noops, witness_pruning=witness_pruning,
                        device=device)
-    return _labels(flat, action_capacity(encoder, entities))
+    return _labels(flat, action_capacity(encoder, actions))
 
 
 def exact_rows(table: Any, states: Any, ids: Any, held: int, **options: Any) -> tuple[ActionRows, int, int]:

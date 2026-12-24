@@ -730,8 +730,7 @@ class TupleCounts:
     def __init__(self, task):
         self.encoder = encoding.FlatRelationEncoder(task)
         names = self.encoder.schema.relation_names
-        self.weights = np.array([1.0 if name.endswith("[g]") else -1.0 if name.endswith("[g][sat]") else 0.0
-                                 for name in names])
+        self.weights = np.array([1.0 if name.endswith("[g][unsat]") else 0.0 for name in names])  # the open goals
 
     def evaluate_batch(self, batch):
         counts = np.diff(np.asarray(batch.encoded.relation_offsets)).reshape(len(batch), -1)

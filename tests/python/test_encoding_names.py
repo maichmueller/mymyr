@@ -13,10 +13,12 @@ from mymyr import encoding, rl
 from conftest import ROOT, text_task, walk
 from entity_refs import check_entity_names
 from python_children import run_code
+from encoding_options import UNDIVIDED
 
 GOAL_ROLE, ACTION_ROLE, VIRTUAL_ROLE, AUXILIARY_ROLE = 2, 4, 1, 8
 GOALS = ROOT / "tests/data/pddl/goals"
-OPTIONS = dict(goal_derivations=("plain", "satisfied"), target_sources=("goal", "action"), predicate_virtual_nodes=True)
+OPTIONS = dict(goal_derivations=("plain", "satisfied"), targets=("goal", "action"), goal_node_in="plain",
+               predicate_virtual_nodes=True)
 
 
 def encode(task, states, **options):
@@ -107,7 +109,7 @@ def test_a_nullary_goal_literal_and_a_negative_one_are_named_after_their_tuple()
     for (predicate, arguments), sign in ((("handempty", ()), pos), (("clear", ("o3",)), neg)):
         bit = slot[(predicate, arguments)]
         sign[0, bit // 64] |= np.uint64(1) << np.uint64(bit % 64)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",), goal_derivations=("plain",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), goal_node_in="plain", goal_derivations=("plain",))
     batch = encoder.encode([task.initial_state], goals=(pos, neg))
     names = encoder.entity_names(batch, 0)
     assert "[+](handempty)[g]" in names and "[-](clear o3)[g]" in names
@@ -198,7 +200,8 @@ from mymyr import encoding, rl
 from conftest import text_task, walk
 task = text_task("logistics00__probLOGISTICS-6-1")
 states = walk(task, steps=6, walks=2)
-encoder = encoding.FlatRelationEncoder(task, goal_derivations=("plain", "satisfied"), target_sources=("goal", "action"), predicate_virtual_nodes=True)
+encoder = encoding.FlatRelationEncoder(task, goal_derivations=("plain", "satisfied"), targets=("goal", "action"),
+                                       goal_node_in="plain", predicate_virtual_nodes=True)
 batch = encoder.encode(states, actions=rl.expand(rl.as_table(task), states))
 text = "\\n".join(str(encoder.describe(batch, g)) for g in range(len(states)))
 print(hashlib.sha256(text.encode()).hexdigest())
@@ -211,7 +214,7 @@ print(hashlib.sha256(text.encode()).hexdigest())
 
 def test_batches_of_the_capacity_form_are_named_and_overflowed_ones_refused():
     task = text_task("gripper__prob05")
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED)
     states = walk(task, steps=4, walks=1)
     exact = encoder.encode(states)
     sizes = exact.as_dict()
@@ -228,7 +231,7 @@ def test_batches_of_the_capacity_form_are_named_and_overflowed_ones_refused():
 
 def test_the_name_calls_check_their_arguments():
     task = text_task("gripper__prob05")
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED)
     states = walk(task, steps=2, walks=1)
     batch = encoder.encode(states)
     for bad in (-1, len(states), 10**6):
@@ -236,7 +239,7 @@ def test_the_name_calls_check_their_arguments():
             encoder.entity_names(batch, bad)
         with pytest.raises(IndexError, match="mymyr: encoding: graph"):
             encoder.describe(batch, bad)
-    other = encoding.FlatRelationEncoder(task, target_sources=("goal",), layout="relation")
+    other = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED, layout="relation")
     with pytest.raises(ValueError, match="mymyr: encoding: the batch was encoded with another schema"):
         other.entity_names(batch, 0)
     with pytest.raises(TypeError):
@@ -251,7 +254,7 @@ def test_the_goals_of_a_pddl_task_with_negative_literals_are_named():
         pytest.skip("built without the loki front end")
     task = mymyr.Task.from_pddl(GOALS / "domain.pddl", GOALS / "forall_negative.pddl")
     states = [task.initial_state]
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",), goal_derivations=("plain",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), goal_node_in="plain", goal_derivations=("plain",))
     batch = encoder.encode(states)
     names = encoder.entity_names(batch, 0)
     goal = sorted(check_entity_names(encoder, batch, 0, task.objects)["goal"])

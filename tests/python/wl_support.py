@@ -14,6 +14,7 @@ import encoding_fixtures as fixtures
 import mymyr
 import test_wl
 from conftest import ROOT, text_task, walk
+from encoding_options import UNDIVIDED
 from horizon_support import expand_horizons
 from mymyr import encoding, rl
 from mymyr.encoding import wl
@@ -149,8 +150,8 @@ def _preset(name=BLOCKS, steps=2, **options):
 
 def _simple(outputs):
     task = text_task("logistics00__probLOGISTICS-6-1")
-    encoder = (encoding.SimpleEncoder(task, target_sources=("goal",)) if outputs == ("simple",) else
-               encoding.FlatRelationEncoder(task, outputs=outputs, target_sources=("goal",)))
+    encoder = (encoding.SimpleEncoder(task, targets=("goal",)) if outputs == ("simple",) else
+               encoding.FlatRelationEncoder(task, outputs=outputs, targets=("goal",)))
     return Case(encoder, rows(task, steps=2, walks=1))
 
 
@@ -167,12 +168,13 @@ def _history(layout):
     return Case(encoder, np.asarray(states), history=encoding.history_masks(encoder, steps))
 
 
-def _layers(layout):
-    """Goals of the rows and two layers of subgoals: the atoms of other rows."""
+def _layers(layout, **goals):
+    """Goals of the rows and two layers of subgoals: the atoms of other rows. `goals`: the options of their relations
+    and nodes, by default undivided ones."""
     task = text_task(BLOCKS)
     states = rows(task, steps=3, walks=1)
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=2, target_sources=("goal", "subgoal"),
-                                           goal_derivations=("plain", "satisfied"))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=2,
+                                           **(goals or {"targets": ("goal", "subgoal"), **UNDIVIDED}))
     none = np.zeros_like(states)
     layers = np.stack([np.roll(states, 1, 0), np.roll(states, 2, 0)], 1)
     return Case(encoder, states, goals=(np.flip(states, 0).copy(), none), subgoals=(layers, np.zeros_like(layers)))
@@ -239,7 +241,9 @@ KINDS = {
     "graphs in the relation layout": (_DEFINITION, lambda: _graphs(layout="relation", index_dtype="int64")),
     "preset": (_RELATIONS, _preset),
     "unsatisfied goals in the relation layout": (_RELATIONS, lambda: _preset(
-        layout="relation", goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal",))),
+        layout="relation", goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal",))),
+    "goal nodes of which the open ones are targets": (_RELATIONS, lambda: _preset(
+        nodes=("object", "goal"), targets=("goal_unsatisfied",), predicate_virtual_nodes=True)),
     "arity 0 and int64": (_RELATIONS, lambda: _preset(nullary="arity0", index_dtype="int64")),
     "virtual nodes": (_RELATIONS, lambda: _preset(predicate_virtual_nodes=True, layout="relation")),
     "implicit entities": (_RELATIONS, lambda: _preset(entity_arrays="auto", nullary="omit", include_actions=False,
@@ -247,9 +251,12 @@ KINDS = {
     "derived atoms": (_RELATIONS, lambda: _preset("philosophers__p03-phil4")),
     "goals and subgoals of the rows": (_LAYERS, lambda: _layers("graph")),
     "subgoals in the relation layout": (_LAYERS, lambda: _layers("relation")),
+    "divided goals and subgoals of the rows": (_LAYERS, lambda: _layers(
+        "graph", nodes=("object", "goal", "subgoal", "action"), targets=("goal_unsatisfied", "subgoal_satisfied"))),
+    "divided subgoals in the relation layout": (_LAYERS, lambda: _layers("relation", targets=("goal", "subgoal"))),
     "history": (_LAYERS, lambda: _history("graph")),
     "history in the relation layout": (_LAYERS, lambda: _history("relation")),
-    "actions": (_ACTIONS, lambda: _preset(include_actions=True, target_sources=("goal", "action"))),
+    "actions": (_ACTIONS, lambda: _preset(include_actions=True, targets=("goal", "action"))),
     "numeric": (_NUMERIC, lambda: _numeric("cs-counters", "graph", "float32")),
     "numeric in the relation layout": (_NUMERIC, lambda: _numeric("cs-drone", "relation", "float64")),
     "collections": (_DEFINITION, lambda: _collections("graph", "int32")),

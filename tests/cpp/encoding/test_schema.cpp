@@ -47,8 +47,8 @@ std::vector<SlotRole> roles(const EncodingSchema& schema, std::string_view name)
 
 using R = SlotRole;
 
-constexpr u64 PIN_DEFAULT = 0x0f88d5dff3ee07cf, PIN_DELTA = 0x6922fd5d8c1ee19e, PIN_TARGETS = 0xf88bb678fcce1733,
-                PIN_FULL = 0xf998a7b0c07c1bcd;
+constexpr u64 PIN_UNDIVIDED = 0x0f88d5dff3ee07cf, PIN_DELTA = 0x6922fd5d8c1ee19e, PIN_TARGETS = 0xf88bb678fcce1733,
+              PIN_FULL = 0xf998a7b0c07c1bcd;
 
 TEST(EncodingSchema, DefaultCatalogIsSortedBytewise)
 {
@@ -57,15 +57,16 @@ TEST(EncodingSchema, DefaultCatalogIsSortedBytewise)
     EXPECT_TRUE(std::ranges::is_sorted(all, [](const std::string& a, const std::string& b)
                                        { return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
                                                                              [](char x, char y) { return static_cast<unsigned char>(x) < static_cast<unsigned char>(y); }); }));
-    EXPECT_EQ(all.front(), "[+]above[g]");
+    EXPECT_EQ(all.front(), "[+]above[g][sat]");
     EXPECT_EQ(all.back(), "unstack");
-    for (const char* name : {"[+]on[g]", "[+]on[g][sat]", "[-]on[hist]", "[+]number[hist]", "on", "number", "above", "stack"})
+    for (const char* name : {"[+]on[g][sat]", "[+]on[g][unsat]", "[-]on[hist]", "[+]number[hist]", "on", "number",
+                             "above", "stack"})
         EXPECT_TRUE(has(*schema, name)) << name;
-    // no goal relations for the top types, no [unsat] and no subgoal layers by default
-    for (const char* name : {"[+]number[g]", "[+]object[g]", "[+]on[g][unsat]", "[+]on[sg]"})
+    // no goal relations for the top types, no relation of the undivided goals and no subgoal layers by default
+    for (const char* name : {"[+]number[g][sat]", "[+]object[g][unsat]", "[+]on[g]", "[+]on[sg][sat]"})
         EXPECT_FALSE(has(*schema, name)) << name;
     // nullary predicates are kept: their atoms are tuples over the graph's auxiliary entity
-    for (const char* name : {"handempty", "[+]handempty[g]", "[-]handempty[g][sat]", "[+]handempty[hist]"})
+    for (const char* name : {"handempty", "[+]handempty[g][unsat]", "[-]handempty[g][sat]", "[+]handempty[hist]"})
         EXPECT_TRUE(has(*schema, name)) << name;
     EXPECT_EQ(roles(*schema, "handempty"), (std::vector<SlotRole>{R::Auxiliary}));
     EXPECT_EQ(roles(*schema, "[+]handempty[hist]"), (std::vector<SlotRole>{R::History, R::Auxiliary}));
@@ -87,7 +88,8 @@ TEST(EncodingSchema, DefaultCatalogIsSortedBytewise)
 TEST(EncodingSchema, SlotRolesFollowTheTargetsAndVirtualNodes)
 {
     FlatOptions options;
-    options.targets = {TargetSource::Goal, TargetSource::History, TargetSource::Action};
+    options.targets = {NodeKind::Goal, NodeKind::History, NodeKind::Action};
+    options.goal_node_in = GoalNodeIn::Plain;
     options.history = true;
     options.predicate_virtual_nodes = true;
     options.max_goal_level = 1;
@@ -107,13 +109,57 @@ TEST(EncodingSchema, SlotRolesFollowTheTargetsAndVirtualNodes)
     EXPECT_EQ(offsets.back(), schema->all_slot_roles().size());
 }
 
+TEST(EncodingSchema, ARelationCarriesTheNodesThatAllItsGoalsHave)
+{
+    const std::vector<SlotRole> bare{R::Argument, R::Argument}, noded{R::GoalTarget, R::Argument, R::Argument};
+    FlatOptions options;
+    options.targets = {NodeKind::Goal};
+    const auto both = EncodingSchema::create(blocks(), options);
+    EXPECT_EQ(roles(*both, "[+]on[g][sat]"), noded);
+    EXPECT_EQ(roles(*both, "[-]on[g][unsat]"), noded);
+    EXPECT_EQ(roles(*both, "on"), bare);  // a state relation holds atoms, never goals
+    EXPECT_EQ(names(*both), names(*EncodingSchema::create(blocks())));
+    EXPECT_TRUE(both->has_goal_nodes());
+
+    options.targets = {{NodeKind::Goal, GoalDerivation::Unsatisfied}};
+    options.nodes = std::vector<NodeName>{NodeKind::Object, {NodeKind::Goal, GoalDerivation::Unsatisfied}};
+    options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
+    const auto open = EncodingSchema::create(blocks(), options);
+    EXPECT_EQ(roles(*open, "[+]on[g]"), bare);
+    EXPECT_EQ(roles(*open, "[+]on[g][sat]"), bare);
+    EXPECT_EQ(roles(*open, "[+]on[g][unsat]"), noded);
+    EXPECT_EQ(roles(*open, "stack"), bare);  // actions without nodes
+
+    // an undivided goal in every relation, and in the plain one alone
+    options.nodes = std::nullopt;
+    options.targets = {NodeKind::Goal};
+    const auto whole = EncodingSchema::create(blocks(), options);
+    for (const char* name : {"[+]on[g]", "[+]on[g][sat]", "[+]on[g][unsat]"})
+        EXPECT_EQ(roles(*whole, name), noded) << name;
+    options.goal_node_in = GoalNodeIn::Plain;
+    const auto plain = EncodingSchema::create(blocks(), options);
+    EXPECT_EQ(roles(*plain, "[+]on[g]"), noded);
+    EXPECT_EQ(roles(*plain, "[+]on[g][sat]"), bare);
+    EXPECT_FALSE(plain->has_goal_nodes());
+    EXPECT_NE(plain->fingerprint(), whole->fingerprint());
+
+    // the codes of the parts exist where goals are divided, after the codes that every schema has
+    EXPECT_EQ(whole->entity_role_names().size(), 9u);
+    EXPECT_EQ(whole->target_group_names().size(), 5u);
+    ASSERT_GT(both->entity_role_names().size(), 16u);
+    EXPECT_EQ(both->entity_role_names()[static_cast<u8>(EntityRole::GoalSatisfied)], "goal_satisfied");
+    EXPECT_EQ(both->entity_role_names()[static_cast<u8>(EntityRole::SubgoalUnsatisfied)], "subgoal_unsatisfied");
+    EXPECT_EQ(both->target_group_names()[static_cast<u8>(TargetGroup::GoalUnsatisfied)], "goal_unsatisfied");
+    EXPECT_EQ(both->target_group_names()[static_cast<u8>(TargetGroup::SubgoalSatisfied)], "subgoal_satisfied");
+}
+
 TEST(EncodingSchema, NullaryStaticAndDerivedOptionsSelectRelations)
 {
     FlatOptions options;
     options.nullary = Nullary::Omit;
     {
         const auto schema = EncodingSchema::create(blocks(), options);
-        for (const char* name : {"handempty", "[+]handempty[g]", "[+]handempty[hist]"})
+        for (const char* name : {"handempty", "[+]handempty[g][sat]", "[+]handempty[hist]"})
             EXPECT_FALSE(has(*schema, name)) << name;
         EXPECT_EQ(schema->entity_role_names().size(), 9u);
         EXPECT_EQ(schema->slot_role_names().size(), 9u);
@@ -126,7 +172,7 @@ TEST(EncodingSchema, NullaryStaticAndDerivedOptionsSelectRelations)
     const auto schema = EncodingSchema::create(blocks(), options);
     for (const char* name : {"number", "object", "above"})
         EXPECT_FALSE(has(*schema, name)) << name;
-    EXPECT_TRUE(has(*schema, "[+]above[g]"));
+    EXPECT_TRUE(has(*schema, "[+]above[g][unsat]"));
     EXPECT_TRUE(has(*schema, "[+]number[hist]"));
     options = {};
     options.include_actions = false;
@@ -143,7 +189,7 @@ TEST(EncodingSchema, DomainDerivedRelationsLeaveOutTheCompiledHelpers)
     FlatOptions options;
     options.include_derived = DerivedRelations::Domain;
     const auto declared = EncodingSchema::create(d, options);
-    for (const char* name : {"reachable", "[+]reachable[g]", "[-]reachable[hist]", "above"})
+    for (const char* name : {"reachable", "[+]reachable[g][sat]", "[-]reachable[hist]", "above"})
         EXPECT_TRUE(has(*declared, name)) << name;
     usize compiled = 0;
     for (const Relation& r : every->relations())
@@ -158,7 +204,7 @@ TEST(EncodingSchema, DomainDerivedRelationsLeaveOutTheCompiledHelpers)
     // None keeps the goal and history relations of both kinds
     options.include_derived = DerivedRelations::None;
     const auto none = EncodingSchema::create(d, options);
-    for (const char* name : {"[+]reachable[g]", "[+]@domain-0[g]", "[+]@domain-0[hist]"})
+    for (const char* name : {"[+]reachable[g][sat]", "[+]@domain-0[g][unsat]", "[+]@domain-0[hist]"})
         EXPECT_TRUE(has(*none, name)) << name;
     EXPECT_FALSE(has(*none, "@domain-0"));
     EXPECT_FALSE(has(*none, "reachable"));
@@ -173,7 +219,7 @@ TEST(EncodingSchema, EqualityIsOptional)
     d.predicates.push_back({"=", 2, PredicateKind::Static});
     const auto without = EncodingSchema::create(d);
     EXPECT_FALSE(has(*without, "="));
-    EXPECT_FALSE(has(*without, "[+]=[g]"));
+    EXPECT_FALSE(has(*without, "[+]=[g][sat]"));
     EXPECT_EQ(without->fingerprint(), EncodingSchema::create(blocks())->fingerprint());
     FlatOptions options;
     options.equality = true;
@@ -219,7 +265,14 @@ TEST(EncodingSchema, HorizonCatalogs)
     EXPECT_EQ(roles(*f, "on"), (std::vector<SlotRole>{R::Argument, R::Argument}));
     EXPECT_EQ(roles(*f, "on[state]"), (std::vector<SlotRole>{R::State, R::Argument, R::Argument}));
     EXPECT_EQ(roles(*f, "[+]on[g][sat][state]"), (std::vector<SlotRole>{R::State, R::Argument, R::Argument}));
-    EXPECT_EQ(roles(*f, "[+]on[g]"), (std::vector<SlotRole>{R::Argument, R::Argument}));
+    // the unsatisfied goals are those of the root, unless every node lists its own
+    EXPECT_EQ(roles(*f, "[+]on[g][unsat]"), (std::vector<SlotRole>{R::Argument, R::Argument}));
+    EXPECT_FALSE(has(*f, "[+]on[g][unsat][state]"));
+    full.horizon.unsatisfied_at = UnsatisfiedAt::States;
+    const auto states = EncodingSchema::create(blocks(), full);
+    EXPECT_EQ(roles(*states, "[+]on[g][unsat][state]"), (std::vector<SlotRole>{R::State, R::Argument, R::Argument}));
+    EXPECT_NE(states->fingerprint(), f->fingerprint());
+    full.horizon.unsatisfied_at = UnsatisfiedAt::Root;
     full.horizon.root = RootPolicy::EncodeOnly;
     const auto e = EncodingSchema::create(blocks(), full);
     EXPECT_FALSE(has(*e, "on[state]"));
@@ -265,6 +318,8 @@ TEST(EncodingSchema, FingerprintIgnoresDeclarationOrderAndTracksTheOutput)
 {
     const DomainSignature d = blocks();
     const u64 reference = EncodingSchema::create(d)->fingerprint();
+    FlatOptions undivided;
+    undivided.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied};
     std::mt19937 rng(7);
     for (int round = 0; round < 8; ++round)
     {
@@ -277,20 +332,21 @@ TEST(EncodingSchema, FingerprintIgnoresDeclarationOrderAndTracksTheOutput)
     }
     EXPECT_EQ(EncodingSchema::create(d)->fingerprint(), reference);
     // pinned: the values are part of the contract (stable across processes and builds)
-    EXPECT_EQ(reference, PIN_DEFAULT);
+    EXPECT_EQ(EncodingSchema::create(d, undivided)->fingerprint(), PIN_UNDIVIDED);
     FlatOptions pin_delta;
     pin_delta.horizon.mode = HorizonMode::Delta;
     pin_delta.goal_derivations = {GoalDerivation::AddedSatisfied, GoalDerivation::Satisfied};
     pin_delta.predicate_virtual_nodes = true;
     EXPECT_EQ(EncodingSchema::create(d, pin_delta)->fingerprint(), PIN_DELTA);
-    FlatOptions pin_targets;
+    FlatOptions pin_targets = undivided;
     pin_targets.max_goal_level = 2;
-    pin_targets.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::History, TargetSource::Action};
+    pin_targets.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History, NodeKind::Action};
+    pin_targets.goal_node_in = GoalNodeIn::Plain;
     pin_targets.history = true;
     pin_targets.layout = Layout::Relation;
     pin_targets.index = IndexType::I64;
     EXPECT_EQ(EncodingSchema::create(d, pin_targets)->fingerprint(), PIN_TARGETS);
-    FlatOptions pin_full;
+    FlatOptions pin_full = undivided;
     pin_full.horizon = {HorizonMode::Full, RootPolicy::Exclude, true};
     EXPECT_EQ(EncodingSchema::create(d, pin_full)->fingerprint(), PIN_FULL);
 
@@ -318,8 +374,12 @@ TEST(EncodingSchema, FingerprintIgnoresDeclarationOrderAndTracksTheOutput)
     vary([](FlatOptions& o) { o.nullary = Nullary::Omit; });
     vary([](FlatOptions& o) { o.predicate_virtual_nodes = true; });
     vary([](FlatOptions& o) { o.include_actions = false; });
-    vary([](FlatOptions& o) { o.targets = {TargetSource::Action}; });
-    vary([](FlatOptions& o) { o.targets = {TargetSource::Goal}; });
+    vary([](FlatOptions& o) { o.targets = {NodeKind::Action}; });
+    vary([](FlatOptions& o) { o.targets = {NodeKind::Goal}; });
+    vary([](FlatOptions& o) { o.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied}; });
+    vary([](FlatOptions& o) { o.nodes = {{NodeKind::Object}}; });
+    vary([](FlatOptions& o) { o.nodes = {{NodeKind::Object, NodeKind::Goal, NodeKind::Action}}; });
+    vary([](FlatOptions& o) { o.targets = {{NodeKind::Goal, GoalDerivation::Unsatisfied}}; });
     vary([](FlatOptions& o) { o.layout = Layout::Relation; });
     vary([](FlatOptions& o) { o.index = IndexType::I64; });
     vary([](FlatOptions& o) { o.horizon.mode = HorizonMode::Full; });
@@ -345,7 +405,7 @@ TEST(EncodingSchema, InvalidOptionsAndDomainsThrow)
         EXPECT_THROW((void)EncodingSchema::create(blocks(), o), std::invalid_argument);
     };
     fails([](FlatOptions& o) { o.max_goal_level = 4; });
-    fails([](FlatOptions& o) { o.targets = {TargetSource::Subgoal}; });
+    fails([](FlatOptions& o) { o.targets = {NodeKind::Subgoal}; });
     fails([](FlatOptions& o) { o.goal_derivations = {GoalDerivation::AddedSatisfied}; });
     fails([](FlatOptions& o)
           {
@@ -355,7 +415,7 @@ TEST(EncodingSchema, InvalidOptionsAndDomainsThrow)
     fails([](FlatOptions& o)
           {
               o.horizon.mode = HorizonMode::Full;
-              o.targets = {TargetSource::Goal};
+              o.targets = {NodeKind::Goal};
           });
     fails([](FlatOptions& o)
           {
@@ -367,7 +427,7 @@ TEST(EncodingSchema, InvalidOptionsAndDomainsThrow)
     fails([](FlatOptions& o) { o.horizon.root = RootPolicy::EncodeOnly; });
     fails([](FlatOptions& o)
           {
-              o.targets = {TargetSource::Action};
+              o.targets = {NodeKind::Action};
               o.include_actions = false;
           });
     for (const GoalDerivations derivations : {GoalDerivations{GoalDerivation::Satisfied}, GoalDerivations{}})
@@ -375,13 +435,13 @@ TEST(EncodingSchema, InvalidOptionsAndDomainsThrow)
         fails([&](FlatOptions& o)
               {
                   o.goal_derivations = derivations;
-                  o.targets = {TargetSource::Goal};
+                  o.targets = {NodeKind::Goal};
               });
         fails([&](FlatOptions& o)
               {
                   o.goal_derivations = derivations;
                   o.max_goal_level = 1;
-                  o.targets = {TargetSource::Subgoal};
+                  o.targets = {NodeKind::Subgoal};
               });
     }
     DomainSignature twice = blocks();
@@ -407,8 +467,13 @@ TEST(EncodingOptions, NormalizationAndText)
     EXPECT_EQ(normalized(FlatOptions{}).repeated_literals, RepeatedLiterals::Every);
     for (const auto text : {"plain", "satisfied", "unsatisfied", "added_satisfied", "added_unsatisfied"})
         EXPECT_EQ(to_string(*parse_goal_derivation(text)), text);
-    for (const auto text : {"goal", "subgoal", "action", "history"})
-        EXPECT_EQ(to_string(*parse_target_source(text)), text);
+    for (const auto text : {"object", "goal", "goal_plain", "goal_satisfied", "goal_unsatisfied", "subgoal",
+                            "subgoal_plain", "subgoal_satisfied", "subgoal_unsatisfied", "action", "history"})
+        EXPECT_EQ(NodeName::parse(text)->str(), text);
+    for (const auto text : {"every", "plain"})
+        EXPECT_EQ(to_string(*parse_goal_node_in(text)), text);
+    for (const auto text : {"root", "states"})
+        EXPECT_EQ(to_string(*parse_unsatisfied_at(text)), text);
     for (const auto text : {"none", "full", "delta", "action"})
         EXPECT_EQ(to_string(*parse_horizon_mode(text)), text);
     for (const auto text : {"include", "exclude", "encode_only"})
@@ -464,7 +529,7 @@ TEST(EncodingSchema, DomainOfATableKeepsHelperPredicatesAndFullActionArities)
     EXPECT_EQ(it->arity, 3u);
     const auto schema = EncodingSchema::create(*table);
     EXPECT_TRUE(has(*schema, "@domain-0"));
-    EXPECT_TRUE(has(*schema, "[+]@domain-1[g]"));
+    EXPECT_TRUE(has(*schema, "[+]@domain-1[g][sat]"));
     EXPECT_EQ(schema->fingerprint(), EncodingSchema::create(domain)->fingerprint());
     ASSERT_EQ(domain.schemas.size(), table->num_schemas());
     for (u32 s = 0; s < table->num_schemas(); ++s)

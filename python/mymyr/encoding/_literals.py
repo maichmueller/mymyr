@@ -26,6 +26,7 @@ The source of every helper is an encoder (its table), a ``mymyr.rl.TaskTable`` o
 encoding context of the default options, made once per table or task (the slots do not depend on the options).
 """
 
+import sys
 from collections.abc import Sequence
 
 import numpy as np
@@ -67,7 +68,7 @@ class _Masks(tuple):
 
     @property
     def status(self):
-        """CUDA int64 scalar: value 4 flags invalid input; None for host masks."""
+        """The status scalar of masks made on a device or in JAX: value 4 flags invalid input. None for host masks."""
         return self._status
 
     @property
@@ -108,7 +109,8 @@ class GoalMasks(_Masks):
     attributes. Importing ``mymyr.encoding.jax`` registers it as a JAX pytree, including ``unsatisfiable``.
 
     CUDA ``literal_masks`` returns int64 torch words (or uint32 halves) and a ``status`` int64 scalar: value 4 flags
-    invalid entries, which were skipped. Host masks have ``status=None``.
+    invalid entries, which were skipped. Masks of JAX arrays are uint32 halves with a uint32 ``status``. Host masks have
+    ``status=None``.
 
     ``constants`` (int32 ``[N, K, 3 + A]``, None without) are the constant literals of the rows (``fixed='encode'``,
     ``instance_constants``): the goal relations list them as the instance's goal lists its own literals of fixed truth.
@@ -121,8 +123,14 @@ class LayerMasks(_Masks):
     ``unsatisfiable`` bool ``[N, L]``: the layers with a literal of fixed truth that fails (``fixed='decide'``). It is
     a tuple ``(pos, neg)`` or ``(pos, neg, derived_pos, derived_neg)`` with read-only attributes. Importing
     ``mymyr.encoding.jax`` registers it as a JAX pytree, including ``unsatisfiable``. CUDA masks carry torch words
-    and a ``status`` scalar, as in ``GoalMasks``. ``constants`` are the constant literals of the layers (column 0 the
-    layer), as in ``GoalMasks``."""
+    and a ``status`` scalar, and those of JAX arrays uint32 halves, as in ``GoalMasks``. ``constants`` are the constant
+    literals of the layers (column 0 the layer), as in ``GoalMasks``."""
+
+
+def _is_jax(array):
+    """Whether ``array`` is a JAX array or tracer (JAX is not imported for it)."""
+    jax = sys.modules.get("jax")
+    return jax is not None and isinstance(array, jax.Array)
 
 
 def _check_sequence(value, what):
@@ -286,10 +294,14 @@ def literal_slots(source, predicates, objects, task_ids=None):
     int32 [N] its fluent or derived slot (-1 for the other kinds). With CUDA torch tensors, source must be an
     encoder and the result is ``(kind, slot, status)``: status is an int64 scalar with value 4 for invalid input.
     Arrays must be contiguous int32 on one device. Warm on the capture stream before CUDA graph capture and keep
-    the encoder, inputs and outputs alive through the last replay; no host synchronization occurs."""
+    the encoder, inputs and outputs alive through the last replay; no host synchronization occurs. JAX arrays give
+    ``(kind, slot, status)`` too (status a uint32 scalar), on their device and under ``jax.jit``."""
     if getattr(predicates, "is_cuda", False):
         from ._device_literals import slots
         return slots(source, predicates, objects, task_ids)
+    if _is_jax(predicates) or _is_jax(objects) or _is_jax(task_ids):
+        from .jax import _literal_slots as slots_in_jax
+        return slots_in_jax(source, predicates, objects, task_ids)
     predicates, objects = _literal_arrays(predicates, objects)
     return _literal_slots(source, predicates, objects, _task_ids(task_ids))
 
@@ -307,7 +319,9 @@ def literal_masks(source, predicates, objects, positive, rows, num_rows, task_id
     ``fixed='decide'`` and no instance constants (constant literals are made on the host). Results are torch tensors,
     int64 words (or ``word_dtype=torch.uint32`` for low/high halves), bool unsatisfiable, and ``status`` an int64
     scalar (value 4 for invalid input, which is skipped).
-    Warm on the capture stream and retain the encoder and buffers through the last replay. No host read occurs."""
+    Warm on the capture stream and retain the encoder and buffers through the last replay. No host read occurs.
+
+    JAX arrays, also under ``jax.jit``, take the same arguments and give uint32 halves and a uint32 ``status``."""
     if getattr(predicates, "is_cuda", False):
         import torch
         from ._device_literals import masks
@@ -326,6 +340,21 @@ def literal_masks(source, predicates, objects, positive, rows, num_rows, task_id
             pos, neg, dp if dp.shape[-1] else None, dn if dn.shape[-1] else None, unsatisfiable, status)
     if word_dtype is not None:
         raise ValueError("mymyr: encoding: word_dtype is available for CUDA tensors")
+    if any(map(_is_jax, (predicates, objects, positive, rows, task_ids, layers))):
+        from .jax import _literal_masks as masks_in_jax
+        if _fixed(fixed) != "decide" or instance_constants:
+            raise ValueError("mymyr: encoding: literal masks of JAX arrays require fixed='decide' and no instance "
+                             "constants")
+        if (layers is None) != (num_layers is None):
+            raise ValueError("mymyr: encoding: layers in JAX require explicit num_layers, and num_layers requires "
+                             "layers")
+        *masks, unsatisfiable, status = masks_in_jax(source, predicates, objects, positive, rows, int(num_rows),
+                                                     task_ids, layers, 1 if num_layers is None else int(num_layers))
+        if layers is None:
+            *masks, unsatisfiable = (a[:, 0] for a in (*masks, unsatisfiable))
+        pos, neg, dp, dn = masks
+        return (GoalMasks if layers is None else LayerMasks)(
+            pos, neg, dp if dp.shape[-1] else None, dn if dn.shape[-1] else None, unsatisfiable, status)
     predicates, objects = _literal_arrays(predicates, objects)
     count = predicates.shape[0]
     positive = host_array(positive, "positive")

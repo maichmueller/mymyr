@@ -55,7 +55,7 @@ def test_a_host_batch_keeps_the_labels_of_its_expansion(name, options):
 
     task = idle_task() if name == "floortile" else task_of(name)
     rows = rows_of(task, steps=6)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"))
     want, drop = rl.expand(task, rows, **options), "drop_noops" in options
     exact = encoder.encode(rows, actions=True, **options)
     same_rows(exact.action_rows, want, drop)
@@ -78,7 +78,7 @@ def test_the_labels_of_a_host_batch_are_in_its_framework(framework):
         pytest.importorskip(framework)
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     want = rl.expand(task, rows, drop_noops=True)
     module = {"torch": "torch", "jax": "jax", "dlpack": "numpy"}[framework]
     given = [rows]
@@ -96,7 +96,7 @@ def test_the_labels_of_a_host_batch_are_in_its_framework(framework):
 def test_only_a_batch_that_expanded_its_rows_keeps_them():
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     expansion = rl.expand(task, rows)
     caps = capacities(encoder.encode(rows, actions=True))
     given = encoder.encode(rows, actions=expansion, capacities=caps)
@@ -116,7 +116,7 @@ def test_only_a_batch_that_expanded_its_rows_keeps_them():
 def test_the_labels_of_an_overflowed_host_batch_tell_it():
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     exact = encoder.encode(rows, actions=True)
     total = int(exact.action_rows.offsets[-1])
     for short in (dict(successors=total - 1), dict(entities=total - 1)):
@@ -151,7 +151,7 @@ def forms_of(rows):
 def test_a_host_batch_encodes_the_labels_that_another_kept(name, options, layout):
     task = idle_task() if name == "floortile" else task_of(name)
     rows = rows_of(task, steps=6)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"), layout=layout)
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"), layout=layout)
     exact = encoder.encode(rows, actions=True, **options)
     caps = capacities(exact)
     bounded = encoder.encode(rows, actions=True, capacities=dict(caps, successors=1 << 12), **options)
@@ -175,7 +175,7 @@ def test_a_host_batch_of_an_expansion_that_overflowed_is_empty():
     task = task_of("gripper")
     rows = rows_of(task)
     previous = {"previous": np.roll(rows, 1, axis=0)}
-    plain = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    plain = encoding.FlatRelationEncoder(task, targets=("action",))
     for encoder, inputs in ((plain, {}), (definition(task)[0], {"inputs": previous})):
         exact = encoder.encode(rows, actions=True, **inputs)
         caps, kept = capacities(exact), exact.action_rows
@@ -203,7 +203,7 @@ def test_a_host_batch_of_an_expansion_that_overflowed_is_empty():
 def test_host_encodes_check_the_labels_they_are_given():
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     kept = encoder.encode(rows, actions=True).action_rows
     first = int(kept.offsets[1])
 
@@ -244,7 +244,7 @@ def test_a_host_encode_of_no_rows_takes_labels_without_entries():
     for name in ("gripper", "split"):
         task = task_of(name)
         rows = rows_of(task)[:0]
-        encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+        encoder = encoding.FlatRelationEncoder(task, targets=("action",))
         batch = encoder.encode(rows, actions=True)
         for actions in forms_of(batch.action_rows):
             assert_same(encoder.encode(rows, actions=actions), batch)
@@ -253,7 +253,7 @@ def test_a_host_encode_of_no_rows_takes_labels_without_entries():
 @pytest.mark.parametrize("bounded", [False, True])
 def test_the_batches_of_a_host_suite_keep_their_labels(bounded):
     suite, rows, ids = suite_case()
-    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    encoder = encoding.SuiteEncoder(suite, targets=("goal", "action"))
     exact = encoder.encode(rows, ids, actions=True, drop_noops=True)
     caps = {d: dict(graphs=len(ids), entities=1 << 11, args=1 << 13, targets=1 << 11) for d in range(4)}
     result = encoder.encode(rows, ids, actions=True, drop_noops=True, capacities=caps) if bounded else exact
@@ -278,7 +278,7 @@ def test_the_batches_of_a_host_suite_keep_their_labels(bounded):
 def definition(source, layout="graph"):
     """An encoder of a definition whose catalog is a preset and the atoms that a row's previous state had too, and the
     handle of its input."""
-    spec = encoding.EncodingSpec.preset(target_sources=("action",))
+    spec = encoding.EncodingSpec.preset(targets=("action",))
     previous = spec.input.state_words("previous")
     fluent = spec.each_domain_predicate(static=False, derived=False)
     kept = spec.state.facts(fluent) & previous.facts(fluent)
@@ -345,7 +345,7 @@ def test_bounded_actions_of_no_rows_need_no_task_ids(dev, custom):
 
     device = torch.device("cpu") if dev == "cpu" else gpu()[1]
     table = rl.TaskTable([task_of("gripper"), text_task("gripper__prob05", atoms="dense")])
-    encoder = definition(table)[0] if custom else encoding.FlatRelationEncoder(table, target_sources=("action",))
+    encoder = definition(table)[0] if custom else encoding.FlatRelationEncoder(table, targets=("action",))
     none = torch.zeros((0, table.words), dtype=torch.int64, device=device)
     handle = rt.register(encoder)
     try:
@@ -372,7 +372,7 @@ def test_bounded_actions_on_cpu_tensors_equal_the_expansion(name, drop):
     rt = pytest.importorskip("mymyr.rl.torch")
     task = idle_task() if name == "floortile" else task_of(name)
     rows = rows_of(task, steps=6)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     want = rl.expand(task, rows, hashes=True, noops=True, drop_noops=drop)
     total, generated = int(want.total), int(want.generated)
     handle = rt.register(encoder)
@@ -454,7 +454,7 @@ class Ring:
         self.task = idle_task() if name == "floortile" else task_of(name)
         self.rows = rows_of(self.task, steps=8)
         self.encoder = encoding.FlatRelationEncoder(
-            self.task, layout=layout, max_goal_level=2, target_sources=("goal", "subgoal", "action"), **options)
+            self.task, layout=layout, max_goal_level=2, targets=("goal", "subgoal", "action"), **options)
         states = walk(self.task, steps=8, walks=1, seed=3)
         layers = [[[str(a) for a in list(states[(i + k) % len(states)].atoms())[:3]] for k in range(1 + i % 2)]
                   for i in range(len(self.rows))]

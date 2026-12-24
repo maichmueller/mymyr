@@ -8,6 +8,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, text_task, walk
+from encoding_options import UNDIVIDED
 
 GOALS = ROOT / "tests/data/pddl/goals"
 WIDE = ROOT / "tests/data/pddl/wide_predicates"
@@ -124,11 +125,11 @@ def check_goal_graphs(encoder, batch, states, per_state_literals, targets):
 
 OPTIONS = [
     {},
-    {"target_sources": ("goal",)},
-    {"target_sources": ("goal",), "layout": "relation"},
-    {"goal_derivations": ("plain",), "target_sources": ("goal",), "index_dtype": "int64"},
+    {"targets": ("goal",), **UNDIVIDED},
+    {"targets": ("goal",), **UNDIVIDED, "layout": "relation"},
+    {"goal_derivations": ("plain",), "targets": ("goal",), "goal_node_in": "plain", "index_dtype": "int64"},
     {"goal_derivations": ("satisfied", "unsatisfied")},
-    {"nullary": "omit", "target_sources": ("goal",)},
+    {"nullary": "omit", "targets": ("goal",), **UNDIVIDED},
     {"include_static": False, "include_derived": False, "emit_counts": True},
 ]
 
@@ -141,7 +142,7 @@ def test_the_goal_relations_equal_the_goal_literals_of_a_text_task(name, options
     encoder = encoding.FlatRelationEncoder(task, **options)
     batch = encoder.encode(states)
     literals = goal_literals(task)
-    targets = bool(options.get("target_sources"))
+    targets = bool(options.get("targets"))
     check_goal_graphs(
         encoder, batch, states, lambda g, s, names: goal_reference(task, s, literals, names), targets
     )
@@ -153,7 +154,7 @@ def test_the_goal_relations_equal_the_goal_literals_of_a_text_task(name, options
 def test_the_goal_relations_equal_the_goal_literals_of_a_pddl_goal(problem, layout):
     task = goals_task(problem)
     states = walk(task, steps=10, walks=2)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",), layout=layout)
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED, layout=layout)
     batch = encoder.encode(states)
     literals = goal_literals(task)
     check_goal_graphs(encoder, batch, states, lambda g, s, names: goal_reference(task, s, literals, names), True)
@@ -217,8 +218,8 @@ def test_a_forall_goal_is_expanded_and_goal_complete_is_per_instance():
     states = [forall.initial_state, partly.initial_state]
     batch = encoder.encode(states, [0, 1])
     assert batch.goal_complete.tolist() == [1, 0]
-    lit = encoder.relation_id("[+]lit[g]")
-    assert batch.relation_counts[:, lit].tolist() == [3, 0]  # lit a, lit b and lit home
+    lit = [encoder.relation_id(f"[+]lit[g][{part}]") for part in ("sat", "unsat")]
+    assert batch.relation_counts[:, lit].sum(1).tolist() == [3, 0]  # lit a, lit b and lit home
 
 
 def test_the_constant_part_is_emitted_for_a_statically_false_goal():
@@ -278,7 +279,7 @@ def test_goals_of_the_rows_replace_the_instance_goal(layout):
     task = text_task("blocks__probBLOCKS-8-0")
     states = walk(task, steps=10, walks=3)
     pos, neg, metadata = fluent_masks(task, states, seed=4)
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal",), **UNDIVIDED)
     batch = encoder.encode(states, goals=(pos, neg))
     check_goal_graphs(
         encoder,
@@ -301,7 +302,7 @@ def test_goals_of_the_rows_replace_the_instance_goal(layout):
 def test_the_goal_masks_of_the_task_give_the_default_output(name, layout):
     task = text_task(name)
     states = walk(task, steps=10, walks=3)
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal",), **UNDIVIDED)
     default = encoder.encode(states)
     given = encoder.encode(states, goals=rl.goal_masks(task))
     assert default.as_dict().keys() == given.as_dict().keys()
@@ -367,7 +368,7 @@ def test_the_arrays_exist_with_the_goal_relations_and_the_targets_only():
     none = encoding.FlatRelationEncoder(task, goal_derivations=()).encode(state)
     with pytest.raises(AttributeError):
         none.goal_complete
-    with_targets = encoding.FlatRelationEncoder(task, target_sources=("goal",)).encode(state)
+    with_targets = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED).encode(state)
     assert with_targets.target_offsets.tolist()[0] == 0
     assert "goal_complete" in with_targets.as_dict() and "target_group" in with_targets.as_dict()
     assert "goal_complete" not in none.as_dict()
@@ -376,7 +377,7 @@ def test_the_arrays_exist_with_the_goal_relations_and_the_targets_only():
 def test_capacities_carry_the_targets():
     task = text_task("gripper__prob05")
     states = walk(task, steps=6, walks=2)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED)
     exact = encoder.encode(states)
     sizes = {"entities": len(exact.entity_role), "graphs": exact.num_graphs,
              "args": len(exact.relation_args), "targets": len(exact.target_entity)}
@@ -395,7 +396,7 @@ def test_capacities_carry_the_targets():
 def test_threads_give_identical_goal_batches(layout):
     task = text_task("blocks__probBLOCKS-8-0")
     states = walk(task, steps=30, walks=3)
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal",), **UNDIVIDED)
     many = states * (4000 // len(states) + 1)
     reference = encoder.encode(many)
     for threads in (2, 3):
@@ -407,7 +408,7 @@ def test_threads_give_identical_goal_batches(layout):
 def test_single_states_equal_the_batch():
     task = text_task("gripper__prob05")
     states = walk(task, steps=5, walks=2)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED)
     batch = encoder.encode(states)
     for graph, state in enumerate(states):
         one = encoder.encode(state)
@@ -420,7 +421,7 @@ def test_single_states_equal_the_batch():
 def test_the_fingerprint_depends_on_the_targets():
     task = text_task("gripper__prob05")
     assert (
-        encoding.EncodingSchema(task, target_sources=("goal",)).schema_fingerprint
+        encoding.EncodingSchema(task, targets=("goal",), **UNDIVIDED).schema_fingerprint
         != encoding.EncodingSchema(task).schema_fingerprint
     )
 
@@ -457,7 +458,7 @@ def test_a_row_goal_of_the_instance_goal_literals_encodes_as_the_instance_goal(p
     task = goals_task(problem)
     states = walk(task, steps=6, walks=2)
     encoder = encoding.FlatRelationEncoder(task, layout=layout, goal_derivations=ALL_DERIVATIONS,
-                                           target_sources=("goal",))
+                                           targets=("goal",), goal_node_in="plain")
     default = encoder.encode(states)
     literals = [str(x) for x in task.encoding_goal]
     whole = encoding.goal_masks(task, [literals], fixed="encode")
@@ -495,7 +496,7 @@ def test_the_constant_literals_of_rows_are_encoded_by_their_truth(layout):
     assert masks.constants.shape[:2] == (len(states), 4)  # the second row: four literals of fixed truth
     assert masks.unsatisfiable.tolist()[:len(ROW_GOALS)] == [False, True, False, False, False]
     encoder = encoding.FlatRelationEncoder(task, layout=layout, goal_derivations=ALL_DERIVATIONS,
-                                           target_sources=("goal",))
+                                           targets=("goal",), goal_node_in="plain")
     batch = encoder.encode(states, goals=masks)
     check_goal_graphs(encoder, batch, states,
                       lambda g, s, names: goal_reference(task, s, triples(task, rows[g]), names), True)
@@ -529,7 +530,8 @@ def test_rows_of_several_instances_carry_the_constant_literals_of_their_own_inst
 def test_a_stream_of_rows_with_and_without_constant_literals_flushes_as_one_encode():
     task = goals_task("static_true")
     states = walk(task, steps=6, walks=2)
-    encoder = encoding.FlatRelationEncoder(task, goal_derivations=ALL_DERIVATIONS, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, goal_derivations=ALL_DERIVATIONS, targets=("goal",),
+                                           goal_node_in="plain")
     rows = [ROW_GOALS[g % len(ROW_GOALS)] for g in range(len(states))]
     expected = encoder.encode(states, goals=encoding.goal_masks(task, rows, fixed="encode"))
     stream = encoder.stream()

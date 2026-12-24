@@ -10,6 +10,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, text_task, walk
 from test_encoding_simple import expect_simple_of
+from encoding_options import UNDIVIDED
 
 AUXILIARY_ROLE = 8
 AUXILIARY_SLOT = 8
@@ -63,9 +64,10 @@ def layers_and_history(task, states, seed):
 
 OPTION_SETS = {
     "state": {},
-    "goal_targets_virtual": dict(goal_derivations=ALL, target_sources=("goal",), predicate_virtual_nodes=True),
+    "goal_targets_virtual": dict(goal_derivations=ALL, targets=("goal",), goal_node_in="plain",
+                                 predicate_virtual_nodes=True),
     "layers_history_targets": dict(goal_derivations=ALL, max_goal_level=1, history=True,
-                                   target_sources=("goal", "subgoal", "history")),
+                                   targets=("goal", "subgoal", "history"), goal_node_in="plain"),
     "layers_history_virtual": dict(max_goal_level=1, history=True, predicate_virtual_nodes=True),
 }
 
@@ -112,7 +114,7 @@ def test_the_option_is_a_choice_of_three():
 def test_the_catalog_under_each_choice(name):
     make, predicate = TASKS[name]
     task = make()
-    common = dict(goal_derivations=ALL, history=True, target_sources=("goal", "history"))
+    common = dict(goal_derivations=ALL, history=True, targets=("goal", "history"), goal_node_in="plain")
     schemas = {v: encoding.EncodingSchema(task, nullary=v, **common) for v in ("auxiliary", "arity0", "omit")}
     roles = {v: dict(zip(s.relation_names, s.relation_slot_roles)) for v, s in schemas.items()}
     arities = {v: dict(zip(s.relation_names, s.relation_arities)) for v, s in schemas.items()}
@@ -179,11 +181,11 @@ def test_the_goal_stays_complete_and_its_nullary_literals_are_target_tuples():
     task = conjunctive()  # the goal holds the derived nullary literal (done)
     states = walk(task, steps=4, seed=5)
     states.append(task.apply(states[-1], "(raise)"))
-    batches = {v: encoding.FlatRelationEncoder(task, nullary=v, target_sources=("goal",)).encode(states)
+    batches = {v: encoding.FlatRelationEncoder(task, nullary=v, targets=("goal",), **UNDIVIDED).encode(states)
                for v in ("auxiliary", "arity0", "omit")}
     assert batches["arity0"].goal_complete.tolist() == batches["auxiliary"].goal_complete.tolist() == [1] * len(states)
     assert batches["omit"].goal_complete.tolist() == [0] * len(states)
-    encoder = encoding.FlatRelationEncoder(task, nullary="arity0", target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, nullary="arity0", targets=("goal",), **UNDIVIDED)
     description = encoder.describe(batches["arity0"], 0)
     assert description.relations["[+]done[g]"] == (("[+](done)[g]",),)
 
@@ -297,7 +299,8 @@ def test_a_nullary_numeric_function_has_a_tuple_without_arguments():
 def test_collation_and_streams_equal_one_encoding(layout):
     task = ferry()
     rows = np.asarray(task.encode(walk(task, steps=9, seed=17, walks=2)))
-    encoder = encoding.FlatRelationEncoder(task, nullary="arity0", layout=layout, target_sources=("goal",),
+    encoder = encoding.FlatRelationEncoder(task, nullary="arity0", layout=layout, targets=("goal",),
+                                           goal_node_in="plain",
                                            goal_derivations=ALL)
     expected = encoder.encode(rows)
     slices = [encoder.encode(rows[:4]), encoder.encode(rows[:0]), encoder.encode(rows[4:])]

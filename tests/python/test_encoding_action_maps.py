@@ -14,6 +14,7 @@ from mymyr import datasets, encoding, rl
 from conftest import ROOT, assert_same, cuda_graph, no_host_waits, split_task, text_task, walk
 from python_children import run_code
 from test_encoding_layers import same
+from encoding_options import UNDIVIDED
 
 TASKS = ["gripper", "childsnack", "hiking", "split", "blocks", "logistics"]
 SOURCES = [("action",), ("goal", "action")]
@@ -146,7 +147,8 @@ def test_host_maps_equal_the_loops(name, layout, sources):
     task = task_of(name)
     rows = rows_of(task)
     for index in ("int32", "int64"):
-        encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=sources, index_dtype=index)
+        encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=sources, index_dtype=index,
+                                               **UNDIVIDED)
         for chosen in (rows, rows[:1], rows[:0]):
             batch = encoder.encode(chosen, actions=True)
             loops = Loops(batch)
@@ -164,7 +166,7 @@ def test_every_legal_action_has_a_target_and_back(name):
     action that several schemas list has the target at its first row."""
     task = task_of(name)
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     batch, expansion = encoder.encode(rows, actions=True), rl.expand(task, rows)
     seen = 0
     for g in range(len(rows)):
@@ -189,7 +191,7 @@ def test_the_place_of_a_target_is_not_its_action():
     for name in ("gripper", "blocks"):
         task = task_of(name)
         rows = rows_of(task, steps=20, walks=2)
-        batch = encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(rows, actions=True)
+        batch = encoding.FlatRelationEncoder(task, targets=("action",)).encode(rows, actions=True)
         action = encoding.action_indices(batch)
         place = np.arange(len(action)) - batch.target_offsets[encoding.target_graph(batch)]
         differ[name] = np.mean(place != action)
@@ -202,7 +204,7 @@ def test_the_place_of_a_target_is_not_its_action():
 def test_host_maps_answer_in_the_framework_of_the_batch(framework):
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"), **UNDIVIDED)
     loops = Loops(encoder.encode(rows, actions=True))
     if framework == "dlpack":
         check(encoder.encode(rows, actions=True, framework=framework), loops)
@@ -238,7 +240,7 @@ def test_torch_func_transforms_the_maps(dev, name):
     device = torch.device("cpu") if dev == "cpu" else gpu()[1]
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     if dev == "cpu":
         batch = encoder.encode(rows, actions=True, framework="torch")
         expansion = rl.expand(task, rows, framework="torch")
@@ -264,7 +266,7 @@ from wl_support import assert_colors, wanted
 first, second = jax.devices()
 task = text_task("gripper__prob05")
 rows = np.asarray(task.encode([task.initial_state] * 3))
-encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+encoder = encoding.FlatRelationEncoder(task, targets=("action",))
 host = encoder.encode(rows, actions=True)
 expansion, zeros, entities = rl.expand(task, rows), np.zeros(3, np.int64), encoding.action_entities(host)
 calls = [lambda b: encoding.action_indices(b), lambda b: encoding.action_indices(b, entities),
@@ -286,7 +288,7 @@ with jax.default_device(second):
                 out = function(batch)
             assert out.devices() == {first}, k
             np.testing.assert_array_equal(out, function(same))
-    rows_of_suite = encoding.SuiteEncoder(rl.TaskTable([task]), target_sources=("action",)).encode(
+    rows_of_suite = encoding.SuiteEncoder(rl.TaskTable([task]), targets=("action",)).encode(
         rows, np.zeros(3, np.int32), actions=True, framework="jax")
     with jax.transfer_guard_device_to_device("disallow_explicit"):
         out = encoding.action_of_target(rows_of_suite, zeros)
@@ -334,7 +336,7 @@ def test_jax_maps_under_jit(name, live, wide):
     jitted = functools.cache(jax.jit)
     try:
         for layout in ("graph", "relation"):
-            encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal", "action"))
+            encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal", "action"), **UNDIVIDED)
             host = encoder.encode(rows[:live], actions=True)
             caps = capacities(host)
             loops = Loops(host, graphs=len(rows), targets=caps["targets"], args=caps["args"])
@@ -380,7 +382,7 @@ def test_maps_take_transposed_arguments(dev):
     device = torch.device("cpu") if dev == "cpu" else gpu()[1]
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"), **UNDIVIDED)
     expansion = rl.expand(task, rows, drop_noops=True)
     host = encoder.encode(rows, actions=expansion)
     batch = encoder.encode(rows if dev == "cpu" else to_device(torch, rows, device), actions=True, drop_noops=True,
@@ -410,7 +412,7 @@ def test_maps_of_batches_without_expansion_rows():
     task = task_of("gripper")
     rows = rows_of(task)
     for sources in SOURCES:
-        batch = encoding.FlatRelationEncoder(task, target_sources=sources).encode(rows)
+        batch = encoding.FlatRelationEncoder(task, targets=sources, **UNDIVIDED).encode(rows)
         assert (encoding.action_indices(batch) == -1).all()
         assert len(encoding.action_entities(batch)) == 0
         zeros = np.zeros(len(rows), int)
@@ -426,7 +428,7 @@ def test_maps_refuse_what_a_batch_does_not_have():
     maps = {"indices": lambda b: encoding.action_indices(b), "of_target": lambda b: encoding.action_of_target(b, zeros),
             "of_action": lambda b: encoding.target_of_action(b, zeros),
             "rows": lambda b: encoding.action_rows(b, rl.expand(task, rows))}
-    plain = encoding.FlatRelationEncoder(task, include_actions=False, target_sources=("goal",)).encode(rows)
+    plain = encoding.FlatRelationEncoder(task, include_actions=False, targets=("goal",), **UNDIVIDED).encode(rows)
     horizon = encoding.FlatHorizonEncoder(task, horizon_mode="full").encode(encoding.horizon(task, rows, depth=1))
     for batch in (plain, horizon):
         for call in (*maps.values(), lambda b: encoding.action_entities_of(b, zeros),
@@ -434,9 +436,9 @@ def test_maps_refuse_what_a_batch_does_not_have():
             with pytest.raises(ValueError, match="mymyr: encoding: the batch has no action entities"):
                 call(batch)
         assert len(encoding.target_graph(batch)) == batch.target_offsets[-1]  # targets of any source have graphs
-    untargeted = encoding.FlatRelationEncoder(task, target_sources=("goal",)).encode(rows, actions=True)
+    untargeted = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED).encode(rows, actions=True)
     for call in maps.values():
-        with pytest.raises(ValueError, match="no action targets: its schema's target_sources does not list 'action'"):
+        with pytest.raises(ValueError, match="no action targets: its schema's targets do not list 'action'"):
             call(untargeted)
     none = encoding.FlatRelationEncoder(task).encode(rows, actions=True)
     with pytest.raises(ValueError, match="the batch has no targets"):
@@ -450,7 +452,7 @@ def test_maps_refuse_what_a_batch_does_not_have():
 def test_maps_check_their_arguments():
     task = task_of("gripper")
     rows = rows_of(task)
-    batch = encoding.FlatRelationEncoder(task, target_sources=("goal", "action")).encode(rows, actions=True)
+    batch = encoding.FlatRelationEncoder(task, targets=("goal", "action"), **UNDIVIDED).encode(rows, actions=True)
     n = len(rows)
     for function, name in ((encoding.action_of_target, "slots"), (encoding.target_of_action, "actions")):
         message = rf"{name} must be \[{n}\] or \[{n}, K\], one row per graph, not \[{n - 1}\]"
@@ -465,7 +467,7 @@ def test_maps_check_their_arguments():
     with pytest.raises(ValueError, match="outside the batch"):
         encoding.action_indices(batch, [-2])
     np.testing.assert_array_equal(encoding.action_indices(batch, [[-1, -1]]), [[-1, -1]])
-    given = encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(rows, actions=rl.expand(task, rows))
+    given = encoding.FlatRelationEncoder(task, targets=("action",)).encode(rows, actions=rl.expand(task, rows))
     with pytest.raises(ValueError, match="the batch keeps no expansion rows"):
         encoding.action_rows(given)
 
@@ -473,7 +475,7 @@ def test_maps_check_their_arguments():
 def test_action_rows_name_the_row_of_every_target():
     task = task_of("split")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"), **UNDIVIDED)
     for drop in (False, True):
         expansion = rl.expand(task, rows, drop_noops=drop)
         batch = encoder.encode(rows, actions=True, drop_noops=drop)
@@ -500,7 +502,7 @@ def idle_task():
 def test_encoding_with_actions_equals_the_encoding_of_the_expansion(name, options):
     task = idle_task() if name == "floortile" else task_of(name)
     rows = rows_of(task, steps=8)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     want = encoder.encode(rows, actions=rl.expand(task, rows, **options))
     got = encoder.encode(rows, actions=True, **options)
     assert_same(got, want)
@@ -516,7 +518,7 @@ def test_encoding_with_actions_equals_the_encoding_of_the_expansion(name, option
 def test_the_capacities_bound_the_expansion_on_the_host():
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     exact = encoder.encode(rows, actions=True)
     caps, total = capacities(exact), rl.expand(task, rows).total
     assert not encoder.encode(rows, actions=True, capacities=dict(caps, successors=total)).sizes["overflow"]
@@ -537,9 +539,9 @@ def test_encoding_with_actions_takes_the_states_that_encode_takes(atoms, suite):
     owners = [task.frozen() if atoms == "lazy" else text_task(name) for task, name in zip(sources, names)]
     if suite:
         table = rl.TaskSuite([rl.TaskTable([task]) for task in owners])
-        encoder = encoding.SuiteEncoder(table, target_sources=("action",))
+        encoder = encoding.SuiteEncoder(table, targets=("action",))
     else:
-        encoder = encoding.FlatRelationEncoder(owners[0], target_sources=("action",))
+        encoder = encoding.FlatRelationEncoder(owners[0], targets=("action",))
     states, own, ids = [], [], []
     for i, (source, owner) in enumerate(zip(sources, owners)):
         for state in [source.initial_state, *source.successor_states(source.initial_state)]:
@@ -565,7 +567,7 @@ def test_encoding_with_actions_names_the_state_of_another_task(foreign, suite):
     else:
         task, other = task_of("gripper"), task_of(foreign)
     states = [task.initial_state, other.initial_state]
-    options = dict(target_sources=("action",))
+    options = dict(targets=("action",))
     encoder = (encoding.SuiteEncoder(rl.TaskSuite([rl.TaskTable([task])]), **options) if suite
                else encoding.FlatRelationEncoder(task, **options))
     with pytest.raises(ValueError, match="state 1 |a state of another task") as plain:
@@ -578,7 +580,7 @@ def test_encoding_with_actions_names_the_state_of_another_task(foreign, suite):
 @pytest.mark.parametrize("ids", [0, np.int32(0), np.array(0), [[0]], [None], [0.5], [0, 0], [1]], ids=repr)
 def test_encoding_with_actions_refuses_task_ids_as_encode_does(ids):
     task = task_of("gripper")
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     for states in ([task.initial_state], [task_of("gripper").initial_state]):  # the table's own task and an equal one
         with pytest.raises((TypeError, ValueError), match="^mymyr: ") as plain:
             encoder.encode(states, ids)
@@ -590,7 +592,7 @@ def test_encoding_with_actions_refuses_task_ids_as_encode_does(ids):
 def test_encoding_with_actions_checks_its_options():
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     with pytest.raises(ValueError, match="drop_noops needs actions=True"):
         encoder.encode(rows, drop_noops=True)
     with pytest.raises(ValueError, match="witness_pruning needs actions=True"):
@@ -614,7 +616,7 @@ def test_capacities_may_be_numpy_integers(dev):
     task = task_of("gripper")
     rows = rows_of(task)
     given = rows if dev == "cpu" else to_device(torch, rows, device)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     want, total = encoder.encode(rows, actions=True), rl.expand(task, rows).total
     caps = {name: np.int64(size) for name, size in capacities(want).items()}
     for successors, overflow in ((np.int64(total), False), (np.int32(total - 1), True), (None, False)):
@@ -639,7 +641,7 @@ def test_a_collate_function_labels_its_batch_with_the_plans_actions(capacity):
     counts = np.diff(rl.expand(table, rows).offsets)
     action = np.random.default_rng(0).integers(0, counts)
     dataset = datasets.StateRows(rows, labels={"action": action})
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(table, targets=("goal", "action"), **UNDIVIDED)
     caps = capacities(encoder.encode(rows, np.zeros(len(rows), np.int32), actions=True))
     loaded = datasets.EncodingCollate(encoder, actions=True, capacities=caps if capacity else None)(dataset)
     slot = encoding.target_of_action(loaded.graphs, loaded.labels["action"])
@@ -660,7 +662,7 @@ def test_a_collate_function_lists_the_actions_of_its_options(dev, options):
     ids = np.zeros(len(rows), np.int32)
     expansion = rl.expand(task, rows, **options)
     assert bool(options) == (expansion.total < rl.expand(task, rows).total)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     want = encoder.encode(rows, ids, actions=expansion)
     dataset = datasets.StateRows(rows, ids)
     if dev == "cuda":
@@ -676,7 +678,7 @@ def test_a_collate_function_lists_the_actions_of_its_options(dev, options):
     for short in (dict(caps, successors=int(expansion.generated) - 1), dict(caps, entities=expansion.total - 1)):
         loaded = datasets.EncodingCollate(encoder, actions=True, capacities=short, **options)(dataset)
         assert loaded.graphs.sizes["capacity_overflow"] and not loaded.graphs.entity_offsets.any()
-    suite = encoding.SuiteEncoder(rl.TaskTable([task]), target_sources=("action",))
+    suite = encoding.SuiteEncoder(rl.TaskTable([task]), targets=("action",))
     for given in (None, {0: caps}):
         loaded = datasets.EncodingCollate(suite, actions=True, capacities=given, **options)(dataset)
         assert_same(loaded.graphs[0], want)
@@ -694,7 +696,7 @@ def test_a_collate_function_encodes_with_the_encode_of_a_subclass(dev):
 
     task = task_of("gripper")
     rows = rows_of(task)
-    options = dict(target_sources=("action",))
+    options = dict(targets=("action",))
     encoder, plain = Recorded(task, **options), encoding.FlatRelationEncoder(task, **options)
     dataset = datasets.StateRows(rows)
     if dev == "cuda":
@@ -777,7 +779,7 @@ def test_host_suite_maps_take_and_give_the_rows_of_the_call(framework):
         module = pytest.importorskip(framework)
         kind = module.Tensor if framework == "torch" else module.Array
     suite, rows, ids = suite_case()
-    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    encoder = encoding.SuiteEncoder(suite, targets=("goal", "action"), **UNDIVIDED)
     host = encoder.encode(rows, ids, actions=True)
     assert 3 not in host
     check_suite(encoder.encode(rows, ids, actions=True, framework=framework), host, kind=kind)
@@ -801,7 +803,7 @@ def test_host_suite_maps_take_and_give_the_rows_of_the_call(framework):
 @pytest.mark.parametrize("options", [{"drop_noops": True}, {"witness_pruning": True}])
 def test_host_suites_list_the_actions_of_their_options(options):
     suite, rows, ids = suite_case()
-    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    encoder = encoding.SuiteEncoder(suite, targets=("goal", "action"), **UNDIVIDED)
     every, some = encoder.encode(rows, ids, actions=True), encoder.encode(rows, ids, actions=True, **options)
     for d in every:
         part = np.ascontiguousarray(rows[every.rows[d]][:, :suite.tables[d].words])
@@ -818,7 +820,7 @@ def test_action_rows_of_a_suite_with_expansions_of_some_domains(dev):
     """A domain that was encoded without an expansion has no actions; one that had an expansion needs it."""
     pytest.importorskip("torch")
     suite, rows, ids = suite_case()
-    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    encoder = encoding.SuiteEncoder(suite, targets=("goal", "action"), **UNDIVIDED)
     if dev == "cuda":
         torch, device = gpu()
         rows, ids = to_device(torch, rows, device), to_device(torch, ids, device)
@@ -851,7 +853,7 @@ def test_an_environment_takes_the_action_of_the_chosen_target(dev, suite, capaci
     device = torch.device("cpu") if dev == "cpu" else gpu()[1]
     table = noop_table("rovers")
     source = rl.TaskSuite([table, noop_table("childsnack")]) if suite else table
-    options = dict(target_sources=("goal", "action"))
+    options = dict(targets=("goal", "action"), **UNDIVIDED)
     encoder = encoding.SuiteEncoder(source, **options) if suite else encoding.FlatRelationEncoder(table, **options)
     caps = dict(entities=1 << 13, args=1 << 15, targets=1 << 13) if capacity else None
     n = 16
@@ -909,7 +911,7 @@ def test_device_batches_with_actions_equal_the_host(name, layout, options):
     torch, device = gpu()
     task = idle_task() if name == "floortile" else task_of(name)
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal", "action"), **UNDIVIDED)
     words = to_device(torch, rows, device)
     for count in (len(rows), 1, 0):
         expansion = rl.expand(task, rows[:count], **options)
@@ -943,7 +945,7 @@ def test_device_rows_enter_the_expansion_without_their_padding():
     for tasks in ([text_task(name)] for name in names):
         table = rl.TaskTable(tasks)
         rows = rows_of(tasks[0])
-        encoder = encoding.FlatRelationEncoder(table, target_sources=("action",))
+        encoder = encoding.FlatRelationEncoder(table, targets=("action",))
         want = encoder.encode(rows, actions=True)
         wide = np.full((2 * len(rows), rows.shape[1] + 3), np.uint64(0xffffffffffffffff))
         wide[::2, :rows.shape[1]] = rows
@@ -960,7 +962,7 @@ def test_device_maps_do_not_read_unused_slots():
     torch, device = gpu()
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"), **UNDIVIDED)
     want = encoder.encode(rows)
     caps = dict(capacities(want, extra=50), graphs=len(rows) + 2)
     ring = encoder.device_stream(len(rows) + 2, device=device)
@@ -978,7 +980,7 @@ def test_an_overflowed_device_batch_has_no_actions():
     torch, device = gpu()
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     want = encoder.encode(rows, actions=True)
     words, caps = to_device(torch, rows, device), capacities(want)
     for short in (dict(caps, successors=3), dict(caps, entities=5), dict(caps, targets=2)):
@@ -996,7 +998,7 @@ def test_device_maps_refuse_arrays_of_another_memory():
     torch, device = gpu()
     task = task_of("gripper")
     rows = rows_of(task)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     batch = encoder.encode(to_device(torch, rows, device), actions=True)
     zeros = np.zeros(len(rows), np.int64)
     for given in (zeros, torch.from_numpy(zeros)):
@@ -1036,7 +1038,7 @@ def test_capacity_calls_return_before_the_device(drop):
     task = task_of("gripper")
     rows = rows_of(task)
     table = rl.TaskTable([task])
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(table, targets=("goal", "action"), **UNDIVIDED)
     ids = np.zeros(len(rows), np.int32)
     want = encoder.encode(rows, ids, actions=True, drop_noops=drop)
     caps = capacities(want)
@@ -1070,7 +1072,7 @@ def test_encoding_and_maps_replay_in_a_cuda_graph():
     torch, device = gpu()
     task = task_of("gripper")
     rows = rows_of(task, steps=9)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal", "action"), **UNDIVIDED)
     n = 5
     caps = capacities(encoder.encode(rows, actions=True))
     stream = torch.cuda.Stream(device)
@@ -1128,7 +1130,7 @@ def test_compiled_maps_equal_the_eager_ones(dev, form):
         gpu()
     n, extent = 4, 1 << 12
     source, functions = noop_table("rovers"), FIXED
-    options, caps = dict(target_sources=("goal", "action")), dict(entities=extent, args=1 << 14, targets=extent)
+    options, caps = dict(targets=("goal", "action"), **UNDIVIDED), dict(entities=extent, args=1 << 14, targets=extent)
     if form == "implicit":  # no entity arrays, and no counts to add up
         options = dict(include_actions=False, entity_arrays="auto", emit_counts=False, goal_derivations=())
         del caps["targets"]
@@ -1179,7 +1181,7 @@ def test_compiled_maps_equal_the_eager_ones(dev, form):
 def test_device_suite_maps_take_and_give_the_rows_of_the_call(capacity):
     torch, device = gpu()
     suite, rows, ids = suite_case()
-    encoder = encoding.SuiteEncoder(suite, target_sources=("goal", "action"))
+    encoder = encoding.SuiteEncoder(suite, targets=("goal", "action"), **UNDIVIDED)
     every = encoder.encode(rows, ids, actions=True).expansions
     for options in ({}, {"drop_noops": True}, {"witness_pruning": True}):
         host = encoder.encode(rows, ids, actions=True, **options)
@@ -1205,7 +1207,7 @@ def test_device_rows_collate_with_the_labels_of_their_actions(capacity):
     torch, device = gpu()
     task = task_of("gripper")
     rows = rows_of(task, steps=8)
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     want = encoder.encode(rows, actions=True)
     counts = np.diff(rl.expand(task, rows).offsets)
     action = np.random.default_rng(0).integers(0, counts)

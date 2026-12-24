@@ -112,7 +112,7 @@ def test_device_actions_masks_and_encodings_equal_the_host(collapse):
     assert np.array_equal(rl.applicable_schemas(t, words).cpu().numpy(), rl.applicable_schemas(t, rows))
     assert np.array_equal(rl.applicable_objects(t, words, schema=0, prefix=None, depth=0).cpu().numpy(),
                           rl.applicable_objects(t, rows, schema=0, prefix=None, depth=0))
-    encoder = encoding.FlatRelationEncoder(t, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(t, targets=("action",))
     expected = encoder.encode(rows, actions=host)
     actual = encoder.encode(words, actions=dev)
     e, a = expected.as_dict(), actual.as_dict("numpy")

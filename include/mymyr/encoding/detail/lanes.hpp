@@ -23,11 +23,13 @@
 //     gives nullary tuples no auxiliary slot (ContextView::nullary_auxiliary false);
 //   - Goal cell, plain: one tuple per goal literal of the cell's predicate and sign, which is each set bit of the goal's
 //     positive (negative) mask in the cell's slot range, merged in lexicographic order with the cell's constant part,
-//     the literals no state can change (see below). With goal targets the tuple starts with its goal entity;
+//     the literals no state can change (see below);
 //   - Goal cell, satisfied / unsatisfied: the tuples of the plain cell that hold / do not hold in the row: with the
 //     state words x (the derived words d for a derived predicate), a positive literal holds iff its bit is set in x and a
 //     negative one iff it is clear, so the tuples are `gpos & x` and `gneg & ~x` (satisfied), `gpos & ~x` and `gneg & x`
 //     (unsatisfied), plus the constant literals that hold / do not hold.
+//     The tuples of a goal cell of any variant start with the nodes of their literals when every literal it can list
+//     has one (see the goal entities below);
 // The goal of a graph is its instance's goal (masks over the instance's fluent and derived slots, and the constant
 // part: the literals of static predicates and of atoms without a slot, whose truth is fixed) or, when the row brings its
 // own masks (RowInput::goal_pos), those masks and the row's own constant literals (RowInput::goal_constants, none by
@@ -53,12 +55,14 @@
 //   - History order cell `_hist_next_`: the tuple [step j] + [step j + 1] for each pair of consecutive used steps.
 //   - Numeric cell: one tuple per numeric slot [a, b) of the instance, in slot order (the slots of one function are
 //     consecutive and ascend in the objects of their function terms): the objects of the function term (the auxiliary
-//     entity for a nullary function, or no argument without the auxiliary slot). The cell has the same tuples in every graph of the instance, so its count is a
-//     constant; the value of each tuple is read from the numeric words of the row (RowInput::numeric);
-//   - Action cell: one tuple (action entity, objects...) per distinct ground action of the cell's action relation in the
-//     graph's expansion rows (RowInput::actions), in lexicographic order of the objects. A relation is the one of
-//     several action schemas when the front end split an action over a disjunction: their rows are merged, and a ground
-//     action that more than one schema produces is a single tuple. A graph without expansion rows has no action tuple.
+//     entity for a nullary function, or no argument without the auxiliary slot). The cell has the same tuples in every
+//     graph of the instance, so its count is a constant; the value of each tuple is read from the numeric words of the
+//     row (RowInput::numeric);
+//   - Action cell: one tuple (action entity, objects...), or (objects...) when actions have no nodes, per distinct
+//     ground action of the cell's action relation in the graph's expansion rows (RowInput::actions), in lexicographic
+//     order of the objects. A relation is the one of several action schemas when the front end split an action over a
+//     disjunction: their rows are merged, and a ground action that more than one schema produces is a single tuple. A
+//     graph without expansion rows has no action tuple.
 // Every predicate relation (state, goal, goal derivation) of a context with predicate virtual nodes has one more slot,
 // after its leading slots and before its arguments: the virtual entity of the relation's predicate.
 // Entities of a graph, in this order (local index; ids written to the arrays are batch-global: the graph's entity base
@@ -67,19 +71,23 @@
 //   - the instance's objects (local index = object id); `entity_ref` is the object id;
 //   - one auxiliary entity (local index num_objects) iff some nullary tuple exists and nullary tuples have the auxiliary
 //     slot; `entity_ref` is -1;
-//   - one goal entity per tuple of a plain goal cell with goal targets, in the order the plain goal cells are filled
-//     (relation, then tuple); its `entity_ref` is the index of its tuple among the graph's tuples in graph-major order
-//     (the tuples of the graph's cells in relation order, the cell's first tuple at the sum of the counts of the cells
-//     before it);
-//   - one subgoal entity per tuple of a plain subgoal cell with subgoal targets, numbered and referring like the goal
-//     entities;
+//   - one goal entity per goal literal of the classes that have nodes (all, the satisfied or the unsatisfied ones), in
+//     the order of the plain goal relations' names and then of the literals' objects. Node cells list them, one per
+//     predicate and sign, whether or not the encoding has the plain relations. `entity_ref` is the literal's key
+//     (literal_key), and for a constant literal -2 minus its row among the constant literals of its graph and level.
+//     The role, and the group of a target, can depend on whether the literal holds;
+//   - one subgoal entity per literal of the subgoal levels, made like the goal entities;
+//   - in the form GoalMode::PlainNode the goal and subgoal entities come from the tuples of the plain cells instead:
+//     one per tuple, in relation order; `entity_ref` is the index of the tuple among the graph's tuples in graph-major
+//     order (the tuples of the graph's cells in relation order, the cell's first tuple at the sum of the counts of the
+//     cells before it);
 //   - one action entity per tuple of an action cell, in fill order (relation, then tuple); its `entity_ref` is the
 //     canonical successor index of the graph's first expansion row that has the ground action: the row's
 //     ActionRows::index entry when the rows carry one, else the row counted from the graph's first row;
 //   - one history entity per used step, in step order; its `entity_ref` is the step's index among the row's valid
 //     steps (so the input step of the entity is history[g][entity_ref]);
-//   - one history-target entity per tuple of a history cell (of literals or of actions) with history targets, numbered
-//     like the goal entities (relation, then tuple), referring to its tuple like them;
+//   - one history-target entity per tuple of a history cell (of literals or of actions) with history nodes, in relation
+//     and tuple order, referring to its tuple as the entities of PlainNode cells do;
 //   - one virtual entity per predicate that has a tuple in the graph, in the order of the predicates' names; its
 //     `entity_ref` is the predicate's key (the id of its plain state relation, else of its first relation). Predicates
 //     without a tuple have no entity, so the entities of a graph depend on its own tuples only.
@@ -89,9 +97,17 @@
 // graph over several threads calls the same functions. A cell's count is per cell: an instance's cells are sorted by
 // relation id, at most one per relation, and per-cell counts are indexed by the cell, not by the relation.
 //
-// The functions that handle subgoal layers and history steps take a `Layered` template argument (default true). False
-// is for a batch whose rows have neither (RowInput::layers null): that handling is compiled out, and the results are
-// those of Layered true.
+// Goal nodes. The goal cells whose tuples start with the nodes of one node cell are a run: the plain, the satisfied and
+// the unsatisfied relation of one predicate, sign and level, as far as the encoding has them. The numbers of the nodes
+// and of the targets among them follow from the counts of the run's cells (goal_targets; a part that has targets and no
+// relation is counted for itself, part_cell). A fill writes a run at once, in one pass over its literals: each node
+// with its reference and target entry, and its tuple in the plain relation and in that of its truth. The runs are
+// written after the graph's other cells (fill_goal_runs).
+//
+// The functions that handle subgoal layers and history steps take a `Layered` template argument. False is for a batch
+// whose rows have neither (RowInput::layers null): that handling is compiled out, and the results are those of Layered
+// true. The template argument `Nodes` (default true) false is in the same way for a context without node cells
+// (ContextView::goal_nodes false).
 //
 // Layouts. The cell (g, r) of G graphs and R relations is segment g * R + r in the graph-major layout and r * G + g in
 // the relation-major one (cell_segment). Graph-major positions are a prefix over the graph's own cells and need nothing
@@ -111,6 +127,7 @@
 
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/layers.hpp"
+#include "mymyr/encoding/literal_key.hpp"
 #include "mymyr/encoding/repeated_literals.hpp"
 
 #if defined(__CUDACC__)
@@ -142,20 +159,18 @@ enum class CellOp : u32
     Fluent = 0,
     Derived = 1,
     Static = 2,
-    Action = 3,        // the ground actions of the schemas a..b of ContextView::action_schemas
-    ActionTarget = 4,  // the same; the action entities are also listed as targets
-    Numeric = 5,       // the numeric slots a..b of the instance
-    HistoryAction = 6,  // the actions of the history steps of the schemas a..b of ContextView::action_schemas; c is 1
-                        // when each tuple has a history target
+    Action = 3,         // the ground actions of the schemas a..b of ContextView::action_schemas
+    Numeric = 5,        // the numeric slots a..b of the instance
+    HistoryAction = 6,  // the actions of the history steps of the schemas a..b of ContextView::action_schemas
     HistoryOrder = 7,   // the pairs of consecutive history steps
 };
 
-/// The variants of a goal cell: the plain goal literals (with the goal entity in front of each tuple for PlainTarget) and
-/// the literals that hold / do not hold in the row.
+/// The variants of a goal cell: the plain goal literals (for PlainNode each tuple makes a goal entity, its first entry)
+/// and the literals that hold / do not hold in the row.
 enum class GoalMode : u32
 {
     Plain = 0,
-    PlainTarget = 1,
+    PlainNode = 1,
     Satisfied = 2,
     Unsatisfied = 3,
 };
@@ -176,21 +191,17 @@ MYMYR_HD constexpr GoalMode goal_op_mode(u32 op) { return static_cast<GoalMode>(
 MYMYR_HD constexpr u32 goal_op_level(u32 op) { return ((op - k_goal_op_base) >> 4) & 3u; }
 
 /// History cells have an op in [k_history_op_base, k_goal_op_base): the base, plus 1 for a derived predicate, plus 2
-/// for the negative literals, plus 4 when each tuple has a history target.
+/// for the negative literals.
 inline constexpr u32 k_history_op_base = 8;
 
-MYMYR_HD constexpr u32 history_op(bool derived, bool negative, bool target)
+MYMYR_HD constexpr u32 history_op(bool derived, bool negative)
 {
-    return k_history_op_base + (derived ? 1u : 0u) + (negative ? 2u : 0u) + (target ? 4u : 0u);
+    return k_history_op_base + (derived ? 1u : 0u) + (negative ? 2u : 0u);
 }
 MYMYR_HD constexpr bool is_history_op(u32 op) { return op >= k_history_op_base && op < k_goal_op_base; }
 MYMYR_HD constexpr bool history_op_derived(u32 op) { return ((op - k_history_op_base) & 1u) != 0; }
 MYMYR_HD constexpr bool history_op_negative(u32 op) { return ((op - k_history_op_base) & 2u) != 0; }
-MYMYR_HD constexpr bool history_op_target(u32 op) { return ((op - k_history_op_base) & 4u) != 0; }
-MYMYR_HD constexpr bool is_action_op(u32 op)
-{
-    return op == static_cast<u32>(CellOp::Action) || op == static_cast<u32>(CellOp::ActionTarget);
-}
+MYMYR_HD constexpr bool is_action_op(u32 op) { return op == static_cast<u32>(CellOp::Action); }
 MYMYR_HD constexpr bool is_numeric_op(u32 op) { return op == static_cast<u32>(CellOp::Numeric); }
 MYMYR_HD constexpr bool is_history_action_op(u32 op) { return op == static_cast<u32>(CellOp::HistoryAction); }
 MYMYR_HD constexpr bool is_history_order_op(u32 op) { return op == static_cast<u32>(CellOp::HistoryOrder); }
@@ -200,10 +211,16 @@ MYMYR_HD constexpr bool is_history_cell_op(u32 op)
     return is_history_op(op) || is_history_action_op(op) || is_history_order_op(op);
 }
 
-/// One relation of one instance that can have tuples. An instance's cells are sorted by relation id.
+/// Cell::node of an action cell, a history cell (of literals or of actions) or a GoalMode::PlainNode cell: each tuple
+/// makes a node of its own, its first entry, and the node is also a target.
+inline constexpr u32 k_own_node = 1;
+inline constexpr u32 k_own_target = 2;
+
+/// One relation of one instance that can have tuples, or the goal nodes of one predicate and sign (a node cell). An
+/// instance's cells are sorted by relation id.
 struct Cell
 {
-    u32 relation;       // relation id
+    u32 relation;       // relation id; a node cell: node_codes
     u32 op;             // CellOp
     u32 a, b;           // Fluent / Derived: the slot range [a, b); Static: the rows [a, b) of the instance's static tuples;
                         // a goal cell: the slots of its predicate's atoms that the goal masks can set (empty for a
@@ -211,21 +228,58 @@ struct Cell
                         // an action cell or a history action cell: the entries [a, b) of the context's action schema
                         // list;
                         // a numeric cell: the instance's numeric slots [a, b)
-    u32 arity;          // encoded arity: the logical arity, or 1 for a nullary predicate, plus the slots of the other roles
-    u32 logical_arity;  // the predicate's arity
-    u32 c = 0, d = 0;   // a goal cell of level 0 in a list of the instance's goal: the rows [c, d) of the
-                        // instance's goal_constants that it lists (InstanceView::goal_constants); any other goal cell:
-                        // c is the table domain predicate of its literals (the key of the row's constant literals),
-                        // d is 0; a shared static cell: the rows [c, d) of the instance's static tuples; a history
-                        // action cell: c is 1 when each tuple has a history target
+    u16 arity;          // encoded arity: the logical arity, or 1 for a nullary predicate, plus the slots of the other
+                        // roles
+    u16 logical_arity;  // the predicate's arity
+    u32 node = 0;       // what the tuples start with. An action cell, a history cell, a PlainNode cell: 0, k_own_node
+                        // or k_own_target. Any other goal cell: 0, or the node cell that lists its literals (NodeLink);
+                        // a node cell: 1 + its index among those of its list
+    u32 c = 0, d = 0;   // a goal cell of level 0 in a list of the instance's goal: rows [c, d) of the instance's
+                        // goal_constants, those that it lists; a node cell: those of its predicate and sign in the
+                        // constant part of the goal (InstanceView::goal_constants); any other goal cell: c is the table
+                        // domain predicate of its literals (the key of the row's constant literals), d is 0; a shared
+                        // static cell: the rows [c, d) of the instance's static tuples
 };
 static_assert(sizeof(Cell) == 32);
 
-/// Whether each tuple of a history cell (of literals or of actions) starts with its history target entity.
-MYMYR_HD constexpr bool history_cell_target(const Cell& c)
+/// The most slots of a relation: Cell::arity.
+inline constexpr u32 k_max_cell_arity = 0xFFFFu;
+
+/// Whether each tuple of a history cell (of literals or of actions) starts with a history node of its own.
+MYMYR_HD constexpr bool history_cell_nodes(const Cell& c)
 {
-    return is_history_op(c.op) ? history_op_target(c.op) : is_history_action_op(c.op) && c.c != 0;
+    return (is_history_op(c.op) || is_history_action_op(c.op)) && c.node != 0;
 }
+
+/// Whether `c` is a goal cell whose tuples start with the nodes a node cell lists.
+MYMYR_HD constexpr bool carries_goal_node(const Cell& c)
+{
+    return is_goal_op(c.op) && c.node != 0 && goal_op_mode(c.op) != GoalMode::PlainNode;
+}
+
+/// Cell::node of a goal cell that carries_goal_node: 1 + the index of the node cell among those of its list, and flags
+/// that say what the cell's count adds to the graph's nodes and to the targets among them, so that each node and each
+/// target counts once whichever of the run's cells list it.
+enum NodeLink : u32
+{
+    k_node_index = (1u << 24) - 1u,
+    k_node_counts = 1u << 24,                // each tuple is a node of the graph
+    k_node_targets = 1u << 25,               // each tuple is a target
+    k_node_targets_less = 1u << 26,          // each tuple is a target that a cell with k_node_targets counts too many
+    k_node_targets_satisfied = 1u << 27,     // the tuples whose literals hold are targets, and no cell lists them alone
+    k_node_targets_unsatisfied = 1u << 28,   // the same for those that do not hold
+    k_node_last = 1u << 29,                  // the last cell of the list with this node cell: it ends the run
+};
+
+/// Cell::relation of a node cell: the entity role of its unsatisfied and of its satisfied literals and their target
+/// groups, one byte each, k_no_code for a class without nodes or targets.
+inline constexpr u32 k_no_code = 0xFFu;
+MYMYR_HD constexpr u32 node_codes(u32 role_unsatisfied, u32 role_satisfied, u32 group_unsatisfied, u32 group_satisfied)
+{
+    return role_unsatisfied | (role_satisfied << 8) | (group_unsatisfied << 16) | (group_satisfied << 24);
+}
+MYMYR_HD constexpr u32 node_role(u32 codes, bool satisfied) { return (codes >> (satisfied ? 8 : 0)) & 0xFFu; }
+MYMYR_HD constexpr u32 node_group(u32 codes, bool satisfied) { return (codes >> (satisfied ? 24 : 16)) & 0xFFu; }
 
 /// Whether `c` is a shared static cell: a Static cell whose tuples are in the batch's static block, not in a graph.
 MYMYR_HD bool is_shared_static(const Cell& c) { return c.op == static_cast<u32>(CellOp::Static) && c.c != c.d; }
@@ -361,7 +415,9 @@ struct ConstantRows
     [[nodiscard]] MYMYR_HD const i32* row(u32 k) const { return rows + static_cast<u64>(k) * width; }
 };
 
-/// Columns of the context's per-instance table `inst` (u64 [instances, k_instance_columns]).
+/// Columns of the context's per-instance table `inst` (u64 [instances, k_instance_columns]). A column with the number
+/// of cells of a list holds it in its low 32 bits, and in its high 32 bits the number of the list's node cells, which
+/// follow the cells in `cells`.
 enum InstanceColumn : u32
 {
     k_num_objects,
@@ -445,6 +501,10 @@ struct ContextView
     // Whether a predicate has k_literal_omitted set: the masks of a row's goal, subgoal layers and history steps must
     // then leave the derived slots of those predicates clear (has_omitted_bits).
     bool omits_derived = false;
+    // Whether the lists have node cells: goal and subgoal literals have nodes that the goal relations carry.
+    bool goal_nodes = false;
+    // The kinds of nodes that are no targets: bit 1u << k for the target group code k of a kind.
+    u32 untargeted = 0;
 };
 
 /// One instance of a context, resolved to pointers and counts.
@@ -485,6 +545,7 @@ struct InstanceView
     const u32* literal_ranges = nullptr;  // the instance's rows of ContextView::literal_ranges (null: none)
     u32 num_predicates = 0;
     bool omits_derived = false;  // ContextView::omits_derived
+    u32 untargeted = 0;          // ContextView::untargeted
 };
 
 /// Column `k` of the instance, one of the columns from k_ext_lists to k_instance_columns.
@@ -544,6 +605,7 @@ MYMYR_HD InstanceView instance_view(const ContextView& c, u32 instance)
         v.literal_ranges = c.literal_ranges + static_cast<u64>(instance) * c.num_predicates * k_literal_columns;
     v.num_predicates = c.num_predicates;
     v.omits_derived = c.omits_derived && c.literal_ranges;
+    v.untargeted = c.untargeted;
     return v;
 }
 
@@ -666,6 +728,8 @@ struct HistoryRows
 
 /// The most subgoal levels of a row (FlatOptions::max_goal_level): the kind of a goal cell of a level holds it in two bits.
 inline constexpr u32 k_max_subgoal_levels = 3;
+static_assert(goal_op(true, true, GoalMode::Unsatisfied, k_max_subgoal_levels) - k_goal_op_base < 64u,
+              "LevelPlanes::present has a bit per goal cell kind");
 
 /// The masks of the subgoal levels of a row (effective_layers): the plain mask of the positive or negative literals over
 /// the fluent or derived slots of each level, in `storage` as level_plane_offset lays them out from `fluent` (the words of
@@ -924,6 +988,28 @@ MYMYR_HD CellList cell_list(const InstanceView& v, const RowInput& in)
     return cell_list(v, in.goal_pos != nullptr, in.actions.count != 0);
 }
 
+/// The node cells of the list cell_list(v, row_goals, actions, subgoals, history, fixed): the cells of the goal's
+/// literals that have nodes, then those of the subgoal levels' ones, each in the order of the literals' plain relation
+/// names.
+MYMYR_HD CellList node_cells(const InstanceView& v, bool row_goals, bool actions, bool subgoals, bool history,
+                             bool fixed)
+{
+    const CellList list = cell_list(v, row_goals, actions, subgoals, history, fixed);
+    const u32 base = (row_goals ? 1u : 0u) + (actions ? 0u : 2u);
+    const u32 extension = (subgoals ? 1u : 0u) | (history ? 2u : 0u);
+    const u64* columns = v.lazy_columns - k_ext_lists;  // all columns of the instance
+    const u64 count = fixed            ? columns[k_fixed_lists + 2u * (extension * 4u + base)]
+                      : extension != 0 ? columns[k_ext_lists + 2u * ((extension - 1u) * 4u + base)]
+                                       : columns[k_num_cells + 2u * base];
+    return CellList{list.cells + list.count, static_cast<u32>(count >> 32)};
+}
+
+/// The node cell of goal cell `c` (carries_goal_node) of `list`: the node cells of a list follow its cells.
+MYMYR_HD const Cell& node_cell_of(const CellList& list, const Cell& c)
+{
+    return list.cells[list.count + (c.node & k_node_index) - 1u];
+}
+
 /// The goal a graph encodes: the row's masks and constant literals, or the instance's goal with its constant part.
 struct GoalWords
 {
@@ -955,14 +1041,14 @@ struct GraphTotals
     u64 args;
     u32 entities;
     u32 flags;
-    u32 targets;        // the entries of the graph's target arrays: its goal entities, and its action entities for action
-                        // cells whose op is ActionTarget
-    u32 goal_entities;  // the tuples of the plain goal cells with a goal target
-    u32 actions;        // the tuples of the action cells
+    u32 targets;        // the entries of the graph's target arrays: its entities that are targets
+    u32 goal_entities;  // the literals of the goal that have nodes
+    u32 actions;        // the tuples of the action cells, if actions have nodes
     u32 virtuals;       // the predicates that have a tuple (with predicate virtual nodes)
-    u32 subgoal_entities;  // the tuples of the plain subgoal cells with a subgoal target
+    u32 subgoal_entities;  // the literals of the subgoal levels that have nodes
     u32 history_steps;     // the history steps the row uses: one entity each
-    u32 history_targets;   // the tuples of the history cells with a history target
+    u32 history_targets;   // the tuples of the history cells whose tuples have history nodes
+    u32 goal_targets;      // the targets among the nodes of the goal's literals
 };
 inline constexpr u32 k_graph_auxiliary = 1u;  // the graph has an auxiliary entity
 inline constexpr u32 k_graph_bad_row = 2u;    // a bit is set at or beyond the instance's fluent (or derived) slots
@@ -978,6 +1064,7 @@ inline constexpr u32 k_graph_bad_constants = 128u;  // the row's constant litera
 inline constexpr u32 k_graph_omitted_literal = 256u;  // the derived part of the row's goal, subgoal layers or history
                                                       // steps lists a predicate the encoding leaves out
                                                       // (has_omitted_bits)
+inline constexpr u32 k_graph_part_targets = 512u;  // the targets of part_cells are not in the totals yet
 
 MYMYR_HD u32 popcount64(u64 x)
 {
@@ -1571,7 +1658,7 @@ MYMYR_HD LevelPlanes effective_layers_group(const Group& grp, const InstanceView
                                                                state, sign != 0, words, plain, grp.lane(), grp.size()));
                 const u32 kind = (level << 4) | (derived_slots ? 8u : 0u) | (sign ? 4u : 0u);
                 const u64 modes = ((flags & 1u) ? (u64{1} << static_cast<u32>(GoalMode::Plain)) |
-                                                      (u64{1} << static_cast<u32>(GoalMode::PlainTarget))
+                                                      (u64{1} << static_cast<u32>(GoalMode::PlainNode))
                                                 : u64{0}) |
                                   ((flags & 2u) ? u64{1} << static_cast<u32>(GoalMode::Satisfied) : u64{0}) |
                                   ((flags & 4u) ? u64{1} << static_cast<u32>(GoalMode::Unsatisfied) : u64{0});
@@ -1827,7 +1914,8 @@ MYMYR_HD bool constant_listed(const InstanceView& v, const Cell& c, const GoalWo
 /// The constant literals goal cell `c` takes in this graph: the rows [first, last) of `rows`, of which those that
 /// constant_listed accepts. A cell of level 0 of the instance's goal takes its rows [c.c, c.d) of the instance's
 /// goal_constants, which its variant lists (`listed`), so that only the placement can drop one; any other goal cell
-/// takes the run of its layer, predicate and sign among the row's constant literals.
+/// takes the run of its layer, predicate and sign among the row's constant literals. The rows of a node cell (Nodes)
+/// are those of both truths.
 struct ConstantRange
 {
     ConstantRows rows;
@@ -1835,11 +1923,11 @@ struct ConstantRange
     bool listed;  // the variant lists every row of the range
 };
 
-template<bool Layered>
-MYMYR_HD ConstantRange constant_range(const Cell& c, const GoalWords& g, const RowInput& in)
+template<bool Layered, bool Nodes = false>
+MYMYR_HD_HOT ConstantRange constant_range(const Cell& c, const GoalWords& g, const RowInput& in)
 {
     if (g.instance && (!Layered || goal_op_level(c.op) == 0))
-        return {g.constants, c.c, c.d, true};
+        return {g.constants, c.c, c.d, !Nodes || goal_op_mode(c.op) == GoalMode::Plain};
     i32 layer = 0;
     ConstantRange r{cell_constant_rows<Layered>(c, g, in, layer), 0, 0, false};
     constant_run(c, r.rows, layer, r.first, r.last);
@@ -1855,11 +1943,11 @@ MYMYR_HD bool range_listed(const InstanceView& v, const Cell& c, const GoalWords
                     : constant_listed<Layered>(v, c, g, in, r.rows.row(k));
 }
 
-/// The constant literals goal cell `c` lists in this graph.
-template<bool Layered>
-MYMYR_HD u32 constant_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
+/// The constant literals goal cell `c` (Nodes: node cell `c`) lists in this graph.
+template<bool Layered, bool Nodes = false>
+MYMYR_HD_HOT u32 constant_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
 {
-    const ConstantRange r = constant_range<Layered>(c, g, in);
+    const ConstantRange r = constant_range<Layered, Nodes>(c, g, in);
     if (r.listed && !placement_applies<Layered>(v, in))
         return r.last - r.first;
     u32 n = 0;
@@ -1929,17 +2017,53 @@ MYMYR_HD bool has_bad_constants(const InstanceView& v, const RowInput& in)
            constant_fault(v, in.layers->constants, level_count(in.layers->subgoals), at) != ConstantFault::None;
 }
 
-/// The tuples of a goal cell in this graph: those its masks give plus the constant literals it lists.
-template<bool Layered>
-MYMYR_HD u32 goal_cell_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
+/// The tuples of a goal cell (Nodes: the literals of a node cell or part_cell) in this graph: those its masks give plus
+/// the constant literals it lists.
+template<bool Layered, bool Nodes = false>
+MYMYR_HD_HOT u32 goal_cell_count(const InstanceView& v, const Cell& c, const GoalWords& g, const RowInput& in)
 {
-    u32 n = constant_count<Layered>(v, c, g, in);
+    u32 n = constant_count<Layered, Nodes>(v, c, g, in);
     const GoalCellWords words = goal_cell_words<Layered>(c, g, in);
     if (words.mask)
         for (u32 w = c.a >> 6, last = (c.b - 1u) >> 6; w <= last; ++w)
             if (const u64 m = words.word(w))
                 n += popcount64(m);
     return n;
+}
+
+/// The goal cell of the literals of `c` that hold (Satisfied) or do not hold (Unsatisfied), or of all of them (Plain).
+MYMYR_HD Cell with_goal_mode(const Cell& c, GoalMode mode)
+{
+    Cell out = c;
+    out.op = goal_op(goal_op_derived(c.op), goal_op_negative(c.op), mode, goal_op_level(c.op));
+    return out;
+}
+
+/// Whether a goal cell of variant `mode` lists a literal that holds (`satisfied`) or does not.
+MYMYR_HD constexpr bool goal_mode_takes(GoalMode mode, bool satisfied)
+{
+    return mode != (satisfied ? GoalMode::Unsatisfied : GoalMode::Satisfied);
+}
+
+/// The targets that the `n` tuples of goal cell `c` (carries_goal_node) add to those of its graph. The sums over the
+/// cells of a run are the targets among the run's nodes; a single cell's share may be negative (modulo 2^32). A part
+/// that has targets and no relation of its own is not among them: its targets are the literals of part_cell.
+MYMYR_HD_HOT u32 goal_targets(const Cell& c, u32 n)
+{
+    return ((c.node & k_node_targets) ? n : 0u) - ((c.node & k_node_targets_less) ? n : 0u);
+}
+
+/// Whether goal cell `c` has a part_cell.
+MYMYR_HD_HOT constexpr bool has_part_cell(const Cell& c)
+{
+    return (c.node & (k_node_targets_satisfied | k_node_targets_unsatisfied)) != 0;
+}
+
+/// The goal cell of the part of the literals of plain cell `c` (has_part_cell) that are targets. Its constant literals
+/// are among those of `c`, as with a node cell: goal_cell_count counts it with Nodes.
+MYMYR_HD Cell part_cell(const Cell& c)
+{
+    return with_goal_mode(c, (c.node & k_node_targets_satisfied) ? GoalMode::Satisfied : GoalMode::Unsatisfied);
 }
 
 /// The masks a history cell takes literals from, resolved once per cell: for each used step j of the row, the positive
@@ -2034,15 +2158,15 @@ MYMYR_HD bool counted_by_group(const Cell& c, const RowInput& in)
     return words && c.a < c.b && ((c.b - 1u) >> 6) - (c.a >> 6) + 1u >= k_shared_count_words;
 }
 
-/// The tuples of a goal, history, action or numeric cell in this graph. Kept out of line: the state cells are the hot
-/// ones.
-template<bool Layered>
+/// The tuples of a goal, history, action or numeric cell in this graph (Parts: `c` may be a part_cell). Kept out of
+/// line: the state cells are the hot ones.
+template<bool Layered, bool Parts = false>
 MYMYR_HD_COLD u32 special_cell_count(const InstanceView& v, const Cell& c, const RowInput& in)
 {
     if (is_numeric_op(c.op))
         return c.b - c.a;
     if (is_goal_op(c.op))
-        return goal_cell_count<Layered>(v, c, goal_words(v, in), in);
+        return goal_cell_count<Layered, Parts>(v, c, goal_words(v, in), in);
     if (Layered && is_history_op(c.op))
         return history_cell_count(c, in);
     if (is_history_action_op(c.op))
@@ -2052,8 +2176,9 @@ MYMYR_HD_COLD u32 special_cell_count(const InstanceView& v, const Cell& c, const
     return action_cell_count(v, c, in.actions);
 }
 
-/// The tuples of one cell in this graph. `Layered` false: the row has no subgoal layers or history steps.
-template<bool Layered>
+/// The tuples of one cell in this graph. `Layered` false: the row has no subgoal layers or history steps. `Parts`: `c`
+/// may be a part_cell.
+template<bool Layered, bool Parts = false>
 MYMYR_HD_HOT u32 cell_count(const InstanceView& v, const Cell& c, const RowInput& in)
 {
     if (c.op == static_cast<u32>(CellOp::Fluent))
@@ -2062,7 +2187,7 @@ MYMYR_HD_HOT u32 cell_count(const InstanceView& v, const Cell& c, const RowInput
         return in.derived ? popcount_range(in.derived, c.a, c.b) : 0u;
     if (c.op == static_cast<u32>(CellOp::Static))
         return c.b - c.a;
-    return special_cell_count<Layered>(v, c, in);
+    return special_cell_count<Layered, Parts>(v, c, in);
 }
 
 /// Whether a cell whose count in this graph is `n` gives the graph its entities (the auxiliary entity of a nullary
@@ -2073,15 +2198,13 @@ MYMYR_HD bool cell_present(const Cell& c, u32 n)
     return n != 0 || is_shared_static(c);
 }
 
-
-/// Adds a cell of instance `v` with `n` tuples to the totals of its graph: tuples, arguments, the goal entities (the
-/// tuples of a plain goal cell with a goal target; the subgoal entities likewise), the action entities (the tuples of an
-/// action cell), the history targets and the auxiliary flag (a nullary cell that cell_present counts, goal cells,
-/// history action cells of schemas without parameters and shared static cells included, when nullary tuples are over
-/// the auxiliary entity; an action relation has no auxiliary slot, its action entity is its only entity, and the history
-/// order relation holds two step entities). The entity count, the used predicates and the bad-row flags are set by
-/// count_graph and finish_totals.
-template<bool Layered>
+/// Adds a cell of instance `v` with `n` tuples to the totals of its graph: tuples, arguments, the nodes that the tuples
+/// make (Cell::node: goal, subgoal, action and history nodes) and those of them that are targets, and the auxiliary
+/// flag (a nullary cell that cell_present counts, goal cells, history action cells of schemas without parameters and
+/// shared static cells included, when nullary tuples are over the auxiliary entity; an action relation with nodes has
+/// no auxiliary slot, its action entity is its only entity, and the history order relation holds two step entities).
+/// The entity count, the used predicates and the bad-row flags are set by count_graph and finish_totals.
+template<bool Layered, bool Nodes = true>
 MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const Cell& c, u32 n)
 {
     t.tuples += n;
@@ -2101,8 +2224,11 @@ MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const Cell&
     }
     if (is_action_op(c.op))
     {
-        t.actions += n;
-        if (c.op == static_cast<u32>(CellOp::ActionTarget))
+        if (c.node != 0)
+            t.actions += n;
+        else if (nullary && n > 0)
+            t.flags |= k_graph_auxiliary;
+        if (c.node == k_own_target)
             t.targets += n;
         return;
     }
@@ -2112,20 +2238,50 @@ MYMYR_HD void accumulate_cell(GraphTotals& t, const InstanceView& v, const Cell&
         t.flags |= k_graph_auxiliary;
     if (is_goal_op(c.op))
     {
-        if (goal_op_mode(c.op) == GoalMode::PlainTarget)
+        if (goal_op_mode(c.op) == GoalMode::PlainNode)
         {
-            if (!Layered || goal_op_level(c.op) == 0)
-                t.goal_entities += n;
-            else
-                t.subgoal_entities += n;
-            t.targets += n;
+            const bool subgoal = Layered && goal_op_level(c.op) != 0;
+            (subgoal ? t.subgoal_entities : t.goal_entities) += n;
+            if (c.node == k_own_target)
+            {
+                t.targets += n;
+                t.goal_targets += subgoal ? 0u : n;
+            }
+        }
+        else if (Nodes && c.node != 0)
+        {
+            const bool subgoal = Layered && goal_op_level(c.op) != 0;
+            const u32 targets = goal_targets(c, n);
+            (subgoal ? t.subgoal_entities : t.goal_entities) += (c.node & k_node_counts) ? n : 0u;
+            t.targets += targets;
+            t.goal_targets += subgoal ? 0u : targets;
+            t.flags |= has_part_cell(c) ? k_graph_part_targets : 0u;
         }
     }
-    else if (Layered && history_cell_target(c))
+    else if (Layered && history_cell_nodes(c))
     {
         t.history_targets += n;
-        t.targets += n;
+        if (c.node == k_own_target)
+            t.targets += n;
     }
+}
+
+/// Adds the `n` literals of the part_cell of goal cell `c` to the targets.
+template<bool Layered>
+MYMYR_HD void accumulate_part(GraphTotals& t, const Cell& c, u32 n)
+{
+    t.targets += n;
+    t.goal_targets += Layered && goal_op_level(c.op) != 0 ? 0u : n;
+}
+
+/// Adds the literals of the part_cells of `list`, which accumulate_cell has left out (k_graph_part_targets).
+template<bool Layered>
+MYMYR_HD_COLD void accumulate_parts(GraphTotals& t, const InstanceView& v, const RowInput& in, const CellList& list)
+{
+    t.flags &= ~k_graph_part_targets;
+    for (u32 i = 0; i < list.count; ++i)
+        if (const Cell& c = list.cells[i]; carries_goal_node(c) && has_part_cell(c))
+            accumulate_part<Layered>(t, c, goal_cell_count<Layered, true>(v, part_cell(c), goal_words(v, in), in));
 }
 
 /// The totals of a graph with no cell accumulated yet.
@@ -2143,6 +2299,7 @@ MYMYR_HD GraphTotals empty_totals()
     t.subgoal_entities = 0;
     t.history_steps = 0;
     t.history_targets = 0;
+    t.goal_targets = 0;
     return t;
 }
 
@@ -2160,7 +2317,7 @@ MYMYR_HD u32 entity_count(const GraphTotals& t, const InstanceView& v)
 /// Completes the totals once every cell of the graph is accumulated: the entities and the bad-row flags. The lanes of a
 /// group share the words of the checks and all call this together with the same totals.
 template<bool Layered, class Group = SoloGroup>
-MYMYR_HD void finish_totals(GraphTotals& t, const InstanceView& v, const RowInput& in, const Group& grp = {})
+MYMYR_HD_HOT void finish_totals(GraphTotals& t, const InstanceView& v, const RowInput& in, const Group& grp = {})
 {
     t.entities = entity_count<Layered>(t, v);
     if (any_bit_from_group(grp, in.atoms, v.words, v.fluent_slots) ||
@@ -2192,7 +2349,7 @@ MYMYR_HD bool has_virtual_nodes(const InstanceView& v) { return v.relation_virtu
 /// v.num_virtual words (it is overwritten); the totals then count the predicates that have a tuple. The expansion rows
 /// of the graph are checked (check_actions, which writes the rows' `starts`): a violation sets k_graph_bad_action_order
 /// or k_graph_bad_action_label, and the counts of the action cells are then meaningless.
-template<bool Layered>
+template<bool Layered, bool Nodes = true>
 MYMYR_HD_HOT GraphTotals count_graph(const InstanceView& v, const RowInput& in, u32* cell_counts,
                                  u32* virtual_scratch = nullptr)
 {
@@ -2213,7 +2370,7 @@ MYMYR_HD_HOT GraphTotals count_graph(const InstanceView& v, const RowInput& in, 
         const u32 n = cell_count<Layered>(v, c, in);
         if (cell_counts)
             cell_counts[i] = n;
-        accumulate_cell<Layered>(t, v, c, n);
+        accumulate_cell<Layered, Nodes>(t, v, c, n);
         if (virtual_nodes && cell_present(c, n))
         {
             const u32 p = v.relation_virtual[c.relation];
@@ -2221,6 +2378,8 @@ MYMYR_HD_HOT GraphTotals count_graph(const InstanceView& v, const RowInput& in, 
                 virtual_scratch[p] = 1;
         }
     }
+    if (Nodes && (t.flags & k_graph_part_targets))
+        accumulate_parts<Layered>(t, v, in, list);
     if (virtual_nodes)
         for (u32 p = 0; p < v.num_virtual; ++p)
             t.virtuals += virtual_scratch[p];
@@ -2234,7 +2393,7 @@ MYMYR_HD_HOT GraphTotals count_graph(const InstanceView& v, const RowInput& in, 
 /// rows is counted by count_graph). With predicate virtual nodes `virtual_scratch` (v.num_virtual words, shared by the
 /// lanes) is overwritten. The group may be a part of a warp; all of its lanes call this function together. The levels
 /// of a row with subgoal layers are bound (bind_levels, by the same group) before the call.
-template<bool Layered, class Group, class Sink>
+template<bool Layered, bool Nodes = true, class Group, class Sink>
 MYMYR_HD GraphTotals count_graph_group_into(const Group& grp, const InstanceView& v, const RowInput& in,
                                             const Sink& sink, u32* virtual_scratch)
 {
@@ -2251,9 +2410,28 @@ MYMYR_HD GraphTotals count_graph_group_into(const Group& grp, const InstanceView
         grp.sync();
     }
     const CellList list = cell_list<Layered>(v, in);
-    for (u32 i = 0; i < list.count; ++i)
+    // a second round over the cells counts their part_cells, in the same code
+    Cell part;
+    bool parts = false;
+    for (u32 i = 0;; ++i)
     {
-        const Cell& c = list.cells[i];
+        if (i == list.count)
+        {
+            if (!Nodes || !(t.flags & k_graph_part_targets))
+                break;
+            t.flags &= ~k_graph_part_targets;
+            parts = true;
+            i = 0;
+        }
+        const Cell* cell = list.cells + i;
+        if (Nodes && parts)
+        {
+            if (i % lanes != lane || !carries_goal_node(*cell) || !has_part_cell(*cell))
+                continue;
+            part = part_cell(*cell);
+            cell = &part;
+        }
+        const Cell& c = *cell;
         u32 n = 0;
         bool mine = i % lanes == lane;
         if (counted_by_group(c, in))
@@ -2267,11 +2445,16 @@ MYMYR_HD GraphTotals count_graph_group_into(const Group& grp, const InstanceView
             mine = lane == 0;
         }
         else if (mine)
-            n = cell_count<Layered>(v, c, in);
+            n = cell_count<Layered, Nodes>(v, c, in);
         if (!mine)
             continue;
+        if (Nodes && parts)
+        {
+            accumulate_part<Layered>(t, c, n);
+            continue;
+        }
         sink(i, c, n);
-        accumulate_cell<Layered>(t, v, c, n);
+        accumulate_cell<Layered, Nodes>(t, v, c, n);
         if (virtual_nodes && cell_present(c, n))
         {
             const u32 p = v.relation_virtual[c.relation];
@@ -2288,6 +2471,7 @@ MYMYR_HD GraphTotals count_graph_group_into(const Group& grp, const InstanceView
     t.tuples = grp.sum(t.tuples);
     t.args = grp.sum(t.args);
     t.targets = grp.sum(t.targets);
+    t.goal_targets = grp.sum(t.goal_targets);
     t.goal_entities = grp.sum(t.goal_entities);
     t.actions = grp.sum(t.actions);
     t.virtuals = grp.sum(t.virtuals);
@@ -2302,18 +2486,18 @@ MYMYR_HD GraphTotals count_graph_group_into(const Group& grp, const InstanceView
 }
 
 /// count_graph_group writing the count of cell i to cell_counts[i] (not null).
-template<bool Layered, class Group>
+template<bool Layered, bool Nodes = true, class Group>
 MYMYR_HD GraphTotals count_graph_group(const Group& grp, const InstanceView& v, const RowInput& in, u32* cell_counts,
                                        u32* virtual_scratch = nullptr)
 {
-    return count_graph_group_into<Layered>(
+    return count_graph_group_into<Layered, Nodes>(
         grp, v, in, [cell_counts](u32 i, const Cell&, u32 n) { cell_counts[i] = n; }, virtual_scratch);
 }
 
 /// The totals of a graph from the counts of its cells, `count(i, cell)` for the cell i of cell_list(v, in), without
 /// counting the cells again. The goal, subgoal, action and history targets and entities, the history steps and the
 /// auxiliary flag are set; `entities` and `virtuals` are not (a fill needs neither).
-template<bool Layered, class CountOf>
+template<bool Layered, bool Nodes = true, class CountOf>
 MYMYR_HD GraphTotals totals_from_counts(const InstanceView& v, const RowInput& in, const CountOf& count)
 {
     GraphTotals t = empty_totals();
@@ -2321,7 +2505,9 @@ MYMYR_HD GraphTotals totals_from_counts(const InstanceView& v, const RowInput& i
         t.history_steps = in.layers->history.masks.layers;
     const CellList list = cell_list<Layered>(v, in);
     for (u32 i = 0; i < list.count; ++i)
-        accumulate_cell<Layered>(t, v, list.cells[i], count(i, list.cells[i]));
+        accumulate_cell<Layered, Nodes>(t, v, list.cells[i], count(i, list.cells[i]));
+    if (Nodes && (t.flags & k_graph_part_targets))
+        accumulate_parts<Layered>(t, v, in, list);
     return t;
 }
 
@@ -2463,8 +2649,8 @@ MYMYR_HD void fill_auxiliary_entity(u32 num_objects, u64 entity_base, const Grap
 /// (totals.flags & k_graph_auxiliary). The goal and action entities that follow are written with their tuples
 /// (fill_cell_at), the virtual entities by fill_virtual_entities.
 template<class I>
-MYMYR_HD void fill_entities(const InstanceView& v, const RowInput& in, bool auxiliary, u64 g, u64 entity_base,
-                            u64 target_base, const GraphOut<I>& out)
+MYMYR_HD_HOT void fill_entities(const InstanceView& v, const RowInput& in, bool auxiliary, u64 g, u64 entity_base,
+                                u64 target_base, const GraphOut<I>& out)
 {
     fill_graph_header<I>(v, in, g, target_base, out);
     fill_objects<I>(0, v.num_objects, entity_base, out);
@@ -2537,6 +2723,19 @@ inline constexpr u64 k_no_entity = ~u64{0};
 MYMYR_HD u64 auxiliary_entity(const InstanceView& v, u64 entity_base)
 {
     return v.nullary_auxiliary ? entity_base + v.num_objects : k_no_entity;
+}
+
+/// Writes the entity ids of the `n` objects with the instance-local ids `row` to `dst`.
+template<class I>
+MYMYR_HD void emit_entities(I* dst, const i32* row, u64 n, u64 entity_base)
+{
+    // On the host a round of this loop is one vector and one cycle, but two cycles where its code crosses a cache line.
+    // With two vectors in a round its speed does not depend on where the code lies.
+#if !defined(__CUDACC__)
+#pragma GCC unroll 8
+#endif
+    for (u64 i = 0; i < n; ++i)
+        dst[i] = static_cast<I>(entity_base + static_cast<u64>(row[i]));
 }
 
 /// Writes the entity ids of one tuple of `arity` >= 1 objects, `row` holding their instance-local ids, to `dst` and
@@ -2660,9 +2859,7 @@ MYMYR_HD u32 fill_cell_of(const InstanceView& v, const Cell& c, const RowInput& 
         {
             if (A == K)
             {
-                const u64 entries = static_cast<u64>(n) * K;
-                for (u64 i = 0; i < entries; ++i)
-                    dst[i] = static_cast<I>(entity_base + static_cast<u64>(row[i]));
+                emit_entities(dst, row, static_cast<u64>(n) * K, entity_base);
                 return n;
             }
         }
@@ -2775,55 +2972,64 @@ MYMYR_HD u32 fill_numeric_cell(const InstanceView& v, const Cell& c, const RowIn
     return n;
 }
 
+/// Writes what follows the node of a tuple of a goal cell of K objects (K == k_any_arity: of `arity` objects) to `dst`:
+/// the predicate entity `pred` (unless k_no_entity), then the entity ids of the objects `row`, for a nullary predicate
+/// the entity `auxiliary` (unless k_no_entity). Returns the position after it.
+template<class I, u32 K>
+MYMYR_HD_HOT I* emit_goal_tuple(I* dst, const i32* row, u32 arity, u64 entity_base, u64 auxiliary, u64 pred)
+{
+    if (pred != k_no_entity)
+        *dst++ = static_cast<I>(pred);
+    if constexpr (K == 0)
+    {
+        if (auxiliary != k_no_entity)
+            *dst++ = static_cast<I>(auxiliary);
+    }
+    else if constexpr (K == k_any_arity)
+    {
+        if (arity == 0)
+        {
+            if (auxiliary != k_no_entity)
+                *dst++ = static_cast<I>(auxiliary);
+        }
+        else
+            for (u32 k = 0; k < arity; ++k)
+                *dst++ = static_cast<I>(entity_base + static_cast<u64>(row[k]));
+    }
+    else
+    {
+        for (u32 k = 0; k < K; ++k)
+            dst[k] = static_cast<I>(entity_base + static_cast<u64>(row[k]));
+        dst += K;
+    }
+    return dst;
+}
+
 /// Writes the tuples of a goal cell of K objects (K == k_any_arity: of `arity` objects) to `dst`, one per call with
-/// the objects of the tuple; `n` counts them. With goal targets (Target) each tuple starts with its goal entity, the ids
-/// `first_target`, `first_target + 1`, ... in tuple order. A predicate entity `pred` (unless k_no_entity) follows it;
-/// the tuple of a nullary predicate ends with the entity `auxiliary` (unless k_no_entity).
-template<class I, u32 K, bool Target>
+/// the objects of the tuple; `n` counts them. With goal nodes (Node) each tuple starts with its goal entity, the ids
+/// `first_node`, `first_node + 1`, ... in tuple order; emit_goal_tuple writes the rest.
+template<class I, u32 K, bool Node>
 struct GoalTupleWriter
 {
     I* dst;
     u32 n;
     u32 arity;
-    u64 entity_base, auxiliary, first_target, pred;
+    u64 entity_base, auxiliary, first_node, pred;
 
     MYMYR_HD_HOT void operator()(const i32* row)
     {
-        if constexpr (Target)
-            *dst++ = static_cast<I>(first_target + n);
+        if constexpr (Node)
+            *dst++ = static_cast<I>(first_node + n);
         ++n;
-        if (pred != k_no_entity)
-            *dst++ = static_cast<I>(pred);
-        if constexpr (K == 0)
-        {
-            if (auxiliary != k_no_entity)
-                *dst++ = static_cast<I>(auxiliary);
-        }
-        else if constexpr (K == k_any_arity)
-        {
-            if (arity == 0)
-            {
-                if (auxiliary != k_no_entity)
-                    *dst++ = static_cast<I>(auxiliary);
-            }
-            else
-                for (u32 k = 0; k < arity; ++k)
-                    *dst++ = static_cast<I>(entity_base + static_cast<u64>(row[k]));
-        }
-        else
-        {
-            for (u32 k = 0; k < K; ++k)
-                dst[k] = static_cast<I>(entity_base + static_cast<u64>(row[k]));
-            dst += K;
-        }
+        dst = emit_goal_tuple<I, K>(dst, row, arity, entity_base, auxiliary, pred);
     }
 };
 
 /// fill_goal_cell_of for a cell with constant literals to merge (`r`, its constant_range, is not empty). Kept out of
 /// line: the goal cells without constant literals are the common ones.
-template<class I, u32 K, bool Target, bool Layered>
+template<class I, u32 K, bool Node, bool Layered>
 MYMYR_HD_COLD u32 fill_goal_cell_merged(const InstanceView& v, const Cell& c, const RowInput& in, const GoalWords& g,
-                                        const ConstantRange& r, GoalTupleWriter<I, K, Target> emit)
+                                        const ConstantRange& r, GoalTupleWriter<I, K, Node> emit)
 {
     const u64 A = v.max_arity;
     const i32* table = goal_op_derived(c.op) ? v.derived_args : v.slot_args;
@@ -2862,20 +3068,20 @@ MYMYR_HD_COLD u32 fill_goal_cell_merged(const InstanceView& v, const Cell& c, co
 }
 
 /// Writes the arguments of the tuples of goal cell `c` in this graph to `dst` for a goal cell of K objects (K ==
-/// k_any_arity: of c.logical_arity objects), with goal targets when Target, and returns the number of tuples: the
+/// k_any_arity: of c.logical_arity objects), with goal nodes when Node, and returns the number of tuples: the
 /// cell's mask tuples (ascending slots) merged with the constant literals it lists, in lexicographic order of their
-/// objects. With goal targets each tuple starts with its goal entity, the ids `first_target`,
-/// `first_target + 1`, ... in tuple order. A predicate entity `pred` (unless k_no_entity) follows it; the tuple of a
+/// objects. With goal nodes each tuple starts with its goal entity, the ids `first_node`,
+/// `first_node + 1`, ... in tuple order. A predicate entity `pred` (unless k_no_entity) follows it; the tuple of a
 /// nullary predicate ends with the entity `auxiliary` (unless k_no_entity). Writes count * c.arity entries.
-template<class I, u32 K, bool Target, bool Layered>
+template<class I, u32 K, bool Node, bool Layered>
 MYMYR_HD u32 fill_goal_cell_of(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
-                               u64 auxiliary, u64 first_target, u64 pred, I* dst)
+                               u64 auxiliary, u64 first_node, u64 pred, I* dst)
 {
     const GoalWords g = goal_words(v, in);
-    GoalTupleWriter<I, K, Target> emit{dst, 0, K == k_any_arity ? c.logical_arity : K, entity_base, auxiliary,
-                                       first_target, pred};
+    GoalTupleWriter<I, K, Node> emit{dst, 0, K == k_any_arity ? c.logical_arity : K, entity_base, auxiliary,
+                                     first_node, pred};
     if (const ConstantRange r = constant_range<Layered>(c, g, in); r.first != r.last)
-        return fill_goal_cell_merged<I, K, Target, Layered>(v, c, in, g, r, emit);
+        return fill_goal_cell_merged<I, K, Node, Layered>(v, c, in, g, r, emit);
     // the cell's mask tuples alone
     const u64 A = v.max_arity;
     const i32* table = goal_op_derived(c.op) ? v.derived_args : v.slot_args;
@@ -2886,64 +3092,173 @@ MYMYR_HD u32 fill_goal_cell_of(const InstanceView& v, const Cell& c, const RowIn
     return emit.n;
 }
 
-template<class I, bool Target, bool Layered>
+template<class I, bool Node, bool Layered>
 MYMYR_HD u32 fill_goal_cell_dispatch(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
-                                     u64 auxiliary, u64 first_target, u64 pred, I* dst)
+                                     u64 auxiliary, u64 first_node, u64 pred, I* dst)
 {
     switch (c.logical_arity)
     {
-    case 0: return fill_goal_cell_of<I, 0, Target, Layered>(v, c, in, entity_base, auxiliary, first_target, pred, dst);
-    case 1: return fill_goal_cell_of<I, 1, Target, Layered>(v, c, in, entity_base, auxiliary, first_target, pred, dst);
-    case 2: return fill_goal_cell_of<I, 2, Target, Layered>(v, c, in, entity_base, auxiliary, first_target, pred, dst);
-    case 3: return fill_goal_cell_of<I, 3, Target, Layered>(v, c, in, entity_base, auxiliary, first_target, pred, dst);
-    case 4: return fill_goal_cell_of<I, 4, Target, Layered>(v, c, in, entity_base, auxiliary, first_target, pred, dst);
+    case 0: return fill_goal_cell_of<I, 0, Node, Layered>(v, c, in, entity_base, auxiliary, first_node, pred, dst);
+    case 1: return fill_goal_cell_of<I, 1, Node, Layered>(v, c, in, entity_base, auxiliary, first_node, pred, dst);
+    case 2: return fill_goal_cell_of<I, 2, Node, Layered>(v, c, in, entity_base, auxiliary, first_node, pred, dst);
+    case 3: return fill_goal_cell_of<I, 3, Node, Layered>(v, c, in, entity_base, auxiliary, first_node, pred, dst);
+    case 4: return fill_goal_cell_of<I, 4, Node, Layered>(v, c, in, entity_base, auxiliary, first_node, pred, dst);
     default:
-        return fill_goal_cell_of<I, k_any_arity, Target, Layered>(v, c, in, entity_base, auxiliary, first_target, pred,
-                                                                  dst);
+        return fill_goal_cell_of<I, k_any_arity, Node, Layered>(v, c, in, entity_base, auxiliary, first_node, pred,
+                                                                dst);
     }
 }
 
 /// Writes the arguments of the tuples of goal cell `c` in this graph to `dst`, in lexicographic order of their objects,
 /// and returns the number of tuples: the cell's mask tuples (ascending slots) merged with its constant rows (the
-/// instance's goal only). With goal targets (GoalMode::PlainTarget) each tuple starts with its goal entity, the ids
-/// `first_target`, `first_target + 1`, ... in tuple order. A predicate entity `pred` (unless k_no_entity) follows it.
-/// Writes count * c.arity entries.
-template<class I, bool Layered>
+/// instance's goal only). For a GoalMode::PlainNode cell each tuple starts with its goal entity, the ids
+/// `first_node`, `first_node + 1`, ... in tuple order. A predicate entity `pred` (unless k_no_entity) follows it.
+/// Writes count * c.arity entries. `AnyArity` leaves out the code for the single arities.
+template<class I, bool Layered, bool AnyArity = false>
 MYMYR_HD u32 fill_goal_cell(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base, u64 auxiliary,
-                            u64 first_target, u64 pred, I* dst)
+                            u64 first_node, u64 pred, I* dst)
 {
-    if (goal_op_mode(c.op) == GoalMode::PlainTarget)
-        return fill_goal_cell_dispatch<I, true, Layered>(v, c, in, entity_base, auxiliary, first_target, pred, dst);
-    return fill_goal_cell_dispatch<I, false, Layered>(v, c, in, entity_base, auxiliary, first_target, pred, dst);
+    const bool node = goal_op_mode(c.op) == GoalMode::PlainNode;
+    if constexpr (AnyArity)
+        return node ? fill_goal_cell_of<I, k_any_arity, true, Layered>(v, c, in, entity_base, auxiliary, first_node,
+                                                                       pred, dst)
+                    : fill_goal_cell_of<I, k_any_arity, false, Layered>(v, c, in, entity_base, auxiliary, first_node,
+                                                                        pred, dst);
+    if (node)
+        return fill_goal_cell_dispatch<I, true, Layered>(v, c, in, entity_base, auxiliary, first_node, pred, dst);
+    return fill_goal_cell_dispatch<I, false, Layered>(v, c, in, entity_base, auxiliary, first_node, pred, dst);
 }
 
-/// Where the goal, subgoal, action and history target entities of a graph go: the blocks, the number of each written so
-/// far (the cells are filled in relation order, so the running count is the position among the graph's entities of that
-/// kind), where the graph's targets start in the target arrays, the graph's goal and subgoal entities (the action
-/// targets follow them, then the history targets at `history_target_at`), and the virtual rank of each predicate (null
-/// without virtual nodes).
+/// The nodes of the literals of node cell `c` in this graph, one after the other: `step` writes the next literal's
+/// objects, reference and truth. The slot literals ascend with their objects, and the constant literals are merged into
+/// them.
+template<bool Layered>
+struct GoalNodeWalk
+{
+    const InstanceView& v;
+    const Cell& c;
+    const RowInput& in;
+    GoalWords goal;
+    GoalCellWords words;
+    ConstantRange constants;
+    const i32* table;
+    const u64* state;
+    u64 bits = 0;
+    u32 w = 0, words_end = 0;
+    u32 k = 0;          // the next constant literal
+    u32 layer_row = 0;  // the first constant literal of the cell's level
+    // the literal of the last step
+    const i32* objects = nullptr;
+    i32 ref = 0;
+    bool satisfied = false;
+
+    MYMYR_HD GoalNodeWalk(const InstanceView& view, const Cell& cell, const RowInput& input)
+        : v(view), c(cell), in(input), goal(goal_words(view, input)),
+          words(goal_cell_words<Layered>(cell, goal, input)),
+          constants(constant_range<Layered, true>(cell, goal, input)),
+          table(goal_op_derived(cell.op) ? view.derived_args : view.slot_args),
+          state(goal_op_derived(cell.op) ? input.derived : input.atoms)
+    {
+        if (words.mask)
+        {
+            w = words.first_word;
+            words_end = words.last_word + 1u;
+            bits = words.word(w);
+        }
+        k = constants.first;
+        if (constants.first != constants.last && goal_op_level(cell.op) > 1u)
+        {
+            const i32 layer = static_cast<i32>(goal_op_level(cell.op) - 1u);
+            layer_row = constant_lower_bound(constants.rows, &layer, 1);
+        }
+        skip_constants();
+    }
+
+    MYMYR_HD void skip_constants()
+    {
+        while (k < constants.last && !constant_listed<Layered>(v, c, goal, in, constants.rows.row(k)))
+            ++k;
+    }
+
+    MYMYR_HD bool step()
+    {
+        while (bits == 0 && w + 1u < words_end)
+            bits = words.word(++w);
+        const i32* row = nullptr;
+        u32 slot = 0;
+        if (bits != 0)
+        {
+            slot = w * 64u + lowest_bit64(bits);
+            row = table + static_cast<u64>(slot) * v.max_arity;
+        }
+        const i32* constant = k < constants.last ? constants.rows.row(k) : nullptr;
+        if (constant && (!row || tuple_before(constant + k_constant_objects, row, c.logical_arity)))
+        {
+            objects = constant + k_constant_objects;
+            ref = -2 - static_cast<i32>(k - layer_row);
+            satisfied = constant_holds(v, constant, c.logical_arity);
+            ++k;
+            skip_constants();
+            return true;
+        }
+        if (!row)
+            return false;
+        bits &= bits - 1u;
+        const bool negative = goal_op_negative(c.op);
+        objects = row;
+        ref = literal_key(slot, goal_op_level(c.op), goal_op_derived(c.op), negative);
+        satisfied = (state && ((state[slot >> 6] >> (slot & 63u)) & 1u) != 0) != negative;
+        return true;
+    }
+};
+
+/// Where the goal, subgoal, action and history nodes of a graph go: the blocks, the number of nodes that the tuples of
+/// the cells have made so far (the cells are filled in relation order, so the running count is the position among the
+/// graph's entities of that kind), the positions of the next targets in the target arrays (of the actions and the
+/// history, of the first ones), and the virtual rank of each predicate (null without virtual nodes).
 ///
-/// A fill that writes the cells of one graph on several lanes (one lane per cell, or per run of cells) gives each lane
-/// its own cursor and seeds it from the counts of count_graph (cell_counts, in cell order): `goals_written` is the sum
-/// of the counts of the plain goal cells with goal targets before the lane's first cell, `subgoals_written`,
-/// `actions_written` and `history_written` the same sums over the plain subgoal cells with subgoal targets, the action
-/// cells and the history cells with history targets before it, and the `graph_tuple` of fill_cell_at the sum of the
-/// counts of all cells before it. The sums are exclusive prefix sums over the graph's cells in cell order, so the lanes
-/// need no communication.
+/// A fill that writes the cells of one graph on several lanes gives each lane a cursor that passes all cells, whoever
+/// writes them, with their counts from count_graph (advance_cursor): the positions are exclusive prefix sums over the
+/// graph's cells in cell order, so the lanes need no communication. The goal cells with nodes are not among them:
+/// fill_goal_runs has positions of its own.
 struct FillCursor
 {
     EntityBlocks blocks;
-    u64 goals_written;
-    u64 actions_written;
-    u64 target_base;
-    u64 goal_entities;
-    const u32* rank;
+    u64 goal_target_at = 0;     // the next target among the goal's nodes: they are the graph's first targets
+    u64 subgoal_target_at = 0;  // the next one among the nodes of the subgoal levels
+    u64 action_targets = 0;
+    u64 history_target_at = 0;
+    const u32* rank = nullptr;
+    u64 goals_written = 0;
     u64 subgoals_written = 0;
+    u64 actions_written = 0;
     u64 history_written = 0;
-    u64 subgoal_entities = 0;
-    u64 history_target_at = 0;  // where the history targets start in the target arrays
-    u64 numeric_at = 0;         // the index of the next numeric value in the batch's numeric values
+    u64 numeric_at = 0;  // the index of the next numeric value in the batch's numeric values
+    u32 dealt = 0;       // the goal literals that a lane of a group passes before its next one (fill_goal_cell_group)
 };
+
+/// The targets among the `nodes` nodes that the cells of a kind (the target group code `group`) make.
+MYMYR_HD u32 targets_among(const InstanceView& v, u32 group, u32 nodes)
+{
+    return ((v.untargeted >> group) & 1u) != 0 ? 0u : nodes;
+}
+
+/// The cursor at the start of a graph with the sizes `totals` whose targets start at `target_base`. The targets follow
+/// the order of the entities: the last ones are those of the history, before them those of the actions.
+template<bool Layered>
+MYMYR_HD FillCursor fill_cursor(const InstanceView& v, const GraphTotals& totals, u64 entity_base, u64 target_base,
+                                u64 numeric_base)
+{
+    FillCursor cursor;
+    cursor.blocks = entity_blocks<Layered>(v, totals, entity_base);
+    cursor.goal_target_at = target_base;
+    cursor.subgoal_target_at = target_base + totals.goal_targets;
+    cursor.history_target_at = target_base + totals.targets -
+                               (Layered ? targets_among(v, k_target_group_history, totals.history_targets) : 0u);
+    cursor.action_targets = cursor.history_target_at - targets_among(v, k_target_group_action, totals.actions);
+    cursor.numeric_at = numeric_base;
+    return cursor;
+}
 
 /// The predicate entity of the tuples of relation `relation` in this graph: k_no_entity if the relation has no predicate
 /// slot.
@@ -2957,10 +3272,10 @@ MYMYR_HD u64 predicate_entity(const InstanceView& v, const FillCursor& cursor, u
     return cursor.blocks.virtual_nodes + cursor.rank[p];
 }
 
-/// Writes the rows [begin, begin + n) of one action schema as the tuples of an action cell: for each row, its action
-/// entity (`first` + the row's position) and the first K objects of its binding (rows of `label_width` entries) as
-/// entity ids, the entity's role and reference (its canonical index: index[k], or the row without `index`), and with
-/// Targets its target entry.
+/// Writes the rows [begin, begin + n) of one action schema as the tuples of an action cell with nodes: for each row,
+/// its action entity (`first` + the row's position) and the first K objects of its binding (rows of `label_width`
+/// entries) as entity ids, the entity's role and reference (its canonical index: index[k], or the row without `index`),
+/// and with Targets its target entry.
 template<class I, u32 K, bool Targets>
 MYMYR_HD void emit_action_rows(I* dst, const i32* binding, u32 label_width, u32 n, u32 begin, const i32* index,
                                u64 first, u64 entity_base, u8* role, I* ref, I* target_entity, u8* target_group)
@@ -3023,9 +3338,31 @@ MYMYR_HD void emit_action_rows_of(u32 arity, I* dst, const i32* binding, u32 lab
     }
 }
 
-/// Writes the tuples of action cell `c` in this graph to `dst`: for each distinct ground action, in ascending order of the
-/// binding, its entity (the next action entity of the graph) and its objects; writes the action entities (role and
-/// reference) and their target entries too. Returns the number of tuples. Writes count * c.arity entries.
+/// Writes the tuples of an action cell without nodes to `dst`: for each distinct ground action, in ascending order of
+/// the binding, its objects, or for a schema without parameters the graph's auxiliary entity (no entry if nullary
+/// tuples have no auxiliary slot). Returns the number of tuples.
+template<class I>
+MYMYR_HD_COLD u32 fill_bare_action_cell(const InstanceView& v, const Cell& c, const ActionRows& a, u64 entity_base,
+                                        I* dst)
+{
+    const u64 auxiliary = auxiliary_entity(v, entity_base);
+    ActionRuns runs;
+    action_runs_begin(runs, c, v.action_schemas, a);
+    u32 n = 0;
+    for (u32 row = 0; action_runs_next(runs, row); ++n)
+    {
+        if (c.logical_arity != 0)
+            dst = emit_tuple<I>(dst, a.binding + static_cast<u64>(row) * a.label_width, c.logical_arity, entity_base);
+        else if (auxiliary != k_no_entity)
+            *dst++ = static_cast<I>(auxiliary);
+    }
+    return n;
+}
+
+/// Writes the tuples of action cell `c` in this graph to `dst`: for each distinct ground action, in ascending order of
+/// the binding, its entity (the next action entity of the graph; without nodes none, fill_bare_action_cell) and its
+/// objects; writes the action entities (role and reference) and their target entries too. Returns the number of tuples.
+/// Writes count * c.arity entries.
 template<class I>
 MYMYR_HD u32 fill_action_cell(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
                               FillCursor& cursor, const GraphOut<I>& out, I* dst)
@@ -3033,8 +3370,10 @@ MYMYR_HD u32 fill_action_cell(const InstanceView& v, const Cell& c, const RowInp
     const ActionRows& a = in.actions;
     if (a.count == 0)
         return 0;
+    if (c.node == 0)
+        return fill_bare_action_cell<I>(v, c, a, entity_base, dst);
     const u32 arity = c.logical_arity;
-    const bool target = c.op == static_cast<u32>(CellOp::ActionTarget);
+    const bool target = c.node == k_own_target;
     const u64 first = cursor.blocks.action + cursor.actions_written;
     u32 n = 0;
     if (c.b - c.a == 1u && out.entity_role && (!target || out.target_entity))
@@ -3049,7 +3388,7 @@ MYMYR_HD u32 fill_action_cell(const InstanceView& v, const Cell& c, const RowInp
         const i32* index = a.index ? a.index + begin : nullptr;
         if (target)
         {
-            const u64 at = cursor.target_base + cursor.goal_entities + cursor.subgoal_entities + cursor.actions_written;
+            const u64 at = cursor.action_targets + cursor.actions_written;
             emit_action_rows_of<I, true>(arity, dst, binding, a.label_width, n, begin, index, first, entity_base,
                                          role, ref, out.target_entity + at, out.target_group + at);
         }
@@ -3075,8 +3414,7 @@ MYMYR_HD u32 fill_action_cell(const InstanceView& v, const Cell& c, const RowInp
             }
             if (target && out.target_entity)
             {
-                const u64 at =
-                    cursor.target_base + cursor.goal_entities + cursor.subgoal_entities + cursor.actions_written + n;
+                const u64 at = cursor.action_targets + cursor.actions_written + n;
                 out.target_entity[at] = static_cast<I>(entity);
                 out.target_group[at] = k_target_group_action;
             }
@@ -3088,18 +3426,18 @@ MYMYR_HD u32 fill_action_cell(const InstanceView& v, const Cell& c, const RowInp
 }
 
 /// Writes the tuples of history cell `c` in this graph to `dst`: for each used step in order, the literals of the
-/// cell's predicate and sign in the step's mask, in ascending slot order, as [history target]? + [history step] +
-/// [predicate]? + objects (the entity `auxiliary` for a nullary predicate, unless k_no_entity). With a history target
-/// the tuples start with the entities `first_target`, `first_target + 1`, ...; step j is the entity `first_step + j`.
+/// cell's predicate and sign in the step's mask, in ascending slot order, as [history node]? + [history step] +
+/// [predicate]? + objects (the entity `auxiliary` for a nullary predicate, unless k_no_entity). With history nodes
+/// the tuples start with the entities `first_node`, `first_node + 1`, ...; step j is the entity `first_step + j`.
 /// Returns the number of tuples. Writes count * c.arity entries.
 template<class I>
 MYMYR_HD u32 fill_history_cell(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base, u64 auxiliary,
-                               u64 first_target, u64 first_step, u64 pred, I* dst)
+                               u64 first_node, u64 first_step, u64 pred, I* dst)
 {
     const HistoryCellWords words = history_cell_words(c, in);
     if (!words.base)
         return 0;
-    const bool target = history_op_target(c.op);
+    const bool node = history_cell_nodes(c);
     const u64 A = v.max_arity;
     const u32 arity = c.logical_arity;
     const i32* table = history_op_derived(c.op) ? v.derived_args : v.slot_args;
@@ -3112,8 +3450,8 @@ MYMYR_HD u32 fill_history_cell(const InstanceView& v, const Cell& c, const RowIn
             {
                 const u64 slot = static_cast<u64>(w) * 64u + lowest_bit64(bits);
                 bits &= bits - 1u;
-                if (target)
-                    *dst++ = static_cast<I>(first_target + n);
+                if (node)
+                    *dst++ = static_cast<I>(first_node + n);
                 *dst++ = static_cast<I>(first_step + j);
                 if (pred != k_no_entity)
                     *dst++ = static_cast<I>(pred);
@@ -3128,25 +3466,25 @@ MYMYR_HD u32 fill_history_cell(const InstanceView& v, const Cell& c, const RowIn
 }
 
 /// Writes the tuples of history action cell `c` in this graph to `dst`: for each used step in order whose action is of
-/// one of the cell's schemas, [history target]? + [history step] + the action's objects (the entity `auxiliary` for a
-/// schema without parameters, unless k_no_entity). Targets and steps are numbered as in fill_history_cell. Returns the
+/// one of the cell's schemas, [history node]? + [history step] + the action's objects (the entity `auxiliary` for a
+/// schema without parameters, unless k_no_entity). Nodes and steps are numbered as in fill_history_cell. Returns the
 /// number of tuples. Writes count * c.arity entries.
 template<class I>
 MYMYR_HD u32 fill_history_action_cell(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
-                                      u64 auxiliary, u64 first_target, u64 first_step, I* dst)
+                                      u64 auxiliary, u64 first_node, u64 first_step, I* dst)
 {
     if (!in.layers || !in.layers->history.action_schema)
         return 0;
     const HistoryRows& h = in.layers->history;
-    const bool target = history_cell_target(c);
+    const bool node = history_cell_nodes(c);
     const u32 arity = c.logical_arity;
     u32 n = 0;
     for (u32 j = 0; j < h.masks.layers; ++j)
     {
         if (!history_action_in_cell(v, c, h.action_schema[j]))
             continue;
-        if (target)
-            *dst++ = static_cast<I>(first_target + n);
+        if (node)
+            *dst++ = static_cast<I>(first_node + n);
         *dst++ = static_cast<I>(first_step + j);
         if (arity != 0)
             dst = emit_tuple<I>(dst, h.action_binding + static_cast<u64>(j) * h.action_width, arity, entity_base);
@@ -3171,7 +3509,7 @@ MYMYR_HD u32 fill_history_order_cell(const RowInput& in, u64 first_step, I* dst)
     return n;
 }
 
-/// Writes a history cell (of literals, of actions or of the steps' order) of a graph and, with history targets, the
+/// Writes a history cell (of literals, of actions or of the steps' order) of a graph and, with history nodes, the
 /// entities of its tuples and their target entries (see fill_cell_at). Kept out of line: the cells of the other lanes
 /// are the hot ones.
 template<class I>
@@ -3185,7 +3523,7 @@ MYMYR_NOINLINE u32 fill_history_cell_at(const InstanceView& v, const Cell& c, co
                       ? fill_history_action_cell<I>(v, c, in, entity_base, auxiliary, first, step, dst)
                   : is_history_order_op(c.op) ? fill_history_order_cell<I>(in, step, dst)
                                               : fill_history_cell<I>(v, c, in, entity_base, auxiliary, first, step, pred, dst);
-    if (history_cell_target(c))
+    if (history_cell_nodes(c))
     {
         for (u32 k = 0; k < n; ++k)
         {
@@ -3195,7 +3533,7 @@ MYMYR_NOINLINE u32 fill_history_cell_at(const InstanceView& v, const Cell& c, co
                 out.entity_role[entity] = k_role_history_target;
                 out.entity_ref[entity] = static_cast<I>(graph_tuple + k);
             }
-            if (out.target_entity)
+            if (c.node == k_own_target && out.target_entity)
             {
                 out.target_entity[cursor.history_target_at + cursor.history_written + k] = static_cast<I>(entity);
                 out.target_group[cursor.history_target_at + cursor.history_written + k] = k_target_group_history;
@@ -3206,9 +3544,379 @@ MYMYR_NOINLINE u32 fill_history_cell_at(const InstanceView& v, const Cell& c, co
     return n;
 }
 
-/// Writes a goal or subgoal cell of a graph and, for a plain cell with targets, the entities of its tuples and their
-/// target entries (see fill_cell_at). Kept out of line: the state cells are the hot ones.
+/// The cells of a run in one graph (the goal cells with the nodes of one node cell): where the tuples of its plain, its
+/// satisfied and its unsatisfied cell go (null: the encoding has no such relation, or the cell has no tuple), and where
+/// its nodes and its targets start.
+template<class I>
+struct GoalRun
+{
+    const Cell* nodes = nullptr;
+    I* plain = nullptr;
+    I* satisfied = nullptr;
+    I* unsatisfied = nullptr;
+    u64 entity = 0;
+    u64 target = 0;
+    u64 pred = k_no_entity;  // the predicate entity of the tuples
+    u32 literals = 0;        // the nodes of the run
+    u32 arity = 0;           // the encoded arity of the run's relations
+};
+
+/// Writes the literals of a run (K: the objects of its predicate, or k_any_arity): the node of each with its role, its
+/// reference and its target entry, and its tuple in the plain relation and in the relation of its truth.
+template<class I, u32 K>
+struct GoalRunWriter
+{
+    const GraphOut<I>& out;
+    GoalRun<I> run;
+    u32 codes;          // node_codes
+    u32 logical_arity;
+    u64 entity_base, auxiliary;
+
+    MYMYR_HD_HOT I* tuple(I* dst, u64 entity, const i32* objects) const
+    {
+        *dst++ = static_cast<I>(entity);
+        return emit_goal_tuple<I, K>(dst, objects, logical_arity, entity_base, auxiliary, run.pred);
+    }
+
+    MYMYR_HD_HOT void node(u64 entity, bool satisfied, i32 ref) const
+    {
+        if (!out.entity_role)
+            return;
+        out.entity_role[entity] = static_cast<u8>(node_role(codes, satisfied));
+        out.entity_ref[entity] = static_cast<I>(ref);
+    }
+
+    MYMYR_HD_HOT void target(u64 at, u64 entity, u32 group) const
+    {
+        if (!out.target_entity)
+            return;
+        out.target_entity[at] = static_cast<I>(entity);
+        out.target_group[at] = static_cast<u8>(group);
+    }
+
+    /// The targets among the nodes of `holding` literals that hold and `failing` ones that do not.
+    MYMYR_HD_HOT u32 targets(u32 holding, u32 failing) const
+    {
+        return (node_group(codes, true) != k_no_code ? holding : 0u) +
+               (node_group(codes, false) != k_no_code ? failing : 0u);
+    }
+
+    /// The next literal: it holds or not, its reference, its objects.
+    MYMYR_HD_HOT void operator()(bool satisfied, i32 ref, const i32* objects)
+    {
+        node(run.entity, satisfied, ref);
+        if (const u32 group = node_group(codes, satisfied); group != k_no_code)
+            target(run.target++, run.entity, group);
+        if (run.plain)
+            run.plain = tuple(run.plain, run.entity, objects);
+        if (I* const part = satisfied ? run.satisfied : run.unsatisfied)
+        {
+            I* const end = tuple(part, run.entity, objects);
+            if (satisfied)
+                run.satisfied = end;
+            else
+                run.unsatisfied = end;
+        }
+        ++run.entity;
+    }
+
+    /// The literal with the number `at` in the run, of which `holding` before it hold.
+    MYMYR_HD_HOT void literal(u32 at, u32 holding, bool satisfied, i32 ref, const i32* objects) const
+    {
+        const u64 entity = run.entity + at;
+        const u32 failing = at - holding, group = node_group(codes, satisfied);
+        node(entity, satisfied, ref);
+        if (group != k_no_code)
+            target(run.target + targets(holding, failing), entity, group);
+        if (run.plain)
+            tuple(run.plain + static_cast<u64>(at) * run.arity, entity, objects);
+        if (I* const part = satisfied ? run.satisfied : run.unsatisfied)
+            tuple(part + static_cast<u64>(satisfied ? holding : failing) * run.arity, entity, objects);
+    }
+
+    /// Writes the literals over the slots of word `w` of the node cell with the op `op`: the bits `bits`, of which
+    /// those of `holding` hold; `table` has the objects of each slot (rows of `stride` entries).
+    MYMYR_HD_HOT void word(u32 op, u32 w, u64 bits, u64 holding, const i32* table, u64 stride)
+    {
+        const i32 key = word_key(op, w);
+        const i32* const rows = table + static_cast<u64>(w) * 64u * stride;
+        for (; bits; bits &= bits - 1u)
+        {
+            const u32 bit = lowest_bit64(bits);
+            (*this)(((holding >> bit) & 1u) != 0, key + literal_key(bit, 0, false, false), rows + bit * stride);
+        }
+    }
+
+    /// The reference of the literal over the first slot of word `w` of the node cell with the op `op`.
+    MYMYR_HD_HOT static i32 word_key(u32 op, u32 w)
+    {
+        return literal_key(w * 64u, goal_op_level(op), goal_op_derived(op), goal_op_negative(op));
+    }
+};
+
+/// The words of a run: the slots of its literals (GoalCellWords of its node cell), and the state words that hold them.
+template<bool Layered>
+struct GoalRunWords
+{
+    GoalCellWords all;
+    const i32* table;  // the objects of each slot
+    const u64* state;
+    u64 flip;          // all ones for negative literals: they hold iff their bit is clear
+
+    MYMYR_HD GoalRunWords(const InstanceView& v, const Cell& nodes, const RowInput& in)
+        : all(goal_cell_words<Layered>(nodes, goal_words(v, in), in)),
+          table(goal_op_derived(nodes.op) ? v.derived_args : v.slot_args),
+          state(goal_op_derived(nodes.op) ? in.derived : in.atoms), flip(goal_op_negative(nodes.op) ? ~u64{0} : u64{0})
+    {
+    }
+    MYMYR_HD_HOT u64 holding(u32 w) const { return (state ? state[w] : u64{0}) ^ flip; }
+};
+
+/// fill_goal_run for a run with constant literals to merge. Kept out of line: they are rare.
 template<class I, bool Layered>
+MYMYR_HD_COLD u64 fill_goal_run_merged(const InstanceView& v, const RowInput& in, const GoalRun<I>& run,
+                                       u64 entity_base, u64 auxiliary, const GraphOut<I>& out)
+{
+    const Cell& nodes = *run.nodes;
+    GoalRunWriter<I, k_any_arity> write{out, run, nodes.relation, nodes.logical_arity, entity_base, auxiliary};
+    for (GoalNodeWalk<Layered> node(v, nodes, in); node.step();)
+        write(node.satisfied, node.ref, node.objects);
+    return write.run.target;
+}
+
+/// Whether the run may have constant literals to merge with its slots: the graph lists some at the run's level.
+template<bool Layered>
+MYMYR_HD_HOT bool run_may_have_constants(const RowInput& in, const Cell& nodes)
+{
+    if (Layered && goal_op_level(nodes.op) != 0)
+        return in.layers && in.layers->constants.count != 0;
+    return in.goal_pos ? in.goal_constants.count != 0 : nodes.c != nodes.d;
+}
+
+/// Whether the run has constant literals to merge with its slots.
+template<bool Layered>
+MYMYR_HD bool run_has_constants(const InstanceView& v, const RowInput& in, const Cell& nodes)
+{
+    if (!run_may_have_constants<Layered>(in, nodes))
+        return false;
+    const ConstantRange r = constant_range<Layered, true>(nodes, goal_words(v, in), in);
+    return r.first != r.last;
+}
+
+template<class I, u32 K, bool Layered>
+MYMYR_HD_HOT u64 fill_goal_run_of(const InstanceView& v, const RowInput& in, const GoalRun<I>& run, u64 entity_base,
+                                  u64 auxiliary, const GraphOut<I>& out)
+{
+    const Cell& nodes = *run.nodes;
+    const GoalRunWords<Layered> words(v, nodes, in);
+    if (!words.all.mask)
+        return run.target;
+    GoalRunWriter<I, K> write{out, run, nodes.relation, nodes.logical_arity, entity_base, auxiliary};
+    for (u32 w = words.all.first_word; w <= words.all.last_word; ++w)
+        if (const u64 bits = words.all.word(w))
+            write.word(nodes.op, w, bits, words.holding(w), words.table, v.max_arity);
+    return write.run.target;
+}
+
+/// Writes a run of a graph: the nodes of its literals, in lexicographic order of their objects, with their target
+/// entries, and the tuples of its cells. Returns where the targets after those of the run start.
+template<class I, bool Layered>
+MYMYR_HD_COLD u64 fill_goal_run(const InstanceView& v, const RowInput& in, const GoalRun<I>& run, u64 entity_base,
+                                u64 auxiliary, const GraphOut<I>& out)
+{
+    if (run_has_constants<Layered>(v, in, *run.nodes))
+        return fill_goal_run_merged<I, Layered>(v, in, run, entity_base, auxiliary, out);
+    switch (run.nodes->logical_arity)
+    {
+    case 0: return fill_goal_run_of<I, 0, Layered>(v, in, run, entity_base, auxiliary, out);
+    case 1: return fill_goal_run_of<I, 1, Layered>(v, in, run, entity_base, auxiliary, out);
+    case 2: return fill_goal_run_of<I, 2, Layered>(v, in, run, entity_base, auxiliary, out);
+    case 3: return fill_goal_run_of<I, 3, Layered>(v, in, run, entity_base, auxiliary, out);
+    case 4: return fill_goal_run_of<I, 4, Layered>(v, in, run, entity_base, auxiliary, out);
+    default: return fill_goal_run_of<I, k_any_arity, Layered>(v, in, run, entity_base, auxiliary, out);
+    }
+}
+
+/// How the lanes of a group write `literals` goal literals over `words` mask words together. They share the words, each
+/// lane one word per round, and a scan places its literals (true), or they deal the literals: every lane passes all
+/// words and writes each `lanes`-th literal (false). The steps of the busiest lane decide, a word or a literal each:
+/// with shared words about twice the mean of the lanes that have a word, dealt all the words and the mean of the lanes.
+MYMYR_HD bool shares_goal_words(u32 literals, u32 words, u32 lanes)
+{
+    const u64 workers = words < lanes ? words : lanes;
+    return 2u * u64{literals} < workers * words + literals * workers / lanes;
+}
+
+/// The lanes of a group write a run over many words together: they share the words, and a scan over the lanes' literals
+/// (and those that hold among them) places each lane's nodes and tuples. Returns what fill_goal_run returns.
+template<class I, bool Layered, class Group>
+MYMYR_HD u64 fill_goal_run_shared(const Group& grp, const InstanceView& v, const RowInput& in, const GoalRun<I>& run,
+                                  const GoalRunWords<Layered>& words, u64 entity_base, u64 auxiliary,
+                                  const GraphOut<I>& out)
+{
+    const Cell& nodes = *run.nodes;
+    const u32 lane = grp.lane(), lanes = grp.size(), last = words.all.last_word;
+    const GoalRunWriter<I, k_any_arity> start{out, run, nodes.relation, nodes.logical_arity, entity_base, auxiliary};
+    u32 literals = 0, holding = 0;  // of the words before this round
+    for (u32 first = words.all.first_word; first <= last; first += lanes)
+    {
+        const u32 w = first + lane;
+        const u64 bits = w <= last ? words.all.word(w) : u64{0};
+        const u64 holds = bits != 0 ? bits & words.holding(w) : u64{0};
+        // at most 32 words of 64 literals: both counts fit in a half of the scanned word
+        u32 total = 0;
+        const u32 before = grp.exclusive_scan(popcount64(bits) | (popcount64(holds) << 16), total);
+        const u32 all = literals + (before & 0xFFFFu), sat = holding + (before >> 16);
+        literals += total & 0xFFFFu;
+        holding += total >> 16;
+        if (bits == 0)
+            continue;
+        GoalRunWriter<I, k_any_arity> write = start;
+        write.run.entity += all;
+        write.run.target += start.targets(sat, all - sat);
+        if (run.plain)
+            write.run.plain += static_cast<u64>(all) * run.arity;
+        if (run.satisfied)
+            write.run.satisfied += static_cast<u64>(sat) * run.arity;
+        if (run.unsatisfied)
+            write.run.unsatisfied += static_cast<u64>(all - sat) * run.arity;
+        write.word(nodes.op, w, bits, holds, words.table, v.max_arity);
+    }
+    return run.target + start.targets(holding, literals - holding);
+}
+
+/// The lanes of a group write a run over few words together: every lane passes all of its literals and writes each
+/// `lanes`-th one of the graph. `skip` is the number of literals before the lane's next one; it counts on over the
+/// runs of the graph. Returns what fill_goal_run returns.
+template<class I, bool Layered, class Group>
+MYMYR_HD u64 fill_goal_run_dealt(const Group& grp, const InstanceView& v, const GoalRun<I>& run,
+                                 const GoalRunWords<Layered>& words, u64 entity_base, u64 auxiliary,
+                                 const GraphOut<I>& out, u32& skip)
+{
+    const Cell& nodes = *run.nodes;
+    const GoalRunWriter<I, k_any_arity> write{out, run, nodes.relation, nodes.logical_arity, entity_base, auxiliary};
+    const u32 lanes = grp.size();
+    u32 literals = 0, holding = 0;  // of the words before
+    for (u32 w = words.all.first_word; w <= words.all.last_word; ++w)
+    {
+        u64 bits = words.all.word(w);
+        if (bits == 0)
+            continue;
+        const u64 holds = bits & words.holding(w);
+        const u32 n = popcount64(bits);
+        u32 passed = 0;
+        for (; skip < n; skip += lanes)
+        {
+            for (; passed < skip; ++passed)
+                bits &= bits - 1u;
+            const u32 bit = lowest_bit64(bits);
+            const u64 below = (u64{1} << bit) - 1u;
+            write.literal(literals + passed, holding + popcount64(holds & below), ((holds >> bit) & 1u) != 0,
+                          write.word_key(nodes.op, w) + literal_key(bit, 0, false, false),
+                          words.table + (static_cast<u64>(w) * 64u + bit) * v.max_arity);
+        }
+        skip -= n;
+        literals += n;
+        holding += popcount64(holds);
+    }
+    return run.target + write.targets(holding, literals - holding);
+}
+
+/// The goal cells with nodes that a fill has passed: they lie in the cells [first, last) of its order, and the
+/// arguments of the first one start at `args`.
+struct GoalRunCells
+{
+    u32 first = 0, last = 0;
+    u64 args = 0;
+
+    /// Passes cell `i`, whose arguments start at `at`.
+    MYMYR_HD void add(u32 i, u64 at)
+    {
+        if (last == 0)
+        {
+            first = i;
+            args = at;
+        }
+        last = i + 1;
+    }
+};
+
+/// Writes the runs of a graph, whose cells are among `cells`: `cell_at(i, n, dst)`, called for each of them in turn,
+/// returns cell i of the fill's order (null: a cell that is none of `list`) with the number `n` of its tuples and the
+/// place `dst` of their arguments. `cursor` is the fill's, whose goal and subgoal positions are those of the graph's
+/// first nodes and targets. The lanes of the group write a run together (shares_goal_words), but lane 0 alone one with
+/// constant literals.
+template<class I, bool Layered, class Group, class CellAt>
+MYMYR_HD void fill_goal_runs(const Group& grp, const InstanceView& v, const CellList& list, const RowInput& in,
+                             const GoalRunCells& cells, CellAt&& cell_at, u64 entity_base, u64 auxiliary,
+                             const FillCursor& cursor, const GraphOut<I>& out)
+{
+    GoalRun<I> run;
+    u64 written[2] = {cursor.blocks.goal + cursor.goals_written, cursor.blocks.subgoal + cursor.subgoals_written};
+    u64 target[2] = {cursor.goal_target_at, cursor.subgoal_target_at};
+    u32 skip = grp.lane();
+    for (u32 i = cells.first; i < cells.last; ++i)
+    {
+        I* dst = nullptr;
+        u32 n = 0;
+        const Cell* const cell = cell_at(i, n, dst);
+        if (!cell || !carries_goal_node(*cell))
+            continue;
+        const Cell& c = *cell;
+        const u32 level = Layered && goal_op_level(c.op) != 0 ? 1u : 0u;
+        if (!run.nodes)
+        {
+            run.nodes = &node_cell_of(list, c);
+            run.entity = written[level];
+            run.target = target[level];
+            run.pred = predicate_entity(v, cursor, c.relation);
+            run.arity = c.arity;
+        }
+        const u32 nodes = (c.node & k_node_counts) ? n : 0u;
+        run.literals += nodes;
+        written[level] += nodes;
+        if (n != 0)
+        {
+            const GoalMode mode = goal_op_mode(c.op);
+            if (mode == GoalMode::Satisfied)
+                run.satisfied = dst;
+            else if (mode == GoalMode::Unsatisfied)
+                run.unsatisfied = dst;
+            else
+                run.plain = dst;
+        }
+        if ((c.node & k_node_last) == 0)
+            continue;
+        if (run.literals != 0)
+        {
+            if (grp.size() == 1)
+                target[level] = fill_goal_run<I, Layered>(v, in, run, entity_base, auxiliary, out);
+            else if (run_has_constants<Layered>(v, in, *run.nodes))
+            {
+                u32 targets = 0;
+                if (grp.lane() == 0)
+                    targets = static_cast<u32>(
+                        fill_goal_run_merged<I, Layered>(v, in, run, entity_base, auxiliary, out) - run.target);
+                target[level] += grp.sum(targets);
+            }
+            else
+            {
+                const GoalRunWords<Layered> words(v, *run.nodes, in);
+                if (shares_goal_words(run.literals, words.all.last_word - words.all.first_word + 1u, grp.size()))
+                    target[level] =
+                        fill_goal_run_shared<I, Layered>(grp, v, in, run, words, entity_base, auxiliary, out);
+                else
+                    target[level] =
+                        fill_goal_run_dealt<I, Layered>(grp, v, run, words, entity_base, auxiliary, out, skip);
+            }
+        }
+        run = GoalRun<I>{};
+    }
+}
+
+/// Writes a goal or subgoal cell of a graph and, for a PlainNode cell, the entities of its tuples and their target
+/// entries (see fill_cell_at; AnyArity: fill_goal_cell). Kept out of line: the state cells are the hot ones.
+template<class I, bool Layered, bool AnyArity = false>
 MYMYR_HD_COLD u32 fill_goal_cell_at(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
                                      u64 auxiliary, u64 graph_tuple, u64 pred, FillCursor& cursor,
                                      const GraphOut<I>& out, I* dst)
@@ -3216,11 +3924,10 @@ MYMYR_HD_COLD u32 fill_goal_cell_at(const InstanceView& v, const Cell& c, const 
     const bool subgoal = Layered && goal_op_level(c.op) != 0;
     const u64 first =
         subgoal ? cursor.blocks.subgoal + cursor.subgoals_written : cursor.blocks.goal + cursor.goals_written;
-    const u32 n = fill_goal_cell<I, Layered>(v, c, in, entity_base, auxiliary, first, pred, dst);
-    if (goal_op_mode(c.op) == GoalMode::PlainTarget)
+    const u32 n = fill_goal_cell<I, Layered, AnyArity>(v, c, in, entity_base, auxiliary, first, pred, dst);
+    if (goal_op_mode(c.op) == GoalMode::PlainNode)
     {
-        const u64 written = subgoal ? cursor.subgoals_written : cursor.goals_written;
-        const u64 at = subgoal ? cursor.target_base + cursor.goal_entities + written : cursor.target_base + written;
+        u64& at = subgoal ? cursor.subgoal_target_at : cursor.goal_target_at;
         for (u32 k = 0; k < n; ++k)
         {
             const u64 entity = first + k;
@@ -3229,23 +3936,21 @@ MYMYR_HD_COLD u32 fill_goal_cell_at(const InstanceView& v, const Cell& c, const 
                 out.entity_role[entity] = subgoal ? k_role_subgoal : k_role_goal;
                 out.entity_ref[entity] = static_cast<I>(graph_tuple + k);
             }
-            if (out.target_entity)
+            if (c.node == k_own_target && out.target_entity)
             {
                 out.target_entity[at + k] = static_cast<I>(entity);
                 out.target_group[at + k] = subgoal ? k_target_group_subgoal : k_target_group_goal;
             }
         }
-        if (subgoal)
-            cursor.subgoals_written += n;
-        else
-            cursor.goals_written += n;
+        (subgoal ? cursor.subgoals_written : cursor.goals_written) += n;
+        at += c.node == k_own_target ? n : 0u;
     }
     return n;
 }
 
-/// Writes an action, numeric, history or goal cell of a graph (see fill_cell_at). Kept out of line: the fluent, derived
-/// and static cells are the hot ones.
-template<class I, bool Layered>
+/// Writes an action, numeric, history or goal cell (Goals false: `c` is no goal cell) of a graph (see fill_cell_at).
+/// Kept out of line: the fluent, derived and static cells are the hot ones.
+template<class I, bool Layered, bool Goals = true>
 MYMYR_HD_COLD u32 fill_special_cell_at(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base,
                                        u64 auxiliary, u64 graph_tuple, FillCursor& cursor, const GraphOut<I>& out,
                                        I* dst)
@@ -3258,18 +3963,21 @@ MYMYR_HD_COLD u32 fill_special_cell_at(const InstanceView& v, const Cell& c, con
         cursor.numeric_at += n;
         return n;
     }
-    const u64 pred = predicate_entity(v, cursor, c.relation);
-    if (Layered && !is_goal_op(c.op))
-        return fill_history_cell_at<I>(v, c, in, entity_base, auxiliary, graph_tuple, pred, cursor, out, dst);
-    return fill_goal_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, pred, cursor, out, dst);
+    [[maybe_unused]] const u64 pred = predicate_entity(v, cursor, c.relation);
+    if constexpr (Layered)
+        if (!Goals || !is_goal_op(c.op))
+            return fill_history_cell_at<I>(v, c, in, entity_base, auxiliary, graph_tuple, pred, cursor, out, dst);
+    if constexpr (Goals)
+        return fill_goal_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, pred, cursor, out, dst);
+    return 0;
 }
 
 /// Writes one cell of a graph: its tuples' arguments to `dst` (like fill_cell, fill_goal_cell for a goal cell,
 /// fill_history_cell for a history cell, fill_action_cell for an action cell and fill_numeric_cell for a numeric cell)
-/// and, for a plain goal or subgoal cell with targets and a history cell with history targets, the entities of its
-/// tuples and their target entries. `graph_tuple` is the index of the cell's first tuple among the graph's tuples in
-/// graph-major order, the sum of the counts of the graph's cells before it (the `entity_ref` of its first target
-/// entity), whatever the layout. Returns the number of tuples.
+/// and, for a cell whose tuples make nodes (Cell::node), the entities of its tuples and their target entries.
+/// `graph_tuple` is the index of the cell's first tuple among the graph's tuples in graph-major order, the sum of the
+/// counts of the graph's cells before it (the `entity_ref` of its first target entity), whatever the layout. Returns
+/// the number of tuples. A goal cell that carries_goal_node is written by fill_goal_runs instead.
 template<class I, bool Layered>
 MYMYR_HD u32 fill_cell_at(const InstanceView& v, const Cell& c, const RowInput& in, u64 entity_base, u64 auxiliary,
                           u64 graph_tuple, FillCursor& cursor, const GraphOut<I>& out, I* dst)
@@ -3279,22 +3987,20 @@ MYMYR_HD u32 fill_cell_at(const InstanceView& v, const Cell& c, const RowInput& 
     return fill_cell<I>(v, c, in, entity_base, auxiliary, predicate_entity(v, cursor, c.relation), dst);
 }
 
-/// The start of a graph's fill: its entities (the objects, the auxiliary entity, and the virtual entities, which need the
-/// ranks of the predicates, computed into `scratch` from `cell_counts` (null: recounted)) and the cursor of its goal and
-/// action entities. `scratch` must hold v.num_virtual words with predicate virtual nodes and may be null otherwise.
+/// The start of a graph's fill: its entities (the objects, the auxiliary entity, and the virtual entities, which need
+/// the ranks of the predicates, computed into `scratch` from `cell_counts` (null: recounted)) and the cursor of the
+/// entities that are written with its tuples. `scratch` must hold v.num_virtual words with predicate virtual nodes and
+/// may be null otherwise.
 template<class I, bool Layered>
-MYMYR_HD FillCursor begin_graph(const InstanceView& v, const RowInput& in, u64 g, u64 entity_base,
-                                const GraphTotals& totals, const GraphOut<I>& out, u64 target_base,
-                                const u32* cell_counts, u32* scratch, u64 history_base = 0, u64 numeric_base = 0)
+MYMYR_HD_HOT FillCursor begin_graph(const InstanceView& v, const RowInput& in, u64 g, u64 entity_base,
+                                    const GraphTotals& totals, const GraphOut<I>& out, u64 target_base,
+                                    const u32* cell_counts, u32* scratch, u64 history_base = 0, u64 numeric_base = 0)
 {
     const bool auxiliary = (totals.flags & k_graph_auxiliary) != 0;
     fill_entities<I>(v, in, auxiliary, g, entity_base, target_base, out);
-    FillCursor cursor{entity_blocks<Layered>(v, totals, entity_base), 0, 0, target_base, totals.goal_entities, nullptr};
-    cursor.numeric_at = numeric_base;
+    FillCursor cursor = fill_cursor<Layered>(v, totals, entity_base, target_base, numeric_base);
     if constexpr (Layered)
     {
-        cursor.subgoal_entities = totals.subgoal_entities;
-        cursor.history_target_at = target_base + (totals.targets - totals.history_targets);
         fill_history_entities<I>(in, cursor.blocks, g, history_base, out);
     }
     else if (out.history_offsets)
@@ -3316,7 +4022,7 @@ MYMYR_HD FillCursor begin_graph(const InstanceView& v, const RowInput& in, u64 g
 /// The end entries of the offset arrays are the caller's. A loop over begin_graph and fill_cell_at: the cells of an
 /// instance are sorted by relation, and the relations between them are empty. `CellArrays` false leaves the counts and
 /// offsets of the segments to the caller (they follow from the cell counts alone).
-template<class I, bool Layered, bool CellArrays = true>
+template<class I, bool Layered, bool CellArrays = true, bool Nodes = true>
 MYMYR_HD void fill_graph(const InstanceView& v, const RowInput& given, u64 g, u64 tuple_base, u64 arg_base,
                          u64 entity_base, const GraphTotals& totals, const GraphOut<I>& out, u64 target_base = 0,
                          u32* virtual_scratch = nullptr, const u32* cell_counts = nullptr, u64 history_base = 0,
@@ -3337,6 +4043,7 @@ MYMYR_HD void fill_graph(const InstanceView& v, const RowInput& given, u64 g, u6
     u64 tuples = tuple_base;
     u64 args = arg_base;
     u32 r = 0;
+    GoalRunCells runs;
     for (u32 i = 0; i < num_cells; ++i)
     {
         const Cell& c = cells[i];
@@ -3352,18 +4059,37 @@ MYMYR_HD void fill_graph(const InstanceView& v, const RowInput& given, u64 g, u6
             offsets[r] = static_cast<I>(tuples);
             arg_offsets[r] = static_cast<I>(args);
         }
-        const u32 n = is_action_op(c.op)
-                          ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, args_out + args)
-                      : Layered && cell_counts && cell_counts[i] == 0
-                          ? 0u
-                          : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, tuples - tuple_base, cursor,
-                                                     out, args_out + args);
+        u32 n = 0;
+        if (Nodes && carries_goal_node(c))
+        {
+            n = cell_counts ? cell_counts[i] : goal_cell_count<Layered>(v, c, goal_words(v, in), in);
+            runs.add(i, args);
+        }
+        else
+            n = is_action_op(c.op)
+                    ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, args_out + args)
+                : Layered && cell_counts && cell_counts[i] == 0
+                    ? 0u
+                    : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, tuples - tuple_base, cursor, out,
+                                               args_out + args);
         if constexpr (CellArrays)
             if (counts)
                 counts[r] = static_cast<I>(n);
         tuples += n;
         args += static_cast<u64>(n) * c.arity;
         r = c.relation + 1;
+    }
+    if constexpr (Nodes)
+    {
+        u64 at = runs.args;
+        const auto cell_at = [&](u32 i, u32& n, I*& dst)
+        {
+            n = cell_counts ? cell_counts[i] : cell_count<Layered>(v, cells[i], in);
+            dst = args_out + at;
+            at += static_cast<u64>(n) * cells[i].arity;
+            return cells + i;
+        };
+        fill_goal_runs<I, Layered>(SoloGroup{}, v, list, in, runs, cell_at, entity_base, auxiliary, cursor, out);
     }
     if constexpr (CellArrays)
         for (; r < R; ++r)
@@ -3394,7 +4120,7 @@ struct ArrayArgPositions
 /// ArrayArgPositions). The `entity_ref` of a goal entity is the same as in fill_graph. The counts, if stored, are [G, R]
 /// indexed (g, r). `cell_counts` are the graph's cell counts from count_graph (null: they are recounted when virtual
 /// nodes need them).
-template<class I, class Positions, bool Layered>
+template<class I, class Positions, bool Layered, bool Nodes = true>
 MYMYR_HD void fill_graph_positioned(const InstanceView& v, const RowInput& in, u64 g, u64 entity_base,
                                     const GraphTotals& totals, const GraphOut<I>& out, const Positions& positions,
                                     u64 target_base, u32* virtual_scratch, const u32* cell_counts,
@@ -3410,6 +4136,15 @@ MYMYR_HD void fill_graph_positioned(const InstanceView& v, const RowInput& in, u
     I* counts = out.relation_counts ? out.relation_counts + g * R : nullptr;
     u64 graph_tuple = 0;  // the tuples of the graph's cells before this one: the cells are filled in cell order
     u32 r = 0;
+    GoalRunCells runs;
+    // the tuples of goal cell i
+    const auto goal_count = [&](u32 i, [[maybe_unused]] u64 segment)
+    {
+        if constexpr (requires { positions.count(segment); })
+            return positions.count(segment);
+        else
+            return cell_counts ? cell_counts[i] : goal_cell_count<Layered>(v, cells[i], goal_words(v, in), in);
+    };
     for (u32 i = 0; i < num_cells; ++i)
     {
         const Cell& c = cells[i];
@@ -3420,17 +4155,37 @@ MYMYR_HD void fill_graph_positioned(const InstanceView& v, const RowInput& in, u
         I* dst = out.relation_args + positions.args(segment, c.relation);
         if (is_numeric_op(c.op))  // the numeric segments follow all others: their tuples are the numeric values in order
             cursor.numeric_at = positions.numeric_before(segment, out.numeric_block);
-        const u32 n = is_action_op(c.op)
-                          ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst)
-                      : Layered && cell_counts && cell_counts[i] == 0
-                          ? 0u
-                          : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst);
+        u32 n = 0;
+        if (Nodes && carries_goal_node(c))
+        {
+            n = goal_count(i, segment);
+            runs.add(i, 0);
+        }
+        else
+            n = is_action_op(c.op)
+                    ? fill_action_cell<I>(v, c, in, entity_base, cursor, out, dst)
+                : Layered && cell_counts && cell_counts[i] == 0
+                    ? 0u
+                    : fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst);
         graph_tuple += n;
         if (counts)
         {
             counts[c.relation] = static_cast<I>(n);
             r = c.relation + 1;
         }
+    }
+    if constexpr (Nodes)
+    {
+        const auto cell_at = [&](u32 i, u32& n, I*& dst) -> const Cell*
+        {
+            if (!carries_goal_node(cells[i]))
+                return nullptr;
+            const u64 segment = cell_segment(true, g, cells[i].relation, out.graphs, R);
+            n = goal_count(i, segment);
+            dst = out.relation_args + positions.args(segment, cells[i].relation);
+            return cells + i;
+        };
+        fill_goal_runs<I, Layered>(SoloGroup{}, v, list, in, runs, cell_at, entity_base, auxiliary, cursor, out);
     }
     if (counts)
         for (; r < R; ++r)
@@ -3439,33 +4194,37 @@ MYMYR_HD void fill_graph_positioned(const InstanceView& v, const RowInput& in, u
 
 /// Writes graph `g` of a relation-major batch with the cells' positions read from the scanned segment arrays
 /// (out.relation_offsets and out.relation_arg_offsets at the cell's segment, scanned beforehand).
-template<class I, bool Layered>
+template<class I, bool Layered, bool Nodes = true>
 MYMYR_HD void fill_graph_relation_major(const InstanceView& v, const RowInput& given, u64 g, u64 entity_base,
                                         const GraphTotals& totals, const GraphOut<I>& out, u64 target_base = 0,
                                         u32* virtual_scratch = nullptr, const u32* cell_counts = nullptr,
                                         u64 history_base = 0)
 {
-    fill_graph_positioned<I, ArrayArgPositions<I>, Layered>(v, given, g, entity_base, totals, out,
-                                                            ArrayArgPositions<I>{out}, target_base, virtual_scratch,
-                                                            cell_counts, history_base);
+    fill_graph_positioned<I, ArrayArgPositions<I>, Layered, Nodes>(v, given, g, entity_base, totals, out,
+                                                                   ArrayArgPositions<I>{out}, target_base,
+                                                                   virtual_scratch, cell_counts, history_base);
 }
 
 // ------------------------------------------------------------------------------------------------ lanes of a group
 
-/// The cursor of a fill past a cell of `n` tuples: the goal entities and action entities the cell wrote. A fill that
-/// writes a cell on one lane only advances every lane's cursor with this.
+/// The cursor of a fill past a cell of `n` tuples: the entities the cell's tuples made. A fill that writes a cell on
+/// one lane only advances every lane's cursor with this.
 MYMYR_HD void advance_cursor(FillCursor& cursor, const Cell& c, u32 n)
 {
     if (is_action_op(c.op))
-        cursor.actions_written += n;
+        cursor.actions_written += c.node != 0 ? n : 0u;
     else if (is_numeric_op(c.op))
         cursor.numeric_at += n;
     else if (is_goal_op(c.op))
     {
-        if (goal_op_mode(c.op) == GoalMode::PlainTarget)
-            (goal_op_level(c.op) != 0 ? cursor.subgoals_written : cursor.goals_written) += n;
+        if (goal_op_mode(c.op) != GoalMode::PlainNode)
+            return;
+        const bool subgoal = goal_op_level(c.op) != 0;
+        (subgoal ? cursor.subgoals_written : cursor.goals_written) += n;
+        if (c.node == k_own_target)
+            (subgoal ? cursor.subgoal_target_at : cursor.goal_target_at) += n;
     }
-    else if (history_cell_target(c))
+    else if (history_cell_nodes(c))
         cursor.history_written += n;
 }
 
@@ -3485,12 +4244,10 @@ MYMYR_HD FillCursor begin_graph_group(const Group& grp, const InstanceView& v, c
         fill_objects<I>(o, o + 1, entity_base, out);
     if (lane == 0 && (totals.flags & k_graph_auxiliary))
         fill_auxiliary_entity<I>(v.num_objects, entity_base, out);
-    FillCursor cursor{entity_blocks<Layered>(v, totals, entity_base), 0, 0, target_base, totals.goal_entities, nullptr};
-    cursor.numeric_at = numeric_base;
+    FillCursor cursor = fill_cursor<Layered>(v, totals, entity_base, target_base, numeric_base);
+    cursor.dealt = lane;
     if constexpr (Layered)
     {
-        cursor.subgoal_entities = totals.subgoal_entities;
-        cursor.history_target_at = target_base + (totals.targets - totals.history_targets);
         fill_history_entities_group(grp, in, cursor.blocks, g, history_base, out);
     }
     else if (lane == 0 && out.history_offsets)
@@ -3558,9 +4315,92 @@ MYMYR_HD void fill_state_cell_group_dispatch(const Group& grp, const InstanceVie
     }
 }
 
-/// fill_cell_at for the lanes of a group, for a cell of `n` tuples (its count): a fluent, derived or static cell is shared
-/// among the lanes; any other cell (goal and action cells, whose tuples depend on one another) is written by lane 0
-/// alone. Every lane's cursor advances past the cell.
+/// fill_goal_cell_at for the lanes of a group, for a cell of `n` tuples: the lanes write them together
+/// (shares_goal_words), but lane 0 alone those of a cell with constant literals to merge. Where the lanes deal the
+/// literals, they go on from one cell of the graph to the next (FillCursor::dealt).
+template<class I, bool Layered, class Group>
+MYMYR_HD void fill_goal_cell_group(const Group& grp, const InstanceView& v, const Cell& c, const RowInput& in,
+                                   u64 entity_base, u64 auxiliary, u64 graph_tuple, FillCursor& cursor,
+                                   const GraphOut<I>& out, I* dst, u32 n)
+{
+    const u64 pred = predicate_entity(v, cursor, c.relation);
+    const GoalWords goal = goal_words(v, in);
+    if (const ConstantRange r = constant_range<Layered>(c, goal, in); r.first != r.last)
+    {
+        if (grp.lane() == 0)
+        {
+            FillCursor mine = cursor;
+            fill_goal_cell_at<I, Layered, true>(v, c, in, entity_base, auxiliary, graph_tuple, pred, mine, out, dst);
+        }
+        return;
+    }
+    const GoalCellWords words = goal_cell_words<Layered>(c, goal, in);
+    if (!words.mask)
+        return;
+    const bool node = goal_op_mode(c.op) == GoalMode::PlainNode, subgoal = Layered && goal_op_level(c.op) != 0;
+    const bool target = node && c.node == k_own_target && out.target_entity;
+    const u64 first =
+        subgoal ? cursor.blocks.subgoal + cursor.subgoals_written : cursor.blocks.goal + cursor.goals_written;
+    const u64 targets = subgoal ? cursor.subgoal_target_at : cursor.goal_target_at;
+    const i32* const table = goal_op_derived(c.op) ? v.derived_args : v.slot_args;
+    // tuple `at` of the cell, over the atom of `slot`
+    const auto write = [&](u32 at, u32 slot)
+    {
+        I* tuple = dst + static_cast<u64>(at) * c.arity;
+        if (node)
+        {
+            const u64 entity = first + at;
+            *tuple++ = static_cast<I>(entity);
+            if (out.entity_role)
+            {
+                out.entity_role[entity] = subgoal ? k_role_subgoal : k_role_goal;
+                out.entity_ref[entity] = static_cast<I>(graph_tuple + at);
+            }
+            if (target)
+            {
+                out.target_entity[targets + at] = static_cast<I>(entity);
+                out.target_group[targets + at] = subgoal ? k_target_group_subgoal : k_target_group_goal;
+            }
+        }
+        emit_goal_tuple<I, k_any_arity>(tuple, table + static_cast<u64>(slot) * v.max_arity, c.logical_arity,
+                                        entity_base, auxiliary, pred);
+    };
+    const u32 lane = grp.lane(), lanes = grp.size();
+    u32 written = 0;  // the cell's tuples before this round of words, or before this word
+    if (shares_goal_words(n, words.last_word - words.first_word + 1u, lanes))
+    {
+        for (u32 round = words.first_word; round <= words.last_word; round += lanes)
+        {
+            const u32 w = round + lane;
+            u64 bits = w <= words.last_word ? words.word(w) : u64{0};
+            u32 total = 0;
+            u32 at = written + grp.exclusive_scan(popcount64(bits), total);
+            for (; bits; bits &= bits - 1u)
+                write(at++, w * 64u + lowest_bit64(bits));
+            written += total;
+        }
+        return;
+    }
+    u32 skip = cursor.dealt;
+    for (u32 w = words.first_word; w <= words.last_word; ++w)
+    {
+        u64 bits = words.word(w);
+        const u32 count = popcount64(bits);
+        for (u32 passed = 0; skip < count; skip += lanes)
+        {
+            for (; passed < skip; ++passed)
+                bits &= bits - 1u;
+            write(written + skip, w * 64u + lowest_bit64(bits));
+        }
+        skip -= count;
+        written += count;
+    }
+    cursor.dealt = skip;
+}
+
+/// fill_cell_at for the lanes of a group, for a cell of `n` tuples (its count): a fluent, derived, static or goal cell
+/// is shared among the lanes; any other cell (an action or history cell, whose tuples depend on one another) is written
+/// by lane 0 alone. Every lane's cursor advances past the cell.
 template<class I, bool Layered, class Group>
 MYMYR_HD void fill_cell_group(const Group& grp, const InstanceView& v, const Cell& c, const RowInput& in,
                               u64 entity_base, u64 auxiliary, u64 graph_tuple, FillCursor& cursor,
@@ -3576,12 +4416,14 @@ MYMYR_HD void fill_cell_group(const Group& grp, const InstanceView& v, const Cel
             fill_state_cell_group_dispatch<I, true>(grp, v, c, in, entity_base, auxiliary, pred, dst);
         return;
     }
-    if (Layered && n == 0)
+    if (n == 0)
         return;
-    if (grp.lane() == 0)
+    if (is_goal_op(c.op))
+        fill_goal_cell_group<I, Layered>(grp, v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst, n);
+    else if (grp.lane() == 0)
     {
         FillCursor mine = cursor;
-        fill_cell_at<I, Layered>(v, c, in, entity_base, auxiliary, graph_tuple, mine, out, dst);
+        fill_special_cell_at<I, Layered, false>(v, c, in, entity_base, auxiliary, graph_tuple, mine, out, dst);
     }
     advance_cursor(cursor, c, n);
 }
@@ -3605,7 +4447,7 @@ MYMYR_HD void fill_empty_relations(const Group& grp, I* offsets, I* arg_offsets,
 /// count_graph or count_graph_group wrote them, and are required: the cells are written one after the other, each by
 /// the whole group, from the positions the counts give. `virtual_scratch` is shared by the lanes (v.num_virtual
 /// words, or null without predicate virtual nodes). A graph with expansion rows is filled by fill_graph.
-template<class I, bool Layered, class Group>
+template<class I, bool Layered, bool Nodes = true, class Group>
 MYMYR_HD void fill_graph_group(const Group& grp, const InstanceView& v, const RowInput& in, u64 g, u64 tuple_base,
                                u64 arg_base, u64 entity_base, const GraphTotals& totals, const GraphOut<I>& out,
                                u64 target_base, u32* virtual_scratch, const u32* cell_counts, u64 history_base = 0,
@@ -3622,6 +4464,7 @@ MYMYR_HD void fill_graph_group(const Group& grp, const InstanceView& v, const Ro
     u64 tuples = tuple_base;
     u64 args = arg_base;
     u32 r = 0;
+    GoalRunCells runs;
     for (u32 i = 0; i < list.count; ++i)
     {
         const Cell& c = list.cells[i];
@@ -3634,18 +4477,33 @@ MYMYR_HD void fill_graph_group(const Group& grp, const InstanceView& v, const Ro
             if (counts)
                 counts[c.relation] = static_cast<I>(n);
         }
-        fill_cell_group<I, Layered>(grp, v, c, in, entity_base, auxiliary, tuples - tuple_base, cursor, out,
-                                    out.relation_args + args, n);
+        if (Nodes && carries_goal_node(c))
+            runs.add(i, args);
+        else
+            fill_cell_group<I, Layered>(grp, v, c, in, entity_base, auxiliary, tuples - tuple_base, cursor, out,
+                                        out.relation_args + args, n);
         tuples += n;
         args += static_cast<u64>(n) * c.arity;
         r = c.relation + 1;
+    }
+    if constexpr (Nodes)
+    {
+        u64 at = runs.args;
+        const auto cell_at = [&](u32 i, u32& n, I*& dst)
+        {
+            n = cell_counts[i];
+            dst = out.relation_args + at;
+            at += static_cast<u64>(n) * list.cells[i].arity;
+            return list.cells + i;
+        };
+        fill_goal_runs<I, Layered>(grp, v, list, in, runs, cell_at, entity_base, auxiliary, cursor, out);
     }
     fill_empty_relations<I>(grp, offsets, arg_offsets, counts, r, R, tuples, args);
 }
 
 /// fill_graph_positioned for the lanes of a group, with the counts of the graph's cells from `positions.count(segment)`
 /// (a cell with its tuples is written by the whole group, one cell after the other).
-template<class I, class Positions, bool Layered, class Group>
+template<class I, class Positions, bool Layered, bool Nodes = true, class Group>
 MYMYR_HD void fill_graph_positioned_group(const Group& grp, const InstanceView& v, const RowInput& in, u64 g,
                                           u64 entity_base, const GraphTotals& totals, const GraphOut<I>& out,
                                           const Positions& positions, u64 target_base, u32* virtual_scratch,
@@ -3659,6 +4517,7 @@ MYMYR_HD void fill_graph_positioned_group(const Group& grp, const InstanceView& 
     I* counts = out.relation_counts ? out.relation_counts + g * R : nullptr;
     u64 graph_tuple = 0;
     u32 r = 0;
+    GoalRunCells runs;
     for (u32 i = 0; i < list.count; ++i)
     {
         const Cell& c = list.cells[i];
@@ -3673,10 +4532,25 @@ MYMYR_HD void fill_graph_positioned_group(const Group& grp, const InstanceView& 
             if (grp.lane() == 0)
                 counts[c.relation] = static_cast<I>(n);
         }
-        fill_cell_group<I, Layered>(grp, v, c, in, entity_base, auxiliary, graph_tuple, cursor, out,
-                                    out.relation_args + positions.args(segment, c.relation), n);
+        I* const dst = out.relation_args + positions.args(segment, c.relation);
+        if (Nodes && carries_goal_node(c))
+            runs.add(i, 0);
+        else
+            fill_cell_group<I, Layered>(grp, v, c, in, entity_base, auxiliary, graph_tuple, cursor, out, dst, n);
         graph_tuple += n;
         r = c.relation + 1;
+    }
+    if constexpr (Nodes)
+    {
+        const auto cell_at = [&](u32 i, u32& n, I*& dst)
+        {
+            const Cell& c = list.cells[i];
+            const u64 segment = cell_segment(true, g, c.relation, out.graphs, R);
+            n = positions.count(segment);
+            dst = out.relation_args + positions.args(segment, c.relation);
+            return list.cells + i;
+        };
+        fill_goal_runs<I, Layered>(grp, v, list, in, runs, cell_at, entity_base, auxiliary, cursor, out);
     }
     if (counts)
         for (u32 q = r + grp.lane(); q < R; q += grp.size())
@@ -3691,19 +4565,17 @@ MYMYR_HD void fill_graph_positioned_group(const Group& grp, const InstanceView& 
 // node_offsets[g] + j, where node_offsets[g] is the graph's entity base plus the tuples of the graphs before it, so the
 // node of the batch-global entity e of graph g is e + (the tuples before g).
 //
-// The label of an entity node is its role (0 to 8), or, for an object that is one of the first `constants` objects (the
-// domain's constants), 9 + R + its id; the label of an atom node is 9 + the id of its relation. For every tuple t (atom
-// node a) and every position k of its relation, the entity e at that position gives two edges: e -> a with label k and
-// a -> e with label K + k, K the largest encoded arity of a relation. A graph's edges are all its forward edges in
-// (tuple, position) order, then all its reverse edges in the same order: the edges of graph g start at 2 * (the
-// arguments before g), and the argument i of the graph (counted in graph-major tuple order) has the forward edge
-// 2 * (the arguments before g) + i and the reverse edge 2 * (the arguments before g) + (the graph's arguments) + i.
+// The label of an entity node is its role (below N, the roles the schema lists: SimpleParams::roles), or, for an object
+// that is one of the first `constants` objects (the domain's constants), N + R + its id; the label of an atom node is N
+// + the id of its relation. For every tuple t (atom node a) and every position k of its relation, the entity e at that
+// position gives two edges: e -> a with label k and a -> e with label K + k, K the largest encoded arity of a relation.
+// A graph's edges are all its forward edges in (tuple, position) order, then all its reverse edges in the same order:
+// the edges of graph g start at 2 * (the arguments before g), and the argument i of the graph (counted in graph-major
+// tuple order) has the forward edge 2 * (the arguments before g) + i and the reverse edge 2 * (the arguments before g)
+// + (the graph's arguments) + i.
 //
 // The emitters read the arguments that the relation fill has written, so they follow it graph by graph with the cells'
 // counts of the graph.
-
-/// The roles that label an entity node (EntityRole): atom labels follow them.
-inline constexpr u32 k_simple_roles = 9;
 
 /// The vocabulary of the Simple graph.
 struct SimpleParams
@@ -3711,6 +4583,7 @@ struct SimpleParams
     u32 relations;  // R: the relations of the schema
     u32 max_arity;  // K: the largest encoded arity of a relation
     u32 constants;  // the objects that get a label of their own (constant_labels), else 0
+    u32 roles;      // N: the entity roles that label nodes (EncodingSchema::simple_roles); atom labels follow them
 };
 
 /// Where the Simple graph is written: pointers to the batch arrays.
@@ -3746,7 +4619,7 @@ MYMYR_HD void simple_fill_entities_group(const Group& grp, const SimpleParams& p
 {
     i32* label = out.node_label + graph.entity_base + graph.tuple_base;
     const u8* role = entity_role + graph.entity_base;
-    const i32 constants_at = static_cast<i32>(k_simple_roles + params.relations);
+    const i32 constants_at = static_cast<i32>(params.roles + params.relations);
     for (u64 j = grp.lane(); j < graph.entities; j += grp.size())
         label[j] = role[j] == k_role_object && j < params.constants ? constants_at + static_cast<i32>(j)
                                                                     : static_cast<i32>(role[j]);
@@ -3768,7 +4641,7 @@ MYMYR_HD void simple_emit_cell_bulk(const SimpleParams& params, const SimpleOut<
     const u64 shift = graph.tuple_base, reverse = graph.args;
     const i32 back = static_cast<i32>(params.max_arity);
     for (u32 k = 0; k < n; ++k)
-        out.node_label[first_atom + k] = static_cast<i32>(k_simple_roles + relation);
+        out.node_label[first_atom + k] = static_cast<i32>(params.roles + relation);
     I* const source = out.edge_source + 2 * graph.arg_base + graph_arg;
     I* const target = out.edge_target + 2 * graph.arg_base + graph_arg;
     i32* const label = out.edge_label + 2 * graph.arg_base + graph_arg;
@@ -3815,7 +4688,7 @@ MYMYR_HD void simple_emit_cell_group(const Group& grp, const SimpleParams& param
                                      const SimpleGraph& graph, u32 relation, u32 arity, u32 n, const I* args,
                                      u64 graph_tuple, u64 graph_arg)
 {
-    const i32 atom_label = static_cast<i32>(k_simple_roles + relation);
+    const i32 atom_label = static_cast<i32>(params.roles + relation);
     const i32 back = static_cast<i32>(params.max_arity);
     const u64 shift = graph.tuple_base;
     I* const forward_source = out.edge_source + 2 * graph.arg_base + graph_arg;

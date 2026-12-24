@@ -10,13 +10,12 @@ uint64 and int64 words are accepted too, and int32 halves. Subgoal layers and hi
 per layer, ``[N, L, 2 W]`` (or ``[N, L, W]`` words), with the forms of ``FlatRelationEncoder.encode``.
 
 Capacities: shapes are static under ``jax.jit``, so a traced call needs ``capacities=dict(graphs=, entities=, args=,
-targets=, history=)`` (``targets`` only with target sources, ``history`` only with history steps): the variable-size
-arrays have the capacities' sizes, the true
-sizes and the overflow flags are in ``batch.device_sizes``, and a batch that does not fit is all zero with its flag
-set. An eager call without capacities waits once for the batch's sizes: it encodes at the capacities held for the encoder
-and the number of rows (the first call counts the batch to find them, rounded up to powers of two), encodes again at
-larger ones if the batch did not fit, and cuts the arrays to the batch. The held capacities only grow, so batches of
-similar sizes share one compiled call.
+targets=, history=)`` (``targets`` only for a schema with targets, ``history`` only with history steps): the
+variable-size arrays have the capacities' sizes, the true sizes and the overflow flags are in ``batch.device_sizes``,
+and a batch that does not fit is all zero with its flag set. An eager call without capacities waits once for the batch's
+sizes: it encodes at the capacities held for the encoder and the number of rows (the first call counts the batch to find
+them, rounded up to powers of two), encodes again at larger ones if the batch did not fit, and cuts the arrays to the
+batch. The held capacities only grow, so batches of similar sizes share one compiled call.
 
 Handles: the target finds the encoder through the FFI handle registry. :func:`register` enters an encoder (``encode``
 does so on first use) for as long as the encoder lives: the registry does not keep it alive, and collecting the encoder
@@ -44,6 +43,10 @@ ids and fields among them (``batch.<collection>_offsets``, ...), with ``capaciti
 (which optional operands a call passes) and shape is its own compiled call. Its batch is version 2 and its
 ``device_sizes`` add the entities of each collection.
 
+``mymyr.encoding.literal_slots``, ``literal_masks``, ``literal_keys``, ``goal_of_target``, ``goal_masks_of`` and
+``target_mask`` take JAX arrays and batches, also under ``jax.jit``: the lookup of literals is the target
+``mymyr_literal_slots``.
+
 An invalid row (a task id outside the table, a row narrower than its instance, an input outside its bounds) counts as
 an empty graph: the size words hold the sizes of the valid rows with the flag 4 (and the capacity and index flags of
 those sizes), and every other array is zero, on the CPU and on CUDA alike, as the device encoder reports them.
@@ -64,7 +67,8 @@ from mymyr._core import _encoding_jax
 from mymyr._core._encoding import definition_index
 from mymyr._waits import to_numpy
 from mymyr.encoding import _device
-from mymyr.encoding._literals import GoalMasks, LayerMasks
+from mymyr.encoding._device_actions import actions_bound
+from mymyr.encoding._literals import GoalMasks, LayerMasks, LiteralKind
 from mymyr.encoding._suite import SuiteEncoder
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
@@ -224,6 +228,120 @@ def _registration(encoder: Any) -> tuple[int, _Registration]:
     handle = register(encoder)
     with _lock:
         return handle, _registrations[handle]
+
+
+# ------------------------------------------------------------------------------------------------ the literals
+
+
+def _any_array(value: Any, name: str) -> Any:
+    """A JAX array as it is, everything else in NumPy."""
+    return value if isinstance(value, jax.Array) else host_array(value, name)
+
+
+_lookups: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+
+
+def _lookup_handle(encoder: Any) -> int:
+    """The handle under which mymyr_literal_slots finds ``encoder``: its registration, or one for the lookup alone for
+    an encoder that the encode targets do not take."""
+    if isinstance(encoder, int) and not isinstance(encoder, bool):
+        return _registration(encoder)[0]
+    if not hasattr(encoder, "schema") or not hasattr(encoder, "table"):
+        raise TypeError("mymyr: encoding: literals in JAX arrays need an encoder")
+    handle = registered(encoder)
+    if handle is not None:
+        return handle
+    with _lock:
+        handle = _lookups.get(encoder)
+        if handle is None:
+            handle = _lookups[encoder] = _encoding_jax.register(encoder, True)
+            weakref.finalize(encoder, _encoding_jax.unregister, handle).atexit = False
+    return handle
+
+
+@where_its_arrays_are
+def _literal_slots(encoder: Any, predicates: Any, objects: Any, task_ids: Any = None) -> tuple[Any, Any, Any]:
+    """``mymyr.encoding.literal_slots`` of JAX arrays: (kinds uint8 [N], slots int32 [N], status uint32 scalar)."""
+    _ffi.register()
+    handle = _lookup_handle(encoder)
+    predicates = _any_array(predicates, "predicates")
+    if predicates.ndim != 1:
+        raise _error(f"predicates must be [N], not {list(predicates.shape)}")
+    n = predicates.shape[0]
+    objects = _any_array(objects, "objects")
+    if objects.size == 0 and objects.ndim < 2:
+        objects = objects.reshape(n, 0)
+    operands = []
+    for value, name, ndim in ((predicates, "predicates", 1), (objects, "objects", 2), (task_ids, "task_ids", 1)):
+        if value is None:
+            value = jnp.zeros((0,), jnp.int32)
+        value = _any_array(value, name)
+        if value.size and not jnp.issubdtype(value.dtype, jnp.integer):
+            raise TypeError(f"mymyr: encoding: {name} must hold integers, not {value.dtype}")
+        if value.ndim != ndim or value.shape[0] != n and not (name == "task_ids" and task_ids is None):
+            raise _error(f"{name} has shape {list(value.shape)}: it needs one row per literal ({n})")
+        narrow = jnp.asarray(value.astype(jnp.int32))
+        if _wider_than_int32(value.dtype):  # -2 is no predicate, object or task
+            narrow = jnp.where(_outside_int32_traced(value), jnp.int32(-2), narrow)
+        operands.append(narrow)
+    if task_ids is None and n and _encoding_jax.info(handle)["instances"] != 1:
+        raise _error("task_ids are required for a table of several instances")
+    shapes = [jax.ShapeDtypeStruct((n,), jnp.uint8), jax.ShapeDtypeStruct((n,), jnp.int32),
+              jax.ShapeDtypeStruct((2,), jnp.uint32)]
+    kinds, slots, status = jax.ffi.ffi_call(
+        "mymyr_literal_slots", shapes, vmap_method="sequential",
+        input_layouts=[tuple(range(a.ndim)) for a in operands], output_layouts=[(0,)] * 3,
+    )(*operands, handle=np.int64(handle))  # fmt: skip
+    return kinds, slots, status[0]
+
+
+@where_its_arrays_are
+def _literal_masks(encoder: Any, predicates: Any, objects: Any, positive: Any, rows: Any, num_rows: int,
+                   task_ids: Any, layers: Any, num_layers: int) -> tuple[Any, ...]:
+    """``mymyr.encoding.literal_masks`` of JAX arrays: pos, neg, derived_pos, derived_neg (uint32 halves
+    [num_rows, num_layers, words]), unsatisfiable bool [num_rows, num_layers] and the status."""
+    from mymyr.encoding._goals import _slots_of
+
+    if num_rows < 0 or num_layers < 0:
+        raise _error("num_rows and num_layers must not be negative")
+    predicates = _any_array(predicates, "predicates")
+    count, info = predicates.shape[0] if predicates.ndim == 1 else -1, _slots_of(encoder)
+    given = {"positive": positive, "rows": rows, "layers": jnp.zeros(count, jnp.int32) if layers is None else layers}
+    given = {name: jnp.asarray(_any_array(value, name)) for name, value in given.items()}
+    for name, value in given.items():
+        if value.shape != (count,):
+            raise _error(f"{name} has shape {list(value.shape)}, expected [{count}]")
+    rows, layers, positive = given["rows"], given["layers"], given["positive"] != 0
+    row_known = (rows >= 0) & (rows < num_rows)
+    known = row_known & (layers >= 0) & (layers < num_layers)
+    wrong, instances = ~known.all(), None
+    if task_ids is not None:
+        task_ids = jnp.asarray(_any_array(task_ids, "task_ids"))
+        if task_ids.shape != (num_rows,):
+            raise _error(f"task_ids has shape {list(task_ids.shape)}, expected [{num_rows}]")
+        wrong |= ((task_ids < 0) | (task_ids >= info.counts.shape[0])).any()
+        instances = jnp.full(count, -1, jnp.int32) if num_rows == 0 else \
+            jnp.where(row_known, task_ids[jnp.where(row_known, rows, 0)], -1)
+    kinds, slots, status = _literal_slots(encoder, predicates, objects, instances)
+    kinds = jnp.where(known, kinds, int(LiteralKind.INVALID))
+    row, layer = (jnp.where(known, at, 0) for at in (rows, layers))
+
+    def bits(where: Any, words: int) -> Any:
+        """The bits of the slots of the literals ``where``: a literal elsewhere has an index that the scatter drops."""
+        size = 64 * words
+        held = jnp.zeros((num_rows, num_layers, size), jnp.bool_)
+        held = held.at[row, layer, jnp.where(where, slots, size)].set(True, mode="drop")
+        halves = held.reshape(num_rows, num_layers, 2 * words, 32).astype(jnp.uint32)
+        return (halves << jnp.arange(32, dtype=jnp.uint32)).sum(-1, dtype=jnp.uint32)
+
+    fluent, derived = kinds == int(LiteralKind.FLUENT), kinds == int(LiteralKind.DERIVED)
+    holds = kinds == int(LiteralKind.STATIC_TRUE)
+    fixed = holds | (kinds == int(LiteralKind.STATIC_FALSE)) | (kinds == int(LiteralKind.UNREACHABLE))
+    failed = jnp.zeros((num_rows, num_layers), jnp.bool_)
+    failed = failed.at[jnp.where(fixed & (holds != positive), row, num_rows), layer].set(True, mode="drop")
+    masks = [bits(kind & (positive == sign), words)
+             for kind, words in ((fluent, info.words), (derived, info.derived_words)) for sign in (True, False)]
+    return *masks, failed, status | jnp.where(wrong, 4, 0).astype(status.dtype)
 
 
 # ------------------------------------------------------------------------------------------------ the batch
@@ -961,8 +1079,8 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
     kept = None
     if actions is not None:
         ids = _task_ids(task_ids, graphs, reg.info["instances"])
-        actions, kept = _action_operands(encoder, reg, actions, rows, ids, count, None if caps is None else caps[0],
-                                         successors, expansion)
+        bound = None if caps is None else actions_bound(encoder, {"graphs": graphs, **capacities})
+        actions, kept = _action_operands(encoder, reg, actions, rows, ids, count, bound, successors, expansion)
     slots = _call.operands(encoder, rows, task_ids, derived=derived, goals=goals, subgoals=subgoals,
                            history=history, actions=actions, inputs=inputs, live=live)
     reg.template.complete(slots, graphs, lambda shape, dtype: jnp.zeros(shape, _CALL_INPUTS[dtype]))
@@ -1080,10 +1198,11 @@ def _given_rows(actions: Any, graphs: int, label_width: int) -> ActionRows:
 
 
 def _action_operands(encoder: Any, reg: _Registration, actions: Any, rows: Any, ids: Any, live: Any,
-                     entities: Optional[int], successors: Optional[int],
+                     bound: Optional[int], successors: Optional[int],
                      expansion: dict) -> tuple[ActionRows, Optional[ActionRows]]:
-    """The expansion rows that a call encodes and those its batch keeps (of ``actions=True``). ``entities`` is the
-    entity capacity, None for an exact batch of concrete rows; ``expansion`` the options of the expansion."""
+    """The expansion rows that a call encodes and those its batch keeps (of ``actions=True``). ``bound`` is the most
+    encoded actions of its capacities (``actions_bound``), None for an exact batch of concrete rows; ``expansion`` the
+    options of the expansion."""
     from mymyr.encoding._device_actions import table_of
 
     if not reg.options["include_actions"]:
@@ -1094,18 +1213,18 @@ def _action_operands(encoder: Any, reg: _Registration, actions: Any, rows: Any, 
     graphs = int(rows.shape[0])
     if actions is not True:
         return _given_rows(actions, graphs, table.label_width), None
-    return _expanded(encoder, reg, table, rows, ids, live, entities, successors, expansion)
+    return _expanded(encoder, reg, table, rows, ids, live, bound, successors, expansion)
 
 
-def _expanded(encoder: Any, reg: _Registration, table: Any, rows: Any, ids: Any, live: Any, entities: Optional[int],
+def _expanded(encoder: Any, reg: _Registration, table: Any, rows: Any, ids: Any, live: Any, bound: Optional[int],
               successors: Optional[int], expansion: dict) -> tuple[ActionRows, ActionRows]:
     """The rows of the expansion of the states, over ``table`` (the encoder's instances), as a call takes them and as
-    its batch keeps them. They differ without an entity capacity: the call takes arrays with some room, so that batches
-    of similar sizes share its compiled form, and the batch keeps exactly the rows."""
+    its batch keeps them. They differ without capacities (``bound`` None): the call takes arrays with some room, so that
+    batches of similar sizes share its compiled form, and the batch keeps exactly the rows."""
     if ids is not None and ids.shape[0] != rows.shape[0]:
         ids = None  # a table of one instance
-    if entities is not None:
-        given = bounded_rows(encoder, table, rows, ids, entities, successors=successors, live=live, **expansion)
+    if bound is not None:
+        given = bounded_rows(encoder, table, rows, ids, bound, successors=successors, live=live, **expansion)
         return given, given
     if _traced(rows, *(() if ids is None else (ids,))):
         raise _need_capacities(reg)
@@ -1127,15 +1246,15 @@ def observed_actions(encoder: Any, table: Any, states: Any, ids: Any, capacities
     _, reg = _registration(encoder)
     rows = _halves(states, "states", True)
     ids = _task_ids(ids, int(rows.shape[0]), reg.info["instances"])
-    if capacities is None:
-        entities = None
-    elif reg.layout.custom:
-        from mymyr.encoding import _call
+    if capacities is not None:  # the encoding refuses malformed ones, but the expansion comes before it
+        if reg.layout.custom:
+            from mymyr.encoding import _call
 
-        entities = _call.capacities_of(encoder, {k: c for k, c in capacities.items() if k != "graphs"})[0]
-    else:
-        entities = _device._capacities(capacities, reg.layout)[1]
-    return _expanded(encoder, reg, table, rows, ids, live, entities, successors, expansion)
+            _call.capacities_of(encoder, {k: c for k, c in capacities.items() if k != "graphs"})
+        else:
+            _device._capacities(capacities, reg.layout)
+    bound = None if capacities is None else actions_bound(encoder, {"graphs": int(rows.shape[0]), **capacities})
+    return _expanded(encoder, reg, table, rows, ids, live, bound, successors, expansion)
 
 
 @where_its_arrays_are
@@ -1185,8 +1304,9 @@ def encode(
     actions: True encodes the actions of the rows, for a schema with action relations: the call expands them
     (``mymyr.rl.jax.expand_flat`` over the encoder's table, with the ``drop_noops`` and ``witness_pruning`` of the
     environment that takes the actions) and the batch keeps the labels of the expansion as ``batch.action_rows`` (an
-    :class:`ActionRows`). With capacities the expansion is bounded too: the kept rows by the rows that ``entities``
-    action entities can stand for, the successors before ``drop_noops`` drops any by the optional key ``successors``
+    :class:`ActionRows`). With capacities the expansion is bounded too: the kept rows by the rows that the most actions
+    of the batch can stand for (``entities`` action entities, or for actions without nodes as many as ``args`` has
+    arguments for), the successors before ``drop_noops`` drops any by the optional key ``successors``
     (default: the same rows); a batch whose expansion exceeds them overflows (its capacity flag, all arrays zero). On a
     CUDA device it waits for nothing unless ``mymyr.rl.jax.expand_unsupported`` gives a reason for the encoder's table.
     Otherwise ``actions`` are the rows of an expansion in canonical order: ``offsets`` [N + 1], ``schema`` [M],
@@ -1195,7 +1315,7 @@ def encode(
     encoded: the batch is all zero, with the capacity flag for an expansion that overflowed and the input flag for one
     with an invalid row. False is None.
 
-    capacities: ``dict(graphs=, entities=, args=, targets=, history=)`` (``targets`` only with target sources,
+    capacities: ``dict(graphs=, entities=, args=, targets=, history=)`` (``targets`` only for a schema with targets,
     ``history`` only with history steps; ``graphs`` at least N), required under ``jax.jit``: the arrays have static
     shapes, the true sizes are in ``batch.device_sizes`` and a batch that does not fit is all zero with its flag set.
     Without capacities (eager calls only) the call waits once for the batch's sizes, raises ``ValueError`` for an
@@ -1271,8 +1391,8 @@ def encode(
         own = reg.encoder()
         if own is None:
             raise _error(f"the encoder of handle {handle} was collected")
-        given, kept = _action_operands(own, reg, actions, rows, ids, count, None if caps is None else caps[1],
-                                       successors, expansion)
+        bound = None if caps is None else actions_bound(own, dict(zip(("graphs", "entities", "args"), caps)))
+        given, kept = _action_operands(own, reg, actions, rows, ids, count, bound, successors, expansion)
         action_operands = tuple(none if a is None else a for a in (given.offsets, given.schema, given.binding,
                                                                    given.parent, given.index, given.status))
     operands = (rows, ids, derived_words, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg, *layers, *steps[:6],

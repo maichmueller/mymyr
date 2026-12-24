@@ -26,6 +26,21 @@ _CATALOG = {
 }
 
 
+def stored_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    """The options of a stored schema or encoder as this build's keyword arguments.
+
+    A form that names its targets ``target_sources`` has goal nodes in the plain goal relation alone and the unsatisfied
+    goals of a horizon at every state node."""
+    out = dict(options)
+    if "target_sources" in out:
+        targets = tuple(out.pop("target_sources"))
+        out["targets"] = targets
+        if "goal" in targets or "subgoal" in targets:
+            out["goal_node_in"] = "plain"
+        out["unsatisfied_at"] = "states"
+    return out
+
+
 def _plain(value: Any) -> Any:
     """`value` with tuples and sets as lists, so that it equals its own JSON round trip."""
     if isinstance(value, dict):
@@ -35,25 +50,19 @@ def _plain(value: Any) -> Any:
     return value
 
 
-# options written only while they are on, so that the record of a schema without them is read by a build that does
-# not have them (as an encoder's pickle leaves them out)
-_WRITTEN_WHEN_ON = ("history_actions", "history_order")
-
 # the options that only choose how a batch is stored: a custom schema's record holds them beside its definition
 _PHYSICAL = ("layout", "index_dtype", "numeric_dtype", "emit_counts", "entity_arrays", "statics", "outputs",
              "constant_labels")
 
-# the members of a custom schema's record beyond the catalog
-_CUSTOM = (("spec", dict), ("physical", dict), ("roles", dict), ("signature", dict), ("fields", dict))
+# the members of a custom schema's record beyond the catalog that rebuild and check it
+_CUSTOM = (("spec", dict), ("physical", dict), ("roles", dict), ("fields", dict))
 
 
 def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
     """The serialized form of a schema, a dictionary that ``json`` writes and reads back unchanged:
 
     - ``version``: the version of the catalog rules (``schema.version``);
-    - ``options``: the schema's options in normal form (``schema.options``), including ``repeated_literals``;
-      ``history_actions`` and ``history_order`` only while they are on (a record without them rebuilds a schema with
-      them off);
+    - ``options``: the schema's options in normal form (``schema.options``);
     - ``fingerprint``: ``schema.schema_fingerprint`` as 16 hex digits (the unsigned 64-bit value);
     - ``catalog``: the relations in id order, one list per column: ``names``, ``arities``, ``logical_arities``,
       ``lanes``, ``signs``, ``levels``, ``derivations`` and ``slot_roles`` (a list of role codes per relation, named
@@ -70,7 +79,8 @@ def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
       outputs, constant_labels);
     - ``roles``: the names of its ``entity``, ``slot`` and ``target`` role codes (the built-in ones, then the
       definition's collections);
-    - ``signature``: ``schema.signature``, the operands and results of an encode call;
+    - ``signature``: ``schema.signature``, the operands and results of an encode call, for readers without the library
+      (the definition determines it, so ``schema_from_dict`` does not compare it);
     - ``fields``: the exported fields of each collection, by collection name.
 
     Its fingerprint covers the definition and the domain's resolution of it, and no physical option.
@@ -94,8 +104,7 @@ def schema_to_dict(schema: EncodingSchema) -> dict[str, Any]:
         }
     return {
         "version": schema.version,
-        "options": {key: value for key, value in _plain(schema.options).items()
-                    if value or key not in _WRITTEN_WHEN_ON},
+        "options": _plain(schema.options),
         "fingerprint": f"{schema.schema_fingerprint & (2**64 - 1):016x}",
         "catalog": {key: _plain(getattr(schema, attribute)) for key, attribute in _CATALOG.items()},
     }
@@ -143,7 +152,9 @@ def schema_from_dict(record: Mapping[str, Any], table: TaskTable | Any) -> Encod
     """The schema that ``record`` (the output of ``schema_to_dict``, also after a JSON round trip) describes, built over
     ``table`` (a Task, TaskHandle or one-domain TaskTable of the domain it was made for) with the record's options
     (of a custom schema's record: its definition, bound with its physical options; ``schema.spec`` then gives the
-    definition's handles by name and kind, and ``schema.relation_id`` takes them).
+    definition's handles by name and kind, and ``schema.relation_id`` takes them). A record whose options name
+    ``target_sources`` describes goal nodes in the plain goal relations alone, and the unsatisfied goals of a horizon at
+    every state node.
 
     Raises ``ValueError`` ("mymyr: encoding: ...") for a malformed record, for a record of another version of the
     catalog rules, and when the schema rebuilt over ``table`` does not have the record's fingerprint or catalog (the
@@ -156,7 +167,7 @@ def schema_from_dict(record: Mapping[str, Any], table: TaskTable | Any) -> Encod
         if custom:
             schema = _core.EncodingSchema(table, spec=_core.EncodingSpec.from_dict(record["spec"]), **record["physical"])
         else:
-            schema = _core.EncodingSchema(table, **record["options"])
+            schema = _core.EncodingSchema(table, **stored_options(record["options"]))
     except TypeError as error:
         _core.EncodingSchema(table)  # a table that is no table keeps its TypeError
         raise _bad(f"the schema record's options are not options of this build: {error}") from error

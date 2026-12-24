@@ -348,14 +348,18 @@ TEST(EncodingSpec, AnUneditedPresetBindsToTheSchemaOfItsOptions)
     vary([](FlatOptions& o) { o.nullary = Nullary::Omit; });
     vary([](FlatOptions& o) { o.predicate_virtual_nodes = true; });
     vary([](FlatOptions& o) { o.include_actions = false; });
-    vary([](FlatOptions& o) { o.targets = {TargetSource::Action}; });
-    vary([](FlatOptions& o) { o.targets = {TargetSource::Goal}; });
+    vary([](FlatOptions& o) { o.targets = {NodeKind::Action}; });
+    vary([](FlatOptions& o) { o.targets = {NodeKind::Goal}; });
+    vary([](FlatOptions& o) { o.targets = {{NodeKind::Goal, GoalDerivation::Unsatisfied}}; });
+    vary([](FlatOptions& o) { o.nodes = {{NodeKind::Object}}; });
     vary([](FlatOptions& o) { o.layout = Layout::Relation; });
     vary([](FlatOptions& o) { o.index = IndexType::I64; });
     vary([](FlatOptions& o)
     {
         o.max_goal_level = 2;
-        o.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::History, TargetSource::Action};
+        o.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied};
+        o.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::History, NodeKind::Action};
+        o.goal_node_in = GoalNodeIn::Plain;
         o.history = true;
         o.layout = Layout::Relation;
         o.index = IndexType::I64;
@@ -412,21 +416,21 @@ TEST(EncodingSchema, ACustomSchemaExtendsItsPresetCatalog)
     // the collection's codes follow the built-in ones
     const auto entity_roles = schema->entity_role_names();
     const auto slot_roles = schema->slot_role_names();
-    ASSERT_EQ(entity_roles.size(), k_entity_role_names.size() + 1);
+    ASSERT_EQ(entity_roles.size(), k_basic_entity_roles + 1);
     EXPECT_EQ(entity_roles.back(), "step");
-    ASSERT_EQ(slot_roles.size(), k_slot_role_names.size() + 1);
+    ASSERT_EQ(slot_roles.size(), k_basic_slot_roles + 1);
     EXPECT_EQ(slot_roles.back(), "step_slot");
-    EXPECT_EQ(schema->target_group_names().size(), k_target_group_names.size());
+    EXPECT_EQ(schema->target_group_names().size(), k_basic_target_groups);
     ASSERT_EQ(schema->custom_collections().size(), 1u);
-    EXPECT_EQ(schema->custom_collections()[0].entity_role, k_entity_role_names.size());
-    EXPECT_EQ(schema->custom_collections()[0].slot_role, k_slot_role_names.size());
+    EXPECT_EQ(schema->custom_collections()[0].entity_role, k_basic_entity_roles);
+    EXPECT_EQ(schema->custom_collections()[0].slot_role, k_basic_slot_roles);
     const u32 next = schema->find(e.next_step);
-    const SlotRole step_slot = static_cast<SlotRole>(k_slot_role_names.size());
+    const SlotRole step_slot = static_cast<SlotRole>(k_basic_slot_roles);
     EXPECT_EQ(roles(*schema, next), (std::vector<SlotRole>{step_slot, step_slot}));
     EXPECT_EQ(schema->relation(next).logical_arity, 0u);
     EXPECT_EQ(schema->relation(next).arity, 2u);
     // the built-in schema keeps its names
-    EXPECT_EQ(builtin->entity_role_names().size(), k_entity_role_names.size());
+    EXPECT_EQ(builtin->entity_role_names().size(), k_basic_entity_roles);
 
     // without a preset the catalog holds the definition's relations alone
     const Example alone = worked_example();
@@ -678,7 +682,7 @@ TEST(EncodingSchema, RoleCodesOfCollectionsFitAByte)
             (void)spec.entities("c" + std::to_string(1000 + c), trace, trace.source_index());
         return EncodingSchema::create(d, spec);
     };
-    const u32 most = k_max_role_codes - static_cast<u32>(k_entity_role_names.size());
+    const u32 most = k_max_role_codes - static_cast<u32>(k_basic_entity_roles);
     const auto full = with(most);
     EXPECT_EQ(full->entity_role_names().size(), k_max_role_codes);
     EXPECT_EQ(full->entity_role_names().back(), "c" + std::to_string(1000 + most - 1));

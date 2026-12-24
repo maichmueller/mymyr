@@ -21,6 +21,7 @@ These pages describe the Python package, optional CUDA backend, plain-C API and 
 - [CUDA](cuda.md): device requirements, supported operations and current task limits.
 - [C API](c-api.md): the versioned `mymyr/ext.h` function table and a C consumer.
 - [C++ package](cpp-package.md): install layout, CMake targets and a downstream consumer.
+- [Release notes](release-notes.md): changed defaults and options, and what they mean for stored models.
 
 The executable Python scripts are in [`examples/`](../examples/). They use PDDL fixtures from `tests/data/` so they can
 run from the repository root.

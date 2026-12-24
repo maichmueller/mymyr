@@ -16,6 +16,7 @@ def _exercise_ops(task_path, traced=None):
     import torch
 
     import mymyr
+    from encoding_options import UNDIVIDED
     from mymyr import encoding, rl
     from mymyr.encoding import _call
     from mymyr.rl import torch as rt
@@ -37,7 +38,7 @@ def _exercise_ops(task_path, traced=None):
                   if name.startswith("mymyr::")}
     task = mymyr.Task.from_text(task_path)
     table = rl.TaskTable([task])
-    encoder = encoding.FlatRelationEncoder(table, target_sources=("action", "goal"))
+    encoder = encoding.FlatRelationEncoder(table, targets=("action", "goal"), **UNDIVIDED)
     templates = rl.lifted_goal_templates(task)
     handles = [rt.register(obj) for obj in (table, encoder, templates)]
     table_handle, encoder_handle, template_handle = handles
@@ -96,6 +97,7 @@ def _exercise_ops(task_path, traced=None):
                 "encode_flat": (encoder_handle, states, *([None] * 16), 2, 256, 1024, 256, 0),
                 "encode_flat_v2": (encoder_handle, operands, [256, 1024, 256, 0]),
                 "literal_slots": (encoder_handle, predicates, objects),
+                "goal_masks_of": (table_handle, torch.tensor([0, -1], device=device), parents.new_zeros(2)),
                 "literal_masks": (encoder_handle, predicates, objects, positive, parents, 2),
             }
             assert set(args) == registered, (registered - args.keys(), args.keys() - registered)

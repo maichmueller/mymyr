@@ -51,8 +51,11 @@ namespace mymyr::encoding
 {
 enum class PredicateKind : u8;
 
-/// Version of the serialized form of a definition (SpecProgram::canonical); part of the fingerprint.
-inline constexpr u32 k_spec_format = 1;
+/// The newest format of the serialized form of a definition (SpecProgram::canonical); part of the fingerprint. A text
+/// has the oldest format that can say it. Format 1 names the targets of its preset in `target_sources`: one node for
+/// each target, those of the goals in the plain relations alone, and a node for each action of the action relations.
+/// Format 2 has `nodes`, `targets` and `goal_node_in` in its place, for every other choice of nodes.
+inline constexpr u32 k_spec_format = 2;
 
 /// The kinds of inputs a call passes beside the states. Each kind has a fixed array form (SpecProgram::Input).
 enum class InputKind : u8
@@ -751,7 +754,7 @@ public:
     /// the encoder's: see PhysicalOptions).
     [[nodiscard]] static EncodingSpec preset(const FlatOptions& options);
     /// The definition that `canonical` (SpecProgram::canonical) serializes, frozen. Throws std::invalid_argument for a
-    /// malformed text, another format version and a definition that the builder would refuse (including cyclic or
+    /// malformed text, a format it does not know and a definition that the builder would refuse (including cyclic or
     /// dangling references).
     [[nodiscard]] static EncodingSpec from_canonical(std::string_view canonical);
 
@@ -795,7 +798,7 @@ public:
     /// history cells when the preset's history runs as declarations: the sequence `history` (keep_last the
     /// history_max_steps, or every step) with the fields `dt`, `observed` (SignedMasks) and, with history_actions,
     /// `taken` (TaggedBinding); the collection `history` of its steps (the built-in history steps and arrays); the
-    /// relations of event_relations with EventNames::history() (history targets with "history" target sources); and
+    /// relations of event_relations with EventNames::history() (targets if the preset's `targets` name "history"); and
     /// with history_order `_hist_next_` over the pairs (0, 1). Throws std::invalid_argument for options without
     /// history.
     [[nodiscard]] static EncodingSpec preset_history(const FlatOptions& options);

@@ -472,7 +472,7 @@ TEST(EncodingCall, TheRowsOfAnExpansionAreTheActionsOfTheCapacityForm)
 {
     const auto table = blocks();
     FlatOptions options = test::encoder_options();
-    options.targets = {TargetSource::Action};
+    options.targets = {NodeKind::Action};
     const auto encoder = FlatEncoder::create(table, options);
     const WorkedRows w = walked_rows(*table);
     WorkedActions a;

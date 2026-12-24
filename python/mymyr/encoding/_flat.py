@@ -8,8 +8,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-import numpy as np
-
 from mymyr._core import State
 from mymyr._core._encoding import FlatRelationEncoder
 from mymyr._core._rl import TaskTable
@@ -104,14 +102,14 @@ def bounded_batch(encoder: Any, batch: Any, expansion: Any, capacities: dict | N
     """``batch``, the encoding of rows in host memory with the actions of their ``expansion``, as a device reports it:
     with the labels of the expansion as its ``action_rows``, and all zero with ``capacity_overflow`` where the expansion
     exceeds what the call's ``capacities`` and ``successors`` (``split_successors``) allow it."""
-    from mymyr.encoding._device_actions import action_capacity, bound_status, framework_of, overflowed
+    from mymyr.encoding._device_actions import action_capacity, actions_bound, bound_status, framework_of, overflowed
     from mymyr.rl._actions import host_rows
 
     rows, status, framework = None, 0, framework_of(batch)
     if capacities is not None:
-        entities = int(capacities["entities"])
-        rows = action_capacity(encoder, entities)
-        status = bound_status(encoder, expansion, entities, successors, drop_noops)
+        actions = actions_bound(encoder, capacities)
+        rows = action_capacity(encoder, actions)
+        status = bound_status(encoder, expansion, actions, successors, drop_noops)
         if status:
             batch = overflowed(batch)
     batch._keep_action_rows(host_rows(expansion, framework, drop_noops, rows, status))
@@ -121,7 +119,7 @@ def bounded_batch(encoder: Any, batch: Any, expansion: Any, capacities: dict | N
 def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: dict | None, successors: int | None,
                         drop_noops: bool, witness_pruning: bool, **inputs: Any) -> Any:
     from mymyr.encoding import _device as d
-    from mymyr.encoding._device_actions import action_states, bounded_actions, table_of
+    from mymyr.encoding._device_actions import action_states, actions_bound, bounded_actions, table_of
     from mymyr.rl.torch._observation import _action_rows
 
     torch, keep = d._torch(), []
@@ -140,9 +138,9 @@ def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: di
         actions = rl.expand(table_of(encoder), action_states(encoder, words, ids), ids, framework="torch",
                             stream=_stream(words), drop_noops=drop_noops, witness_pruning=witness_pruning)
     else:
-        entities = d._capacities(capacities, d.layout_of(encoder))[1]
-        actions = bounded_actions(encoder, words, ids, entities, successors=successors, drop_noops=drop_noops,
-                                  witness_pruning=witness_pruning)
+        d._capacities(capacities, d.layout_of(encoder))  # refuses malformed ones
+        actions = bounded_actions(encoder, words, ids, actions_bound(encoder, capacities), successors=successors,
+                                  drop_noops=drop_noops, witness_pruning=witness_pruning)
     batch = _native(encoder, words, ids, actions=actions, capacities=capacities, **inputs)
     batch._action_rows = _action_rows(actions, words.device, drop_noops)
     d._retain(torch, keep, words.device)
@@ -164,10 +162,11 @@ encode.__doc__ = (_native.__doc__ or "") + """
 actions=True expands the rows here, `rl.expand` over the encoder's table with `drop_noops` and `witness_pruning` (as
 the environment that takes the actions expands them), and encodes their actions; the result equals the encoding of that
 expansion. With `capacities` the expansion is bounded too, on the CPU as on a device: the kept rows by the rows that
-'entities' action entities can stand for, the successors before `drop_noops` drops the no-op ones by the optional key
-'successors' (default: the same rows); a batch whose expansion exceeds them overflows (sizes['capacity_overflow'], all
-arrays zero). The batch keeps the labels of its expansion as `batch.action_rows` (mymyr.rl.ActionRows), without the
-successor rows. For rows on a CUDA device a call with capacities waits for nothing: it runs in CUDA graph capture after
-one call on the capture stream. actions=False is None."""
+the most actions of the batch can stand for ('entities' action entities, or for actions without nodes as many as 'args'
+has arguments for), the successors before `drop_noops` drops the no-op ones by the optional key 'successors' (default:
+the same rows); a batch whose expansion exceeds them overflows (sizes['capacity_overflow'], all arrays zero). The batch
+keeps the labels of its expansion as `batch.action_rows` (mymyr.rl.ActionRows), without the successor rows. For rows on
+a CUDA device a call with capacities waits for nothing: it runs in CUDA graph capture after one call on the capture
+stream. actions=False is None."""
 
 FlatRelationEncoder.encode = encode

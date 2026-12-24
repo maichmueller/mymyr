@@ -8,6 +8,7 @@
 
 #include "mymyr/encoding/context.hpp"
 #include "mymyr/encoding/detail/literals.hpp"
+#include "mymyr/encoding/literal_key.hpp"
 
 #include <span>
 #include <string>
@@ -100,4 +101,9 @@ inline constexpr const char* k_omitted_literal_reason =
 /// `(on a b)` or `(not (on a b))`; ids out of range are written as numbers.
 [[nodiscard]] std::string literal_text(const EncodingContext& context, i64 instance, i64 predicate,
                                        std::span<const i32> objects, bool positive);
+
+/// The literal that `key` (literal_key) names in `instance`, written likewise; its level does not show. Throws
+/// std::invalid_argument for a negative key, for a slot the instance does not have, and for one over a derived
+/// predicate of its problem alone, which no encoding has a relation for.
+[[nodiscard]] std::string literal_text(const EncodingContext& context, i64 instance, i32 key);
 }  // namespace mymyr::encoding

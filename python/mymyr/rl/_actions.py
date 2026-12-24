@@ -27,11 +27,12 @@ class ActionRows(NamedTuple):
 
     ``offsets`` has N + 1 entries (N the states; over a suite the entries past the graphs of a domain batch of an
     environment repeat its total), on the CPU and on a device alike. With capacities (``obs_capacities``,
-    ``capacities``) the row arrays have, on the CPU and on a device alike, the rows that the entity capacity's action
-    entities can stand for (``entities`` times the largest number of schemas that share an action relation), every array
-    zero past ``offsets[-1]``; ``status`` bit 0 reports more kept rows than that or more successors before the drop than
-    the capacity ``successors`` (default: the same rows), bit 1 an invalid row (a device's and JAX's; the host raises),
-    and the batch's overflow flags report them too. A batch whose expansion overflowed is all zero and so are its sizes
+    ``capacities``) the row arrays have, on the CPU and on a device alike, the rows that the most actions of the batch
+    can stand for (``entities`` action entities, or for actions without nodes as many as ``args`` has arguments for,
+    times the largest number of schemas that share an action relation), every array zero past ``offsets[-1]``;
+    ``status`` bit 0 reports more kept rows than that or more successors before the drop than the capacity
+    ``successors`` (default: the same rows), bit 1 an invalid row (a device's and JAX's; the host raises), and the
+    batch's overflow flags report them too. A batch whose expansion overflowed is all zero and so are its sizes
     (the encoding did not run); the rows and ``offsets`` are then unspecified (``offsets[-1]`` is at least the kept
     rows). Without capacities the arrays have exactly the rows and ``status`` is 0. Over a suite of several domains an
     environment's ``actions`` is a tuple of these, one per domain batch.

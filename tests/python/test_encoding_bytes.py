@@ -8,6 +8,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, cuda_graph, text_task
+from encoding_options import UNDIVIDED
 
 FORMS = ("relations", "coo", "implicit", "shared", "simple", "both", "actions", "layers",
          "numeric", "horizon", "horizon_delta", "horizon_action", "rooted", "transition", "effects")
@@ -49,11 +50,11 @@ def prepared(form, layout, index):
     elif form == "both":
         options["outputs"] = ("relations", "simple")
     elif form == "actions":
-        options["target_sources"] = ("action",)
+        options["targets"] = ("action",)
         expansion = rl.expand(task, rows)
         kwargs["actions"] = expansion
     elif form == "layers":
-        options.update(max_goal_level=1, history=True, target_sources=("goal", "subgoal", "history"))
+        options.update(max_goal_level=1, history=True, targets=("goal", "subgoal", "history"), **UNDIVIDED)
         masks = rows[:, None, :].copy()
         kwargs.update(subgoals=(masks, np.zeros_like(masks)),
                       history=(masks, np.zeros_like(masks), np.ones((2, 1), np.int32)))

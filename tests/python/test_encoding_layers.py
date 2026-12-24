@@ -11,6 +11,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, text_task, walk
+from encoding_options import UNDIVIDED
 
 BLOCKS = "blocks__probBLOCKS-8-0"
 SUBGOAL_ROLE, HISTORY_ROLE, HISTORY_TARGET_ROLE = 3, 5, 6
@@ -37,7 +38,7 @@ def rows_of(rng, states, levels, steps):
 
 def make(task, **options):
     options = {"max_goal_level": 2, "history": True, "goal_derivations": ("plain", "satisfied"),
-               "target_sources": ("goal", "subgoal", "history"), **options}
+               "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain", **options}
     return encoding.FlatRelationEncoder(task, **options)
 
 
@@ -65,7 +66,7 @@ def test_repeated_layer_literals_follow_the_placement_policy(policy):
     goal = {(x.positive, x.predicate.name, tuple(task.objects[o.index] for o in x.objects)) for x in task.encoding_goal}
     free = [a for a in atoms if (True, a.predicate.name, tuple(o.name for o in a.objects)) not in goal]
     a, b, c = free[:3]
-    encoder = make(task, history=False, target_sources=("goal", "subgoal"),
+    encoder = make(task, history=False, targets=("goal", "subgoal"), **UNDIVIDED,
                    **({"repeated_literals": policy} if policy is not None else {}))
     layers = [[[literal(a), literal(b)], [literal(b), literal(c), literal(a, False)]]]
     batch = encoder.encode([state], subgoals=encoding.subgoal_masks(encoder, layers))
@@ -85,7 +86,7 @@ def test_a_goal_literal_in_a_layer_follows_the_placement_policy(policy):
     state = task.initial_state
     goal_atom = next(x for x in task.encoding_goal if x.positive)
     name = literal(goal_atom)
-    encoder = make(task, history=False, target_sources=("goal", "subgoal"),
+    encoder = make(task, history=False, targets=("goal", "subgoal"), **UNDIVIDED,
                    **({"repeated_literals": policy} if policy is not None else {}))
     other = next(a for a in state.atoms() if literal(a) != name)
     layers = [[[name, literal(other)]]]
@@ -206,7 +207,7 @@ def test_capacities_take_a_history_count():
 
 def test_the_arrays_of_a_batch_without_history_have_no_history():
     task = text_task(BLOCKS)
-    encoder = make(task, history=False, target_sources=("goal", "subgoal"))
+    encoder = make(task, history=False, targets=("goal", "subgoal"), **UNDIVIDED)
     batch = encoder.encode(walk(task, steps=2, walks=1))
     for name in ("history_offsets", "history_entity", "history_dt"):
         with pytest.raises(AttributeError, match=name):
@@ -244,7 +245,7 @@ def test_subgoal_and_history_masks_have_the_shape_of_their_rows():
 
 def test_literals_without_a_slot_are_refused():
     gripper = text_task("gripper__prob05")
-    encoder = make(gripper, target_sources=("goal",))
+    encoder = make(gripper, targets=("goal",), **UNDIVIDED)
     static = next(iter(gripper.formalism.static_init))
     with pytest.raises(ValueError, match="static"):
         encoding.subgoal_masks(encoder, [[[literal(static)]]])
@@ -265,7 +266,7 @@ def test_a_table_of_several_instances_needs_task_ids_for_its_masks():
     tasks = [mymyr.Task.from_pddl(blocks / "domain.pddl", blocks / f"{p}.pddl") for p in ("smedium", "probBLOCKS-8-0")]
     table = rl.TaskTable(tasks)
     encoder = encoding.FlatRelationEncoder(table, max_goal_level=1, history=True, goal_derivations=("plain",),
-                                           target_sources=("goal", "subgoal"))
+                                           targets=("goal", "subgoal"), goal_node_in="plain")
     with pytest.raises(ValueError, match="task_ids"):
         encoding.subgoal_masks(encoder, [[], []])
     with pytest.raises(ValueError, match="task_ids"):
@@ -286,13 +287,13 @@ def test_inputs_that_do_not_fit_the_encoder_are_refused():
     full = make(task)
     sg = encoding.subgoal_masks(full, [[[literal(atoms[0])]]])
     hist = encoding.history_masks(full, [[(-1, [literal(atoms[0])])]])
-    no_levels = make(task, max_goal_level=0, target_sources=("goal", "history"))
+    no_levels = make(task, max_goal_level=0, targets=("goal", "history"), **UNDIVIDED)
     with pytest.raises(ValueError, match="subgoal"):
         no_levels.encode([state], subgoals=sg)
     too_many = make(task, max_goal_level=1)
     with pytest.raises(ValueError, match="levels"):
         too_many.encode([state], subgoals=encoding.subgoal_masks(too_many, [[[], [literal(atoms[0])]]]))
-    no_history = make(task, history=False, target_sources=("goal", "subgoal"))
+    no_history = make(task, history=False, targets=("goal", "subgoal"), **UNDIVIDED)
     with pytest.raises(ValueError, match="history"):
         no_history.encode([state], history=hist)
     pos, neg, dt, count = hist
@@ -311,11 +312,11 @@ def test_the_history_options_are_validated_and_reported():
     task = text_task(BLOCKS)
     encoder = make(task, history_max_steps=3)
     assert encoder.options["history"] is True and encoder.options["history_max_steps"] == 3
-    assert make(task, history=False, target_sources=("goal",)).options["history"] is False
-    with pytest.raises(ValueError, match="history targets need history"):
-        make(task, history=False, target_sources=("goal", "history"))
+    assert make(task, history=False, targets=("goal",), **UNDIVIDED).options["history"] is False
+    with pytest.raises(ValueError, match="targets: 'history' needs history: write history=True"):
+        make(task, history=False, targets=("goal", "history"), **UNDIVIDED)
     with pytest.raises(ValueError, match="history_max_steps needs history"):
-        make(task, history=False, history_max_steps=2, target_sources=("goal",))
+        make(task, history=False, history_max_steps=2, targets=("goal",), **UNDIVIDED)
     assert make(task).options["history_max_steps"] is None
     with pytest.raises(ValueError, match="history_max_steps"):
         make(task, history_max_steps=0)
@@ -355,7 +356,8 @@ def test_signed_fluent_and_derived_levels_targets_and_satisfaction(policy, layou
     layers = [listed | {literal(other)}, set(), {literal(fluent), literal(other)} |
               ({literal(derived)} if derived_layers else set())]
     encoder = make(task, max_goal_level=3, history=False, layout=layout, repeated_literals=policy,
-                   goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal", "subgoal"))
+                   goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal", "subgoal"),
+                   goal_node_in="plain")
     goals = tuple(x[:, 0] for x in encoding.subgoal_masks(encoder, [[sorted(goal)]]))
     rows = [[sorted(layer) + sorted(layer) for layer in layers]] * (1 if shared else len(states))
     subgoals = encoding.subgoal_masks(encoder, rows)
@@ -450,7 +452,7 @@ def test_layer_placement_keeps_constant_goal_literals(policy):
     from test_encoding_goals import goals_task
 
     task = goals_task("static_true")
-    encoder = make(task, history=False, repeated_literals=policy, target_sources=("goal", "subgoal"))
+    encoder = make(task, history=False, repeated_literals=policy, targets=("goal", "subgoal"), **UNDIVIDED)
     state = task.initial_state
     baseline = encoder.encode([state])
     fluent = [literal(a, a.positive) for a in task.encoding_goal if a.predicate.kind == "fluent"]
@@ -508,7 +510,8 @@ def test_static_literals_of_layers_are_placed_and_satisfied_like_slotted_ones(tm
     task = depot_task(tmp_path)
     state = task.initial_state
     encoder = make(task, history=False, nullary=nullary, repeated_literals=policy,
-                   goal_derivations=("plain", "satisfied", "unsatisfied"), target_sources=("goal", "subgoal"))
+                   goal_derivations=("plain", "satisfied", "unsatisfied"), targets=("goal", "subgoal"),
+                   goal_node_in="plain")
     instance_goal = [str(x) for x in task.encoding_goal]
     states = [state] * len(DEPOT_LAYERS)
     layers = encoding.subgoal_masks(encoder, DEPOT_LAYERS, fixed="encode")
@@ -554,7 +557,7 @@ def test_static_literals_of_layers_are_placed_and_satisfied_like_slotted_ones(tm
 
 def test_constant_literals_of_layers_beyond_the_levels_are_refused(tmp_path):
     task = depot_task(tmp_path)
-    encoder = make(task, history=False, max_goal_level=1, target_sources=("subgoal",))
+    encoder = make(task, history=False, max_goal_level=1, targets=("subgoal",), **UNDIVIDED)
     within = encoding.subgoal_masks(encoder, [[["(at a)", "(heavy a)"]]], fixed="encode")
     names = encoder.entity_names(encoder.encode([task.initial_state], subgoals=within), 0)
     assert "[+](heavy a)[sg]" in names

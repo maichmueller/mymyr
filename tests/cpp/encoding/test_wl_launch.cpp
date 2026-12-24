@@ -187,6 +187,8 @@ TEST(WlLaunch, EncodedBatchesHaveTheColorsOfTheHost)
     em::add_layered_rows(rows, 3, 4, 6);
     auto configs = em::layered_configs();
     configs.push_back(em::configs()[4]);
+    configs.append_range(em::node_configs());
+    configs.append_range(em::layered_node_configs());
     for (const em::Config& config : configs)
         for (const auto index : {IndexType::I32, IndexType::I64})
         {

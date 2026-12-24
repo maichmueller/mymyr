@@ -19,18 +19,21 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, cuda_graph, no_host_waits, text_task
 from test_encoding_history_actions import BLOCKS, LIGHTS, LIGHTS_PROBLEM, walked_histories
+from encoding_options import UNDIVIDED
 
 torch = pytest.importorskip("torch")
 
 PDDL = ROOT / "tests/data/pddl"
 OPTION_SETS = {
     "actions": {"history_actions": True},
-    "actions_targets_order": {"history_actions": True, "history_order": True, "target_sources": ("goal", "history")},
-    "order_of_literal_steps": {"history_order": True, "target_sources": ("history",)},
+    "actions_targets_order": {"history_actions": True, "history_order": True, "targets": ("goal", "history"),
+                              **UNDIVIDED},
+    "actions_divided_goals": {"history_actions": True, "history_order": True, "targets": ("goal", "history")},
+    "order_of_literal_steps": {"history_order": True, "targets": ("history",)},
     "newest_relation_major_int64": {"history_actions": True, "history_order": True, "history_max_steps": 2,
-                                    "layout": "relation", "index_dtype": "int64", "target_sources": ("history",)},
+                                    "layout": "relation", "index_dtype": "int64", "targets": ("history",)},
     "arity0_virtual": {"history_actions": True, "history_order": True, "nullary": "arity0",
-                       "predicate_virtual_nodes": True, "target_sources": ("history",)},
+                       "predicate_virtual_nodes": True, "targets": ("history",)},
 }
 
 
@@ -374,7 +377,7 @@ def test_the_steps_of_the_actions_an_environment_takes_are_built_and_streamed_on
     task = text_task(BLOCKS)
     table = rl.as_table(task)
     encoder = encoding.FlatRelationEncoder(task, history=True, history_actions=True, history_order=True,
-                                           target_sources=("history",))
+                                           targets=("history",))
     n, steps = 8, 3
     env = rt.BatchedEnv(table, n, device=dev, seed=3, max_steps=5)
     width = table.label_width

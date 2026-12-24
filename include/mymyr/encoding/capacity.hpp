@@ -18,11 +18,13 @@
 //   - an action relation (with `actions`): the ground actions of its schemas that the delete relaxation reaches and
 //     whose static preconditions hold (heuristics::RelaxedTask): every action a reachable state has is one of them (an
 //     upper bound). The grounding may exceed its budget; the action bounds are then unknown (k_unbounded).
-// The scalars follow from them as the encoder counts: entities are the objects, the auxiliary entity, one per goal,
-// subgoal and action target tuple and per action tuple, one per history step and history target, and the predicate
-// virtual nodes; args are each relation's tuples times its arity; targets the goal, subgoal, action and history target
-// tuples. `successors` bounds the expansion rows of one state (every relaxed-reachable ground action of every
-// schema), times `graphs`. Rows that bring constant literals of their own (encoding::ConstantInput) are not covered.
+// The scalars follow from them as the encoder counts: entities are the objects, the auxiliary entity, the nodes of the
+// goal and subgoal literals (one per literal of the level, whichever relations carry it), of the actions and of the
+// history, one per history step, and the predicate virtual nodes; args are each relation's tuples times its arity,
+// where a goal literal that can hold or not counts for the relations of one of the two cases, the wider one; targets
+// are the nodes that are targets. `successors` bounds the expansion rows of one state (every relaxed-reachable ground
+// action of every schema), times `graphs`. Rows that bring constant literals of their own (encoding::ConstantInput) are
+// not covered.
 //
 // A custom schema (a relation definition) adds, per relation of its definition, the bound of its operator over the
 // declared extents of the inputs (CapacityBoundsOptions::input_extents): a facts relation the atom slots of its

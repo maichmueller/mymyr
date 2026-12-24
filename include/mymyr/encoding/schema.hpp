@@ -124,7 +124,7 @@ enum class SlotRole : u8
     Predicate,      // the entity of the tuple's predicate (predicate virtual nodes)
     State,          // the state node of a horizon
     Action,         // the entity of the ground action
-    GoalTarget,
+    GoalTarget,     // the node of the tuple's goal literal, whatever its part
     SubgoalTarget,
     HistoryTarget,
     History,        // the entity of the history step
@@ -143,6 +143,13 @@ enum class EntityRole : u8
     HistoryTarget,
     State,
     Auxiliary,  // one per graph; the entity that nullary atoms are tuples over
+    // The nodes of the goal and subgoal literals that hold, and of those that do not (FlatOptions::nodes, where the
+    // goals are divided into parts; Goal and Subgoal are the nodes of undivided ones). The codes between and after them
+    // belong to k_entity_role_names.
+    GoalSatisfied = 9,
+    GoalUnsatisfied = 10,
+    SubgoalSatisfied = 15,
+    SubgoalUnsatisfied = 16,
 };
 
 /// The name of the auxiliary entity of a graph.
@@ -157,16 +164,70 @@ enum class TargetGroup : u8
     Action,
     History,
     State,
+    // the parts of the goals and subgoals, as in EntityRole
+    GoalSatisfied = 5,
+    GoalUnsatisfied = 6,
+    SubgoalSatisfied = 11,
+    SubgoalUnsatisfied = 12,
 };
 
-inline constexpr std::array<std::string_view, 9> k_slot_role_names = {
-    "argument_slot",    "predicate_slot",      "state_slot",          "action_slot",   "goal_target_slot",
-    "subgoal_target_slot", "history_target_slot", "history_slot", "auxiliary_slot"};
-inline constexpr std::array<std::string_view, 9> k_entity_role_names = {
-    "object", "predicate_virtual", "goal", "subgoal", "action", "history", "history_target", "state",
-    k_auxiliary_entity_name};
-inline constexpr std::array<std::string_view, 5> k_target_group_names = {"goal", "subgoal", "action", "history",
-                                                                          "state"};
+/// The codes every schema lists. A schema whose nodes or targets are parts of the goals (has_goal_parts) lists every
+/// code of the three tables below, and any other schema the first ones alone, so a name has one code in all schemas.
+/// The codes of a definition's collections and targets follow the listed ones.
+inline constexpr u32 k_basic_slot_roles = 9;
+inline constexpr u32 k_basic_entity_roles = 9;
+inline constexpr u32 k_basic_target_groups = 5;
+
+inline constexpr std::array<std::string_view, 12> k_slot_role_names = {
+    "argument_slot",       "predicate_slot",      "state_slot",   "action_slot",    "goal_target_slot",
+    "subgoal_target_slot", "history_target_slot", "history_slot", "auxiliary_slot", "fluent_slot",
+    "derived_slot",        "static_slot"};
+inline constexpr std::array<std::string_view, 24> k_entity_role_names = {
+    "object",
+    "predicate_virtual",
+    "goal",
+    "subgoal",
+    "action",
+    "history",
+    "history_target",
+    "state",
+    k_auxiliary_entity_name,
+    "goal_satisfied",
+    "goal_unsatisfied",
+    "goal_added_satisfied",
+    "goal_added_unsatisfied",
+    "goal_kept_satisfied",
+    "goal_kept_unsatisfied",
+    "subgoal_satisfied",
+    "subgoal_unsatisfied",
+    "subgoal_added_satisfied",
+    "subgoal_added_unsatisfied",
+    "subgoal_kept_satisfied",
+    "subgoal_kept_unsatisfied",
+    "fluent",
+    "derived",
+    "static"};
+inline constexpr std::array<std::string_view, 20> k_target_group_names = {
+    "goal",
+    "subgoal",
+    "action",
+    "history",
+    "state",
+    "goal_satisfied",
+    "goal_unsatisfied",
+    "goal_added_satisfied",
+    "goal_added_unsatisfied",
+    "goal_kept_satisfied",
+    "goal_kept_unsatisfied",
+    "subgoal_satisfied",
+    "subgoal_unsatisfied",
+    "subgoal_added_satisfied",
+    "subgoal_added_unsatisfied",
+    "subgoal_kept_satisfied",
+    "subgoal_kept_unsatisfied",
+    "fluent",
+    "derived",
+    "static"};
 
 [[nodiscard]] inline std::string_view to_string(SlotRole role) noexcept
 {
@@ -213,6 +274,11 @@ struct CustomCollection
     u8 entity_role = 0;  // the role of its entities (EncodingSchema::entity_role_names)
     u8 slot_role = 0;    // the role of a slot that refers to one of them (EncodingSchema::slot_role_names)
 };
+
+/// The name of the relation of the positive or negative goal literals of a predicate at a goal level (0: the goal),
+/// `[+]at[g]`: the goal and subgoal nodes of a graph are in the order of these names, whichever goal relations a schema
+/// has.
+[[nodiscard]] std::string goal_relation_name(std::string_view predicate, bool negative, u32 level);
 
 /// The slots a relation over the literals of `predicate_arity`-ary predicates (ProjectionKind::PredicateSlots) or over
 /// the actions of a `predicate_arity`-ary action family (BindingSlots) gets under `options`: the predicate slot (with
@@ -342,7 +408,8 @@ public:
 
     /// The relation of each action schema of the domain (empty without action relations). The front end splits an
     /// action whose precondition has a disjunction into one schema per disjunct: schemas of one name and arity share a
-    /// relation, and a name with several arities has one relation `name#arity` per arity.
+    /// relation, and a name with several arities has one relation `name#arity` per arity. -1 for a schema without
+    /// parameters under Nullary::Omit when the actions have no nodes: its tuples would have no slot at all.
     [[nodiscard]] std::span<const i32> schema_relations() const noexcept { return m_schema_relation; }
     /// The history relation of each action schema of the domain (FlatOptions::history_actions; empty without it),
     /// shared like the action relations; -1 for a schema without parameters under Nullary::Omit, which has none.
@@ -361,15 +428,23 @@ public:
     [[nodiscard]] u32 num_virtual_predicates() const noexcept { return m_num_virtual_predicates; }
 
     /// The names of all entity roles, slot roles and target groups, indexed by code. The built-in codes are fixed (the
-    /// auxiliary role is listed whether or not the schema has nullary relations); a custom schema appends the codes of
-    /// its collections.
+    /// auxiliary role is listed whether or not the schema has nullary relations): the basic ones, and with parts of
+    /// the goals among the nodes or targets all of k_entity_role_names, k_slot_role_names and k_target_group_names. A
+    /// custom schema appends the codes of its collections.
     [[nodiscard]] std::span<const std::string_view> entity_role_names() const noexcept { return m_entity_role_names; }
     [[nodiscard]] std::span<const std::string_view> slot_role_names() const noexcept { return m_slot_role_names; }
     [[nodiscard]] std::span<const std::string_view> target_group_names() const noexcept { return m_target_group_names; }
-    /// The entity role and the slot role of the targets of the target group with code `group`: of goal targets Goal
-    /// and GoalTarget, of subgoal targets Subgoal and SubgoalTarget, of ground actions Action and Action, of history
-    /// targets HistoryTarget and HistoryTarget, of horizon states State and State, and of a group `g` of a definition
-    /// the codes of `g_target` and `g_target_slot`.
+    /// The built-in target groups the schema lists, whose codes come before those of a definition.
+    [[nodiscard]] u32 builtin_target_groups() const noexcept
+    {
+        return m_parts ? static_cast<u32>(k_target_group_names.size()) : k_basic_target_groups;
+    }
+    /// The entity role and the slot role of the targets of the target group with code `group`: of goal targets Goal and
+    /// GoalTarget, of subgoal targets Subgoal and SubgoalTarget, of a part of them the role of the part and the same
+    /// slot roles, of ground actions Action and Action, of history targets HistoryTarget and HistoryTarget, of horizon
+    /// states State and State, and of a group `g` of a definition the codes of `g_target` and `g_target_slot`. The
+    /// options can divide the nodes and not the targets of a level, or the targets alone: a goal target then has the
+    /// role of its node, Goal or that of its part.
     [[nodiscard]] std::pair<u8, u8> target_roles(u8 group) const;
     /// The domain name of a relation's predicate, action schema or numeric function, the name a description of its
     /// tuples uses (an action relation `name#arity` has the schema name); empty for a relation of none of them (the
@@ -377,24 +452,27 @@ public:
     [[nodiscard]] std::string_view member_name(u32 id) const { return m_member_names.at(id); }
 
     /// Whether a batch of this schema omits `entity_role` and `entity_ref`: the options say `entity_arrays = auto` and
-    /// configure nothing that makes an entity of another role than object or auxiliary: no target sources, no predicate
-    /// virtual nodes, no action relations (their ground actions are entities), no history (its steps are entities) and
-    /// no horizon mode. Every entity of every graph is then an object or the auxiliary entity. The omitted arrays are
-    /// then implicit: the entity with local index j of graph g (entity id entity_offsets[g] + j) has role Object and
-    /// ref j if j < num_objects[g], and otherwise role Auxiliary and ref -1 (it is the graph's last and only entity
-    /// past the objects).
+    /// configure nothing that makes an entity of another role than object or auxiliary: no nodes but the objects
+    /// (action relations give their actions nodes unless `nodes` leaves them out), no predicate virtual nodes, no
+    /// history (its steps are entities) and no horizon mode. Every entity of every graph is then an object or the
+    /// auxiliary entity. The omitted arrays are then implicit: the entity with local index j of graph g (entity id
+    /// entity_offsets[g] + j) has role Object and ref j if j < num_objects[g], and otherwise role Auxiliary and ref -1
+    /// (it is the graph's last and only entity past the objects).
     [[nodiscard]] bool implicit_entity_arrays() const noexcept { return m_implicit_entities; }
     /// Whether a batch stores `relation_counts` (FlatOptions::emit_counts).
     [[nodiscard]] bool emits_counts() const noexcept { return m_options.emit_counts; }
     /// Whether a batch stores `goal_complete`: the schema has goal relations (of any level or derivation).
     [[nodiscard]] bool has_goal_complete() const noexcept { return m_goal_complete; }
     /// Whether a batch stores the target arrays `target_offsets`, `target_entity` and `target_group`: the options name
-    /// at least one target source, a horizon mode (its candidate state nodes are the targets), or relations of a
+    /// at least one target, a horizon mode (its candidate state nodes are the targets), or relations of a
     /// definition give their tuples targets.
     [[nodiscard]] bool has_targets() const noexcept
     {
         return !m_options.targets.empty() || m_options.horizon.mode != HorizonMode::None || m_own_targets;
     }
+    /// Whether goal or subgoal literals have nodes that the goal relations carry with GoalNodeIn::Every: the nodes are
+    /// then made from the goal itself, not from the tuples of its plain relations.
+    [[nodiscard]] bool has_goal_nodes() const noexcept { return m_goal_nodes; }
     /// Whether the schema is that of a horizon: batches then hold state entities (see FlatHorizonEncoder).
     [[nodiscard]] bool has_horizon() const noexcept { return m_options.horizon.mode != HorizonMode::None; }
 
@@ -433,16 +511,22 @@ public:
     [[nodiscard]] const std::string& constants_fault() const noexcept { return m_constants_fault; }
     /// The domain's constants a node label of its own is given with FlatOptions::constant_labels (otherwise 0).
     [[nodiscard]] u32 simple_constants() const noexcept { return m_simple_constants; }
-    /// The number of node labels of the Simple graph: the 9 entity roles, then one per relation, then one per
-    /// constant with constant_labels.
+    /// The entity roles the schema lists without those of a definition: k_basic_entity_roles, or with parts of the
+    /// goals all of k_entity_role_names. They are the first node labels of the Simple graph.
+    [[nodiscard]] u32 simple_roles() const noexcept
+    {
+        return m_parts ? static_cast<u32>(k_entity_role_names.size()) : k_basic_entity_roles;
+    }
+    /// The number of node labels of the Simple graph: the entity roles (simple_roles), then one per relation, then one
+    /// per constant with constant_labels.
     [[nodiscard]] u32 simple_node_labels() const noexcept
     {
-        return static_cast<u32>(k_entity_role_names.size()) + num_relations() + m_simple_constants;
+        return simple_roles() + num_relations() + m_simple_constants;
     }
     /// The number of edge labels of the Simple graph, 2K.
     [[nodiscard]] u32 simple_edge_labels() const noexcept { return 2 * m_simple_max_arity; }
     /// The name of each node label: the entity role names, then the relation names, then the constant names. Label
-    /// 9 + r is relation r; with constant_labels label 9 + R + c is the constant c.
+    /// simple_roles() + r is relation r; with constant_labels label simple_roles() + R + c is the constant c.
     [[nodiscard]] std::vector<std::string> simple_label_names() const;
     /// The name of each edge label: "<k>" for the edge from the entity at position k of an atom to the atom, "<k>^-1"
     /// for the edge back (label K + k).
@@ -455,13 +539,13 @@ public:
     [[nodiscard]] std::span<const u32> static_relations() const noexcept { return m_static_relations; }
 
     /// A 64-bit hash of the catalog (names, lanes, arities, slot roles), the rule version, and the options that shape
-    /// the encoded arrays beyond the catalog: the layout, the index type, whether relation_counts and the entity arrays
-    /// are stored, whether the statics are shared, the target sources, the history lane with its step limit, the horizon
-    /// mode and root policy, the outputs and constant labels when they differ from the default (relations only, no
-    /// constant labels), and the numeric dtype of a schema that stores numeric values. Of a custom schema: of the
-    /// catalog, the role names, the definition's fingerprint and the kinds of the predicates its operators resolved to,
-    /// and of no physical option. It does not depend on the declaration order of the domain, on predicate or schema ids,
-    /// or on the process or the build.
+    /// the encoded arrays beyond the catalog (of a custom schema: of the catalog, the role names, the definition's
+    /// fingerprint and the kinds of the predicates its operators resolved to, and of no physical option): the layout,
+    /// the index type, whether relation_counts and the entity arrays are stored, whether the statics are shared, the
+    /// targets and nodes, the history lane with its step limit, the horizon mode and root policy, the outputs and
+    /// constant labels when they differ from the default (relations only, no constant labels), and the numeric dtype of
+    /// a schema that stores numeric values. It does not depend on the declaration order of the domain, on predicate or
+    /// schema ids, or on the process or the build.
     [[nodiscard]] u64 fingerprint() const noexcept { return m_fingerprint; }
 
 private:
@@ -493,6 +577,8 @@ private:
     std::vector<std::string> m_constants;
     std::string m_constants_fault;
     bool m_implicit_entities = false;
+    bool m_goal_nodes = false;
+    bool m_parts = false;        // parts of the goals are nodes or targets: every built-in code is listed
     bool m_own_targets = false;  // relations of the definition have per-tuple targets
     bool m_goal_complete = false;
     bool m_subgoals = false;

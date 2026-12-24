@@ -406,15 +406,16 @@ FlatOptions layer_options(u32 levels = 2, bool history = true, u32 max_steps = 0
     FlatOptions options;
     options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
     options.max_goal_level = levels;
-    options.targets = {TargetSource::Goal};
+    options.targets = {NodeKind::Goal};
+    options.goal_node_in = GoalNodeIn::Plain;
     if (levels > 0)
-        options.targets.insert(TargetSource::Subgoal);
+        options.targets.push_back(NodeKind::Subgoal);
     if (history)
     {
         options.history = true;
         if (max_steps != 0)
             options.history_max_steps = max_steps;
-        options.targets.insert(TargetSource::History);
+        options.targets.push_back(NodeKind::History);
     }
     options.include_actions = false;
     options.layout = layout;
@@ -795,7 +796,7 @@ TEST(EncoderLayers, HistoryTargetsAreNumberedInFillOrder)
     const Steps steps = {{-1, {on("ontable", true, {2}), on("clear", true, {1})}}, {0, {on("clear", true, {0})}}};
     const History history = make_history(*table, {0}, {steps});
     FlatOptions options = layer_options(0, true);
-    options.targets = {TargetSource::History};
+    options.targets = {NodeKind::History};
     const auto encoder = FlatEncoder::create(table, options);
     EncodeInput in = input_of(rows);
     in.history = history.input();
@@ -913,7 +914,8 @@ TEST(EncoderLayers, SubgoalsAndHistoryTogetherWithActionsAndVirtualNodes)
         FlatOptions options = layer_options(2, true, 3, layout);
         options.include_actions = true;
         options.predicate_virtual_nodes = true;
-        options.targets = {TargetSource::Goal, TargetSource::Subgoal, TargetSource::Action, TargetSource::History};
+        options.targets = {NodeKind::Goal, NodeKind::Subgoal, NodeKind::Action, NodeKind::History};
+        options.goal_node_in = GoalNodeIn::Plain;
         const auto encoder = FlatEncoder::create(table, options);
         EncodeInput in = input_of(rows);
         in.actions = &actions;
@@ -1201,13 +1203,13 @@ TEST(EncoderLayers, InputsTheSchemaOrTheInstanceCannotTakeAreRefused)
     try
     {
         FlatOptions options = layer_options(0, false);
-        options.targets = {TargetSource::History};
+        options.targets = {NodeKind::History};
         (void)FlatEncoder::create(table, options);
         ADD_FAILURE() << "history targets without history";
     }
     catch (const std::invalid_argument& error)
     {
-        EXPECT_NE(std::string(error.what()).find("history targets need history"), std::string::npos);
+        EXPECT_NE(std::string(error.what()).find("targets: 'history' needs history"), std::string::npos);
     }
 }
 

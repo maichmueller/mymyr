@@ -3,6 +3,9 @@
 #include "mymyr/encoding/detail/relations.hpp"
 
 #include <algorithm>
+#include <ranges>
+#include <set>
+#include <utility>
 
 namespace mymyr::encoding
 {
@@ -59,6 +62,195 @@ std::string native_op_name(const Relation& r)
     case Lane::Numeric: return "numeric_slots";
     default: return std::string(to_string(r.lane));
     }
+}
+
+/// The bits of `mask` at the positions [begin, end).
+u64 bits_between(const u64* mask, u32 begin, u32 end)
+{
+    u64 out = 0;
+    for (u32 slot = begin; slot < end; ++slot)
+        out += (mask[slot >> 6] >> (slot & 63u)) & 1u;
+    return out;
+}
+
+/// The literals of the goal of `v` over the (predicate, sign) pairs `literals`: those of its masks and those of fixed
+/// truth.
+u64 goal_literals(const detail::InstanceView& v, const std::set<std::pair<i32, i8>>& literals)
+{
+    u64 out = 0;
+    for (const auto& [predicate, sign] : literals)
+    {
+        const u32* r = v.literal_ranges + static_cast<u64>(predicate) * detail::k_literal_columns;
+        const u32 kind = r[detail::k_literal_predicate_kind];
+        if (kind == detail::k_literal_absent_predicate)
+            continue;
+        out += bits_between(sign > 0 ? v.goal_pos : v.goal_neg, r[detail::k_literal_fluent_begin],
+                            r[detail::k_literal_fluent_end]);
+        out += bits_between(sign > 0 ? v.goal_derived_pos : v.goal_derived_neg, r[detail::k_literal_derived_begin],
+                            r[detail::k_literal_derived_end]);
+        for (u32 k = 0; k < v.goal_constants.count; ++k)
+        {
+            const i32* row = v.goal_constants.row(k);
+            out += row[detail::k_constant_predicate] == predicate &&
+                           (row[detail::k_constant_negative] != 0) == (sign < 0)
+                       ? 1u
+                       : 0u;
+        }
+    }
+    return out;
+}
+
+/// The nodes a graph of `context` can have. `schema` is its schema over the table's own domain.
+std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingSchema& schema)
+{
+    const FlatOptions& options = schema.options();
+    const detail::ContextView view = context.view();
+    std::vector<NodePlan> out;
+    // the relations with a slot of the role that `take` admits
+    const auto relations_with = [&](SlotRole role, const auto& take)
+    {
+        std::vector<std::string> names;
+        for (u32 id = 0; id < schema.num_relations(); ++id)
+            if (std::ranges::find(schema.slot_roles(id), role) != schema.slot_roles(id).end() && take(id))
+                names.push_back(schema.relation(id).name);
+        return names;
+    };
+    const auto any = [](u32) { return true; };
+    const SpecProgram* program = schema.spec().get();
+    // the role of the nodes that a definition's relation gives its tuples
+    const auto own_role = [&](u32 id)
+    {
+        const auto names = schema.target_group_names();
+        const std::string& group = program->relations[schema.custom_relation(id)->relation].target;
+        return schema.target_roles(static_cast<u8>(std::ranges::find(names, group) - names.begin())).first;
+    };
+    const auto entity = [&](u8 role) { return std::string(schema.entity_role_names()[role]); };
+    // adds the nodes of `slot` if a relation holds one
+    const auto add = [&](std::string name, std::string source, u8 role, SlotRole slot, std::vector<std::string> targets,
+                         std::string bound, std::optional<u64> most)
+    {
+        std::vector<std::string> names = relations_with(slot, any);
+        if (!names.empty())
+            out.push_back({std::move(name), std::move(source), entity(role), std::move(targets), std::move(bound), most,
+                           std::move(names)});
+    };
+
+    u64 objects = 0, predicates = 0;
+    for (u32 i = 0; i < view.num_instances; ++i)
+    {
+        const detail::InstanceView v = detail::instance_view(view, i);
+        objects = std::max<u64>(objects, v.num_objects);
+        predicates = std::max<u64>(predicates, v.num_virtual);
+    }
+    out.push_back({"object", "the objects of the instance", entity(static_cast<u8>(EntityRole::Object)), {}, "objects",
+                   objects, relations_with(SlotRole::Argument, any)});
+
+    // the literals of the goal and of the subgoal levels, one entry per name of the options
+    for (const NodeKind kind : {NodeKind::Goal, NodeKind::Subgoal})
+    {
+        const GoalNodes nodes = goal_nodes(options, kind);
+        if (!nodes.nodes)
+            continue;
+        const bool goal = kind == NodeKind::Goal;
+        const std::string name(to_string(kind)), literals = goal ? "goal literals" : "subgoal literals";
+        const auto part = [&](GoalClasses c)
+        { return name + (c == k_satisfied_goals ? "_satisfied" : "_unsatisfied"); };
+        for (const NodeName& listed : *options.nodes)
+        {
+            if (listed.kind != kind)
+                continue;
+            const GoalClasses held = goal_classes(listed.part.value_or(GoalDerivation::Plain));
+            NodePlan plan;
+            plan.name = listed.str();
+            plan.role = held == k_all_goals ? name : part(held);
+            plan.source = "the " + literals +
+                          (held == k_all_goals ? "" : held == k_satisfied_goals ? " that hold" : " that do not hold");
+            if (nodes.targets & held)
+            {
+                if (!nodes.target_parts)
+                    plan.targets.push_back(name);
+                else
+                    for (const GoalClasses c : {k_satisfied_goals, k_unsatisfied_goals})
+                        if (nodes.targets & held & c)
+                            plan.targets.push_back(part(c));
+            }
+            std::set<std::pair<i32, i8>> signs;  // the predicates and signs of the relations that carry the nodes
+            plan.relations = relations_with(
+                goal ? SlotRole::GoalTarget : SlotRole::SubgoalTarget,
+                [&](u32 id)
+                {
+                    const Relation& r = schema.relation(id);
+                    if (schema.custom_relation(id))
+                        return entity(own_role(id)) == plan.role;
+                    if (!(goal_classes(r.derivation.value_or(GoalDerivation::Plain)) & held))
+                        return false;
+                    signs.emplace(r.predicate, r.sign);
+                    return true;
+                });
+            plan.bound = goal ? "the goal's literals" : "the subgoal layers' literals";
+            if (goal)
+            {
+                u64 most = 0;
+                for (u32 i = 0; i < view.num_instances; ++i)
+                    most = std::max(most, goal_literals(detail::instance_view(view, i), signs));
+                plan.max_nodes = most;
+            }
+            out.push_back(std::move(plan));
+        }
+    }
+
+    const auto target_of = [&](NodeKind kind)
+    {
+        return names_target(options, kind) ? std::vector<std::string>{std::string(to_string(kind))}
+                                           : std::vector<std::string>{};
+    };
+    add("action", "the ground actions of a call", static_cast<u8>(EntityRole::Action), SlotRole::Action,
+        target_of(NodeKind::Action), "the call's distinct ground actions", std::nullopt);
+    if (options.history)  // the schema has the history's relations without it
+        add("history_step", "the steps of the history", static_cast<u8>(EntityRole::History), SlotRole::History, {},
+            "the history's steps",
+            options.history_max_steps ? std::optional<u64>(*options.history_max_steps) : std::nullopt);
+    if (names_node(options, NodeKind::History))
+        add("history", "the literals and actions of the history's steps", static_cast<u8>(EntityRole::HistoryTarget),
+            SlotRole::HistoryTarget, target_of(NodeKind::History), "the tuples of the history", std::nullopt);
+    add("state", "the states of the horizon", static_cast<u8>(EntityRole::State), SlotRole::State,
+        {std::string(to_string(TargetGroup::State))}, "the horizon's states", std::nullopt);
+    add("predicate", "the predicates with a tuple", static_cast<u8>(EntityRole::PredicateVirtual), SlotRole::Predicate,
+        {}, "predicates", predicates);
+    if (program)
+    {
+        for (const CustomCollection& c : schema.custom_collections())
+        {
+            const SpecProgram::Collection& collection = program->collections[c.collection];
+            const SpecProgram::Input& input = program->inputs[collection.input];
+            const bool all = input.keep_last == k_keep_all;
+            out.push_back({collection.name, "the items of " + input.name, entity(c.entity_role), {},
+                           "min(count[" + input.name + "], " + (all ? "H" : std::to_string(input.keep_last)) + ")",
+                           all ? std::nullopt : std::optional<u64>(input.keep_last),
+                           relations_with(static_cast<SlotRole>(c.slot_role), any)});
+        }
+        // the nodes that the definition's relations give their tuples, by group; those of a preset's group are above
+        for (u32 group = 0; group < schema.target_group_names().size(); ++group)
+        {
+            const auto of_group = [&](u32 id)
+            {
+                const CustomRelation* custom = schema.custom_relation(id);
+                return custom && program->relations[custom->relation].target == schema.target_group_names()[group];
+            };
+            const bool used = std::ranges::any_of(std::views::iota(0u, schema.num_relations()), of_group);
+            if (!used)
+                continue;
+            const auto [role, slot] = schema.target_roles(static_cast<u8>(group));
+            if (std::ranges::any_of(out, [&](const NodePlan& p) { return p.role == entity(role); }))
+                continue;
+            const std::string name(schema.target_group_names()[group]);
+            out.push_back({name, "the tuples of the group's relations", entity(role), {name}, "the group's tuples",
+                           std::nullopt, relations_with(static_cast<SlotRole>(slot), of_group)});
+        }
+    }
+    add("auxiliary", "the argument of the nullary atoms", static_cast<u8>(EntityRole::Auxiliary), SlotRole::Auxiliary,
+        {}, "1", 1);
+    return out;
 }
 }  // namespace
 
@@ -230,6 +422,7 @@ Explanation explain(const EncodingContext& context)
         }
         out.relations.push_back(std::move(plan));
     }
+    out.nodes = node_plans(context, *local);
     if (program)
     {
         const LogicalSignature signature = logical_signature(schema);
@@ -257,6 +450,24 @@ std::string Explanation::text() const
         out += "); tuples <= " + r.bound;
         if (r.max_tuples)
             out += " <= " + std::to_string(*r.max_tuples);
+        out += "\n";
+    }
+    for (const NodePlan& n : nodes)
+    {
+        out += "nodes " + n.name + " [" + n.role;
+        for (usize k = 0; k < n.targets.size(); ++k)
+            out += (k ? ", " : "; target ") + n.targets[k];
+        out += "] <- " + n.source + "; nodes <= " + n.bound;
+        if (n.max_nodes && n.bound != std::to_string(*n.max_nodes))
+            out += " <= " + std::to_string(*n.max_nodes);
+        out += "; in " + std::to_string(n.relations.size()) + " relations";
+        constexpr usize k_named = 8;  // NodePlan::relations has all of them
+        if (n.name != "object")
+        {
+            for (usize k = 0; k < std::min(n.relations.size(), k_named); ++k)
+                out += (k ? ", " : ": ") + n.relations[k];
+            out += n.relations.size() > k_named ? ", ..." : "";
+        }
         out += "\n";
     }
     for (const InputRequirement& in : inputs)

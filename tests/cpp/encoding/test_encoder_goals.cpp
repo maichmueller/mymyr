@@ -4,16 +4,21 @@
 #include "support.hpp"
 
 #include "mymyr/encoding/encoder.hpp"
+#include "mymyr/encoding/explain.hpp"
+#include "mymyr/encoding/literals.hpp"
 #include "mymyr/encoding/validate.hpp"
 #include "mymyr/task/workspace.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
+#include <tuple>
 
 using namespace mymyr;
 using namespace mymyr::encoding;
@@ -261,7 +266,8 @@ FlatOptions goal_options(Layout layout = Layout::Graph, bool targets = true)
     FlatOptions options;
     options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied, GoalDerivation::Unsatisfied};
     if (targets)
-        options.targets = {TargetSource::Goal};
+        options.targets = {NodeKind::Goal};
+    options.goal_node_in = GoalNodeIn::Plain;
     options.layout = layout;
     options.equality = true;
     return options;
@@ -402,7 +408,7 @@ TEST(EncoderGoals, WithoutTargetsAndWithInt64Indices)
     FlatOptions options = goal_options(Layout::Graph, false);
     expect_instance_goals(options);
     options.index = IndexType::I64;
-    options.targets = {TargetSource::Goal};
+    options.targets = {NodeKind::Goal};
     expect_instance_goals(options);
 }
 
@@ -962,6 +968,260 @@ TEST(EncoderGoals, TheGoalIsIncompleteWhenALiteralWithoutAFixedTruthIsDropped)
         options.equality = false;
         EXPECT_EQ(complete(options), (std::vector<i64>{1, 1, 1}));
     }
+}
+
+// --------------------------------------------------------------------------------- nodes in every goal relation
+
+/// A goal literal as a node of a graph.
+struct GoalNode
+{
+    i64 ref = 0;  // the literal's key, or -2 minus its row among the constant literals of the goal
+    bool holds = false;
+};
+/// The nodes of a goal in the order of their plain relations' names and of their objects.
+using GoalNodes = std::map<std::pair<std::string, Tuple>, GoalNode>;
+
+GoalNodes goal_nodes(const FlatEncoder& encoder, const rl::TaskTable& table, u32 instance,
+                     const std::set<AtomKey>& atoms)
+{
+    const auto& names = table.predicate_names();
+    GoalNodes out;
+    std::map<std::tuple<i32, bool, Tuple>, GoalNode*> constants;  // in the order of the constant literals' rows
+    for (const Literal& literal : encoding_goal(*table.task(instance)))
+    {
+        const std::string home = std::string(literal.positive ? "[+]" : "[-]") + literal.predicate + "[g]";
+        GoalNode& node = out[{home, literal.objects}];
+        node.holds = (atoms.count({literal.predicate, literal.objects}) != 0) == literal.positive;
+        const i32 predicate =
+            static_cast<i32>(std::find(names.begin(), names.end(), literal.predicate) - names.begin());
+        std::vector<i32> objects(literal.objects.begin(), literal.objects.end());
+        const u32 width = static_cast<u32>(objects.size());
+        const i32 row_instance = static_cast<i32>(instance);
+        LiteralKind kind;
+        i32 slot = -1;
+        resolve_literals(encoder.context(), {{&predicate, 1}, objects, width}, {&row_instance, 1}, {&kind, 1},
+                         {&slot, 1});
+        if (kind == LiteralKind::Fluent || kind == LiteralKind::Derived)
+            node.ref = literal_key(static_cast<u32>(slot), 0, kind == LiteralKind::Derived, !literal.positive);
+        else
+            constants[{predicate, !literal.positive, literal.objects}] = &node;
+    }
+    i64 row = 0;
+    for (auto& entry : constants)
+        entry.second->ref = -2 - row++;
+    return out;
+}
+
+/// Checks the nodes, the targets and the goal relations of the graphs of `options`, whose nodes and targets are the
+/// literals that do not hold and that hold for which `noded` and `targeted` say so.
+u64 expect_goal_nodes(const FlatOptions& options, const std::array<bool, 2>& noded, const std::array<bool, 2>& targeted)
+{
+    u64 seen = 0;
+    for (const Problem& p : k_problems)
+    {
+        SCOPED_TRACE(std::string(p.domain) + "/" + p.problem);
+        const auto table = rl::TaskTable::single(test::pddl_task(p.domain, p.problem));
+        const auto encoder = FlatEncoder::create(table, options);
+        const EncodingSchema& schema = encoder->schema();
+        const test::Rows rows = test::random_walk(*table, 0, 48, 7);
+        const auto bundle = encoder->encode(input_of(rows));
+        validate(*bundle, schema);
+        const auto graphs = decode(*bundle, schema);
+        const auto target_offsets = ints(*bundle, "target_offsets"), target_entity = ints(*bundle, "target_entity");
+        const auto target_group = ints(*bundle, "target_group"), entity_offsets = ints(*bundle, "entity_offsets");
+        for (u64 g = 0; g < graphs.size(); ++g)
+        {
+            const Graph& graph = graphs[g];
+            const GoalNodes nodes =
+                goal_nodes(*encoder, *table, 0, true_atoms(*table, 0, rows.data.data() + g * rows.words));
+            const auto auxiliary = std::find(graph.role.begin(), graph.role.end(), i64{8});
+            i64 entity = graph.num_objects + (auxiliary != graph.role.end() ? 1 : 0);
+            Named expected;
+            std::vector<std::pair<i64, i64>> targets, got_targets;
+            for (const auto& [literal, node] : nodes)
+            {
+                Tuple tuple = literal.second.empty() ? Tuple{graph.num_objects} : literal.second;
+                if (noded[node.holds])
+                {
+                    if (static_cast<usize>(entity) >= graph.role.size())
+                    {
+                        ADD_FAILURE() << "graph " << g << " has no node for " << literal.first;
+                        return seen;
+                    }
+                    EXPECT_EQ(schema.entity_role_names()[static_cast<usize>(graph.role[static_cast<usize>(entity)])],
+                              node.holds ? "goal_satisfied" : "goal_unsatisfied");
+                    EXPECT_EQ(graph.ref[static_cast<usize>(entity)], node.ref) << literal.first;
+                    if (targeted[node.holds])
+                        targets.emplace_back(entity, node.holds ? 5 : 6);
+                    tuple.insert(tuple.begin(), entity++);
+                    ++seen;
+                }
+                expected[literal.first + (node.holds ? "[sat]" : "[unsat]")].push_back(tuple);
+            }
+            EXPECT_EQ(static_cast<usize>(entity), graph.role.size()) << "graph " << g;
+            for (i64 t = target_offsets[g]; t < target_offsets[g + 1]; ++t)
+                got_targets.emplace_back(target_entity[static_cast<usize>(t)] - entity_offsets[g],
+                                         target_group[static_cast<usize>(t)]);
+            EXPECT_EQ(got_targets, targets) << "graph " << g;
+            for (u32 r = 0; r < schema.num_relations(); ++r)
+            {
+                if (!is_goal_relation(schema.relation(r)))
+                    continue;
+                EXPECT_EQ(graph.tuples[r], expected[schema.relation(r).name])
+                    << "graph " << g << " relation " << schema.relation(r).name;
+            }
+        }
+    }
+    return seen;
+}
+
+TEST(EncoderGoals, EveryGoalRelationCarriesTheNodesOfItsLiterals)
+{
+    FlatOptions options;
+    options.equality = true;
+    options.targets = {NodeKind::Goal};
+    EXPECT_GT(expect_goal_nodes(options, {true, true}, {true, true}), 0u);
+    options.layout = Layout::Relation;
+    options.index = IndexType::I64;
+    EXPECT_GT(expect_goal_nodes(options, {true, true}, {true, true}), 0u);
+}
+
+TEST(EncoderGoals, APartOfTheGoalsCanHaveTheTargetsOrTheNodes)
+{
+    FlatOptions options;
+    options.equality = true;
+    options.targets = {{NodeKind::Goal, GoalDerivation::Unsatisfied}};
+    EXPECT_GT(expect_goal_nodes(options, {true, true}, {true, false}), 0u);
+    options.nodes = std::vector<NodeName>{NodeKind::Object, {NodeKind::Goal, GoalDerivation::Unsatisfied}};
+    EXPECT_GT(expect_goal_nodes(options, {true, false}, {true, false}), 0u);
+    options.nodes = std::vector<NodeName>{NodeKind::Object, {NodeKind::Goal, GoalDerivation::Satisfied}};
+    options.targets = {{NodeKind::Goal, GoalDerivation::Satisfied}};
+    EXPECT_GT(expect_goal_nodes(options, {false, true}, {false, true}), 0u);
+}
+
+TEST(EncoderGoals, ALiteralKeyHoldsItsParts)
+{
+    static_assert(literal_key(0, 0, false, false) == 0);
+    static_assert(literal_key(3, 0, false, false) == 48);
+    static_assert(literal_key(0, 0, false, true) == 1);
+    static_assert(literal_key(5, 2, true, true) == 5 * 16 + 2 * 4 + 2 + 1);
+    static_assert(literal_key(k_max_key_slots - 1, 3, true, true) == std::numeric_limits<i32>::max());
+    for (const u32 slot : {0u, 1u, 63u, 64u, 12345u, k_max_key_slots - 1})
+        for (const u8 level : {u8{0}, u8{1}, u8{2}, u8{3}})
+            for (const bool derived : {false, true})
+                for (const bool negative : {false, true})
+                    EXPECT_EQ(parse_literal_key(literal_key(slot, level, derived, negative)),
+                              (LiteralKey{slot, level, derived, negative}));
+}
+
+TEST(EncoderGoals, AKeyIsWrittenAsTheLiteralItNames)
+{
+    u64 slotted = 0;
+    for (const Problem& p : k_problems)
+    {
+        SCOPED_TRACE(std::string(p.domain) + "/" + p.problem);
+        const auto table = rl::TaskTable::single(test::pddl_task(p.domain, p.problem));
+        const auto encoder = FlatEncoder::create(table, FlatOptions{});
+        const EncodingContext& context = encoder->context();
+        const auto& names = table->predicate_names();
+        for (const auto& [literal, node] : goal_nodes(*encoder, *table, 0, {}))
+        {
+            if (node.ref < 0)
+                continue;
+            ++slotted;
+            const std::string predicate = literal.first.substr(3, literal.first.size() - 6);  // [+]name[g]
+            const bool positive = literal.first[1] == '+';
+            const std::vector<i32> objects(literal.second.begin(), literal.second.end());
+            const auto id = std::ranges::find(names, predicate) - names.begin();
+            const std::string text = literal_text(context, 0, id, objects, positive);
+            const i32 key = static_cast<i32>(node.ref);
+            EXPECT_EQ(literal_text(context, 0, key), text);
+            EXPECT_EQ(literal_text(context, 0, key + 4), text);  // at the next level
+            EXPECT_EQ(literal_text(context, 0, key ^ 1), literal_text(context, 0, id, objects, !positive));
+        }
+        EXPECT_THROW((void)literal_text(context, 0, i32{-1}), std::invalid_argument);
+        EXPECT_THROW((void)literal_text(context, 0, literal_key(k_max_key_slots - 1, 0, false, false)),
+                     std::invalid_argument);
+        EXPECT_THROW((void)literal_text(context, 0, literal_key(k_max_key_slots - 1, 0, true, false)),
+                     std::invalid_argument);
+        EXPECT_THROW((void)literal_text(context, 1, i32{0}), std::invalid_argument);
+    }
+    EXPECT_GT(slotted, 0u);
+}
+
+TEST(EncoderGoals, ExplainListsTheNodesOfThePartsAndTheRelationsThatHoldThem)
+{
+    const auto table = rl::TaskTable::single(test::pddl_task("blocks", "smedium"));
+    const auto plans = [&](const FlatOptions& options)
+    {
+        std::map<std::string, NodePlan> out;
+        for (NodePlan& plan : explain(FlatEncoder::create(table, options)->context()).nodes)
+            if (plan.name.starts_with("goal"))
+                out.emplace(plan.name, plan);
+        return out;
+    };
+    const auto literals = encoding_goal(*table->task(0)).size();
+    FlatOptions options;
+    EXPECT_TRUE(plans(options).empty());
+    options.targets = {{NodeKind::Goal, GoalDerivation::Unsatisfied}};
+    const auto divided = plans(options);
+    ASSERT_EQ(divided.size(), 2u);
+    for (const auto& [name, plan] : divided)
+    {
+        const bool open = name == "goal_unsatisfied";
+        EXPECT_TRUE(open || name == "goal_satisfied") << name;
+        EXPECT_EQ(plan.role, name);
+        EXPECT_EQ(plan.targets, open ? std::vector<std::string>{name} : std::vector<std::string>{});
+        EXPECT_EQ(plan.max_nodes, std::optional<u64>(literals));
+        EXPECT_FALSE(plan.relations.empty());
+        for (const std::string& relation : plan.relations)
+            EXPECT_TRUE(relation.ends_with(open ? "[unsat]" : "[sat]")) << relation;
+    }
+    options.goal_derivations = {GoalDerivation::Plain, GoalDerivation::Satisfied};
+    options.targets = {NodeKind::Goal};
+    const auto whole = plans(options);
+    ASSERT_EQ(whole.size(), 1u);
+    EXPECT_EQ(whole.at("goal").targets, std::vector<std::string>{"goal"});
+    EXPECT_EQ(whole.at("goal").max_nodes, std::optional<u64>(literals));
+    // undivided nodes over the relations of the parts have the option's name, `goal` would name the divided ones
+    options = {};
+    options.nodes = {NodeKind::Object, {NodeKind::Goal, GoalDerivation::Plain}};
+    const auto plain = plans(options);
+    ASSERT_EQ(plain.size(), 1u);
+    EXPECT_EQ(plain.at("goal_plain").role, "goal");
+    EXPECT_EQ(plain.at("goal_plain").max_nodes, std::optional<u64>(literals));
+}
+
+TEST(EncoderGoals, CorruptedNodesOfDividedGoalsAreRejected)
+{
+    const auto table = goals_table();
+    const test::Rows rows = mixed_rows(*table, 2, 5);
+    FlatOptions options;
+    options.targets = {NodeKind::Goal};
+    const auto encoder = FlatEncoder::create(table, options);
+    const auto batch = encoder->encode(input_of(rows));
+    EXPECT_NO_THROW(validate(*batch, encoder->schema()));
+    const std::vector<i64> roles = ints(*batch, "entity_role"), refs = ints(*batch, "entity_ref");
+    const auto rejected = [&](const char* array, u64 index, i64 delta)
+    {
+        EXPECT_THROW(validate(test::with_change(*batch, array, index, delta), encoder->schema()), std::invalid_argument)
+            << array << " " << delta;
+    };
+    const auto satisfied = static_cast<u64>(std::find(roles.begin(), roles.end(), 9) - roles.begin());
+    const auto unsatisfied = static_cast<u64>(std::find(roles.begin(), roles.end(), 10) - roles.begin());
+    ASSERT_LT(satisfied, roles.size());
+    ASSERT_LT(unsatisfied, roles.size());
+    rejected("entity_role", satisfied, 1);     // in a relation of the goals that hold
+    rejected("entity_role", unsatisfied, -1);  // in one of those that do not
+    u64 keyed = 0;
+    while (keyed < roles.size() && (roles[keyed] < 9 || refs[keyed] < 0))
+        ++keyed;
+    ASSERT_LT(keyed, roles.size());
+    rejected("entity_ref", keyed, 1);          // a literal of the other sign
+    rejected("entity_ref", keyed, 4);          // a literal of a subgoal level
+    rejected("target_entity", 0, 1);
+    rejected("target_group", 0, 1);
+    rejected("target_group", 0, -5);
 }
 
 // ------------------------------------------------------------------------------- relations wider than the state's

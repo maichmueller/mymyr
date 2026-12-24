@@ -100,8 +100,8 @@ def test_the_edges_reconstruct_the_flat_tuples_of_a_state_batch(name, index):
     actions = rl.expand(table, states)
     for options in (
         {"include_actions": False},
-        {"goal_derivations": GOALS, "target_sources": ("goal",), "include_actions": False},
-        {"goal_derivations": GOALS, "target_sources": ("goal", "action")},
+        {"goal_derivations": GOALS, "targets": ("goal",), "goal_node_in": "plain", "include_actions": False},
+        {"goal_derivations": GOALS, "targets": ("goal", "action"), "goal_node_in": "plain"},
         {"nullary": "omit", "equality": True, "include_static": False, "include_derived": False},
     ):
         given = actions if options.get("include_actions", True) else None
@@ -124,7 +124,7 @@ def test_the_edges_reconstruct_the_flat_tuples_with_layers_and_history():
     for layout in ("graph", "relation"):
         encoder = encoding.FlatRelationEncoder(
             task, layout=layout, max_goal_level=2, history=True, include_actions=False, goal_derivations=GOALS,
-            target_sources=("goal", "subgoal", "history"))
+            targets=("goal", "subgoal", "history"), goal_node_in="plain")
         batches.append((encoder, encoder.encode(
             states, subgoals=encoding.subgoal_masks(encoder, layers), history=encoding.history_masks(encoder, history))))
     (_, reference), (encoder, batch) = batches
@@ -158,7 +158,8 @@ def test_empty_and_single_row_batches():
     for index in ("int32", "int64"):
         for states in ([], [task.initial_state]):
             actions = rl.expand(rl.as_table(task), states) if states else None
-            options = {"index_dtype": index, "goal_derivations": GOALS, "target_sources": ("goal", "action")}
+            options = {"index_dtype": index, "goal_derivations": GOALS, "targets": ("goal", "action"),
+                       "goal_node_in": "plain"}
             encoders = [encoding.FlatRelationEncoder(task, layout=layout, **options) for layout in ("graph", "relation")]
             if states:
                 reference, batch = (e.encode(states, actions=actions) for e in encoders)
@@ -198,7 +199,7 @@ def test_nullary_goal_literals_have_edges_to_the_auxiliary_entity():
     task = mymyr.Task.from_pddl(ROOT / "tests/data/pddl/blocks_flags/domain.pddl",
                                 ROOT / "tests/data/pddl/blocks_flags/p01.pddl")
     encoder = encoding.FlatRelationEncoder(task, layout="relation", include_actions=False, goal_derivations=GOALS,
-                                           target_sources=("goal",))
+                                           targets=("goal",), goal_node_in="plain")
     states = walk(task, steps=8, walks=1)
     batch = encoder.encode(states)
     view = encoding.hgraph(batch)

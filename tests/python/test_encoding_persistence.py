@@ -11,15 +11,15 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, text_task, walk
-from test_encoding_pickle import OPTION_SETS, TASKS
+from test_encoding_pickle import OPTION_IDS, OPTION_SETS, TASKS
 from test_encoding_pool import SCALARS, arrays_equal
-
+from encoding_options import UNDIVIDED
 
 
 # ------------------------------------------------------------------------------------------------ schemas
 
 
-@pytest.mark.parametrize("options", OPTION_SETS, ids=["default", "all-lanes", "plain", "shared"])
+@pytest.mark.parametrize("options", OPTION_SETS, ids=OPTION_IDS)
 @pytest.mark.parametrize("name", TASKS)
 def test_a_schema_record_rebuilds_the_schema_over_a_table(name, options):
     task = text_task(name)
@@ -38,16 +38,15 @@ def test_a_schema_record_rebuilds_the_schema_over_a_table(name, options):
     assert encoding.schema_to_dict(rebuilt) == record
 
 
-def test_a_record_writes_the_options_of_history_actions_only_while_they_are_on():
-    # as the encoders' pickles, so that the record of a schema without them is read by a build without them
+def test_a_record_writes_every_option():
+    # a default that is written out keeps the meaning of the record when the default changes
     task = text_task("gripper__prob05")
-    off = ("history_actions", "history_order")
     for options in ({}, {"history": True}, {"history": True, "history_actions": True},
-                    {"history": True, "history_actions": True, "history_order": True}):
+                    {"history": True, "history_actions": True, "history_order": True}, {"targets": ("goal",)},
+                    {"nodes": ("object", "goal_unsatisfied")}, {"horizon_mode": "full", "unsatisfied_at": "states"}):
         schema = encoding.EncodingSchema(task, **options)
         record = encoding.schema_to_dict(schema)
-        on = {key for key in off if schema.options[key]}
-        assert set(record["options"]) == set(schema.options) - (set(off) - on), options
+        assert list(record["options"]) == list(schema.options), options
         rebuilt = encoding.schema_from_dict(json.loads(json.dumps(record)), task)
         assert rebuilt.options == schema.options and rebuilt.schema_fingerprint == schema.schema_fingerprint
         assert encoding.schema_to_dict(rebuilt) == record
@@ -64,7 +63,7 @@ def test_a_record_of_a_horizon_schema_keeps_the_horizon_options():
 
 def test_a_record_of_an_encoder_and_of_a_batch_is_the_schema_record():
     task = text_task("gripper__prob05")
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED)
     batch = encoder.encode([task.initial_state])
     assert encoding.schema_to_dict(encoder.schema) == encoding.schema_to_dict(batch.schema)
     assert batch.schema.schema_fingerprint == batch.as_dict()["schema_fingerprint"] % 2**64
@@ -125,11 +124,10 @@ def test_malformed_records_are_refused(record, message):
 
 def test_an_encoder_pickle_carries_the_fingerprint_of_its_schema():
     task = text_task("gripper__prob05")
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     function, (name, table, options, fingerprint) = encoder.__reduce__()
     assert (name, fingerprint) == ("FlatRelationEncoder", encoder.schema.schema_fingerprint)
-    # the options of history actions are stored only when they are on, so that the pickle loads in builds without them
-    assert options == {k: v for k, v in encoder.schema.options.items() if k not in ("history_actions", "history_order")}
+    assert options == encoder.schema.options
     assert table is encoder.table
     with pytest.raises(ValueError, match="schema fingerprint"):
         function(name, table, options, fingerprint ^ 1)
@@ -141,9 +139,9 @@ def test_an_encoder_pickle_carries_the_fingerprint_of_its_schema():
 
 BATCH_OPTIONS = [
     {},
-    dict(target_sources=("goal", "action"), predicate_virtual_nodes=True, max_goal_level=2),
+    dict(targets=("goal", "action"), **UNDIVIDED, predicate_virtual_nodes=True, max_goal_level=2),
     dict(layout="relation", index_dtype="int64", emit_counts=False, equality=True, nullary="omit"),
-    dict(history=True, target_sources=("history", "goal"), entity_arrays="auto"),
+    dict(history=True, targets=("history", "goal"), **UNDIVIDED, entity_arrays="auto"),
 ]
 
 
@@ -194,7 +192,7 @@ def test_a_batch_round_trips_through_its_arrays_and_a_numpy_file(name, options, 
 
 def test_a_batch_with_capacities_round_trips_with_its_sizes(tmp_path):
     task = text_task("gripper__prob05")
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
     states = walk(task, steps=4, walks=1)
     expansion = rl.expand(rl.as_table(task), states)
     capacities = dict(graphs=len(states), entities=400, args=4000, targets=200)
@@ -273,7 +271,7 @@ def test_a_batch_of_another_schema_or_version_is_refused_at_load():
 
 def test_corrupt_arrays_are_refused_at_load():
     task = text_task("gripper__prob05")
-    encoder = encoding.FlatRelationEncoder(task, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, targets=("goal",), **UNDIVIDED)
     batch = encoder.encode(walk(task, steps=3, walks=1))
     arrays = dict(batch.as_dict())
     load = lambda **changes: encoding.FlatBatch.from_arrays(encoder.schema, dict(arrays, **changes))  # noqa: E731
@@ -458,14 +456,15 @@ def test_the_scalars_of_a_batch_are_those_of_its_schema():
 @pytest.mark.parametrize("levels", [0, 3])
 def test_repeated_literal_schema_records_keep_the_normalized_policy(policy, levels):
     task = text_task("gripper__prob05")
-    schema = encoding.EncodingSchema(task, max_goal_level=levels, repeated_literals=policy)
+    goals = dict(goal_derivations=("plain", "satisfied"), max_goal_level=levels)
+    schema = encoding.EncodingSchema(task, repeated_literals=policy, **goals)
     record = json.loads(json.dumps(encoding.schema_to_dict(schema)))
     normalized_policy = policy if levels else "every"
     assert record["options"]["repeated_literals"] == normalized_policy
     restored = encoding.schema_from_dict(record, task)
     assert restored.options == schema.options
     assert restored.schema_fingerprint == schema.schema_fingerprint
-    fingerprints = {encoding.EncodingSchema(task, max_goal_level=levels, repeated_literals=p).schema_fingerprint
+    fingerprints = {encoding.EncodingSchema(task, repeated_literals=p, **goals).schema_fingerprint
                     for p in ("every", "lowest", "highest")}
     assert len(fingerprints) == (3 if levels else 1)
     record["options"].pop("repeated_literals")

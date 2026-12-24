@@ -648,9 +648,10 @@ EncodingSpec interleaved_definition(bool actions = false)
 {
     FlatOptions options = test::encoder_options();
     options.goal_derivations = {GoalDerivation::Plain};
-    options.targets = {TargetSource::Goal};
+    options.targets = {NodeKind::Goal};
+    options.goal_node_in = GoalNodeIn::Plain;
     if (actions)
-        options.targets = {TargetSource::Goal, TargetSource::Action};
+        options.targets = {NodeKind::Goal, NodeKind::Action};
     options.include_actions = actions;
     EncodingSpec spec = EncodingSpec::preset(options);
     const ObjectRows extra = spec.object_rows("extra", 1, true);
@@ -1417,6 +1418,7 @@ TEST(DeviceRelations, TheConstantLiteralsOfARowKeepEverySegmentOfTheScanWithin32
     bounds.tuples = 20;
     bounds.args = 30;
     bounds.custom = true;
+    bounds.constant_entities = 1;
     bounds.constant_targets = 1;
     bounds.constant_tuples = 2;
     bounds.constant_args = 3;
@@ -1431,7 +1433,7 @@ TEST(DeviceRelations, TheConstantLiteralsOfARowKeepEverySegmentOfTheScanWithin32
         ASSERT_FALSE(custom.wide);
         EXPECT_EQ(native.graph_scan, graph_major ? 60u : 30u);
         EXPECT_EQ(custom.graph_scan, graph_major ? 60u + 4000 : 30u + 1000);
-        // a literal: two targets (an entity and a target each), its tuples and, graph-major, its arguments
+        // a literal: its entity, its target, its tuples and, graph-major, its arguments
         const u64 literal = graph_major ? 7 : 4;
         const u64 literals = (limit - native.graph_scan) / literal;
         EXPECT_TRUE(cuda::detail::constants_fit(bounds, native, 1, literals));
@@ -1701,7 +1703,8 @@ FlatOptions action_options(Layout layout, IndexType index, bool shared)
 {
     FlatOptions o = test::encoder_options();
     o.goal_derivations = {GoalDerivation::Plain};
-    o.targets = {TargetSource::Goal, TargetSource::Action};
+    o.targets = {NodeKind::Goal, NodeKind::Action};
+    o.goal_node_in = GoalNodeIn::Plain;
     o.include_actions = true;
     o.statics = shared ? Statics::Shared : Statics::Repeat;
     o.layout = layout;

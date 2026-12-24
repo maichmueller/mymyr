@@ -46,9 +46,12 @@ class Env(gymnasium.Env):
       (``objects=True``, default), goal (``goal=True``, default), static atoms (``static=True``) and numeric values
       (``numeric=``, default: whether the task has numeric fluents); space: :class:`SymbolicSpace`.
     - ``"graph"``: the state's relational graph from ``mymyr.encoding.FlatRelationEncoder`` (its arrays for one graph as
-      a dict; ``graph_options`` are the encoder's options, by default ``goal_derivations=()``,
-      ``include_actions=False``, ``emit_counts=False``, ``entity_arrays="auto"``); space: a ``Dict`` of ``Box`` for the
-      per-graph arrays and of ``Sequence(Discrete, stack=True)`` for the variable ones. Classical tasks of one domain.
+      a dict), with the literals of its goal split into those that hold and those that do not; ``graph_options`` are
+      the encoder's options, by default ``include_actions=False``, ``emit_counts=False``, ``entity_arrays="auto"``
+      (``targets=("goal",)`` adds the goal literals as nodes and targets, ``goal_derivations=()`` leaves the goal out).
+      It holds no actions: with ``include_actions=True`` the action relations are empty, and there are no action nodes
+      or targets (:meth:`applicable_actions` has the actions). Space: a ``Dict`` of ``Box`` for the per-graph arrays
+      and of ``Sequence(Discrete, stack=True)`` for the variable ones. Classical tasks of one domain.
     - ``"bits"``: the fluent atom slots of the state as int8 0/1 ``MultiBinary(n)`` (n: the most slots of an
       instance); numeric tasks add the values (``Dict(atoms=..., numeric=Box)``).
 

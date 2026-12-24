@@ -9,7 +9,7 @@ from typing import Any
 
 from mymyr._waits import first_upload, host_wait
 from mymyr.encoding import _device as d
-from mymyr.encoding._device_actions import action_states, bounded_actions
+from mymyr.encoding._device_actions import action_states, actions_bound, bounded_actions
 
 _metadata: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _lock = threading.Lock()
@@ -211,8 +211,9 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
                 exp = rl.expand(table, action_states(part_encoder, part, part_ids), part_ids, framework="torch",
                                 stream=_stream(device), drop_noops=drop_noops, witness_pruning=witness_pruning)
             else:
-                exp = bounded_actions(part_encoder, part, part_ids, caps[1], successors=successors, live=live,
-                                      drop_noops=drop_noops, witness_pruning=witness_pruning)
+                exp = bounded_actions(part_encoder, part, part_ids, actions_bound(part_encoder, given_caps),
+                                      successors=successors, live=live, drop_noops=drop_noops,
+                                      witness_pruning=witness_pruning)
         if exp is not None:
             expansions[k] = exp
         per_row = [_input(v, idx, n, keep) for v in (derived, goals, subgoals, history)]

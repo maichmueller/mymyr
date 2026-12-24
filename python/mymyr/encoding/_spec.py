@@ -54,6 +54,7 @@ __all__ = [
     "ItemBindings",
     "ItemFacts",
     "NameTemplate",
+    "NodePlan",
     "ObjectRows",
     "Pairs",
     "PositionRef",
@@ -99,6 +100,28 @@ class RelationPlan:
 
 
 @dataclass(frozen=True)
+class NodePlan:
+    """The nodes of one kind that a graph can have, and the relations that carry them.
+
+    ``name`` is the name ``nodes`` gives them (``object``, ``goal_unsatisfied``), or for nodes that no option names
+    ``auxiliary``, ``predicate``, ``history_step``, ``state``, a collection or a target group of the definition;
+    ``source`` what they stand for; ``role`` their entry of ``schema.entity_role_names``; ``targets`` the groups of
+    ``schema.target_group_names`` that list them; ``relations`` the relations whose tuples hold one, in id order;
+    ``bound`` the bound on the nodes of one graph as a formula, and ``max_nodes`` its value over the table when the
+    table alone decides it (None when it depends on a call's inputs; of the goal nodes the value for the graphs that
+    keep their instance's goal).
+    """
+
+    name: str
+    source: str
+    role: str
+    targets: tuple[str, ...]
+    bound: str
+    max_nodes: int | None
+    relations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class InputRequirement:
     """An input of the definition and the operands that carry it (dicts of ``schema.signature``)."""
 
@@ -111,10 +134,12 @@ class InputRequirement:
 @dataclass(frozen=True)
 class Explanation:
     """What an encoder does with its schema over its table (``encoder.explain()``): a RelationPlan per relation in id
-    order, the inputs a call supplies by name, and the instances (of ``instances``) whose graphs read derived words
-    (the evaluator runs for them unless a call passes the words). ``str(explanation)`` is a readable table."""
+    order, a NodePlan per kind of node (the objects first), the inputs a call supplies by name, and the instances (of
+    ``instances``) whose graphs read derived words (the evaluator runs for them unless a call passes the words).
+    ``str(explanation)`` is a readable table."""
 
     relations: tuple[RelationPlan, ...]
+    nodes: tuple[NodePlan, ...]
     inputs: tuple[InputRequirement, ...]
     derived_instances: int
     instances: int
@@ -127,6 +152,14 @@ class Explanation:
                 return plan
         raise KeyError(f"mymyr: encoding: no relation named {name!r}")
 
+    def node(self, name: str) -> NodePlan:
+        """The plan of the nodes named ``name``. Raises KeyError for nodes that the graphs do not have."""
+        for plan in self.nodes:
+            if plan.name == name:
+                return plan
+        raise KeyError(f"mymyr: encoding: no nodes named {name!r}: the graphs have "
+                       f"{', '.join(plan.name for plan in self.nodes)}")
+
     def __str__(self) -> str:
         return self.text
 
@@ -134,6 +167,7 @@ class Explanation:
 def _explanation(record: dict[str, Any]) -> Explanation:
     return Explanation(
         relations=tuple(RelationPlan(**plan) for plan in record["relations"]),
+        nodes=tuple(NodePlan(**plan) for plan in record["nodes"]),
         inputs=tuple(
             InputRequirement(item["name"], item["kind"], item["optional"], tuple(item["arrays"]))
             for item in record["inputs"]

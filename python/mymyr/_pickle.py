@@ -89,7 +89,8 @@ def _restore_perfect_heuristic(space, costs):
     return _core._search.Heuristic.perfect(space, costs=costs)
 
 
-_HORIZON_OPTIONS = ("horizon_mode", "root_policy", "parent_relation", "sibling_relation", "cousin_relation")
+_HORIZON_OPTIONS = ("horizon_mode", "root_policy", "parent_relation", "sibling_relation", "cousin_relation",
+                    "unsatisfied_at")
 _HISTORY_OPTIONS = ("history", "history_max_steps", "history_actions", "history_order")
 # the options that each encoder class does not take (its constructor has none of them or fixes them)
 _NOT_TAKEN = {
@@ -103,8 +104,11 @@ _NOT_TAKEN = {
 
 
 def _restore_flat_encoder(name, table, options, fingerprint):
+    from mymyr.encoding._record import stored_options
+
     skipped = _NOT_TAKEN[name]
-    encoder = getattr(_core._encoding, name)(table, **{k: v for k, v in options.items() if k not in skipped})
+    options = {k: v for k, v in stored_options(options).items() if k not in skipped}
+    encoder = getattr(_core._encoding, name)(table, **options)
     if encoder.schema_fingerprint != fingerprint:
         raise ValueError(
             f"mymyr: encoding: the pickled encoder's schema fingerprint is {fingerprint:#018x}, the schema rebuilt from "

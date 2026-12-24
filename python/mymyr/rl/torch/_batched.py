@@ -174,7 +174,7 @@ class BatchedEnv:
     then encodes the next observation (``StepResult.obs``) and, with ``final=True``, the reached states before the
     autoreset (``StepResult.final_obs``), from the environment tensors after the step and on torch's current stream; the
     goal relations hold the per-env goal masks with ``goals=True``. On a device the encoding runs the device encoder; on
-    the CPU the host encoder. ``obs_capacities`` (``dict(entities=, args=)``, plus ``targets=`` for target sources and
+    the CPU the host encoder. ``obs_capacities`` (``dict(entities=, args=)``, plus ``targets=`` if it has targets and
     ``graphs=``, by default N; over a suite one dict for every domain or one per domain) gives the arrays fixed sizes:
     the true sizes are in the batch's ``device_sizes`` (``sizes``), and a batch that does not fit is all zero with its
     overflow flag set. Without capacities each encoding is exact, which on a device waits for the batch's sizes once
@@ -188,8 +188,9 @@ class BatchedEnv:
     ``obs_drop_noops=True`` leaves out the actions whose successor equals the state (unless every successor of the
     state is one): their action entities are absent, the others keep their successor index as
     ``entity_ref``, so ``mymyr.encoding.action_indices`` still gives the actions the environment takes. With
-    capacities the entity capacity bounds the kept action rows (``entities`` times the largest number of schemas that
-    share an action relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
+    capacities the most actions of the batch bound the kept action rows (``entities`` action entities, or for actions
+    without nodes as many as ``args`` has arguments for, times the largest number of schemas that share an action
+    relation), and ``obs_capacities['successors']`` the successors before the drop (default: the same
     rows; with ``obs_drop_noops`` set it to the most successors the observed states have); more of either is an
     overflow, reported alike on the CPU and on a device. Over a suite an observation is a :class:`SuiteObservation`:
     one batch per domain and each row's index in its batch.

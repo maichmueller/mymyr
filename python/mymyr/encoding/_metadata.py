@@ -317,7 +317,7 @@ def target_graph(batch: Any) -> Any:
     (``target_offsets`` of the last live graph) map to the last live graph, or to 0 with none, so that every entry is a
     graph; mask their values (``action_indices`` is -1 there). Reads nothing on the host: supports JAX JIT,
     torch.compile and CUDA graph capture. A SuiteBatch gives a dict by domain (a SuiteObservation a tuple), with graph
-    ids local to each domain's batch. ValueError for a batch whose schema has no ``target_sources``.
+    ids local to each domain's batch. ValueError for a batch whose schema lists no ``targets``.
     """
     if _of_suite(batch):
         return _by_domain(target_graph, batch)
@@ -328,7 +328,7 @@ def target_graph(batch: Any) -> Any:
 
 def _target_offsets(batch: Any) -> Any:
     if not hasattr(batch, "target_offsets"):
-        raise ValueError("mymyr: encoding: the batch has no targets (its schema's target_sources is empty)")
+        raise ValueError("mymyr: encoding: the batch has no targets (its schema lists none: targets=())")
     return _array(batch, "target_offsets")
 
 
@@ -413,7 +413,9 @@ def tuple_graph(batch: Any) -> Any:
 @_where_it_is
 def target_tuples(batch: Any) -> Any:
     """The tuple of each target, index dtype ``[targets]``: the goal, subgoal, action or history tuple that the target
-    entity stands for, which is the one whose first argument it is. -1 past the live targets.
+    entity stands for, which is the one whose first argument it is. A goal literal that is in several relations, a goal
+    and a satisfied goal, has one target and a tuple in each: the first of them, in the relation with the lowest id. -1
+    past the live targets.
 
     Raises ``ValueError`` for a schema without targets, and for horizon batches, whose targets are the states. Supports
     JAX JIT and CUDA graph capture without device-to-host reads. A SuiteBatch gives a dict by domain (a SuiteObservation
@@ -426,7 +428,7 @@ def target_tuples(batch: Any) -> Any:
     layout = getattr(batch, "_layout", None)
     roles = target_roles(batch.schema) if layout is None else layout.target_roles
     if not hasattr(batch, "target_entity"):
-        raise ValueError("mymyr: encoding: the batch has no targets (target_sources)")
+        raise ValueError("mymyr: encoding: the batch has no targets (its schema lists none: targets=())")
     used, cell, place, _ = _cells(batch)
     targets, args = _array(batch, "target_entity"), _array(batch, "relation_args")
     xp = _namespace(targets)
@@ -445,14 +447,18 @@ def target_tuples(batch: Any) -> Any:
     leads = role == roles[0]
     for other in roles[1:]:
         leads = leads | (role == other)
-    # one more entry takes the tuples that no target leads
+    # the least tuple that each entity leads; one more entry takes the tuples that no target leads
     slot = xp.where(used & leads, first, entities)
-    tuples = _arange(targets, slot.shape[0])
-    owner = _arange(targets, entities + 1) * 0 - 1
-    if hasattr(owner, "at"):
-        owner = owner.at[slot].set(tuples)
+    none = slot.shape[0]
+    tuples = _arange(targets, none)
+    owner = _arange(targets, entities + 1) * 0 + none
+    if xp is np:
+        np.minimum.at(owner, slot, tuples)
+    elif xp.__name__ == "torch":
+        owner = owner.scatter_reduce(0, _wide(slot), tuples, "amin")
     else:
-        owner[slot] = tuples
+        owner = owner.at[slot].min(tuples)
     target_offsets = _array(batch, "target_offsets")
     live = index < _end(batch, target_offsets)
-    return _cast(xp.where(live, owner[xp.where(live, targets, 0)], -1), targets.dtype)
+    found = owner[xp.where(live, targets, 0)]
+    return _cast(xp.where(live & (found < none), found, -1), targets.dtype)

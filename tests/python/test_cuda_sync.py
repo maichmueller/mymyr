@@ -443,7 +443,7 @@ def jax_expand(c, *args, **options):
 def host_jax_batch(c):
     """A batch in host memory as JAX arrays, encoded with its actions, and its action entities."""
     c.jax(c.ids)
-    e = encoder(c, target_sources=("action",))
+    e = encoder(c, targets=("action",))
     return e.encode(c.host, np.zeros(4, np.int32), actions=True, framework="jax"), encoding.action_entities(
         e.encode(c.host, np.zeros(4, np.int32), actions=True))
 
@@ -501,8 +501,9 @@ WAITING = {
     "collate without capacities": (lambda c: encoding.DeviceCollator([encoder(c).encode(c.rows, c.ids)] * 2),
                                    lambda c, collator: collator.encode()),
     "object_entities": (lambda c: encoder(c).encode(c.rows, c.ids), lambda c, b: encoding.object_entities(b)),
-    "action_entities": (lambda c: encoder(c, target_sources=("action",)).encode(c.rows, c.ids, actions=True),
+    "action_entities": (lambda c: encoder(c, targets=("action",)).encode(c.rows, c.ids, actions=True),
                         lambda c, b: encoding.action_entities(b)),
+    "literal_text": (None, lambda c, _: encoding.literal_text(c.table, c.ids)),
     "brfs": (None, lambda c, _: with_cuda("brfs")(c, c.task, ctx=c.ctx, max_states=500)),
     "BrfsResult.plan_to": (lambda c: with_cuda("brfs")(c, c.task, ctx=c.ctx, max_states=500),
                            lambda c, r: r.plan_to(3)),
@@ -1033,7 +1034,8 @@ def test_the_maps_of_a_host_batch_of_jax_arrays_stay_in_host_memory(case):
     """Ids of the host do not go through JAX's default device, the GPU, from which the maps would read them back."""
     batch, entities = host_jax_batch(case)
     expansion, zeros = rl.expand(case.table, case.host, np.zeros(4, np.int32)), np.zeros(4, np.int64)
-    empty = encoder(case, target_sources=("action",)).encode(case.host[:0], zeros[:0], framework="jax")
+    empty = encoder(case, targets=("action",)).encode(case.host[:0], zeros[:0], framework="jax")
+    goals = encoder(case, targets=("goal",)).encode(case.host, zeros, framework="jax")
     rows, e = cpu_jax_rows(case)
     jitted = [jax_encode(e, rows, zeros, actions=True, capacities=BATCH_CAPS, live=3),
               jax_encode(e, rows, zeros, actions=True)]
@@ -1044,6 +1046,7 @@ def test_the_maps_of_a_host_batch_of_jax_arrays_stay_in_host_memory(case):
                encoding.action_entities_of(batch, zeros, zeros), encoding.target_graph(batch),
                encoding.action_indices(empty, np.full(3, -1)), encoding.action_of_target(empty, zeros[:0]),
                encoding.tuple_graph(batch), encoding.tuple_relation(batch), encoding.target_tuples(batch),
+               encoding.target_mask(goals, "goal_unsatisfied"), encoding.goal_of_target(goals, zeros),
                *(colors for b in (batch, *jitted) for colors in (*wl.refine(b, 1, 2), *wl.stable(b, 2)))]
         for b in (batch, *jitted):
             wl.hierarchy(b)
@@ -1060,6 +1063,7 @@ def table_reads(table, ids):
         "rl.object_offsets": lambda: rl.object_offsets(table, ids),
         "rl.goal_masks": lambda: torch.cat(rl.goal_masks(table, ids), 1),
         "rl.task_domains": lambda: rl.task_domains(table, ids),
+        "goal_masks_of": lambda: encoding.goal_masks_of(table, 16 + torch.zeros_like(ids), ids).pos,
         "InstanceSampler.sample": lambda: sampler.sample(7, ids, counters),
     }
 
@@ -1164,7 +1168,7 @@ def test_eager_jax_expansions_with_a_capacity_do_not_wait(case):
     from mymyr import cuda
 
     table = rl.TaskTable([case.task])
-    e = encoding.FlatRelationEncoder(table, target_sources=("action",))
+    e = encoding.FlatRelationEncoder(table, targets=("action",))
     capacities = dict(BATCH_CAPS, targets=1 << 10)
 
     def run(w, i):

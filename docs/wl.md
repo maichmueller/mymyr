@@ -133,11 +133,12 @@ a, b = wl.stable(timed, ignore=("step_dt",)).graph
 assert a == b
 ```
 
-`ignore` takes names of relations, of [lanes](encoding.md#lanes), `"goals"` for the relations of the goal itself, and of
-value arrays. The colours are those of the encoding that never had them: with a relation go the entities that stand for
-its tuples alone (goal, action and target entities, the auxiliary entity, virtual nodes), and with the lane `history`
-its steps. Objects, the states of a horizon and the entities of a collection stay. `"relation:"`, `"lane:"` or
-`"value:"` in front of a name says which one is meant when it has several meanings.
+`ignore` takes names of relations, of [lanes](encoding.md#lanes), `"goals"` for the relations of the goal itself, those
+of its satisfied and its unsatisfied literals included, and of value arrays. The colours are those of the encoding that
+never had them: with a relation go the entities that stand for its tuples alone (goal, subgoal and action nodes, history
+targets, the auxiliary entity, virtual nodes), and with the lane `history` its steps. Objects, the states of a horizon
+and the entities of a collection stay. `"relation:"`, `"lane:"` or `"value:"` in front of a name says which one is meant
+when it has several meanings.
 
 The relations that a definition declares are in the lane `custom` alone, whatever facts they hold. `"goals"` and the
 other lanes reach only the relations of the preset that it extends, and raise `ValueError` where there are none: name
@@ -188,8 +189,9 @@ There are graphs that need each of the steps.
 exactly as much apart as level 1 does over an encoding with a relation of its own for every combination of facts about a
 pair of entities, and for facts that hold an entity twice. So if the hierarchy of such an encoding is decided at 2
 oblivious, message passing is enough once the encoding has the relations for the combinations that matter. A preset has
-them for the goals that hold already, with `"satisfied"` in its [`goal_derivations`](encoding.md#goals). Without it, a
-fact and the goal that wants it are two facts about one pair:
+them for its goals: a goal literal that holds is in another relation than one that does not
+([Goals](encoding.md#goals)). Where one relation has all goal literals, a fact and the goal that wants it are two facts
+about one pair:
 
 ```python
 cars = mymyr.Task(mymyr.Domain.from_string(Path("tests/data/ipc/ferry-ipc/train/domain.pddl").read_text())
@@ -206,8 +208,8 @@ assert (plain.needed.k, plain.needed.variant) == (2, "oblivious")
 x, y = plain.pairs(k=1)[0]  # each car where the other one is to go, and both where they are to go
 assert (steps_left[x], steps_left[y]) == (7, 0)
 
-derived = encoding.FlatRelationEncoder(cars, goal_derivations=("plain", "satisfied"), include_actions=False)
-assert wl.hierarchy(derived.encode(places), steps_left).needed.k == 1
+divided = encoding.FlatRelationEncoder(cars, include_actions=False)
+assert wl.hierarchy(divided.encode(places), steps_left).needed.k == 1
 ```
 
 What the later steps see takes relations for the connection itself, between the ends of a path for example, and which
@@ -549,7 +551,7 @@ its graph. `of=` a relation asks for the tuples of the relation.
 
 ```python
 expansion = rl.expand(rl.as_table(task), states)
-policy = encoding.FlatRelationEncoder(task, target_sources=("action",))
+policy = encoding.FlatRelationEncoder(task, targets=("action",))
 acting = policy.encode(states, actions=expansion)
 where = {row.tobytes(): i for i, row in enumerate(states)}
 row = encoding.action_rows(acting, expansion)  # the expansion row of every target

@@ -308,7 +308,7 @@ def make(gripper, suite, linking, table):  # noqa: F811
                                 actions="label", **options)
             return env, label_policy, last_state
         source, extra = (linking, {}) if case == "axioms" else (gripper, {})
-        encoder = encoding.FlatRelationEncoder(source, target_sources=("action",))
+        encoder = encoding.FlatRelationEncoder(source, targets=("action",))
         if case != "relations":
             extra = dict(obs_actions=True, track_visited=True)
         if case == "absorbing":
@@ -684,7 +684,7 @@ def test_building_a_capture_changes_nothing(make):
 
 
 def test_a_capture_with_visited_tables_and_goals_changes_nothing(gripper):
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     env = rt.BatchedEnv(gripper, N, device=gpu_device(), seed=1, goals=True, track_visited=True, max_steps=4,
                         observation=encoder, obs_actions=True, obs_capacities=dict(CAPS, targets=1 << 11))
     env.rollout(6)
@@ -821,7 +821,7 @@ def test_a_cpu_device_with_an_index(make):
 @pytest.mark.parametrize("dev", DEVICES)
 def test_no_environments(gripper, dev):
     """Rollouts and captures of zero environments, whose visited tables and expansions are empty."""
-    encoder = encoding.FlatRelationEncoder(gripper, target_sources=("action",))
+    encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
     env = rt.BatchedEnv(gripper, 0, device=device_of(dev), max_steps=3, observation=encoder, obs_actions=True,
                         track_visited=True, obs_capacities=dict(CAPS, targets=1 << 11))
     outs = [env.rollout(2, rotating, final=True)]

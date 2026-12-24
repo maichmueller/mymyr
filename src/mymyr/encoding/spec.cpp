@@ -331,14 +331,21 @@ constexpr std::array<std::string_view, 11> k_batch_attributes = {
     "array_names", "as_dict",           "device_graphs",   "device_sizes", "device_static_sizes", "from_arrays",
     "from_call",   "implicit_entities", "nbytes_by_array", "tree_flatten", "tree_unflatten"};
 
-void check_collection_name(std::string_view name)
+/// The built-in names of a table that a definition on `preset` cannot take: those its schema lists.
+std::span<const std::string_view> listed(std::span<const std::string_view> names, u32 basic,
+                                         const std::optional<FlatOptions>& preset)
+{
+    return preset && has_goal_parts(*preset) ? names : names.first(basic);
+}
+
+void check_collection_name(std::string_view name, const std::optional<FlatOptions>& preset)
 {
     if (!is_identifier(name))
         invalid("a collection's name is an identifier (it names the collection's outputs), not " + quoted(name));
-    for (std::string_view builtin : k_entity_role_names)
+    for (std::string_view builtin : listed(k_entity_role_names, k_basic_entity_roles, preset))
         if (name == builtin)
             invalid("the collection name " + quoted(name) + " is the name of a built-in entity role");
-    for (std::string_view builtin : k_slot_role_names)
+    for (std::string_view builtin : listed(k_slot_role_names, k_basic_slot_roles, preset))
         if (std::string(name) + "_slot" == builtin)
             invalid("the collection name " + quoted(name) + " gives the name of a built-in slot role");
     for (std::string_view suffix : {"_offsets", "_entity"})
@@ -777,7 +784,7 @@ void RelationHandle::prepend_tuple_target(std::string_view group, std::string_vi
                 quoted(ref));
     if (!is_identifier(group))
         invalid("a target group's name is an identifier, not " + quoted(group));
-    for (std::string_view builtin : k_target_group_names)
+    for (std::string_view builtin : listed(k_target_group_names, k_basic_target_groups, m_state->preset))
         if (group == builtin && group != "history")
             invalid("the target group " + quoted(group) + " is a built-in group of the preset: per-tuple targets "
                     "take 'history' or a group of the definition");
@@ -898,7 +905,7 @@ Collection EncodingSpec::entities(std::string_view name, const Sequence& each, c
 {
     same_definition(m_state, each.m_state, "the source of collection " + quoted(name));
     same_definition(m_state, ref.m_state, "the reference of collection " + quoted(name));
-    check_collection_name(name);
+    check_collection_name(name, m_state->preset);
     if (ref.m_node != each.m_node)
         invalid("the entity_ref of collection " + quoted(name) + " must be of its own sequence " +
                 quoted(m_state->at(each.m_node).name));
@@ -1070,6 +1077,8 @@ namespace
 {
 /// The canonical serialized form of a program: compact JSON with sorted keys.
 std::string canonical_text(const SpecProgram& p);
+/// The format of the canonical form of a program: the oldest one that says its preset.
+u32 text_format(const SpecProgram& p);
 }
 
 void detail::SpecState::freeze()
@@ -1243,7 +1252,7 @@ void detail::SpecState::freeze()
     out->canonical = canonical_text(*out);
     Hasher hasher;
     hasher.text("mymyr.encoding.spec");
-    hasher.integer(k_spec_format);
+    hasher.integer(text_format(*out));
     hasher.text(out->canonical);
     out->fingerprint = hasher.value();
     program = std::move(out);
@@ -1396,6 +1405,9 @@ EncodingSpec EncodingSpec::preset_history(const FlatOptions& given)
     const FlatOptions options = normalized(given);
     if (!options.history)
         invalid("the options have no history: a preset declares history relations only with history=True");
+    const bool targets = names_target(options, NodeKind::History);
+    if (names_node(options, NodeKind::History) && !targets)
+        invalid("the history nodes of declared relations are targets: write targets=(\"history\",)");
     EncodingSpec spec;
     const u32 keep = options.history_max_steps.value_or(0);
     const Sequence steps = spec.sequence("history", keep == 0 ? k_keep_all : keep);
@@ -1423,8 +1435,7 @@ EncodingSpec EncodingSpec::preset_history(const FlatOptions& given)
     filter.equality = options.equality;
     filter.compiled = options.include_derived != DerivedRelations::Domain;
     filter.types = true;
-    event_relations(spec, step, observed, taken, EventNames::history(), options.targets.contains(TargetSource::History),
-                    filter);
+    event_relations(spec, step, observed, taken, EventNames::history(), targets, filter);
     if (options.history_order)
     {
         const Pairs next = steps.pairs(0, 1);
@@ -1479,7 +1490,31 @@ namespace
 using json::Value;
 using json::Writer;
 
-void write_preset(Writer& w, const FlatOptions& o)
+/// Whether format 1 says the nodes and targets of the normalized options: `target_sources` alone, with the nodes that
+/// follow from it.
+bool in_format_1(const FlatOptions& o)
+{
+    FlatOptions implied = o;
+    implied.nodes = std::nullopt;
+    const bool goals = names_target(o, NodeKind::Goal) || names_target(o, NodeKind::Subgoal);
+    implied.goal_node_in = goals ? GoalNodeIn::Plain : GoalNodeIn::Every;
+    if (goals && !o.goal_derivations.contains(GoalDerivation::Plain))
+        return false;
+    return std::ranges::none_of(o.targets, [](const NodeName& name) { return name.part.has_value(); }) &&
+           normalized(implied) == o;
+}
+
+u32 text_format(const SpecProgram& p) { return p.preset && !in_format_1(*p.preset) ? k_spec_format : 1; }
+
+void write_names(Writer& w, std::string_view key, const std::vector<NodeName>& names)
+{
+    w.key(key).begin_array();
+    for (const NodeName& name : names)
+        w.string(name.str());
+    w.end_array();
+}
+
+void write_preset(Writer& w, const FlatOptions& o, u32 format)
 {
     w.begin_object();
     w.key("equality").boolean(o.equality);
@@ -1487,6 +1522,8 @@ void write_preset(Writer& w, const FlatOptions& o)
     for (GoalDerivation d : o.goal_derivations.members())
         w.string(to_string(d));
     w.end_array();
+    if (format != 1)
+        w.key("goal_node_in").string(to_string(o.goal_node_in));
     w.key("history").boolean(o.history);
     w.key("history_actions").boolean(o.history_actions);
     w.key("history_max_steps");
@@ -1500,13 +1537,12 @@ void write_preset(Writer& w, const FlatOptions& o)
     w.key("include_numeric").boolean(o.include_numeric);
     w.key("include_static").boolean(o.include_static);
     w.key("max_goal_level").integer(o.max_goal_level);
+    if (format != 1)
+        write_names(w, "nodes", *o.nodes);
     w.key("nullary").string(to_string(o.nullary));
     w.key("predicate_virtual_nodes").boolean(o.predicate_virtual_nodes);
     w.key("repeated_literals").string(to_string(o.repeated_literals));
-    w.key("target_sources").begin_array();
-    for (TargetSource t : o.targets.members())
-        w.string(to_string(t));
-    w.end_array();
+    write_names(w, format == 1 ? "target_sources" : "targets", o.targets);
     w.end_object();
 }
 
@@ -1559,7 +1595,8 @@ std::string canonical_text(const SpecProgram& p)
         }
         w.end_array();
     }
-    w.key("format").integer(k_spec_format);
+    const u32 format = text_format(p);
+    w.key("format").integer(format);
     w.key("inputs").begin_array();
     for (const SpecProgram::Input& in : p.inputs)
     {
@@ -1642,7 +1679,7 @@ std::string canonical_text(const SpecProgram& p)
     w.end_array();
     w.key("preset");
     if (p.preset)
-        write_preset(w, *p.preset);
+        write_preset(w, *p.preset, format);
     else
         w.null();
     w.key("relations").begin_array();
@@ -1740,13 +1777,33 @@ E parse_enum(const Value& object, std::string_view key, Parse parse)
     return *value;
 }
 
-FlatOptions read_preset(const Value& v)
+std::vector<NodeName> read_names(const Value& v, std::string_view key)
 {
-    only_keys(v,
-              {"equality", "goal_derivations", "history", "history_actions", "history_max_steps", "history_order",
-               "include_actions", "include_derived", "include_numeric", "include_static", "max_goal_level", "nullary",
-               "predicate_virtual_nodes", "repeated_literals", "target_sources"},
-              "the preset");
+    std::vector<NodeName> out;
+    for (const Value& t : member(v, key, json::Type::Array).items)
+    {
+        const auto parsed = t.type == json::Type::String ? NodeName::parse(t.text) : std::nullopt;
+        if (!parsed)
+            bad("has an unknown name in '" + std::string(key) + "'");
+        out.push_back(*parsed);
+    }
+    return out;
+}
+
+FlatOptions read_preset(const Value& v, u32 format)
+{
+    if (format == 1)
+        only_keys(v,
+                  {"equality", "goal_derivations", "history", "history_actions", "history_max_steps", "history_order",
+                   "include_actions", "include_derived", "include_numeric", "include_static", "max_goal_level",
+                   "nullary", "predicate_virtual_nodes", "repeated_literals", "target_sources"},
+                  "the preset");
+    else
+        only_keys(v,
+                  {"equality", "goal_derivations", "goal_node_in", "history", "history_actions", "history_max_steps",
+                   "history_order", "include_actions", "include_derived", "include_numeric", "include_static",
+                   "max_goal_level", "nodes", "nullary", "predicate_virtual_nodes", "repeated_literals", "targets"},
+                  "the preset");
     FlatOptions o;
     o.equality = bool_of(v, "equality");
     o.goal_derivations = {};
@@ -1773,13 +1830,20 @@ FlatOptions read_preset(const Value& v)
     o.nullary = parse_enum<Nullary>(v, "nullary", parse_nullary);
     o.predicate_virtual_nodes = bool_of(v, "predicate_virtual_nodes");
     o.repeated_literals = parse_enum<RepeatedLiterals>(v, "repeated_literals", parse_repeated_literals);
-    for (const Value& t : member(v, "target_sources", json::Type::Array).items)
+    if (format == 1)
     {
-        const auto parsed = t.type == json::Type::String ? parse_target_source(t.text) : std::nullopt;
-        if (!parsed)
-            bad("has an unknown target source");
-        o.targets.insert(*parsed);
+        // a target of format 1 is a goal, subgoal, action or history literal with a node of its own
+        o.targets = read_names(v, "target_sources");
+        for (const NodeName& name : o.targets)
+            if (name.part || name.kind == NodeKind::Object)
+                bad("has an unknown target source");
+        const bool goals = names_target(o, NodeKind::Goal) || names_target(o, NodeKind::Subgoal);
+        o.goal_node_in = goals ? GoalNodeIn::Plain : GoalNodeIn::Every;
+        return o;
     }
+    o.nodes = read_names(v, "nodes");
+    o.targets = read_names(v, "targets");
+    o.goal_node_in = parse_enum<GoalNodeIn>(v, "goal_node_in", parse_goal_node_in);
     return o;
 }
 }  // namespace
@@ -1789,13 +1853,16 @@ EncodingSpec EncodingSpec::from_canonical(std::string_view canonical)
     const Value root = json::parse(canonical);
     only_keys(root, {"collections", "families", "format", "inputs", "operators", "preset", "relations"},
               "the definition");
-    if (int_of(root, "format") != k_spec_format)
-        bad("is of format " + std::to_string(int_of(root, "format")) + ", this build reads format " +
+    const i64 format = int_of(root, "format");
+    if (format < 1 || format > i64{k_spec_format})
+        bad("is of format " + std::to_string(format) + ", this build reads the formats 1 to " +
             std::to_string(k_spec_format));
     const Value* preset = root.get("preset");
     if (!preset)
         bad("has no 'preset'");
-    EncodingSpec spec = preset->type == json::Type::Null ? EncodingSpec() : EncodingSpec::preset(read_preset(*preset));
+    EncodingSpec spec = preset->type == json::Type::Null
+                            ? EncodingSpec()
+                            : EncodingSpec::preset(read_preset(*preset, static_cast<u32>(format)));
 
     std::map<std::string, SpecHandle, std::less<>> inputs;
     std::map<std::string, Field, std::less<>> fields;  // "<input>.<field>"

@@ -15,8 +15,9 @@ namespace
 
 /// Pass two of a member for a custom schema: like fill_range, with each graph's native and custom cells written in one
 /// traversal (fill_graph_custom) and its collections' entities and arrays. Relation-major, the offsets of a tile's
-/// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled.
-template<class I, bool Layered, bool Lanes>
+/// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled. `Nodes` as in
+/// count_range.
+template<class I, bool Layered, bool Lanes, bool Nodes>
 void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t)
 {
     const auto [lo, hi] = ThreadPool::slice(p.graphs, t, p.members);
@@ -66,28 +67,26 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
         {
             // no custom tuple and no collection entity: the native cells alone, and the collections' offsets
             if (p.relation_major)
-                detail::fill_graph_relation_major<I, Layered>(v, row, g, entity, totals, out, target, virtual_scratch,
-                                                              native_counts, history);
+                detail::fill_graph_relation_major<I, Layered, Nodes>(v, row, g, entity, totals, out, target,
+                                                                     virtual_scratch, native_counts, history);
             else
-                detail::fill_graph<I, Layered>(v, row, g, tuple, arg, entity, totals, out, target, virtual_scratch,
-                                               native_counts, history);
+                detail::fill_graph<I, Layered, true, Nodes>(v, row, g, tuple, arg, entity, totals, out, target,
+                                                            virtual_scratch, native_counts, history);
             for (u32 k = 0; k < p.call.num_collections; ++k)
                 collections[k].offsets[g] = static_cast<I>(m.collection_run[k]);
         }
         else if (p.relation_major)
-            detail::fill_graph_custom<I, Layered, true>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
-                                                        tuple, arg, entity, totals, out, collections,
-                                                        m.collection_run.data(), m.collection_base.data(), target,
-                                                        virtual_scratch,
-                                                        native_counts, custom_counts, history,
-                                                        detail::ArrayArgPositions<I>{out});
+            detail::fill_graph_custom<I, Layered, true, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
+                                                               tuple, arg, entity, totals, out, collections,
+                                                               m.collection_run.data(), m.collection_base.data(),
+                                                               target, virtual_scratch, native_counts, custom_counts,
+                                                               history, detail::ArrayArgPositions<I>{out});
         else
-            detail::fill_graph_custom<I, Layered, false>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
-                                                         tuple, arg, entity, totals, out, collections,
-                                                         m.collection_run.data(), m.collection_base.data(), target,
-                                                         virtual_scratch,
-                                                         native_counts, custom_counts, history,
-                                                         detail::ArrayArgPositions<I>{out});
+            detail::fill_graph_custom<I, Layered, false, Nodes>(detail::SoloGroup{}, v, row, p.call, instance, g, g,
+                                                                tuple, arg, entity, totals, out, collections,
+                                                                m.collection_run.data(), m.collection_base.data(),
+                                                                target, virtual_scratch, native_counts, custom_counts,
+                                                                history, detail::ArrayArgPositions<I>{out});
         entity += totals.entities + sizes.entities;
         tuple += totals.tuples + sizes.tuples;
         arg += totals.args + sizes.args;
@@ -322,10 +321,9 @@ void count_custom_range(const FlatPass& p, u32 t)
 {
     if (p.lean)
         count_lean_range(p, t);
-    else if (p.lanes)
-        p.layered ? count_range<true, true, true>(p, t) : count_range<false, true, true>(p, t);
     else
-        p.layered ? count_range<true, false, true>(p, t) : count_range<false, false, true>(p, t);
+        with_flags([&](auto layered, auto lanes, auto nodes) { count_range<layered, lanes, nodes, true>(p, t); },
+                   p.layered, p.lanes, p.view.goal_nodes);
 }
 
 void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& out, IndexType index, ThreadPool& pool)
@@ -354,12 +352,10 @@ void fill_custom(const FlatPass& p, const FlatBuffers& work, const FlatBuffers& 
             {
                 if (p.lean)
                     fill_lean_range<I>(p, work, collections, t);
-                else if (p.lanes)
-                    p.layered ? fill_custom_range<I, true, true>(p, work, collections, t)
-                              : fill_custom_range<I, false, true>(p, work, collections, t);
                 else
-                    p.layered ? fill_custom_range<I, true, false>(p, work, collections, t)
-                              : fill_custom_range<I, false, false>(p, work, collections, t);
+                    with_flags([&](auto layered, auto lanes, auto nodes)
+                               { fill_custom_range<I, layered, lanes, nodes>(p, work, collections, t); },
+                               p.layered, p.lanes, p.view.goal_nodes);
             });
     };
     if (index == IndexType::I64)

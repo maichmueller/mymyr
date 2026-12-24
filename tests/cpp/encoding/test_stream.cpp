@@ -166,9 +166,10 @@ FlatOptions options_of(const Flavor& flavor)
     options.include_actions = flavor.actions;
     options.targets = {};
     if (flavor.goal_relations)
-        options.targets.insert(TargetSource::Goal);
+        options.targets.push_back(NodeKind::Goal);
+    options.goal_node_in = GoalNodeIn::Plain;
     if (flavor.actions)
-        options.targets.insert(TargetSource::Action);
+        options.targets.push_back(NodeKind::Action);
     options.predicate_virtual_nodes = flavor.actions;
     options.layout = flavor.layout;
     return options;

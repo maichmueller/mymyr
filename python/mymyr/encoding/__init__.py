@@ -16,6 +16,12 @@ subgoals=..., history=...)``, also on the streams): arrays of masks over the ato
 object ids. ``literal_slots`` resolves literals to their slots, or to a ``LiteralKind`` of fixed truth (static, or an
 atom without a slot) that the masks leave out or report as unsatisfiable (``fixed=``).
 
+A goal or subgoal literal can be an entity of its graph and a target (``nodes=``, ``targets=``), whose ``entity_ref`` is
+its literal key, the number that names it in every state of its instance. ``target_mask`` gives the targets of a kind or
+part (``target_mask(batch, "goal_unsatisfied")``), ``goal_of_target`` the key of one chosen target of each graph and
+``goal_masks_of`` the goal of its own that a key names; ``literal_keys`` gives the keys of literals and
+``literal_text`` writes them. They take NumPy, torch and JAX arrays.
+
 FlatHorizonEncoder encodes horizons: a root state and the nodes below it, given as a HorizonView (node rows, offsets and
 edges; ``rl.expand`` rows have this form), into one graph each with the facts of the nodes, the goal's satisfaction at
 them, their deltas to the root and the action and parent edges. ``horizon(table, roots, depth)`` and
@@ -67,15 +73,16 @@ pairs of a sequence) and bound to a table by ``FlatRelationEncoder(table, spec=s
 ordered operands and results of an encode call, ``call_signature(encoder, present, ...)`` those of a framework call
 (version 2: the operands a call passes, as the torch op ``mymyr::encode_flat_v2`` and the XLA FFI target
 ``mymyr_encode_flat_v2`` take them), and ``encoder.explain()`` the source, slots, native operator, kernel and bound of
-every relation (Explanation). ``encoder.encode(states, task_ids, inputs={handle: arrays}, ...)`` encodes a
-custom schema, with each input given by its handle or name (a sequence also in the ring layout of SequenceRing): on
-the CPU for rows in host memory, and on the device for rows and inputs in CUDA memory (int32 tensors, state words as
-64-bit words; exact, with capacities, or captured into a CUDA graph). ``encoder.capacity_bounds(...,
-input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and ``batch.collection(handle)`` view a relation's
-tuples and a collection's entities (RelationView, CollectionView) in the batch's own arrays, on the device for a device
-batch. ``mymyr.encoding.jax.encode(..., inputs=...)`` encodes a custom schema inside JAX, and ``SuiteEncoder.encode(...,
-inputs=...)`` the rows of a suite with each domain's share of the inputs. Device collation concatenates the
-collections of device batches, and a device stream (``input_shapes=``) keeps the inputs of its rows.
+every relation and the nodes of the graphs with the relations that carry them (Explanation). ``encoder.encode(states,
+task_ids, inputs={handle: arrays}, ...)`` encodes a custom schema, with each input given by its handle or name (a
+sequence also in the ring layout of SequenceRing): on the CPU for rows in host memory, and on the device for rows and
+inputs in CUDA memory (int32 tensors, state words as 64-bit words; exact, with capacities, or captured into a CUDA
+graph). ``encoder.capacity_bounds(..., input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and
+``batch.collection(handle)`` view a relation's tuples and a collection's entities (RelationView, CollectionView) in the
+batch's own arrays, on the device for a device batch. ``mymyr.encoding.jax.encode(..., inputs=...)`` encodes a custom
+schema inside JAX, and ``SuiteEncoder.encode(..., inputs=...)`` the rows of a suite with each domain's share of the
+inputs. Device collation concatenates the collections of device batches, and a device stream (``input_shapes=``) keeps
+the inputs of its rows.
 """
 
 from mymyr._core._encoding import (
@@ -102,6 +109,7 @@ from mymyr.encoding._actions import (
 )
 from mymyr.encoding._capacity import CapacityBounds
 from mymyr.encoding._device import DeviceCollator, DeviceFlatBatch, DeviceFlatStream
+from mymyr.encoding._goals import goal_masks_of, goal_of_target, literal_keys, literal_text, target_mask
 from mymyr.encoding._hgraph import DeviceHGraphView, hgraph
 from mymyr.encoding._horizon import HorizonView, horizon, horizon_of_space
 from mymyr.encoding._literals import (
@@ -144,6 +152,7 @@ from mymyr.encoding._spec import (
     ItemBindings,
     ItemFacts,
     NameTemplate,
+    NodePlan,
     ObjectRows,
     Pairs,
     PositionRef,
@@ -198,6 +207,7 @@ __all__ = [
     "LayerMasks",
     "LiteralKind",
     "NameTemplate",
+    "NodePlan",
     "ObjectRows",
     "Pairs",
     "PositionRef",
@@ -229,18 +239,23 @@ __all__ = [
     "entity_roles",
     "event_relations",
     "goal_masks",
+    "goal_masks_of",
+    "goal_of_target",
     "hgraph",
     "history_masks",
     "horizon",
     "horizon_of_space",
+    "literal_keys",
     "literal_masks",
     "literal_slots",
+    "literal_text",
     "object_entities",
     "object_mask",
     "schema_from_dict",
     "schema_to_dict",
     "subgoal_masks",
     "target_graph",
+    "target_mask",
     "target_of_action",
     "target_tuples",
     "tuple_columns",

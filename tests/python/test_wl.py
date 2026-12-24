@@ -25,7 +25,7 @@ from test_encoding_families import snapshot
 
 BLOCKS = "blocks__probBLOCKS-8-0"
 NAMES = (BLOCKS, "gripper__prob05", "logistics00__probLOGISTICS-6-1", "philosophers__p03-phil4", "miconic__s7-4")
-HISTORY = {"history": True, "history_actions": True, "history_order": True, "target_sources": ("history",)}
+HISTORY = {"history": True, "history_actions": True, "history_order": True, "targets": ("history",)}
 
 # the graphs of the random tests: `flag` gives a tuple without entities, the other relations come from object rows
 ARENA = """(define (domain arena) (:requirements :strips) (:predicates (on ?x ?y) (flag))
@@ -166,7 +166,11 @@ CASES = {
     "relation layout": {"layout": "relation", "goal_derivations": ("plain", "satisfied", "unsatisfied")},
     "arity0": {"nullary": "arity0", "index_dtype": "int64"},
     "virtual nodes": {"predicate_virtual_nodes": True, "layout": "relation"},
-    "actions": {"include_actions": True, "target_sources": ("goal", "action")},
+    "actions": {"include_actions": True, "targets": ("goal", "action")},
+    "open goal nodes": {"nodes": ("object", "goal_unsatisfied"), "targets": ("goal_unsatisfied",),
+                        "layout": "relation"},
+    "goal nodes in three relations": {"goal_derivations": ("plain", "satisfied", "unsatisfied"),
+                                      "targets": ("goal_satisfied",), "nodes": ("object", "goal")},
 }
 
 
@@ -879,7 +883,7 @@ def test_the_simple_graph_holds_the_same_graphs(nullary):
     entities, in the order of the nodes."""
     task = text_task("logistics00__probLOGISTICS-6-1")
     states = rows(task, steps=3)
-    options = {"nullary": nullary, "include_actions": True, "target_sources": ("goal", "action")}
+    options = {"nullary": nullary, "include_actions": True, "targets": ("goal", "action")}
     actions = expanded(task, states)
     simple = encoding.SimpleEncoder(task, **options).encode(states, actions=actions)
     both = encoding.FlatRelationEncoder(task, outputs=("relations", "simple"), **options).encode(states,
@@ -932,13 +936,13 @@ def test_fewer_rounds_are_the_first_rows():
 # ------------------------------------------------------------------------------------------------ ignore
 
 
-def test_ignored_parts_are_as_if_the_batch_did_not_have_them():
+@pytest.mark.parametrize("options", [{}, {"goal_derivations": ("plain", "satisfied")}], ids=["divided", "plain"])
+def test_ignored_parts_are_as_if_the_batch_did_not_have_them(options):
     task = text_task(BLOCKS)
     states = rows(task)
-    options = {"goal_derivations": ("plain", "satisfied")}
-    full = encoding.FlatRelationEncoder(task, include_actions=True, target_sources=("goal", "action"), **options)
+    full = encoding.FlatRelationEncoder(task, include_actions=True, targets=("goal", "action"), **options)
     batch = full.encode(states, actions=expanded(task, states))
-    plain = encoding.FlatRelationEncoder(task, include_actions=False, target_sources=("goal",),
+    plain = encoding.FlatRelationEncoder(task, include_actions=False, targets=("goal",),
                                          **options).encode(states)
     bare = encoding.FlatRelationEncoder(task, include_actions=False, goal_derivations=()).encode(states)
     for how in every_way((1, 2)):
@@ -1234,7 +1238,7 @@ def blocks_batch():
     (lambda b: wl.refine(b, 1, ignore=(1,)), TypeError, "ignore must be a collection of strings, not of int"),
     (lambda b: wl.hierarchy(b, of="no"), ValueError,
      "of names 'no', which is neither 'graph' nor 'target' nor a relation"),
-    (lambda b: wl.hierarchy(b, of="target"), ValueError, r"of='target' needs the targets .*target_sources="),
+    (lambda b: wl.hierarchy(b, of="target"), ValueError, r"of='target' needs the targets .*targets="),
 ])
 def test_refused_arguments(blocks_batch, call, kind, message):
     with pytest.raises(kind, match=f"^mymyr: wl: .*{message}"):
@@ -1359,7 +1363,7 @@ def test_results_are_in_the_framework_of_the_batch(framework):
         pytest.importorskip(framework)
     task = text_task(BLOCKS)
     states = rows(task)
-    encoder = encoding.FlatRelationEncoder(task, include_actions=True, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, include_actions=True, targets=("goal", "action"))
     actions = expanded(task, states)
     batch, other = (encoder.encode(states, actions=actions, framework=f) for f in ("numpy", framework))
 

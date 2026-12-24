@@ -529,7 +529,7 @@ class _Of(NamedTuple):
         if of == "target":
             if not source.has("target_entity"):
                 raise _bad("of='target' needs the targets of the encoding, and the batch has none: encode with "
-                           "target_sources=, or declare relations with a target per tuple")
+                           "targets=, or declare relations with a target per tuple")
             return _Of("entity", -1)
         schema = source.schema
         name = of.removeprefix("relation:")

@@ -239,7 +239,7 @@ def test_the_actions_that_jax_expands(layout, device):
     from mymyr.encoding import jax as encoding_jax
 
     device, task = jax_device_or_skip(device), text_task(BLOCKS)
-    encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal", "action"))
+    encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal", "action"))
     states = np.ascontiguousarray(rows(task, steps=5, walks=1)[:6])
     count, half = len(states), len(states) // 2
     x = jax.device_put(states.view(np.uint32), device)

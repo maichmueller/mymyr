@@ -341,7 +341,7 @@ def test_vector_env_same_step_equals_the_torch_batched_env(name, terminal):
 
 @needs_gym
 @needs_frontend
-@pytest.mark.parametrize("observation", OBSERVATIONS)
+@pytest.mark.parametrize("observation", [*OBSERVATIONS, "goal targets"])
 @pytest.mark.parametrize("name", ["blocks", "gripper", "logistics"])
 def test_vector_env_equals_sync_vector_env(name, observation):
     import gymnasium as gym
@@ -350,6 +350,8 @@ def test_vector_env_equals_sync_vector_env(name, observation):
 
     t = table(name)
     n, seed, config = 5, 7, contract(max_steps=9)
+    if observation == "goal targets":
+        observation, config["graph_options"] = "graph", {"targets": ("goal",)}
     venv = mg.VectorEnv(t, n, observation=observation, **config)
     sync = gym.vector.SyncVectorEnv(
         [lambda i=i: mg.Env(t, observation=observation, env_id=i, **config) for i in range(n)]
@@ -428,7 +430,13 @@ def _split_graphs(obs, n):
             "relation_args": obs["relation_args"][lo_a:hi_a] - e0,
             "relation_offsets": obs["relation_offsets"][g * R : (g + 1) * R + 1] - lo_t,
             "task_ids": obs["task_ids"][g : g + 1],
+            "goal_complete": obs["goal_complete"][g : g + 1],
         }
+        if "target_offsets" in obs:
+            t0, t1 = obs["target_offsets"][g], obs["target_offsets"][g + 1]
+            one |= {"entity_role": obs["entity_role"][e0:e1], "entity_ref": obs["entity_ref"][e0:e1],
+                    "target_offsets": np.array([0, t1 - t0], obs["target_offsets"].dtype),
+                    "target_entity": obs["target_entity"][t0:t1] - e0, "target_group": obs["target_group"][t0:t1]}
         out.append({k: one[k] for k in obs})
     return out
 
@@ -612,8 +620,7 @@ def test_graph_and_bits_observations_match_their_sources():
     t = table("blocks")
     graph = mg.Env(t, observation="graph")
     bits = mg.Env(t, observation="bits")
-    encoder = encoding.FlatRelationEncoder(t, goal_derivations=(), include_actions=False, emit_counts=False,
-                                           entity_arrays="auto")
+    encoder = encoding.FlatRelationEncoder(t, include_actions=False, emit_counts=False, entity_arrays="auto")
     gobs, ginfo = graph.reset(seed=4)
     bobs, _ = bits.reset(seed=4)
     for _ in range(30):
@@ -630,6 +637,73 @@ def test_graph_and_bits_observations_match_their_sources():
         bobs, *_ = bits.step(action)
     with pytest.raises(ValueError, match="one domain"):
         mg.Env(rl.TaskSuite.group([table("blocks")[0], table("gripper")[0]]), observation="graph")
+
+
+GRAPH_OPTIONS = {
+    "default": {},
+    "goal targets": {"targets": ("goal",)},
+    "open goal nodes": {"nodes": ("object", "goal_unsatisfied"), "targets": ("goal_unsatisfied",)},
+    "undivided goal targets": {"targets": ("goal",), "goal_derivations": ("plain", "satisfied")},
+    "goal tuple targets": {"targets": ("goal",), "goal_derivations": ("plain", "satisfied"), "goal_node_in": "plain"},
+    "predicate nodes": {"targets": ("goal",), "predicate_virtual_nodes": True},
+    "without the goal": {"goal_derivations": ()},
+    "counts and all arrays": {"targets": ("goal",), "emit_counts": True, "entity_arrays": "always"},
+}
+
+
+@needs_gym
+@needs_frontend
+@pytest.mark.parametrize("name", ["blocks", "gripper", "logistics", "philosophers"])
+@pytest.mark.parametrize("options", GRAPH_OPTIONS.values(), ids=GRAPH_OPTIONS.keys())
+def test_graph_observations_of_the_goal_lie_in_their_space(name, options):
+    """The goal of a graph observation: split into what holds and what does not unless the options say otherwise, with
+    nodes and targets as asked for, in the space of one environment and of a vector environment."""
+    from mymyr import encoding
+    from mymyr.rl import gym as mg
+
+    t = table(name)
+    env = mg.Env(t, observation="graph", graph_options=options)
+    encoder = encoding.FlatRelationEncoder(
+        t, **{"include_actions": False, "emit_counts": False, "entity_arrays": "auto", **options})
+    goals = [r for r in encoder.relation_names if "[g]" in r]
+    assert bool(goals) == (options.get("goal_derivations") != ())
+    if "goal_derivations" not in options:
+        assert all(r.endswith(("[g][sat]", "[g][unsat]")) for r in goals)
+    space, refs = env.observation_space, set()
+    obs, info = env.reset(seed=3)
+    rng = np.random.default_rng(3)
+    for _ in range(40):
+        assert space.contains(obs)
+        assert_graph(obs, encoder.encode([env.state], [env.task_id]))
+        refs.update(np.asarray(obs.get("entity_ref", [])).tolist())
+        obs, _, terminated, truncated, info = env.step(int(rng.integers(0, info["num_actions"] + 1)))
+        if terminated or truncated:
+            obs, info = env.reset()
+    if "targets" in options and options.get("goal_node_in") != "plain":
+        assert max(refs) >= max(int(task.num_objects) for task in t.tasks), "the keys of goal literals are references"
+    assert space.sample() in space and set(space.spaces) == set(obs)
+
+    vector = mg.VectorEnv(t, 5, observation="graph", graph_options=options)
+    obs, info = vector.reset(seed=3)
+    for _ in range(10):
+        assert vector.observation_space.contains(obs)
+        assert_graph(obs, encoder.encode(state_words(t, vector.task_ids, vector.states()), vector.task_ids))
+        obs, _, _, _, info = vector.step(rng.integers(0, info["num_actions"] + 1))
+
+
+@needs_gym
+@needs_frontend
+def test_graph_observations_of_goals_of_fixed_truth_lie_in_their_space(tmp_path):
+    """A goal literal of a static predicate has no slot: its node counts below the auxiliary entity's -1."""
+    from mymyr.rl import gym as mg
+
+    domain = ROOT / "tests/data/pddl/goals/domain.pddl"
+    problem = tmp_path / "p.pddl"
+    problem.write_text((domain.parent / "static_true.pddl").read_text())
+    env = mg.Env(domain=str(domain), problems=[str(problem)], observation="graph", graph_options={"targets": ("goal",)})
+    obs, _ = env.reset(seed=0)
+    assert min(obs["entity_ref"]) <= -2
+    assert env.observation_space.contains(obs)
 
 
 def rollout_table():

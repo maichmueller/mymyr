@@ -29,6 +29,7 @@ import mymyr
 from mymyr import encoding, rl
 from mymyr.encoding import EncodingSpec, _device
 from conftest import ROOT, no_host_waits, text_task, walk
+from encoding_options import GOAL_FORMS, GOAL_NODE_SETS, LAYERED_GOAL_NODE_SETS
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -44,7 +45,7 @@ OPTION_SETS = {
     "default": {},
     "goal_targets_virtual": {
         "goal_derivations": ("plain", "satisfied", "unsatisfied"),
-        "target_sources": ("goal",),
+        "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
     "plain_goal_no_static": {"goal_derivations": ("plain",), "include_static": False, "nullary": "omit"},
@@ -52,19 +53,21 @@ OPTION_SETS = {
     "nullary_arity0_targets_virtual": {
         "nullary": "arity0",
         "goal_derivations": ("plain", "satisfied", "unsatisfied"),
-        "target_sources": ("goal",),
+        "targets": ("goal",), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
     },
+    **GOAL_NODE_SETS,
 }
 ALL_GOALS = ("plain", "satisfied", "unsatisfied")
 LAYERED_OPTION_SETS = {
-    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "target_sources": ("goal", "subgoal")},
+    "levels_targets": {"max_goal_level": 3, "goal_derivations": ALL_GOALS, "targets": ("goal", "subgoal"),
+                       "goal_node_in": "plain"},
     "history": {"history": True},
-    "history_newest_targets": {"history": True, "history_max_steps": 2, "target_sources": ("history",)},
+    "history_newest_targets": {"history": True, "history_max_steps": 2, "targets": ("history",)},
     "levels_history_virtual": {
         "max_goal_level": 2,
         "history": True,
-        "target_sources": ("goal", "subgoal", "history"),
+        "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "predicate_virtual_nodes": True,
         "goal_derivations": ("plain", "satisfied"),
     },
@@ -72,9 +75,10 @@ LAYERED_OPTION_SETS = {
         "nullary": "arity0",
         "max_goal_level": 2,
         "history": True,
-        "target_sources": ("goal", "subgoal", "history"),
+        "targets": ("goal", "subgoal", "history"), "goal_node_in": "plain",
         "goal_derivations": ALL_GOALS,
     },
+    **LAYERED_GOAL_NODE_SETS,
 }
 
 
@@ -381,7 +385,7 @@ def test_batches_of_every_size_with_exact_ample_short_and_zero_capacities(cases,
 
 
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-@pytest.mark.parametrize("options", ["default", "goal_targets_virtual"])
+@pytest.mark.parametrize("options", ["default", "goal_targets_virtual", *GOAL_NODE_SETS])
 def test_row_goals_equal_the_host(cases, layout, options):
     for name in ("gripper", "blocks_table"):
         if name not in cases:
@@ -441,9 +445,10 @@ def test_jit_equals_eager_and_the_exact_path_equals_the_host(cases):
             assert batch.sizes is None and batch.device_sizes is None and batch.overflow is None
 
 
-def test_lax_scan_encodes_every_step(cases):
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
+def test_lax_scan_encodes_every_step(cases, division):
     case = cases["gripper"].resized(60)
-    encoder = encoding.FlatRelationEncoder(case.source, layout="relation", target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(case.source, layout="relation", targets=("goal",), **division)
     steps = 5
     per_step = 12
     rows = halves(case.rows[: steps * per_step]).reshape(steps, per_step, -1)
@@ -501,6 +506,111 @@ def test_literal_mask_objects_are_pytrees_that_encode_under_jit(name, layered, p
     np.testing.assert_array_equal(restored.unsatisfiable, masks.unsatisfiable)
     actual = jax.jit(lambda m: ej.encode(encoder, halves(rows), capacities=caps, **{key: m}))(converted)
     same_batch(expected, actual)
+
+
+def goals_table(tmp_path):
+    """Two instances of the goals domain with other objects and slots, and ten atoms of every kind of literal."""
+    from test_encoding_literals import GOALS, goals_task, ids
+
+    first = goals_task("static_true")
+    problem = (GOALS / "static_false.pddl").read_text().replace("a b - place", "a b c - place")
+    path = tmp_path / "problem.pddl"
+    path.write_text(problem.replace("(heavy t1)", "(heavy t2)"))
+    table = rl.TaskTable([first, mymyr.Task.from_pddl(GOALS / "domain.pddl", path)])
+    atoms = [ids(first, text) for text in ("(lit a)", "(lit b)", "(done)", "(heavy t1)", "(heavy t2)", "(lit t1)",
+                                           "(road a b)", "(road a a)", "(= a a)", "(= a b)")]
+    return table, np.array([p for p, _ in atoms], np.int32), np.array([o for _, o in atoms], np.int32)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("jit", [False, True])
+@pytest.mark.parametrize("layered", [False, True])
+def test_literal_masks_of_jax_arrays_equal_the_host(tmp_path, layered, jit, platform):
+    """literal_slots and literal_masks of JAX arrays: every kind of literal in both signs, repeated literals, rows of
+    two instances, empty calls, and a status of 4 for what is invalid, whose literals set no bit."""
+    table, predicates, objects = goals_table(tmp_path)
+    encoder = encoding.FlatRelationEncoder(table, max_goal_level=2)
+    n = 6 * len(predicates)
+    literals = dict(predicates=np.tile(predicates, 6), objects=np.tile(objects, (6, 1)), positive=np.arange(n) % 4 < 2,
+                    rows=np.arange(n, dtype=np.int32) % 3, layers=np.arange(n, dtype=np.int32) % 2)
+    task_ids = np.array([1, 0, 0], np.int32)
+    if not layered:
+        del literals["layers"]
+    extra = {"num_layers": 2} if layered else {}
+
+    def masks_of(given, ids, num_rows=3, **options):
+        call = lambda given, ids: encoding.literal_masks(  # noqa: E731
+            encoder, num_rows=num_rows, task_ids=ids, **{**extra, **options}, **given)
+        return (jax.jit(call) if jit else call)({k: put(v, platform) for k, v in given.items()}, put(ids, platform))
+
+    def check(masks, expected, status=0):
+        assert type(masks) is type(expected) and len(masks) == len(expected)
+        assert masks.status.dtype == jnp.uint32 and int(masks.status) == status
+        for a, b in zip(expected, masks, strict=True):
+            assert b.dtype == jnp.uint32
+            np.testing.assert_array_equal(halves(a), b)
+        np.testing.assert_array_equal(masks.unsatisfiable, expected.unsatisfiable)
+
+    expected = encoding.literal_masks(encoder, num_rows=3, task_ids=task_ids, **extra, **literals)
+    masks = masks_of(literals, task_ids)
+    check(masks, expected)
+    assert expected.unsatisfiable.any() and expected.pos.any() and expected.derived_neg.any()
+    name = "subgoals" if layered else "goals"
+    rows = np.zeros((3, table.words), np.uint64)
+    for row, i in enumerate(task_ids):
+        own = np.asarray(table.tasks[i].encode([table.tasks[i].initial_state]))
+        rows[row, : own.shape[1]] = own
+    caps = exact_capacities(encoder.encode(rows, task_ids, **{name: expected}))
+    same_batch(encoder.encode(rows, task_ids, capacities=caps, **{name: expected}),
+               ej.encode(encoder, put(halves(rows), platform), put(task_ids, platform), capacities=caps,
+                         **{name: masks}))
+
+    kinds, slots = encoding.literal_slots(encoder, literals["predicates"], literals["objects"],
+                                          task_ids[literals["rows"]])
+    found = encoding.literal_slots(encoder, *(put(x, platform) for x in (literals["predicates"], literals["objects"],
+                                                                         task_ids[literals["rows"]])))
+    np.testing.assert_array_equal(found[0], kinds)
+    np.testing.assert_array_equal(found[1], slots)
+    assert int(found[2]) == 0 and len(set(kinds.tolist())) == 5
+
+    # a literal that is invalid, or whose row or layer is, is left out
+    for field, value in dict(predicates=-1, objects=10**6, rows=3, **({"layers": 2} if layered else {})).items():
+        wrong = {k: v.copy() for k, v in literals.items()}
+        wrong[field][7] = value
+        rest = {k: np.delete(v, 7, axis=0) for k, v in literals.items()}
+        check(masks_of(wrong, task_ids),
+              encoding.literal_masks(encoder, num_rows=3, task_ids=task_ids, **extra, **rest), status=4)
+    of_row = {k: v[literals["rows"] != 1] for k, v in literals.items()}
+    check(masks_of(of_row, np.array([1, 2, 0], np.int32)),  # an instance that no literal reads
+          encoding.literal_masks(encoder, num_rows=3, task_ids=task_ids, **extra, **of_row), status=4)
+    none = {k: v[:0] for k, v in literals.items()}
+    for num_rows in (3, 0):
+        check(masks_of(none, task_ids[:num_rows], num_rows),
+              encoding.literal_masks(encoder, num_rows=num_rows, task_ids=task_ids[:num_rows], **extra, **none))
+    if layered:
+        assert masks_of(none, task_ids, num_layers=0).pos.shape == (3, 0, 2 * table.words)
+
+
+def test_literal_masks_of_jax_arrays_refuse_what_they_do_not_make(tmp_path):
+    table, predicates, objects = goals_table(tmp_path)
+    encoder = encoding.FlatRelationEncoder(table)
+    given = jnp.asarray(predicates), jnp.asarray(objects), jnp.ones(10, bool), jnp.zeros(10, jnp.int32)
+    ids = jnp.zeros(1, jnp.int32)
+    for options in (dict(fixed="encode"), dict(fixed="raise"), dict(instance_constants=True)):
+        with pytest.raises(ValueError, match="require fixed='decide' and no instance constants"):
+            encoding.literal_masks(encoder, *given, 1, ids, **options)
+    for options in (dict(layers=jnp.zeros(10, jnp.int32)), dict(num_layers=1)):
+        with pytest.raises(ValueError, match="layers in JAX require explicit num_layers"):
+            encoding.literal_masks(encoder, *given, 1, ids, **options)
+    for name, arguments in (("positive", (*given[:2], given[2][:3], given[3])), ("rows", (*given[:3], given[3][:3]))):
+        with pytest.raises(ValueError, match=f"{name} has shape"):
+            encoding.literal_masks(encoder, *arguments, 1, ids)
+    with pytest.raises(ValueError, match="task_ids has shape"):
+        encoding.literal_masks(encoder, *given, 2, ids)
+    with pytest.raises(ValueError, match="task_ids are required"):
+        encoding.literal_masks(encoder, *given, 1)
+    with pytest.raises(TypeError, match="need an encoder"):
+        encoding.literal_masks(table, *given, 1, ids)
 
 
 def test_vmap_encodes_each_batch_on_its_own(cases):
@@ -589,10 +699,11 @@ def test_empty_and_single_batches_with_layers_and_history_equal_the_host(cases, 
             same_batch(exact, jax_encode(encoder, case, platform, jit=False, **kwargs))
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("policy", [None, "every", "lowest", "highest"])
-def test_subgoal_layers_and_history_with_row_goals_and_shared_layers_equal_the_host(cases, layout, policy):
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+def test_subgoal_layers_and_history_with_row_goals_and_shared_layers_equal_the_host(cases, layout, policy, options):
+    options = LAYERED_OPTION_SETS[options]
     for name in ("gripper", "blocks_table", "philosophers_table"):
         if name not in cases:
             continue
@@ -622,9 +733,10 @@ def test_subgoal_layers_and_history_with_row_goals_and_shared_layers_equal_the_h
             same_batch(host_encode(encoder, case, goals, capacities=caps, **kwargs), batch)
 
 
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
-def test_the_capacity_form_with_history_equals_the_host(cases, layout):
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+def test_the_capacity_form_with_history_equals_the_host(cases, layout, options):
+    options = LAYERED_OPTION_SETS[options]
     for name in ("gripper", "blocks_table", "philosophers_table"):
         if name not in cases:
             continue
@@ -662,9 +774,10 @@ def test_eager_calls_grow_the_held_history_capacity(cases):
     assert len(held) == 4 and held[3] >= int(host_encode(encoder, case, **many).history_offsets[-1])
 
 
-def test_lax_scan_and_vmap_carry_layers_and_history(cases):
+@pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
+def test_lax_scan_and_vmap_carry_layers_and_history(cases, options):
     case = cases["gripper"].resized(30)
-    options = LAYERED_OPTION_SETS["levels_history_virtual"]
+    options = LAYERED_OPTION_SETS[options]
     encoder = encoding.FlatRelationEncoder(case.source, **options)
     kwargs = layered_kwargs(case, options)
     caps = exact_capacities(host_encode(encoder, case, **kwargs))
@@ -1104,7 +1217,8 @@ COMMAND_BUFFER_SCRIPT = textwrap.dedent(
     rows = np.ascontiguousarray(np.asarray(task.encode(walk(task, steps=30, walks=4)))).view(np.uint32)[:120]
     out = []
     for layout in ("graph", "relation"):
-        encoder = encoding.FlatRelationEncoder(task, layout=layout, target_sources=("goal",))
+        encoder = encoding.FlatRelationEncoder(task, layout=layout, targets=("goal",),
+                                               goal_derivations=("plain", "satisfied"), goal_node_in="plain")
         handle = ej.register(encoder)
         host = encoder.encode(rows.view(np.uint64))
         caps = dict(graphs=40, entities=int(host.entity_offsets[-1]), args=int(host.relation_arg_offsets[-1]),
@@ -1458,14 +1572,15 @@ def test_derived_subgoal_masks_need_derived_words_only_where_the_device_cannot_e
                 same_batch(want, jax_encode(encoder, plain, platform, capacities=caps, **kwargs))
 
 
+@pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("platform", PLATFORMS)
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("count", [0, 2, 4])
-def test_live_rows_with_subgoals_and_history_equal_host_capacity(platform, layout, count):
+def test_live_rows_with_subgoals_and_history_equal_host_capacity(platform, layout, count, division):
     task = text_task("gripper__prob05")
     words = np.asarray(task.encode([task.initial_state] * 4))
     encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=1, history=True,
-                                           target_sources=("goal", "subgoal", "history"))
+                                           targets=("goal", "subgoal", "history"), **division)
     layers = (words[:, None, :].copy(), np.zeros((4, 1, words.shape[1]), np.uint64))
     history = (*layers, np.full((4, 1), -1, np.int32), np.ones(4, np.int32))
     full = encoder.encode(words, subgoals=layers, history=history)
@@ -1480,9 +1595,10 @@ def test_live_rows_with_subgoals_and_history_equal_host_capacity(platform, layou
         assert not np.asarray(batch._arrays[name])[count + 1:].any(), name
 
 
+@pytest.mark.parametrize("node_in", ["plain", "every"])
 @pytest.mark.parametrize("policy", ["every", "highest"])
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_constant_literals_of_goals_and_layers_equal_the_host(tmp_path, platform, policy):
+def test_constant_literals_of_goals_and_layers_equal_the_host(tmp_path, platform, policy, node_in):
     from test_encoding_layers import DEPOT_GOALS, DEPOT_LAYERS, depot_task
 
     task = depot_task(tmp_path)
@@ -1490,7 +1606,7 @@ def test_constant_literals_of_goals_and_layers_equal_the_host(tmp_path, platform
     rows = np.asarray(task.encode(states))
     encoder = encoding.FlatRelationEncoder(task, max_goal_level=2, repeated_literals=policy,
                                            goal_derivations=("plain", "satisfied", "unsatisfied"),
-                                           target_sources=("goal", "subgoal"))
+                                           targets=("goal", "subgoal"), goal_node_in=node_in)
     goal_rows = [DEPOT_GOALS[g % len(DEPOT_GOALS)] for g in range(len(states))]
     goals = encoding.goal_masks(encoder, goal_rows, fixed="encode")
     shared = encoding.goal_masks(encoder, goal_rows[:1], fixed="encode", instance_constants=True)

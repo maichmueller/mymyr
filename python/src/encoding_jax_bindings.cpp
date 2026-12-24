@@ -1,5 +1,6 @@
 // mymyr._core._encoding_jax: the native side of mymyr.encoding.jax.
-//   register(encoder) -> handle  enters a FlatRelationEncoder into the FFI handle registry (ffi_registry.hpp), where
+//   register(encoder, literals_only) -> handle
+//                                enters a FlatRelationEncoder into the FFI handle registry (ffi_registry.hpp), where
 //                                it stays until unregister(handle) (mymyr.encoding.jax: when the encoder is collected)
 //   info(handle), scratch_bytes(handle, graphs, device, derived), call_scratch_bytes(handle, present, extents,
 //   capacities, device), prepare(handle, device), leaked_devices(),
@@ -54,6 +55,13 @@
 // Every call checks the types, ranks and extents of its buffers against the variant, which its first call binds for
 // their shape (on CUDA the initialize stage: the encode is prepared there).
 //
+// The target mymyr_literal_slots: the lookup of literals (encoding::resolve_literals, cuda::literal_slots).
+//   attributes  handle
+//   operands    predicates int32 [N] (table predicate ids), objects int32 [N, k] (instance-local ids, padded with -1),
+//               task_ids int32 [N] (or [0]: every literal is of instance 0)
+//   results     kinds uint8 [N] (encoding::LiteralKind), slots int32 [N] (-1 without a slot), status uint32 [2] (a u64
+//               as halves, low half first: 4 if a literal is invalid, else 0)
+//
 // State and lifetime: the instantiate stage looks the handle up once and keeps the encoder's entry as the call's
 // state, which XLA destroys with the executable; the registry and every executable that calls the encoder keep it
 // alive, so a compiled function keeps working after unregister(). On CUDA the initialize stage (before XLA runs a call
@@ -69,6 +77,7 @@
 #include "mymyr/core/threads.hpp"
 #include "mymyr/encoding/call.hpp"
 #include "mymyr/encoding/encoder.hpp"
+#include "mymyr/encoding/literals.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
 #include "capture_scope.hpp"
@@ -1034,6 +1043,138 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_encode_cuda, encode_cuda,
                               {ffi::Traits::kCmdBufferCompatible});
 #endif  // MYMYR_HAS_CUDA
 
+// ---- the lookup of literals: mymyr_literal_slots
+
+/// The checked buffers of a mymyr_literal_slots call.
+struct LiteralCall
+{
+    u64 count = 0;
+    u32 width = 0;
+    const i32 *predicates = nullptr, *objects = nullptr, *task_ids = nullptr;
+    u8* kinds = nullptr;
+    i32* slots = nullptr;
+    u64* status = nullptr;
+};
+
+LiteralCall literal_call(const EncoderEntry& e, const ffi::AnyBuffer& predicates, const ffi::AnyBuffer& objects,
+                         const ffi::AnyBuffer& task_ids, const ffi::AnyBuffer& kinds, const ffi::AnyBuffer& slots,
+                         const ffi::AnyBuffer& status)
+{
+    const auto check = [](const ffi::AnyBuffer& b, const char* name, ffi::DataType dtype, usize rank, i64 rows)
+    {
+        if (b.element_type() != dtype || b.dimensions().size() != rank || (rows >= 0 && b.dimensions()[0] != rows))
+            fail(std::string("'") + name + "' of mymyr_literal_slots has another type or shape than the literals need");
+    };
+    check(predicates, "predicates", ffi::DataType::S32, 1, -1);
+    const i64 n = predicates.dimensions()[0];
+    check(objects, "objects", ffi::DataType::S32, 2, n);
+    check(task_ids, "task_ids", ffi::DataType::S32, 1, task_ids.element_count() ? n : 0);
+    check(kinds, "kinds", ffi::DataType::U8, 1, n);
+    check(slots, "slots", ffi::DataType::S32, 1, n);
+    check(status, "status", ffi::DataType::U32, 1, 2);
+    if (n && !task_ids.element_count() && e.encoder->table().size() != 1)
+        fail("task_ids are required for a table of several instances");
+    if (reinterpret_cast<std::uintptr_t>(status.untyped_data()) % 8 != 0)
+        fail("'status' is not 8-byte aligned");
+    LiteralCall c;
+    c.count = static_cast<u64>(n);
+    c.width = static_cast<u32>(objects.dimensions()[1]);
+    c.predicates = static_cast<const i32*>(predicates.untyped_data());
+    c.objects = static_cast<const i32*>(objects.untyped_data());
+    c.task_ids = task_ids.element_count() ? static_cast<const i32*>(task_ids.untyped_data()) : nullptr;
+    c.kinds = static_cast<u8*>(kinds.untyped_data());
+    c.slots = static_cast<i32*>(slots.untyped_data());
+    c.status = static_cast<u64*>(status.untyped_data());
+    return c;
+}
+
+ffi::Error literals_cpu(CpuCall* call, ffi::AnyBuffer predicates, ffi::AnyBuffer objects, ffi::AnyBuffer task_ids,
+                        ffi::Result<ffi::AnyBuffer> kinds, ffi::Result<ffi::AnyBuffer> slots,
+                        ffi::Result<ffi::AnyBuffer> status, i64 /*handle*/)
+{
+    return guarded([&] {
+        const EncoderEntry& e = *state_of(call)->entry;
+        const LiteralCall c = literal_call(e, predicates, objects, task_ids, *kinds, *slots, *status);
+        const encoding::LiteralArrays literals{{c.predicates, c.count}, {c.objects, c.count * c.width}, c.width};
+        std::vector<encoding::LiteralKind> found(c.count);
+        encoding::resolve_literals(e.encoder->context(), literals,
+                                   c.task_ids ? std::span<const i32>(c.task_ids, c.count) : std::span<const i32>{},
+                                   found, {c.slots, c.count});
+        u64 invalid = 0;
+        for (u64 i = 0; i < c.count; ++i)
+        {
+            c.kinds[i] = static_cast<u8>(found[i]);
+            invalid |= found[i] == encoding::LiteralKind::Invalid ? 4u : 0u;
+        }
+        *c.status = invalid;
+    });
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_literals_cpu, literals_cpu,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::State<CpuCall>>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Attr<i64>("handle"));
+
+#if defined(MYMYR_HAS_CUDA)
+ffi::Error literals_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, ffi::AnyBuffer predicates,
+                         ffi::AnyBuffer objects, ffi::AnyBuffer task_ids, ffi::Result<ffi::AnyBuffer> kinds,
+                         ffi::Result<ffi::AnyBuffer> slots, ffi::Result<ffi::AnyBuffer> status, i64 /*handle*/)
+{
+    return guarded([&] {
+        const EncoderEntry& e = *state_of(call)->entry;
+        const LiteralCall c = literal_call(e, predicates, objects, task_ids, *kinds, *slots, *status);
+        cuda::DeviceGuard guard(ordinal);
+        cudaStreamCaptureStatus mode = cudaStreamCaptureStatusNone;
+        cuda::check(cudaStreamIsCapturing(st, &mode), "cudaStreamIsCapturing");
+        const bool capturing = mode != cudaStreamCaptureStatusNone;
+        const auto d = call->device(ordinal, !capturing);
+        if (!d)
+            fail("the encoder's context is not on cuda:" + std::to_string(ordinal) +
+                 " (the initialize stage uploads it)");
+        const auto launch = [&]
+        {
+            cuda::check(cudaMemsetAsync(c.status, 0, sizeof(u64), st), "cudaMemsetAsync");
+            cuda::literal_slots(*d->held, st,
+                                cuda::DeviceLiteralInput{c.count, c.width, c.predicates, c.objects, c.task_ids},
+                                c.kinds, c.slots, c.status);
+        };
+        if (capturing)
+            return launch();
+        try
+        {
+            launch();
+        }
+        catch (...)
+        {
+            try { d->record(st); } catch (...) { d->failed.store(true); }
+            throw;
+        }
+        d->record(st);
+    });
+}
+
+// A memset and a kernel on XLA's stream: compatible with command buffers.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_literals_cuda, literals_cuda,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                                  .Ctx<ffi::DeviceOrdinal>()
+                                  .Ctx<ffi::State<CudaCall>>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>()
+                                  .Attr<i64>("handle"),
+                              {ffi::Traits::kCmdBufferCompatible});
+#endif  // MYMYR_HAS_CUDA
+
 // ---- the call signature: mymyr_encode_flat_v2
 
 /// The state of one mymyr_encode_flat_v2 call site: the encoder's entry, the variant's call signature (instantiate) and
@@ -1345,6 +1486,12 @@ std::vector<Target> ffi_targets()
         stages.emplace("execute", capsule(mymyr_ffi_call_cpu));
         out.emplace_back("mymyr_encode_flat_v2", "cpu", std::move(stages), false);
     }
+    {
+        std::map<std::string, nb::capsule> stages;
+        stages.emplace("instantiate", capsule(mymyr_ffi_encode_instantiate_cpu));
+        stages.emplace("execute", capsule(mymyr_ffi_literals_cpu));
+        out.emplace_back("mymyr_literal_slots", "cpu", std::move(stages), false);
+    }
 #if defined(MYMYR_HAS_CUDA)
     {
         std::map<std::string, nb::capsule> stages;
@@ -1359,6 +1506,13 @@ std::vector<Target> ffi_targets()
         stages.emplace("initialize", capsule(mymyr_ffi_call_initialize_cuda));
         stages.emplace("execute", capsule(mymyr_ffi_call_cuda));
         out.emplace_back("mymyr_encode_flat_v2", "CUDA", std::move(stages), true);
+    }
+    {
+        std::map<std::string, nb::capsule> stages;
+        stages.emplace("instantiate", capsule(mymyr_ffi_encode_instantiate_cuda));
+        stages.emplace("initialize", capsule(mymyr_ffi_encode_initialize_cuda));
+        stages.emplace("execute", capsule(mymyr_ffi_literals_cuda));
+        out.emplace_back("mymyr_literal_slots", "CUDA", std::move(stages), true);
     }
 #endif
 #endif
@@ -1394,8 +1548,10 @@ void bind_encoding_jax(nb::module_& parent)
                                                           "(mymyr.encoding.jax)");
     m.def(
         "register",
-        [](Arg<ann::Any> encoder) {
+        [](Arg<ann::Any> encoder, bool literals_only) {
             auto flat = flat_encoder_of(encoder);
+            if (literals_only)
+                return ffi_registry().add(std::make_shared<EncoderEntry>(std::move(flat)));
             if (flat->table().numeric() || flat->schema().has_numeric())
                 throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer: it does not encode a "
                                       "table with numeric functions, whatever include_numeric; outside jax.jit, "
@@ -1411,10 +1567,11 @@ void bind_encoding_jax(nb::module_& parent)
             auto e = std::make_shared<EncoderEntry>(std::move(flat));
             return ffi_registry().add(std::move(e));
         },
-        "encoder"_a,
+        "encoder"_a, "literals_only"_a = false,
         "Enters a FlatRelationEncoder into the FFI handle registry and returns its handle (a new one per call). The "
         "registry keeps the encoder until unregister(handle) (mymyr.encoding.jax calls it when the encoder is "
-        "collected).");
+        "collected). literals_only: for mymyr_literal_slots alone, which takes any flat encoder; without it an encoder "
+        "that the encode targets do not take raises ValueError.");
     m.def(
         "unregister",
         [](i64 handle) {

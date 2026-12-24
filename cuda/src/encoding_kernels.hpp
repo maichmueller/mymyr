@@ -220,8 +220,9 @@ static_assert(sizeof(EncodeParams) + sizeof(CustomBlock) <= k_parameter_budget,
 [[nodiscard]] u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields);
 
 /// Whether the kernels of a custom launch fit a block's shared memory (k_shared_limit) with the views of its inputs and
-/// collections (`views`: custom_shared_bytes) and a warp per graph.
-[[nodiscard]] bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views);
+/// collections (`views`: custom_shared_bytes) and a warp per graph; `goal_nodes` as in EncodeKernels.
+[[nodiscard]] bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
+                                      bool goal_nodes);
 
 /// How a batch is launched.
 struct LaunchShape
@@ -299,8 +300,30 @@ __host__ __device__ inline u32 fill_class_of(u32 lanes) { return lanes == 1 ? 0u
 /// the relation-major fill, the argument position of every relation.
 [[nodiscard]] u64 count_shared_bytes(u32 virtual_nodes, u32 lanes);
 [[nodiscard]] u64 fill_shared_bytes(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major);
-[[nodiscard]] u64 count_shared_required(u32 virtual_nodes, u32 lanes);
-[[nodiscard]] u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64);
+/// The whole shared memory of a block of the kernels, with their static part; `goal_nodes` as in EncodeKernels.
+[[nodiscard]] u64 count_shared_required(u32 virtual_nodes, u32 lanes, bool goal_nodes);
+[[nodiscard]] u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
+                                       bool goal_nodes);
+
+/// The count and fill kernels, compiled in two sets: with `Nodes` for the contexts whose goal relations share nodes
+/// (ContextView::goal_nodes; encoding_goal_nodes.cu), and without for every other context (encoding.cu), whose kernels
+/// have no code for the nodes.
+template<bool Nodes>
+struct EncodeKernels
+{
+    /// The clear, the count kernel and the scan. A custom launch (`custom` non-null) runs the structured kernels, whose
+    /// blocks build the views of its inputs first.
+    static cudaError_t counts(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
+                              const CustomBlock* custom);
+    /// The fill kernels of the launch's classes, or the structured one.
+    static cudaError_t fills(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
+                             const CustomBlock* custom);
+    /// The static shared memory of the kernels.
+    static u64 count_static(u32 lanes);
+    static u64 fill_static(u32 lanes, bool relation_major, bool index64);
+    static u64 custom_count_static();
+    static u64 custom_fill_static(bool index64);
+};
 
 /// The depth-one horizon builder (encoding_horizon.cu); its scratch holds horizon_builder_scratch_bytes() bytes.
 cudaError_t launch_horizon_builder(const DeviceEncodeInput& parents, const u64* children, u64 child_stride,

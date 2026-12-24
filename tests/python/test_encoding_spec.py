@@ -357,8 +357,8 @@ def test_a_custom_schema_record_round_trips_and_restores_the_handles(blocks):
     altered["roles"]["entity"][-1] = "stage"
     with pytest.raises(ValueError, match="the record's roles differs"):
         encoding.schema_from_dict(altered, blocks)
-    with pytest.raises(ValueError, match="has no dict 'signature'"):
-        encoding.schema_from_dict({k: v for k, v in record.items() if k != "signature"}, blocks)
+    with pytest.raises(ValueError, match="has no dict 'fields'"):
+        encoding.schema_from_dict({k: v for k, v in record.items() if k != "fields"}, blocks)
     # the physical options are the encoder's: they leave the fingerprint alone
     assert EncodingSchema(blocks, spec=spec).schema_fingerprint == schema.schema_fingerprint
     # a record of keyword options keeps its members

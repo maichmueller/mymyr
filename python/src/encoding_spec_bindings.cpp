@@ -238,6 +238,19 @@ nb::dict explanation_dict(const encoding::EncodingContext& context)
         d["max_tuples"] = r.max_tuples ? nb::object(nb::int_(*r.max_tuples)) : nb::none();
         relations.append(d);
     }
+    nb::list nodes;
+    for (const encoding::NodePlan& n : x.nodes)
+    {
+        nb::dict d;
+        d["name"] = n.name;
+        d["source"] = n.source;
+        d["role"] = n.role;
+        d["targets"] = nb::tuple(nb::cast(n.targets));
+        d["bound"] = n.bound;
+        d["max_nodes"] = n.max_nodes ? nb::object(nb::int_(*n.max_nodes)) : nb::none();
+        d["relations"] = nb::tuple(nb::cast(n.relations));
+        nodes.append(d);
+    }
     nb::list inputs;
     for (const encoding::InputRequirement& in : x.inputs)
     {
@@ -250,6 +263,7 @@ nb::dict explanation_dict(const encoding::EncodingContext& context)
     }
     nb::dict out;
     out["relations"] = relations;
+    out["nodes"] = nodes;
     out["inputs"] = inputs;
     out["derived_instances"] = x.derived_instances;
     out["instances"] = x.instances;

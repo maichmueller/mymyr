@@ -9,8 +9,9 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import BLOCKS, ROOT, text_task, walk
 from test_rl_table import sets  # noqa: F401  (a fixture: the table instances of several domains)
+from encoding_options import UNDIVIDED
 
-OPTIONS = dict(target_sources=("action",), include_actions=True)
+OPTIONS = dict(targets=("action",), include_actions=True)
 NUMERIC = ROOT / "tests/data/numeric_tasks"
 SCALARS = {"version", "num_graphs", "num_relations", "layout", "index_dtype", "schema_fingerprint", "table_fingerprint",
            "statics", "numeric_dtype", "numeric_relations", "simple_node_labels", "simple_edge_labels"}
@@ -339,7 +340,7 @@ def test_reuse_with_shared_statics_follows_the_instances_of_each_call(layout, in
     table, (first, second) = blocks_rows()
     encoder = encoding.FlatRelationEncoder(
         table, statics="shared", layout=layout, index_dtype=index, predicate_virtual_nodes=True,
-        target_sources=("goal",),
+        targets=("goal",), **UNDIVIDED,
     )
     zeros, ones = np.zeros(4, np.int32), np.ones(4, np.int32)
     caps = dict(graphs=4, entities=400, args=4000, targets=200, static_instances=2, static_args=4000)
@@ -362,7 +363,7 @@ def test_reuse_with_shared_statics_follows_the_instances_of_each_call(layout, in
 
 def test_reuse_with_shared_statics_zeroes_on_overflow_and_recovers():
     table, (first, second) = blocks_rows()
-    encoder = encoding.FlatRelationEncoder(table, statics="shared", target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(table, statics="shared", targets=("goal",), **UNDIVIDED)
     mixed, mixed_ids = np.stack([first[0], second[0], first[1], second[1]]), np.array([0, 1, 0, 1], np.int32)
     zeros = np.zeros(4, np.int32)
     caps = dict(graphs=4, entities=400, args=4000, targets=200, static_instances=1, static_args=4000)

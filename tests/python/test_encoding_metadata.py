@@ -7,6 +7,7 @@ import pytest
 
 from mymyr import encoding, rl
 from conftest import cuda_graph, text_task, walk
+from encoding_options import THREE_GOALS, UNDIVIDED
 
 HELPERS = (encoding.entity_counts, encoding.tuple_counts, encoding.entity_graph, encoding.entity_roles,
            encoding.object_mask, encoding.object_entities)
@@ -68,7 +69,7 @@ def encoder_of(task, layout, counts=True, implicit=False, index="int32"):
     return encoding.FlatRelationEncoder(task, layout=layout, emit_counts=counts, index_dtype=index,
                                        include_actions=False, entity_arrays="auto" if implicit else "always",
                                        goal_derivations=() if implicit else ("plain",),
-                                       target_sources=() if implicit else ("goal",))
+                                       targets=() if implicit else ("goal",), goal_node_in="plain")
 
 
 def capacities(batch, graphs=None):
@@ -196,7 +197,7 @@ def test_suite_observations_give_a_tuple_by_domain():
     torch = pytest.importorskip("torch")
     rt = pytest.importorskip("mymyr.rl.torch")
     suite = rl.TaskSuite([rl.TaskTable([text_task(name)]) for name in ("blocks__probBLOCKS-8-0", "gripper__prob05")])
-    encoder = encoding.SuiteEncoder(suite, target_sources=("goal",))
+    encoder = encoding.SuiteEncoder(suite, targets=("goal",), **UNDIVIDED)
     env = rt.BatchedEnv(suite, 6, device="cpu", seed=1, observation=encoder)
     observation = env.observation().encoding
     for helper in (*HELPERS, encoding.target_graph):
@@ -215,6 +216,15 @@ TUPLE_HELPERS = (encoding.tuple_relation, encoding.tuple_graph, encoding.target_
 LANES = {"goal": "goal", "subgoal": "goal", "action": "action", "history": "history"}
 
 
+def kind_of_group(schema, group):
+    """The kind of a target group without the part: "goal" for "goal_satisfied"."""
+    return schema.target_group_names[group].split("_")[0]
+
+
+def kinds_of_targets(batch):
+    return {kind_of_group(batch.schema, group) for group in np.asarray(batch.target_group).tolist()}
+
+
 def expected_tuples(batch, *, tuples=None, targets=None):
     """The relation and graph of each tuple and the tuple of each target, read tuple by tuple from the host arrays and
     padded to the extents of a capacity batch."""
@@ -231,12 +241,12 @@ def expected_tuples(batch, *, tuples=None, targets=None):
         arity = schema.relation_arities[r]
         for i in range(last - first if arity else 0):
             lead = int(batch.relation_args[int(batch.relation_arg_offsets[segment]) + i * arity])
-            leads.setdefault((schema.relation_lanes[r], lead), []).append(first + i)
+            leads.setdefault((schema.relation_lanes[r].removesuffix("_derivation"), lead), []).append(first + i)
     live_targets = int(batch.target_offsets[G])
     target = np.full(live_targets if targets is None else targets, -1, index)
     for k in range(live_targets):
-        lane = LANES[schema.target_group_names[batch.target_group[k]]]
-        target[k], = leads[lane, int(batch.target_entity[k])]
+        lane = LANES[kind_of_group(schema, batch.target_group[k])]
+        target[k] = min(leads[lane, int(batch.target_entity[k])])
     return relation, graph, target
 
 
@@ -251,7 +261,7 @@ def assert_tuples(values, reference):
 
 def tuple_encoder(task, layout, index="int32", **options):
     return encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index, include_actions=True,
-                                        target_sources=("goal", "action"), **options)
+                                        targets=("goal", "action"), **options)
 
 
 def tuple_capacities(batch, extra=0):
@@ -263,14 +273,15 @@ def tuple_capacities(batch, extra=0):
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-def test_tuples_and_targets_of_host_batches(case, layout, nullary, index):
+@pytest.mark.parametrize("goals", [{}, {"goal_derivations": THREE_GOALS}], ids=["parts", "three_relations"])
+def test_tuples_and_targets_of_host_batches(case, layout, nullary, index, goals):
     task, rows = case
-    encoder = tuple_encoder(task, layout, index, nullary=nullary, emit_counts=False)
+    encoder = tuple_encoder(task, layout, index, nullary=nullary, emit_counts=False, **goals)
     for selected in (rows[:0], rows[:1], rows):
         actions = rl.expand(task, selected, np.zeros(len(selected), np.int32))
         batch = encoder.encode(selected, actions=actions)
         reference = expected_tuples(batch)
-        assert len(selected) == 0 or len(set(np.asarray(batch.target_group).tolist())) == 2
+        assert len(selected) == 0 or kinds_of_targets(batch) == {"goal", "action"}
         assert_tuples([helper(batch) for helper in TUPLE_HELPERS], reference)
         caps, _ = tuple_capacities(batch, extra=2)
         padded = encoder.encode(selected, actions=actions, capacities=caps)
@@ -284,14 +295,13 @@ def test_tuples_and_targets_of_host_batches(case, layout, nullary, index):
 def test_targets_of_subgoals_and_history(case, layout):
     task, rows = case
     encoder = encoding.FlatRelationEncoder(task, layout=layout, max_goal_level=2, history=True,
-                                           target_sources=("goal", "subgoal", "history"))
+                                           targets=("goal", "subgoal", "history"))
     literals = [f"({atom.predicate.name} {' '.join(o.name for o in atom.objects)})"
                 for atom in task.initial_state.atoms()]
     subgoals = encoding.subgoal_masks(encoder, [[literals[:2], literals[1:2]] for _ in rows])
     history = encoding.history_masks(encoder, [[(-1, literals[:1]), (0, literals[1:3])][:k] for k in range(len(rows))])
     batch = encoder.encode(rows, subgoals=subgoals, history=history)
-    groups = {encoder.schema.target_group_names[g] for g in np.asarray(batch.target_group).tolist()}
-    assert groups == {"goal", "subgoal", "history"}
+    assert kinds_of_targets(batch) == {"goal", "subgoal", "history"}
     assert_tuples([helper(batch) for helper in TUPLE_HELPERS], expected_tuples(batch))
 
 
@@ -314,7 +324,7 @@ def test_tuple_helpers_of_suites(case):
     task, _ = case
     other = text_task("gripper__prob05")
     suite = rl.TaskSuite([rl.TaskTable([task]), rl.TaskTable([other])])
-    encoder = encoding.SuiteEncoder(suite, include_actions=True, target_sources=("goal", "action"))
+    encoder = encoding.SuiteEncoder(suite, include_actions=True, targets=("goal", "action"))
     batch = encoder.encode(np.asarray(suite.initial_states()), np.arange(2, dtype=np.int32), actions=True)
     for helper in TUPLE_HELPERS:
         values = helper(batch)
@@ -363,12 +373,13 @@ class PaddedBatch:
 @pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
 @pytest.mark.parametrize("framework", ["numpy", "torch"])
-def test_tuple_helpers_of_device_shapes(case, layout, nullary, index, framework):
+@pytest.mark.parametrize("goals", [{}, {"goal_derivations": THREE_GOALS}], ids=["parts", "three_relations"])
+def test_tuple_helpers_of_device_shapes(case, layout, nullary, index, framework, goals):
     if framework == "torch":
         pytest.importorskip("torch")
     task, rows = case
     encoder = encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index, nullary=nullary,
-                                           include_actions=False, target_sources=("goal",))
+                                           include_actions=False, targets=("goal",), **goals)
     nullaries = sum(arity == 0 for arity in encoder.schema.relation_arities)
     assert (nullaries > 0) == (nullary == "arity0")
     for live in (0, 1, len(rows)):
@@ -388,7 +399,7 @@ def test_tuple_helpers_of_device_shapes_without_room(case, without, nullary, fra
     if framework == "torch":
         pytest.importorskip("torch")
     task, rows = case
-    encoder = encoding.FlatRelationEncoder(task, nullary=nullary, include_actions=False, target_sources=("goal",))
+    encoder = encoding.FlatRelationEncoder(task, nullary=nullary, include_actions=False, targets=("goal",))
     nullaries = sum(arity == 0 for arity in encoder.schema.relation_arities)
     reference = encoder.encode(rows[:0])
     for graphs in (0, 2):
@@ -401,12 +412,13 @@ def test_tuple_helpers_of_device_shapes_without_room(case, without, nullary, fra
 @pytest.mark.parametrize("layout", ["graph", "relation"])
 @pytest.mark.parametrize("nullary", ["auxiliary", "arity0"])
 @pytest.mark.parametrize("index", ["int32", "int64"])
-def test_tuple_helpers_of_device_batches(case, layout, nullary, index):
+@pytest.mark.parametrize("goals", [{}, {"goal_derivations": THREE_GOALS}], ids=["parts", "three_relations"])
+def test_tuple_helpers_of_device_batches(case, layout, nullary, index, goals):
     torch = gpu()
     torch.cuda.set_per_process_memory_fraction(0.1, 0)
     task, rows = case
     encoder = encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index, nullary=nullary,
-                                           include_actions=False, target_sources=("goal",))
+                                           include_actions=False, targets=("goal",), **goals)
     device_rows = torch.from_numpy(rows.view(np.int64)).to("cuda:0")
     for live in (0, 1, len(rows)):
         reference = encoder.encode(rows[:live])
@@ -447,7 +459,7 @@ def test_tuple_helpers_compiled(case, layout, nullary):
     torch = pytest.importorskip("torch")
     task, rows = case
     encoder = encoding.FlatRelationEncoder(task, layout=layout, nullary=nullary, include_actions=False,
-                                           target_sources=("goal",))
+                                           targets=("goal",))
     from wl_support import tensors_of
 
     reference = encoder.encode(rows)
@@ -475,7 +487,7 @@ def test_tuple_helpers_under_jit(case, layout, nullary):
     from mymyr.encoding import jax as ej
     task, rows = case
     encoder = encoding.FlatRelationEncoder(task, layout=layout, nullary=nullary, include_actions=False,
-                                           target_sources=("goal",))
+                                           targets=("goal",))
     caps, tuples = tuple_capacities(encoder.encode(rows))
     words = jnp.asarray(rows.view(np.uint32))
 

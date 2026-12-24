@@ -110,6 +110,6 @@ def capacity_bounds(encoder: Any, table_or_suite: Any, graphs: Any, actions: boo
     exact = dict(zip(names, merged.pop("relation_exact"), strict=True))
     reason = merged.pop("reason")
     if not drop_noops:
-        # without the drop the kept rows are all the successors, which the entity capacity bounds
+        # without the drop the kept rows are all the successors, which the most actions of the batch bound
         merged.pop("successors", None)
     return CapacityBounds(merged, tuples, exact, reason)

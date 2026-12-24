@@ -4,6 +4,7 @@
 #include "axiom_reads.hpp"
 #include "encoding_kernels.hpp"
 #include "encoding_scratch.hpp"
+#include "mymyr/encoding/detail/goal_bounds.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/waits.hpp"
@@ -19,11 +20,16 @@
 
 namespace mymyr::cuda
 {
+void literal_slots(const EncodingAcquisition& context, cudaStream_t stream, const DeviceLiteralInput& input, u8* kinds,
+                   i32* slots, u64* status)
+{
+    check(detail::launch_literal_slots(context.view, input, kinds, slots, status, stream), "literal slot lookup");
+}
+
 void literal_slots(const EncodingAcquisition& context, const DeviceLiteralInput& input, u8* kinds, i32* slots,
                    u64* status)
 {
-    check(detail::launch_literal_slots(context.view, input, kinds, slots, status, context.stream()),
-          "literal slot lookup");
+    literal_slots(context, context.stream(), input, kinds, slots, status);
 }
 
 void literal_masks(const EncodingAcquisition& context, const DeviceLiteralInput& input,
@@ -148,17 +154,16 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         // Cell scratch covers every optional lane combination. Fixed-row output bounds omit expansion tuples,
         // whose count belongs to the input, and the constant literals of the rows (bounded per literal below).
         const bool actions = schema.options().include_actions;
-        for (const auto& [list, row_goals] :
-             {std::pair{ed::cell_list(inst, false, actions, levels, history), false},
-              std::pair{ed::cell_list(inst, true, actions, levels, history), true},
-              std::pair{ed::cell_list(inst, false, actions, levels, history, true), false},
-              std::pair{ed::cell_list(inst, true, actions, levels, history, true), true}})
+        for (const auto& [row_goals, fixed] :
+             {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}})
         {
-            u64 tuples = 0, args = 0, targets = 0;
-            u64 step_tuples = 0, step_args = 0, step_targets = 0;
-            u64 action_arity = 0;         // the widest history action cell
-            bool action_targets = false;  // whether such a cell has history targets
-            bool nullary = false;
+            const ed::CellList list = ed::cell_list(inst, row_goals, actions, levels, history, fixed);
+            const ed::GoalBounds goals = ed::goal_bounds(schema, inst, row_goals, actions, levels, history, fixed);
+            u64 tuples = goals.graph.tuples, args = goals.graph.args;
+            u64 step_nodes = 0, step_tuples = 0, step_args = 0, step_targets = 0;
+            u64 action_arity = 0;  // the widest history action cell
+            u32 action_node = 0;   // what the tuples of such a cell start with (Cell::node)
+            bool nullary = goals.graph.nullary;
             for (u32 c = 0; c < list.count; ++c)
             {
                 const ed::Cell& cell = list.cells[c];
@@ -168,7 +173,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                     if (cell.a < cell.b)
                     {
                         action_arity = std::max<u64>(action_arity, cell.arity);
-                        action_targets = action_targets || ed::history_cell_target(cell);
+                        action_node = std::max(action_node, cell.node);
                         nullary = nullary || cell.logical_arity == 0;
                     }
                     continue;
@@ -186,67 +191,50 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
                     const u64 n = cell.b - cell.a;
                     step_tuples = add(step_tuples, n);
                     step_args = add(step_args, mul(n, cell.arity));
-                    if (ed::history_op_target(cell.op))
-                        step_targets = add(step_targets, n);
+                    step_nodes = add(step_nodes, ed::history_cell_nodes(cell) ? n : 0);
+                    step_targets = add(step_targets, cell.node == ed::k_own_target ? n : 0);
                     nullary = nullary || (ed::cell_present(cell, static_cast<u32>(n)) && cell.logical_arity == 0);
                     continue;
                 }
-                if (ed::is_action_op(cell.op) || ed::is_horizon_op(cell.op))
+                if (ed::is_action_op(cell.op))
+                {
+                    // the ground actions without parameters are over the auxiliary entity when they have no node
+                    nullary = nullary || (cell.node == 0 && cell.logical_arity == 0);
                     continue;
-                const bool instance_goal = ed::is_goal_op(cell.op) && !row_goals && ed::goal_op_level(cell.op) == 0;
-                // a goal cell of the instance's goal holds the rows of the constant literals it lists (Cell)
-                const u64 n = u64{cell.b - cell.a} + (instance_goal ? cell.d - cell.c : 0u);
+                }
+                if (ed::is_goal_op(cell.op) || ed::is_horizon_op(cell.op))
+                    continue;
+                const u64 n = cell.b - cell.a;
                 tuples = add(tuples, n);
                 args = add(args, mul(n, cell.arity));
-                if (ed::is_goal_op(cell.op) && ed::goal_op_mode(cell.op) == ed::GoalMode::PlainTarget)
-                    targets = add(targets, n);
                 nullary = nullary || (ed::cell_present(cell, static_cast<u32>(n)) && cell.logical_arity == 0);
             }
             if (action_arity != 0)
             {
+                step_nodes = add(step_nodes, action_node != 0 ? 1 : 0);
                 step_tuples = add(step_tuples, 1);
                 step_args = add(step_args, action_arity);
-                step_targets = add(step_targets, action_targets ? 1 : 0);
+                step_targets = add(step_targets, action_node == ed::k_own_target ? 1 : 0);
             }
-            // objects, the auxiliary entity, one entity per goal or subgoal target and one per predicate virtual node
-            const u64 entities =
-                add(add(inst.num_objects, nullary && inst.nullary_auxiliary ? 1 : 0), add(targets, inst.num_virtual));
+            // objects, the auxiliary entity, one entity per goal or subgoal node and one per predicate virtual node
+            const u64 entities = add(add(inst.num_objects, nullary && inst.nullary_auxiliary ? 1 : 0),
+                                     add(goals.graph.nodes, inst.num_virtual));
             bounds.entities = std::max(bounds.entities, entities);
             bounds.tuples = std::max(bounds.tuples, tuples);
             bounds.args = std::max(bounds.args, args);
-            bounds.targets = std::max(bounds.targets, targets);
+            bounds.targets = std::max(bounds.targets, goals.graph.targets);
             bounds.cells = std::max<u64>(bounds.cells, list.count);
-            // a history step has an entity, and one more per tuple of a history target cell
-            bounds.step_entities = std::max(bounds.step_entities, add(history ? 1 : 0, step_targets));
+            // a history step has an entity, and one more per tuple of a history cell with nodes
+            bounds.step_entities = std::max(bounds.step_entities, add(history ? 1 : 0, step_nodes));
             bounds.step_tuples = std::max(bounds.step_tuples, step_tuples);
             bounds.step_args = std::max(bounds.step_args, step_args);
             bounds.step_targets = std::max(bounds.step_targets, step_targets);
-            // a constant literal goes to the goal cells of its predicate, sign and level (one per goal variant)
-            for (u32 c = 0; c < list.count; ++c)
-            {
-                const ed::Cell& key = list.cells[c];
-                if (!ed::is_goal_op(key.op) || ed::is_history_op(key.op) || ed::is_action_op(key.op) ||
-                    ed::is_horizon_op(key.op) || (!row_goals && ed::goal_op_level(key.op) == 0))
-                    continue;  // a cell of the instance's goal takes no constant literal of a row
-                u64 literal_tuples = 0, literal_args = 0, literal_targets = 0;
-                for (u32 other = 0; other < list.count; ++other)
-                {
-                    const ed::Cell& cell = list.cells[other];
-                    if (!ed::is_goal_op(cell.op) || ed::is_history_op(cell.op) || ed::is_action_op(cell.op) ||
-                        ed::is_horizon_op(cell.op) || cell.c != key.c ||
-                        ed::goal_op_negative(cell.op) != ed::goal_op_negative(key.op) ||
-                        ed::goal_op_level(cell.op) != ed::goal_op_level(key.op))
-                        continue;
-                    ++literal_tuples;
-                    literal_args += cell.arity;
-                    literal_targets += ed::goal_op_mode(cell.op) == ed::GoalMode::PlainTarget ? 1 : 0;
-                }
-                bounds.constant_tuples = std::max(bounds.constant_tuples, literal_tuples);
-                bounds.constant_args = std::max(bounds.constant_args, literal_args);
-                bounds.constant_targets = std::max(bounds.constant_targets, literal_targets);
-                bounds.constant_auxiliary =
-                    bounds.constant_auxiliary || (key.logical_arity == 0 && inst.nullary_auxiliary);
-            }
+            // a constant literal goes to the goal cells of its predicate, sign and level
+            bounds.constant_entities = std::max(bounds.constant_entities, goals.literal.nodes);
+            bounds.constant_tuples = std::max(bounds.constant_tuples, goals.literal.tuples);
+            bounds.constant_args = std::max(bounds.constant_args, goals.literal.args);
+            bounds.constant_targets = std::max(bounds.constant_targets, goals.literal.targets);
+            bounds.constant_auxiliary = bounds.constant_auxiliary || (goals.literal.nullary && inst.nullary_auxiliary);
         }
     }
     // a custom schema's definition, or a preset's history run as declarations: its cells over the facts of an instance
@@ -438,7 +426,7 @@ u64 history_steps_of(const encoding::EncodingSchema& schema, u64 history_steps, 
 BatchShape worst_shape(u64 graphs, const GraphBounds& bounds, u64 steps, u64 constants = 0)
 {
     const u64 constant_entities =
-        constants ? add(mul(constants, bounds.constant_targets), bounds.constant_auxiliary ? 1 : 0) : 0;
+        constants ? add(mul(constants, bounds.constant_entities), bounds.constant_auxiliary ? 1 : 0) : 0;
     return {graphs,
             mul(graphs, add(add(bounds.entities, mul(steps, bounds.step_entities)), constant_entities)),
             mul(graphs, add(add(bounds.args, mul(steps, bounds.step_args)), mul(constants, bounds.constant_args))),
@@ -845,7 +833,7 @@ bool constants_fit(const GraphBounds& bounds, const ScratchLayout& layout, u64 g
 {
     if (layout.wide)
         return true;
-    u64 literal = add(mul(2, bounds.constant_targets), bounds.constant_tuples);
+    u64 literal = add(add(bounds.constant_entities, bounds.constant_targets), bounds.constant_tuples);
     if (!layout.relation_major)
         literal = add(literal, bounds.constant_args);
     return mul(graphs, add(add(layout.graph_scan, mul(literals, literal)), bounds.constant_auxiliary ? 1 : 0)) <=
@@ -988,7 +976,8 @@ struct DeviceEncoder::Workspace
 
 void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
 {
-    auto refuse = [](const char* what) { throw std::invalid_argument(std::string("mymyr: encoding: the device does not encode ") + what); };
+    auto refuse = [](const std::string& what)
+    { throw std::invalid_argument("mymyr: encoding: the device does not encode " + what); };
     if (schema.stores_node_value()) refuse("Simple with numeric relations");
     // the nodes and edges of a horizon are encoded into relations only
     if (schema.has_horizon() && schema.emits_simple()) refuse("Simple horizons");
@@ -1245,23 +1234,26 @@ struct LaunchPlan
     u32 fill_mask;
     u32 fill_floor;
 };
-LaunchPlan plan_launch(u32 virtual_nodes, u64 relations, bool relation_major, bool index64, bool layered,
-                       const std::vector<encoding::detail::GraphWidth>& widths, u64 instances, const LaunchConfig& launch)
+LaunchPlan plan_launch(const encoding::detail::ContextView& context, u64 relations, bool relation_major, bool index64,
+                       bool layered, const std::vector<encoding::detail::GraphWidth>& widths, u64 instances,
+                       const LaunchConfig& launch)
 {
+    const u32 virtual_nodes = context.num_virtual;
+    const bool goal_nodes = context.goal_nodes;
     u32 lanes = launch.count_lanes ? launch.count_lanes : 4;
     if (!launch.count_lanes)
         for (const u32 candidate : {4u, 8u, 32u})
-            if (detail::count_shared_required(virtual_nodes, candidate) <= detail::k_shared_limit)
+            if (detail::count_shared_required(virtual_nodes, candidate, goal_nodes) <= detail::k_shared_limit)
             {
                 lanes = candidate;
                 break;
             }
-    if (detail::count_shared_required(virtual_nodes, lanes) > detail::k_shared_limit)
+    if (detail::count_shared_required(virtual_nodes, lanes, goal_nodes) > detail::k_shared_limit)
         invalid("the schema has too many predicate virtual nodes for the count kernel");
     auto fits = [&](u32 fill_lanes)
     {
         return detail::fill_shared_required(virtual_nodes, static_cast<u32>(relations), fill_lanes, relation_major,
-                                            index64) <= detail::k_shared_limit;
+                                            index64, goal_nodes) <= detail::k_shared_limit;
     };
     // more lanes per graph keep fewer graphs' scratch in a block
     u32 floor = 1;
@@ -1523,7 +1515,7 @@ void DeviceEncoder::check_encoder(const encoding::FlatEncoder& encoder)
     const auto host = encoding::EncodingContext::for_device(encoder.context_ptr());
     const auto facts = context_facts(*host);
     const auto& options = encoder.schema().options();
-    (void)plan_launch(host->view().num_virtual, encoder.schema().num_relations(),
+    (void)plan_launch(host->view(), encoder.schema().num_relations(),
                       options.layout == encoding::Layout::Relation, options.index == encoding::IndexType::I64, false,
                       facts->widths, facts->widths.size(), {});
 }
@@ -1554,7 +1546,8 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         custom = custom_block(*program, facts, in, out, phase == Phase::Count, declared);
         if (!detail::custom_launch_fits(context.view.num_virtual, static_cast<u32>(schema.num_relations()),
                                         opts.layout == encoding::Layout::Relation,
-                                        opts.index == encoding::IndexType::I64, custom->fixed.shared_bytes))
+                                        opts.index == encoding::IndexType::I64, custom->fixed.shared_bytes,
+                                        context.view.goal_nodes))
             invalid("the definition's " + std::to_string(program->inputs.size()) + " inputs and " +
                     std::to_string(program->collections.size()) + " collections, " +
                     std::to_string(schema.num_relations()) + " relations and " +
@@ -1776,7 +1769,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             invalid("goal_complete must be given iff the schema has goal relations");
         if ((a.target_offsets != nullptr) != arrays.targets ||
             (!arrays.targets && (a.target_entity != nullptr || a.target_group != nullptr)))
-            invalid("the target arrays must be given iff the schema has target sources");
+            invalid("the target arrays must be given iff the schema has targets");
         if (out.capacities.args && !(arrays.relations ? a.relation_args : out.scratch_relation_args))
             invalid("relation arguments are null");
         if (!arrays.relations && (a.relation_offsets || a.relation_arg_offsets || a.relation_args))
@@ -1825,7 +1818,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     if (sub.layers != 0)
         layers.constants = in.subgoal_constants;
     const auto [lanes, fill_mask, fill_floor] =
-        plan_launch(context.view.num_virtual, R, relation_major, opts.index == encoding::IndexType::I64,
+        plan_launch(context.view, R, relation_major, opts.index == encoding::IndexType::I64,
                     layers.layered(), facts.widths, launched_instances, launch);
 
     const detail::ScratchView scratch = detail::scratch_view(layout, block);
@@ -1835,7 +1828,8 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     detail::EncodeParams p;
     p.context = context.view;
     p.simple = schema.emits_simple();
-    p.simple_params = {schema.num_relations(), schema.simple_max_arity(), schema.simple_constants()};
+    p.simple_params = {schema.num_relations(), schema.simple_max_arity(), schema.simple_constants(),
+                       schema.simple_roles()};
     p.core = out.arrays;
     if (!arrays.relations)
     {

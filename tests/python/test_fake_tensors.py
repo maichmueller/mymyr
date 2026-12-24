@@ -45,8 +45,10 @@ def case():
         custom=encoding.FlatRelationEncoder(task, spec=spec), suite=encoding.SuiteEncoder(table),
         custom_suite=encoding.SuiteEncoder(table, spec=spec), actions=actions, states=[task.initial_state] * N,
         batch=encoder.encode(rows, actions=actions), data=datasets.StateRows(rows, ids),
-        targets=encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(rows, actions=actions),
-        numpy_targets=encoding.FlatRelationEncoder(task, target_sources=("action",)).encode(rows, actions=actions,
+        targets=encoding.FlatRelationEncoder(task, targets=("action",)).encode(rows, actions=actions),
+        goals=encoding.FlatRelationEncoder(task, targets=("goal",)).encode(rows),
+        numpy_goals=encoding.FlatRelationEncoder(task, targets=("goal",)).encode(rows, framework="numpy"),
+        numpy_targets=encoding.FlatRelationEncoder(task, targets=("action",)).encode(rows, actions=actions,
                                                                                             framework="numpy"),
         literals=torch.from_numpy(encoding.goal_masks(task, [[static]] * N, fixed="encode").constants),
         pool=rl.CpuEnvPool(table, N, threads=1, sampler=None, autoreset=False))
@@ -79,6 +81,13 @@ def functional(x):
 def action_ids(c):
     """An action entity of each graph of the batch."""
     return encoding.action_entities_of(c.batch, torch.zeros(N, dtype=torch.int64))
+
+
+def keys_of(c, **given):
+    """The keys of N literals of the first predicate, with the arrays ``given`` in place of its own."""
+    own = {"predicates": c.ids, "objects": torch.zeros((N, 1), dtype=torch.int32),
+           "positive": torch.ones(N, dtype=torch.bool), "level": c.ids, "task_ids": c.ids}
+    return encoding.literal_keys(c.table, **{**own, **given})
 
 
 def labels(c, f, name):
@@ -149,6 +158,16 @@ CALLS = {
     "target_of_action": lambda c, f: encoding.target_of_action(c.targets, f(c.ids)),
     "action_of_target of a NumPy batch": lambda c, f: encoding.action_of_target(c.numpy_targets, f(c.ids)),
     "action_entities_of of a NumPy batch": lambda c, f: encoding.action_entities_of(c.numpy_targets, f(c.ids)),
+    "goal_of_target": lambda c, f: encoding.goal_of_target(c.goals, f(c.ids)),
+    "goal_of_target of a NumPy batch": lambda c, f: encoding.goal_of_target(c.numpy_goals, f(c.ids)),
+    "goal_masks_of": lambda c, f: encoding.goal_masks_of(c.table, f(c.ids)),
+    "goal_masks_of task_ids": lambda c, f: encoding.goal_masks_of(c.table, c.ids, f(c.ids)),
+    "literal_keys predicates": lambda c, f: keys_of(c, predicates=f(c.ids)),
+    "literal_keys objects": lambda c, f: keys_of(c, objects=f(torch.zeros((N, 1), dtype=torch.int32))),
+    "literal_keys positive": lambda c, f: keys_of(c, positive=f(torch.ones(N, dtype=torch.bool))),
+    "literal_keys level": lambda c, f: keys_of(c, level=f(c.ids)),
+    "literal_keys task_ids": lambda c, f: keys_of(c, task_ids=f(c.ids)),
+    "literal_text": lambda c, f: encoding.literal_text(c.table, f(c.ids)),
     "wl.hierarchy": lambda c, f: wl.hierarchy(colored(c, f)),
     "wl.hierarchy of several batches": lambda c, f: wl.hierarchy([colored(c, lambda x: x), colored(c, f)]),
     "wl.hierarchy labels": lambda c, f: wl.hierarchy(colored(c, lambda x: x), f(c.ids)),
@@ -335,6 +354,8 @@ def test_without_elements_it_is_an_empty_array(case, make):
     assert len(datasets.StateRows(none, no_ids)) == len(c.data.take(no_ids)) == 0
     assert len(encoding.action_rows(c.batch, c.actions, no_ids)) == 0
     assert len(encoding.action_entities_of(c.numpy_targets, no_ids)) == 0
+    assert encoding.goal_masks_of(c.table, no_ids, no_ids).pos.shape == (0, c.table.words)
+    assert encoding.literal_text(c.table, no_ids) == []
     assert c.encoder.encode(none, no_ids, actions=True).num_graphs == 0
     assert rl.goal_masks(c.table, no_ids, framework="numpy")[0].shape == (0, c.table.words)
     assert wl.conflicts(no_ids, no_ids).shape == (0, 2)
@@ -375,6 +396,11 @@ CUDA_CALLS = {
     "wl.conflicts labels": lambda c, f, rows, ids: wl.conflicts(np.zeros(N, np.int32), f(ids)),
     "literal_slots": lambda c, f, rows, ids: encoding.literal_slots(
         c.encoder, f(ids), torch.zeros((N, 2), dtype=torch.int32, device=ids.device)),
+    "goal_masks_of": lambda c, f, rows, ids: encoding.goal_masks_of(c.encoder, f(ids)),
+    "goal_masks_of task_ids": lambda c, f, rows, ids: encoding.goal_masks_of(c.encoder, ids, f(ids)),
+    "literal_keys positive": lambda c, f, rows, ids: encoding.literal_keys(
+        c.encoder, ids, torch.zeros((N, 1), dtype=torch.int32, device=ids.device), f(ids == 0)),
+    "literal_text": lambda c, f, rows, ids: encoding.literal_text(c.encoder, f(ids)),
 }
 
 
