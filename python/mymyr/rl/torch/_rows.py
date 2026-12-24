@@ -243,7 +243,7 @@ def _flat(info: Any, tensor: Optional[Tensor], dim: Optional[int]) -> Optional[T
     if tensor is None:
         return None
     mapped = tensor.expand(info.batch_size, *tensor.shape) if dim is None else tensor.movedim(dim, 0)
-    return mapped.reshape(-1, *mapped.shape[2:])
+    return mapped.flatten(0, 1)
 
 
 @numeric_values.register_vmap
@@ -252,7 +252,7 @@ def _(info: Any, in_dims: tuple, table: int, states: Tensor, task_ids: Optional[
     rows = _flat(info, states, dims[1])
     assert rows is not None
     out = numeric_values(table, rows, _flat(info, task_ids, dims[2]))
-    return out.reshape(info.batch_size, -1, out.shape[1]), 0
+    return out.reshape(info.batch_size, rows.shape[0] // info.batch_size, out.shape[1]), 0
 
 
 @_op("mymyr::is_goal", mutates_args=())
@@ -298,13 +298,14 @@ def _register_goals(what: int) -> None:
         n = states.shape[1 if dims[1] == 0 else 0]
         masks = [(m, dim) for m, dim in ((goal_pos, dims[3]), (goal_neg, dims[4])) if m is not None]
         if any(dim is not None or m.shape[0] != 1 for m, dim in masks):  # else one row for the rows of every call
-            masks = [(m.unsqueeze(0) if dim is None else m.movedim(dim, 0), None) for m, dim in masks]
-            masks = [(m.expand(info.batch_size, n if m.shape[1] == 1 else -1, -1).reshape(-1, m.shape[-1]), None)
-                     for m, _ in masks]
+            maps = [m.unsqueeze(0) if dim is None else m.movedim(dim, 0) for m, dim in masks]
+            if all(m.shape[1] == 1 for m in maps):  # a row for all rows of a call; masks of different shapes are refused
+                maps = [m.expand(-1, n, -1) for m in maps]
+            masks = [(m.expand(info.batch_size, -1, -1).flatten(0, 1), None) for m in maps]
         out = op(table, _flat(info, states, dims[1]), _flat(info, task_ids, dims[2]), *(m for m, _ in masks))
         if what == STATUS:
-            return out.reshape(info.batch_size, -1), 0
-        return tuple(t.reshape(info.batch_size, -1) for t in out), (0, 0)
+            return out.reshape(info.batch_size, n), 0
+        return tuple(t.reshape(info.batch_size, n) for t in out), (0, 0)
 
 
 for _what in (HOLDS, COUNT, STATUS):

@@ -326,17 +326,19 @@ counter, returns zero reward and a terminal flag, and reports no action label (`
 end from a nonterminal state still receives the configured transition reward once. Draw counters advance once per
 native step, including absorbing steps.
 
-Every environment reports the reset states that are goals already: solved initial states, and states that satisfy
-the goals given to `reset(goal_pos=..., goal_neg=...)`. `CpuEnvPool.reset()` sets `goal` and `terminated`; TorchRL
-resets set `terminated` (also for terminal dead ends); torch `BatchedEnv` and JAX `Env` keep a per-environment
-`at_goal` flag, which reset, step and `refresh()` write and observations and step results carry. A step reads the
-flag instead of testing the current state again, so the next step absorbs those rows. Writing states, instances or
-goal masks directly needs `refresh()`. With `goals=True`, each row's masks must refer only to fluent atom slots of
-its current instance; all bits past those slots, including padding words and unused bits in the last word, must be
-zero. A direct write that changes `task_ids` keeps the supplied masks: move or replace that row's `goal_pos` and
-`goal_neg` as needed before refreshing. A kept mask that fits the new instance is interpreted in its slot layout,
-even if it came from another instance; goals are not inferred from a mask's origin. Use `reset(task_ids=...)` to
-restore the selected instances' default goals.
+Every environment reports the reset states that are goals already: solved initial states, and states that satisfy the
+goals given to `reset(goal_pos=..., goal_neg=...)`. `CpuEnvPool.reset()` sets `goal` and `terminated`; TorchRL resets
+set `terminated` (also for terminal dead ends); torch `BatchedEnv` and JAX `Env` keep a per-environment `at_goal` flag,
+which reset, step and `refresh()` write and observations and step results carry. A step reads the flag instead of
+testing the current state again, so the next step absorbs those rows. Writing states, instances or goal masks directly
+needs `refresh()`. An environment with `goals=True` tests masks alone, so it refuses a table with a goal that masks over
+the fluent atoms do not decide: one with derived literals, numeric constraints, a statically false part or a positive
+literal over an atom that no reachable state has. Each row's masks must refer only to fluent atom slots of its current
+instance; all bits past those slots, including padding words and unused bits in the last word, must be zero. A direct
+write that changes `task_ids` keeps the supplied masks: move or replace that row's `goal_pos` and `goal_neg` as needed
+before refreshing. A kept mask that fits the new instance is interpreted in its slot layout, even if it came from
+another instance; goals are not inferred from a mask's origin. Use `reset(task_ids=...)` to restore the selected
+instances' default goals.
 
 Refresh, resets with custom or kept goals, and explicit goal queries validate mask bounds. Ordinary steps rely on
 the masks validated by reset or refresh. Invalid masks raise `ValueError` on the host (including `CpuEnvPool.reset`

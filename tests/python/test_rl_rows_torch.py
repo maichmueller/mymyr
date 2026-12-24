@@ -400,6 +400,13 @@ def test_vmap_maps_the_goals(dev):
     rest = lambda i: given(words[0][:1], i[:1], pos[0][:1], neg[0][:1])
     same_ids = ids[0].expand(2, n)
     assert equal(vmap(rest)(same_ids), each(rest, same_ids))
+    none = pos[:, :0].reshape(2, 0, W)
+    assert [x.shape for x in vmap(given)(words[:, :0], ids[:, :0], none, none)] == [(2, 0)] * 3
+    empty = torch.zeros((2, n, 0), dtype=torch.int64, device=device)  # masks without words: the empty goal
+    assert vmap(given)(words, ids, empty, empty)[0].all()
+    for wrong in (lambda w, i, p, q: given(w, i, p[:1], q), lambda w, i, p, q: given(w, i, p, q[:1])):
+        with pytest.raises(ValueError, match="the goal masks have different shapes"):
+            vmap(wrong)(words, ids, pos, neg)
     task = c.table.tasks[0]
     rows = rl.initial_states(task, torch.zeros(6, dtype=torch.int32, device=device)).reshape(3, 2, -1)
     # (on a) and (on b) are missing, (on c) is there
@@ -436,6 +443,12 @@ def test_vmap_maps_the_calls(dev):
                 torch.zeros((2, 3, task.numeric_slots), dtype=torch.float64))
     pair = torch.zeros((2, 3), dtype=torch.int32, device=device)
     assert torch.func.vmap(lambda i: rl.numeric_values(task, own[0], i))(pair).shape == (2, 3, task.numeric_slots)
+    # tables without numeric slots, and calls without rows
+    classical = rl.initial_states(suite, pair.reshape(-1))
+    assert not suite.numeric_words and torch.func.vmap(
+        lambda w, i: rl.numeric_values(suite, w, i))(classical.reshape(2, 3, -1), pair).shape == (2, 3, 0)
+    assert torch.func.vmap(lambda w, i: rl.numeric_values(table, w, i))(words[:, :0], ids[:, :0]).shape == (
+        2, 0, want.shape[-1])
     nested = torch.func.vmap(torch.func.vmap(lambda i: rl.initial_states(suite, i)))
     index = torch.arange(4, dtype=torch.int32, device=device).reshape(2, 2, 1)
     assert torch.equal(nested(index).reshape(4, -1), rl.initial_states(suite, index.reshape(-1)))

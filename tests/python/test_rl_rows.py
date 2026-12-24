@@ -365,6 +365,8 @@ def test_ids_outside_the_table_raise(framework):
         for call in (rl.initial_states, rl.goal_masks, rl.object_offsets, rl.task_domains):
             with pytest.raises((TypeError, ValueError)):
                 call(suite, ids)
+    with pytest.raises(ValueError, match=r"'task_ids' must have shape \[N\], not \[\]"):
+        rl.initial_states(suite, 0 if framework == "numpy" else in_framework(np.zeros((), np.int32), framework))
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)

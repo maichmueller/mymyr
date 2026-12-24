@@ -195,6 +195,12 @@ def test_wrong_arguments_raise_in_a_trace():
         traced(words, ids[1:])
     with pytest.raises(TypeError, match="'task_ids' must be an int32 array"):
         traced(words, ids.astype(np.float32))
+    many = rl.TaskTable([table.tasks[0]] * 200)  # more instances than int8 has ids
+    for dtype in (np.int8, np.uint8, np.int16):  # refused as in host memory
+        for call in (rl.initial_states, rl.object_offsets, rl.task_domains):
+            for run in (call, jax.jit(call, static_argnums=0)):
+                with pytest.raises(TypeError, match="'task_ids' must"):
+                    run(many, jnp.zeros(2, dtype))
     with pytest.raises(ValueError, match="'states' must be uint32"):
         traced(words[:, : 2 * table.numeric_words - 1], ids)
     with pytest.raises(ValueError, match="the states must be uint32 halves"):

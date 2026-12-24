@@ -135,6 +135,9 @@ def _framework_of(x: Any) -> str:
 
 def _instance_rows(table: TableLike, what: int, task_ids: Any) -> Any:
     """Row i: the array ``what`` of instance ``task_ids[i]``, in the framework and on the device of ``task_ids``."""
+    shape = () if isinstance(task_ids, int) else getattr(task_ids, "shape", (0,))
+    if len(shape) != 1:
+        raise ValueError(f"mymyr: 'task_ids' must have shape [N], not {list(shape)}")
     fw = _framework_of(task_ids)
     if fw == "torch":
         from mymyr.rl.torch import _rows as ops

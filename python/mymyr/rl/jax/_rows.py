@@ -49,7 +49,7 @@ def _instances(table: Any, what: int, *arrays: Any) -> jax.Array:
 
 
 def _check_ids(task_ids: Any, rows: Optional[int] = None) -> None:
-    if not jnp.issubdtype(task_ids.dtype, jnp.integer):
+    if not jnp.issubdtype(task_ids.dtype, jnp.integer) or task_ids.dtype.itemsize < 4:  # as in host memory
         raise TypeError(f"mymyr: 'task_ids' must be an int32 array [N], not {task_ids.dtype}")
     if task_ids.ndim != 1 or (rows is not None and task_ids.shape[0] != rows):
         raise ValueError(f"mymyr: 'task_ids' must have shape [{'N' if rows is None else rows}], not "
