@@ -8,6 +8,7 @@ import contextlib
 import gc
 import random
 import re
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -634,10 +635,16 @@ def test_the_op_for_some_of_the_graphs(arena, device):
 
 @pytest.fixture
 def compiler():
-    """Compiled functions of this test alone."""
-    torch._dynamo.reset()
+    """Compiled functions of this test alone. Nothing is compiled where torch._dynamo is not loaded: in the parent of the
+    child process that runs the test (needs_gil)."""
+
+    def reset():
+        if "torch._dynamo" in sys.modules:
+            torch._dynamo.reset()
+
+    reset()
     yield
-    torch._dynamo.reset()
+    reset()
 
 
 def with_room(encoder, batch, device, room):
