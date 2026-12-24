@@ -571,9 +571,10 @@ namespace
 {
     if (type == dl::k_cuda)
         throw nb::type_error(("mymyr: this operation runs on the CPU and cannot read a CUDA device array (cuda:" +
-                              std::to_string(id) + "; rl.expand and rl.expand_into take device arrays in CUDA builds); "
-                              "copy it to host memory (tensor.cpu(), jax.device_get) or pass pinned or managed memory, "
-                              "which is read in place")
+                              std::to_string(id) + "; in CUDA builds rl.expand and rl.expand_into take every device "
+                              "array, and rl.is_goal and the other functions of state rows torch tensors and JAX "
+                              "arrays); copy it to host memory (tensor.cpu(), jax.device_get) or pass pinned or "
+                              "managed memory, which is read in place")
                                  .c_str());
     throw nb::type_error("mymyr: only CPU, pinned-host and managed CUDA arrays can be read by host operations");
 }

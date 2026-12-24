@@ -480,14 +480,15 @@ def test_torch_pinned_tensors_are_read_in_place(blocks):
 
 
 def test_host_operations_reject_device_memory_clearly(ctx, blocks):
-    # rl.expand / rl.expand_into take device arrays (test_cuda_brfs.py); the other host operations do not
+    # rl.expand and rl.expand_into take device arrays (test_cuda_brfs.py), the functions of rows those of torch and JAX
     r = reference(blocks)
     x = mc.to_memory(r["states"], "device", ctx)
-    with pytest.raises(TypeError, match="runs on the CPU"):
-        rl.is_goal(blocks, x)
     torch = torch_cuda()
-    with pytest.raises(TypeError, match="runs on the CPU"):
-        rl.is_goal(blocks, torch.from_numpy(r["states"].view(np.int64)).cuda())
+    rows = torch.from_dlpack(x).view(torch.int64)
+    assert rl.is_goal(blocks, rows).tolist() == rl.is_goal(blocks, r["states"]).tolist()
+    for refused in (lambda: rl.is_goal(blocks, x), lambda: blocks.decode(x), lambda: blocks.decode(rows)):
+        with pytest.raises(TypeError, match="runs on the CPU.*rl.is_goal.*torch tensors and JAX arrays"):
+            refused()
     with pytest.raises(TypeError, match="device destinations need device states"):
         rl.expand_into(blocks, r["states"], succ=torch.zeros((64, r["W"]), dtype=torch.int64, device="cuda"))
     with pytest.raises(TypeError, match="NumPy"):
