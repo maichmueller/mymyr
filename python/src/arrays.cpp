@@ -542,8 +542,8 @@ WordsLayout words_layout(const void* data, u8 code, u8 bits, u16 lanes, usize nd
     if (row_stride < 0)
         throw nb::type_error("mymyr: negative row strides are not supported");
     if (row_stride == 0 && rows > 1 && cols > 0)
-        throw nb::type_error("mymyr: the states are one row repeated without memory of its own for each (a row stride of "
-                             "0): pass a contiguous copy");
+        throw nb::type_error("mymyr: the states are one row repeated without memory of its own for each (a row stride "
+                             "of 0): pass a contiguous copy");
     u32 words = static_cast<u32>(cols);
     if (bits == 32)
     {
@@ -671,7 +671,7 @@ StateBatch import_states(nb::handle obj, u32 task_words)
         const nb::dlpack::dtype dt = arr.dtype();
         const auto layout = [&]
         { return words_layout(arr.data(), dt.code, dt.bits, dt.lanes, arr.ndim(), shape.data(), strides.data()); };
-        if (arr.ndim() == 2 && shape[0] > 1 && strides[0] == 0)  // one row repeated (a broadcast array): a copy for each
+        if (arr.ndim() == 2 && shape[0] > 1 && strides[0] == 0)  // one row repeated (a broadcast array): copies of it
         {
             const u64 rows = std::exchange(shape[0], 1);
             w = layout();

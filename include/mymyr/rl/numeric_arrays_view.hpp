@@ -1,8 +1,8 @@
 #pragma once
 // Offset-addressed numeric programs of a device task. State values are canonical IEEE-754 doubles, one per fluent
-// slot, or the numeric words of a state row in the storage of its task (RowNumbers). Programs preserve the CPU's postfix
-// evaluation order; function tables map lifted arguments to slots or static values. All pointers address the same
-// immutable task block.
+// slot, or the numeric words of a state row in the storage of its task (RowNumbers). Programs preserve the CPU's
+// postfix evaluation order; function tables map lifted arguments to slots or static values. All pointers address the
+// same immutable task block.
 
 #include "mymyr/core/types.hpp"
 
@@ -58,7 +58,7 @@ struct NumericView
 [[nodiscard]] MYMYR_HD f64 numeric_nan() { return numeric_double(0x7FF8000000000000ULL); }
 [[nodiscard]] MYMYR_HD f64 numeric_value(const u64* values, u32 slot) { return numeric_double(values[slot]); }
 
-/// The numeric words of a state row: doubles (storage 0), or int32 values, two per word, the low half first (storage 1).
+/// The numeric words of a state row: doubles (storage 0), or int32 values, two per word, low half first (storage 1).
 struct RowNumbers
 {
     const u64* words = nullptr;

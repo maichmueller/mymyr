@@ -77,8 +77,8 @@ of each row. The functions of `mymyr.rl` that make a value of each row follow th
 
 - They compute in the framework of their arrays and where the arrays are, and give the result there.
 - Their arrays' shapes and types are checked before any work, and raise.
-- Task id -1 is **padding**: a row of no instance, which gives the marker value of the function. One program can thus run
-  on successor arrays of a fixed capacity.
+- Task id -1 is **padding**: a row of no instance, which gives the marker value of the function. One program can thus
+  run on successor arrays of a fixed capacity.
 - In host memory (NumPy, `State`s, torch tensors on the CPU, JAX arrays on the CPU outside a trace) every other row that
   does not fit its instance raises `ValueError`.
 - On a GPU, and in a traced JAX function wherever it runs, such a row gives the marker value: nothing waits for the

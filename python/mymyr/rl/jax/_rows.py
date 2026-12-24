@@ -68,8 +68,8 @@ def instance_rows(table: Any, what: int, task_ids: Any) -> Any:
 
 
 def _halves(call: str, x: Any, name: str) -> Any:
-    """``x``, rows of u64 words as uint64 or int64 [N, W] or as their halves in uint32 or int32 [N, 2 W], low half first,
-    as uint32 [N, 2 W]."""
+    """``x``, rows of u64 words as uint64 or int64 [N, W] or as their halves in uint32 or int32 [N, 2 W], low half
+    first, as uint32 [N, 2 W]."""
     if not isinstance(x, jax.Array):  # JAX cuts NumPy's 64-bit words without jax_enable_x64
         x = host_array(x, name)
         if x.dtype in (np.uint64, np.int64) and x.ndim == 2:
@@ -78,8 +78,8 @@ def _halves(call: str, x: Any, name: str) -> Any:
     if x.ndim == 2 and x.dtype in (jnp.uint64, jnp.int64):
         return jax.lax.bitcast_convert_type(x, jnp.uint32).reshape(x.shape[0], 2 * x.shape[1])
     if x.ndim != 2 or x.dtype not in (jnp.uint32, jnp.int32) or x.shape[1] % 2:
-        raise ValueError(f"mymyr: {call}: '{name}' must be uint32 [N, 2 W], the halves of rows of u64 words, not {x.dtype} "
-                         f"{list(x.shape)}")
+        raise ValueError(f"mymyr: {call}: '{name}' must be uint32 [N, 2 W], the halves of rows of u64 words, not "
+                         f"{x.dtype} {list(x.shape)}")
     return x if x.dtype == jnp.uint32 else jax.lax.bitcast_convert_type(x, jnp.uint32)
 
 
@@ -88,8 +88,8 @@ def _rows_and_ids(call: str, info: Any, states: Any, task_ids: Optional[Any]) ->
     states = _halves(call, states, "states")
     rows = states.shape[0]
     if states.shape[1] < 2 * info.numeric_words:
-        raise ValueError(f"mymyr: {call}: the states must be uint32 halves [N, 2 (W + {info.numeric_words})] of atom words "
-                         f"and the table's numeric words, not {states.dtype} {list(states.shape)}")
+        raise ValueError(f"mymyr: {call}: the states must be uint32 halves [N, 2 (W + {info.numeric_words})] of atom "
+                         f"words and the table's numeric words, not {states.dtype} {list(states.shape)}")
     if task_ids is None:
         if info.instances > 1 and rows:
             raise ValueError(f"mymyr: {call}: a batch over {info.instances} instances needs task ids")
@@ -100,7 +100,7 @@ def _rows_and_ids(call: str, info: Any, states: Any, task_ids: Optional[Any]) ->
     if task_ids.dtype.itemsize > 4 or task_ids.dtype == np.uint32:  # an id beyond int32 stays outside the table
         least = 0 if jnp.issubdtype(task_ids.dtype, jnp.unsignedinteger) else -1
         task_ids = task_ids.clip(least, info.instances)
-    return states, jnp.asarray(task_ids.astype(np.int32))
+    return states, jnp.asarray(task_ids if task_ids.dtype == np.int32 else task_ids.astype(np.int32))
 
 
 def f64_bits_to_f32(low: Any, high: Any) -> Any:
@@ -155,13 +155,15 @@ def numeric_values(table: Any, states: Any, task_ids: Optional[Any]) -> Any:
 
 
 _GOAL_CALLS = ("is_goal", "num_unsatisfied_goals", "row_status")
+# the operands of a call without task ids, and of one without masks
+_NO_IDS, _NO_MASK = np.zeros((0,), np.int32), np.zeros((0, 0), np.uint32)
 
 
 def _goal_call(native: Any, what: int, on_host: bool) -> Callable[..., Any]:
     """The call of an FFI target over the goals of a table: (value, status) of the rows ``states`` (uint32 [N, 2 RW])
     with the task ids ``ids`` (int32 [N], or [0]: a table of one) under the masks ``pos`` and ``neg`` (uint32 [M, 2 GW],
-    or [0, 0]: the goals of their instances); ``value`` is empty for the status alone. A mapped axis becomes more rows of
-    one call. An eager call is compiled as well, since only a compiled call runs where its arrays are."""
+    or [0, 0]: the goals of their instances); ``value`` is empty for the status alone. A mapped axis becomes more rows
+    of one call. An eager call is compiled as well, since only a compiled call runs where its arrays are."""
     target = "mymyr_row_goals_sync" if on_host else "mymyr_row_goals"
     value_type = jnp.int32 if what == COUNT else jnp.bool_
     attributes = {"handle": np.int64(native.handle), "what": np.int64(what)}
@@ -184,7 +186,8 @@ def _goal_call(native: Any, what: int, on_host: bool) -> Callable[..., Any]:
         scratch = native.scratch_bytes(states.shape[0]) if evaluated else 0
         if not scratch:
             return call(0, *arrays)
-        return jax.lax.platform_dependent(*arrays, cpu=functools.partial(call, 0), cuda=functools.partial(call, scratch))
+        return jax.lax.platform_dependent(*arrays, cpu=functools.partial(call, 0),
+                                          cuda=functools.partial(call, scratch))
 
     @run.def_vmap
     def _(size: int, mapped: Any, states: Any, ids: Any, pos: Any, neg: Any) -> tuple[Any, Any]:
@@ -207,8 +210,8 @@ def _goal_call(native: Any, what: int, on_host: bool) -> Callable[..., Any]:
 
 
 class _Goals:
-    """The goals of a table, registered for the FFI targets, and the calls over them. The calls live as long as the table
-    (and the functions that hold them), and with them what they have compiled."""
+    """The goals of a table, registered for the FFI targets, and the calls over them. The calls live as long as the
+    table (and the functions that hold them), and with them what they have compiled."""
 
     def __init__(self, table: Any) -> None:
         self.native = _rl_rows_jax.RowGoals(table)
@@ -236,14 +239,14 @@ def goals_of(table: Any) -> _Goals:
 @where_its_arrays_are
 def goals(what: int, table: Any, states: Any, task_ids: Optional[Any], goal_pos: Optional[Any],
           goal_neg: Optional[Any]) -> Any:
-    """:func:`mymyr.rl.is_goal`, :func:`~mymyr.rl.num_unsatisfied_goals` or :func:`~mymyr.rl.row_status` (``what``) of the
-    rows ``states`` (uint32 [N, 2 (W + NN)]) under the goals of their instances, or under masks (uint32 [N, 2 Wg] or
+    """:func:`mymyr.rl.is_goal`, :func:`~mymyr.rl.num_unsatisfied_goals` or :func:`~mymyr.rl.row_status` (``what``) of
+    the rows ``states`` (uint32 [N, 2 (W + NN)]) under the goals of their instances, or under masks (uint32 [N, 2 Wg] or
     [1, 2 Wg], both or neither)."""
     call, info = _GOAL_CALLS[what], _rl_rows.row_info(table)
     states, ids = _rows_and_ids(call, info, states, task_ids)
     rows = states.shape[0]
     if goal_pos is None or goal_neg is None:
-        pos = neg = jnp.zeros((0, 0), jnp.uint32)
+        pos = neg = _NO_MASK
     else:
         pos, neg = _halves(call, goal_pos, "goal_pos"), _halves(call, goal_neg, "goal_neg")
         if pos.shape != neg.shape:
@@ -255,5 +258,5 @@ def goals(what: int, table: Any, states: Any, task_ids: Optional[Any], goal_pos:
     if not rows:
         return jnp.zeros((0,), (jnp.bool_, jnp.int32, jnp.uint8)[what])
     run = goals_of(table).call(what, goal_pos is not None)
-    value, status = run(states, jnp.zeros((0,), jnp.int32) if ids is None else ids, pos, neg)
+    value, status = run(states, _NO_IDS if ids is None else ids, pos, neg)
     return status if what == STATUS else value

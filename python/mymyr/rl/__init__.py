@@ -134,8 +134,8 @@ On a device none of them waits; they trace under ``torch.compile`` and ``jax.jit
 
 Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its instance, or goal masks of its own),
 :func:`num_unsatisfied_goals` (its goal count, how many parts of that goal do not hold) and :func:`row_status` (why a
-row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none of
-them waits, except for goals over axioms that only the host can evaluate.
+row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none
+of them waits, except for goals over axioms that only the host can evaluate.
 
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,

@@ -14,10 +14,10 @@ functions of :mod:`mymyr.rl` run on CUDA tensors and in compiled code.
 
 ``task_ids`` is int32 or int64 [N] on the device of the result. On the CPU the ops are the host functions: a task id -1
 is a padding row, whose values are 0 (-1 for a domain and for a goal count, NaN for numeric values), and other invalid
-rows raise, except in ``row_status``. On a CUDA device every invalid row is such a row: one with an id outside the table,
-with fewer atom words than its instance has and, for the goals, with an atom or goal bit that its instance does not
-have. The first use of a table on a device uploads its arrays, which waits; later uses run on torch's current stream and
-wait for nothing, so they capture into CUDA graphs. The one exception are goals over derived atoms whose axioms the
+rows raise, except in ``row_status``. On a CUDA device every invalid row is such a row: one with an id outside the
+table, with fewer atom words than its instance has and, for the goals, with an atom or goal bit that its instance does
+not have. The first use of a table on a device uploads its arrays, which waits; later uses run on torch's current stream
+and wait for nothing, so they capture into CUDA graphs. The one exception are goals over derived atoms whose axioms the
 device does not evaluate: the values of a table with such a goal come from the host, which waits and which a capture
 refuses. The ops trace under ``torch.compile`` and map under ``torch.func.vmap``: the mapped axis becomes more rows."""
 
@@ -193,9 +193,10 @@ def goals_of(what: int, table: Any, states: Tensor, task_ids: Optional[Tensor], 
     stream = _stream(states)
     need = _cuda._row_goals_scratch(table, what, device.index, stream, n) if pos is None else 0
     scratch = torch.empty((need // 8,), dtype=torch.int64, device=device) if need else None
-    _cuda._row_goals_ptrs(table, what, device.index, stream, n, states.shape[1], *(
-        0 if t is None else t.data_ptr() for t in (states, task_ids, pos, neg)), 1 if pos is None else pos.shape[0],
-        -1 if pos is None else pos.shape[1], out.data_ptr(), status.data_ptr(), 0 if scratch is None else scratch.data_ptr())
+    given = (0 if t is None else t.data_ptr() for t in (states, task_ids, pos, neg))
+    mask_rows, mask_words = (1, -1) if pos is None else pos.shape  # -1: the goals of the instances
+    _cuda._row_goals_ptrs(table, what, device.index, stream, n, states.shape[1], *given, mask_rows, mask_words,
+                          out.data_ptr(), status.data_ptr(), 0 if scratch is None else scratch.data_ptr())
     return out, status
 
 
@@ -264,7 +265,8 @@ def is_goal(table: int, states: Tensor, task_ids: Optional[Tensor] = None, goal_
 
 @_op("mymyr::num_unsatisfied_goals", mutates_args=())
 def num_unsatisfied_goals(table: int, states: Tensor, task_ids: Optional[Tensor] = None,
-                          goal_pos: Optional[Tensor] = None, goal_neg: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
+                          goal_pos: Optional[Tensor] = None,
+                          goal_neg: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
     """The goal counts of rows, and their status (see the module docstring)."""
     return goals_of(COUNT, lookup(table), states, task_ids, goal_pos, goal_neg)
 

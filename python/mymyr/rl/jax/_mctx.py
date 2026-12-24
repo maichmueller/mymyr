@@ -114,8 +114,8 @@ def mctx_recurrent_fn(
 def goal_count_value(table: Any) -> Callable[[Any, Observation], Any]:
     """A parameter-free value function: minus the goal counts of the observed states
     (:func:`mymyr.rl.num_unsatisfied_goals`: goal-count shaping) under each environment's goal (its per-env goal masks
-    with goals=True, else its instance's goal of ``table``, a TaskSuite, a TaskTable or a Task, of any kind); for tests and
-    baselines."""
+    with goals=True, else its instance's goal of ``table``, a TaskSuite, a TaskTable or a Task, of any kind); for tests
+    and baselines."""
     from mymyr import rl
 
     def value(params: Any, obs: Observation) -> Any:

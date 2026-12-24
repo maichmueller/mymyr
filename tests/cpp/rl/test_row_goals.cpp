@@ -266,9 +266,11 @@ void expect_the_arrays_count(const rl::TaskSuite& suite, rl::StateBatchView in, 
             const detail::Engine& e = ws->successors().engine();
             derived.assign(e.derived(), e.derived() + e.derived_words());
         }
-        ASSERT_EQ(rl::row_status(in.row(i), in.words, v.instances[g].words, v.instances[g].slots, nullptr, nullptr, 0), 0);
+        const rl::dev::RowGoalInstance& at = v.instances[g];
+        ASSERT_EQ(rl::row_status(in.row(i), in.words, at.words, at.slots, nullptr, nullptr, 0), 0);
         ASSERT_EQ(rl::dev::open_parts<false>(v, g, in.row(i), in.words, derived.data()), want[i]) << "row " << i;
-        ASSERT_EQ(rl::dev::open_parts<true>(v, g, in.row(i), in.words, derived.data()) == 0, want[i] == 0) << "row " << i;
+        ASSERT_EQ(rl::dev::open_parts<true>(v, g, in.row(i), in.words, derived.data()) == 0, want[i] == 0)
+            << "row " << i;
     }
 }
 }  // namespace

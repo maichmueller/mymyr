@@ -280,7 +280,8 @@ def test_transforms_of_the_goals(device, ffi):
     cases = [(own, (words, ids)), (given, (words, ids, pos, neg)), (lambda w, i: given(w, i, *row), (words, ids)),
              (lambda p, q: given(words[0], ids[0], p[None], q[None]), one), (half, one[:1]),
              (lambda i: given(words[0][:1], i[:1], pos[0][:1], neg[0][:1]), (ids[:1].repeat(6, 0),)),
-             (lambda w: own(w, ids[0]), (words[:1].repeat(6, 0),)), (lambda w: goal_calls(own_task, w, None), (starts,))]
+             (lambda w: own(w, ids[0]), (words[:1].repeat(6, 0),)),
+             (lambda w: goal_calls(own_task, w, None), (starts,))]
     for call, arrays in cases:
         single = jax.jit(call)
         each = [single(*(a[k] for a in arrays)) for k in range(6)]
@@ -383,7 +384,8 @@ def test_goals_over_axioms_that_the_device_does_not_evaluate(device, ffi):
 
         with no_host_waits():
             rest(rows, k)
-        with cuda.sync_debug_mode("warn"), pytest.warns(RuntimeWarning, match="^mymyr: rl.is_goal waits for the device"):
+        waits = pytest.warns(RuntimeWarning, match="^mymyr: rl.is_goal waits for the device")
+        with cuda.sync_debug_mode("warn"), waits:
             assert same(rl.is_goal(table, rows, k), want[0])
 
 
@@ -494,8 +496,8 @@ masks = (jnp.array([[5, 0]], jnp.uint32), jnp.array([[2, 0]], jnp.uint32))
 def goals(xs):
     def body(carry, x):
         count = rl.num_unsatisfied_goals(table, *x)
-        return carry + count.sum(), (rl.is_goal(table, *x), count, rl.row_status(table, *x),
-                                     rl.is_goal(table, *x, goals=masks), rl.num_unsatisfied_goals(table, *x, goals=masks))
+        given = rl.is_goal(table, *x, goals=masks), rl.num_unsatisfied_goals(table, *x, goals=masks)
+        return carry + count.sum(), (rl.is_goal(table, *x), count, rl.row_status(table, *x), *given)
     return jax.lax.scan(body, 0, xs)
 
 

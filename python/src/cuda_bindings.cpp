@@ -2563,8 +2563,8 @@ void bind_cuda(nb::module_& parent)
         },
         "table"_a, "value"_a, "device"_a, "stream"_a, "rows"_a,
         "The bytes of scratch that _row_goals_ptrs takes for `rows` rows under the instances' goals (`value` 0 for "
-        "is_goal, 1 for num_unsatisfied_goals, 2 for row_status). The first call on a device uploads the table's goals: "
-        "ValueError while `stream` is capturing.");
+        "is_goal, 1 for num_unsatisfied_goals, 2 for row_status). The first call on a device uploads the table's "
+        "goals: ValueError while `stream` is capturing.");
     m.def(
         "_row_goals_ptrs",
         [](SuiteArg table, int value, int device, std::intptr_t stream, u64 rows, u32 row_words, std::uintptr_t states,
@@ -2598,9 +2598,10 @@ void bind_cuda(nb::module_& parent)
         },
         "table"_a, "value"_a, "device"_a, "stream"_a, "rows"_a, "row_words"_a, "states"_a, "task_ids"_a, "goal_pos"_a,
         "goal_neg"_a, "goal_rows"_a, "goal_words"_a, "out"_a, "status"_a, "scratch"_a,
-        "The goals of rows on device pointers, on `stream` (`value` as in _row_goals_scratch; goal_words -1: the goals of "
-        "the rows' instances). Invalid rows get marker values and status bits, and nothing waits, except for instances "
-        "whose goals have derived literals that the device does not evaluate: their values come from the host.");
+        "The goals of rows on device pointers, on `stream` (`value` as in _row_goals_scratch; goal_words -1: the goals "
+        "of the rows' instances). Invalid rows get marker values and status bits, and nothing waits, except for "
+        "instances whose goals have derived literals that the device does not evaluate: their values come from the "
+        "host.");
     m.def("_check_async_expansion",
           [](TableArg table, u64 rows, int device, std::intptr_t stream, bool witness)
           {

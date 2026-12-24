@@ -189,7 +189,10 @@ void spoil(HostRows& b, u32 instances, u32 slots)
     }
 }
 
-rl::TaskSuitePtr suite_of(std::vector<TaskPtr> tasks) { return rl::TaskSuite::of(rl::TaskTable::create(std::move(tasks))); }
+rl::TaskSuitePtr suite_of(std::vector<TaskPtr> tasks)
+{
+    return rl::TaskSuite::of(rl::TaskTable::create(std::move(tasks)));
+}
 }  // namespace
 
 TEST(DeviceRowGoals, GoalsOfEveryKind)
@@ -577,7 +580,8 @@ TEST(DeviceRowGoals, ArgumentsOfWrongShapes)
     EXPECT_EQ(message(batch, nullptr, d.scratch.data()), "mymyr: row goals: row stride smaller than the row width");
     batch = d.batch;
     batch.task_ids = nullptr;
-    EXPECT_EQ(message(batch, nullptr, d.scratch.data()), "mymyr: row goals: a batch of several instances needs task ids");
+    EXPECT_EQ(message(batch, nullptr, d.scratch.data()),
+              "mymyr: row goals: a batch of several instances needs task ids");
     const cuda::RowGoals::Masks two{d.batch.states, d.batch.states, 2, 1};
     EXPECT_EQ(message(d.batch, &two, nullptr), "mymyr: row goals: the goal masks need one row, or one per state");
     EXPECT_THROW(cuda::RowGoals(nullptr, r.suite), std::invalid_argument);

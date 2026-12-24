@@ -4,9 +4,9 @@
 // (rl/row_status.hpp), and the row gets the values of an invalid row.
 //
 // Destination-passing: the rows, the outputs and the scratch are device memory the caller owns; a call runs on one
-// stream, synchronizes nothing and allocates nothing, so calls can be captured into CUDA graphs and replayed. The object
-// is immutable after construction (the tables are uploaded and the context's stream synchronized), so any number of
-// threads may call it at once on their own streams.
+// stream, synchronizes nothing and allocates nothing, so calls can be captured into CUDA graphs and replayed. The
+// object is immutable after construction (the tables are uploaded and the context's stream synchronized), so any number
+// of threads may call it at once on their own streams.
 //
 // Goals over derived atoms need the closure of each row under the axioms. The device evaluates it for the axioms of its
 // expansion kernels (ChunkGenerator::axioms_unsupported) over object bitsets of at most lifted::k_max_ow words.

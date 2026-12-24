@@ -1,7 +1,7 @@
 #pragma once
 // A small domain with a goal of every kind, and the states of its tasks with their goal counts by definition
-// (tests/cpp/rl/test_row_goals.cpp, tests/cuda/test_device_row_goals.cpp): goals that repeat literals and mix fluent and
-// derived literals, numeric constraints, atoms that no reachable state has, and statically false parts.
+// (tests/cpp/rl/test_row_goals.cpp, tests/cuda/test_device_row_goals.cpp): goals that repeat literals and mix fluent
+// and derived literals, numeric constraints, atoms that no reachable state has, and statically false parts.
 
 #include "../support/suite.hpp"
 #include "mymyr/core/random.hpp"

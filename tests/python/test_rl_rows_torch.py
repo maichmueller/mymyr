@@ -256,7 +256,8 @@ def test_masks_replace_the_whole_goal_on_a_device(rows):
         status = rl.row_status(c.table, c.words, c.ids, goals=(pos, neg))
         want = wanted(open_literals(c.words[:, :W], pos, neg), status)
         with no_host_waits():
-            got = goal_calls(c.table, words, ids, goals), goal_calls(c.table, words, ids, [m.T.clone().T for m in goals])
+            strided = [m.T.clone().T for m in goals]
+            got = goal_calls(c.table, words, ids, goals), goal_calls(c.table, words, ids, strided)
         assert all(all_same(calls, want) for calls in got)
         assert (32 in status) == (rows == "one row" and width > 1)
     empty = (torch.zeros((1, 0), dtype=torch.int64, device=device),) * 2  # masks of no words: the empty goal
@@ -401,7 +402,8 @@ def test_vmap_maps_the_goals(dev):
     assert equal(vmap(rest)(same_ids), each(rest, same_ids))
     task = c.table.tasks[0]
     rows = rl.initial_states(task, torch.zeros(6, dtype=torch.int32, device=device)).reshape(3, 2, -1)
-    assert vmap(lambda w: rl.num_unsatisfied_goals(task, w))(rows).tolist() == [[3, 3]] * 3  # (on a) and (on b) are missing, (on c) is there
+    # (on a) and (on b) are missing, (on c) is there
+    assert vmap(lambda w: rl.num_unsatisfied_goals(task, w))(rows).tolist() == [[3, 3]] * 3
     nested = vmap(vmap(lambda w, i: rl.num_unsatisfied_goals(c.table, w, i)))
     m = n // 2
     deep = nested(words[:, : 2 * m].reshape(2, 2, m, -1), ids[:, : 2 * m].reshape(2, 2, m))

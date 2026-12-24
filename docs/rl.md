@@ -73,10 +73,10 @@ potential = -rl.num_unsatisfied_goals(task, rows).to(torch.float32)  # on the de
 assert ((potential == 0) == rl.is_goal(task, rows)).all() and (potential == 0).numpy().tolist() == goals.tolist()
 ```
 
-A device evaluates the axioms of a goal with derived literals for each row. It cannot run axioms with a rule of more than
-16 parameters or with numeric constraints, nor those of an instance with more than 2048 objects: the rows of a table with
-such a goal go to the host and back, which waits, and a CUDA graph capture refuses the call. Tests of `goals=` masks and
-`rl.row_status` never do.
+A device evaluates the axioms of a goal with derived literals for each row. It cannot run axioms with a rule of more
+than 16 parameters or with numeric constraints, nor those of an instance with more than 2048 objects: the rows of a
+table with such a goal go to the host and back, which waits, and a CUDA graph capture refuses the call. Tests of
+`goals=` masks and `rl.row_status` never do.
 
 `rl.initial_states(table, task_ids)` gathers the initial states of the rows' instances (`table.initial_states()` has
 those of all instances, `[I, W + NN]`), `rl.goal_masks(table, task_ids)` their goals as masks, `rl.object_offsets` the

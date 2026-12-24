@@ -64,7 +64,8 @@ def register() -> None:
                 "rebuild it in an environment with jaxlib to use mymyr.rl.jax"
             )
         cuda = _has_cuda()
-        for name, platform, registration in (t for module in modules for t in module.ffi_types()):  # of stateful targets
+        types = [registered_type for module in modules for registered_type in module.ffi_types()]  # of stateful targets
+        for name, platform, registration in types:
             if platform.lower() != "cuda" or cuda:
                 jax.ffi.register_ffi_type(name, registration, platform=platform)
         for name, platform, stages, cmd_buffer in targets:

@@ -72,8 +72,8 @@ template<bool Stop>
 }
 
 /// The parts of the goal of instance g that do not hold in `row`, a valid row (rl::row_status) of `words` atom words
-/// followed by its numeric words: rl::Successors::unsatisfied_goals. `derived`: the state's derived words, read only for
-/// an instance whose goal has derived literals. With Stop, any positive number for a goal that does not hold.
+/// followed by its numeric words: rl::Successors::unsatisfied_goals. `derived`: the state's derived words, read only
+/// for an instance whose goal has derived literals. With Stop, any positive number for a goal that does not hold.
 template<bool Stop>
 [[nodiscard]] MYMYR_HD i32 open_parts(const RowGoalView& v, u32 g, const u64* row, u32 words, const u64* derived)
 {

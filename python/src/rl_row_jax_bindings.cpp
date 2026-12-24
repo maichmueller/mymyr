@@ -6,18 +6,18 @@
 //
 // The target mymyr_row_goals (typed XLA FFI; CPU: rl::row_goals, CUDA: cuda::RowGoals on XLA's stream). Every array is
 // XLA's: the handlers allocate no output.
-//   operands    states uint32 [N, 2 RW] (the u64 words of each row as uint32 halves, low word first); task_ids int32 [N]
-//               (or [0]: a table of one); goal_pos and goal_neg uint32 [M, 2 GW], M = N or M = 1 (one goal for every
-//               row), or [0, 0]: the goals of the rows' instances
+//   operands    states uint32 [N, 2 RW] (the u64 words of each row as uint32 halves, low word first); task_ids int32
+//               [N] (or [0]: a table of one); goal_pos and goal_neg uint32 [M, 2 GW], M = N or M = 1 (one goal for
+//               every row), or [0, 0]: the goals of the rows' instances
 //   attributes  handle; what (int64): 0 whether the rows satisfy their goals, 1 their goal counts, 2 their status alone
 //   results     the value (bool [N], int32 [N], or bool [0] for the status alone); status uint8 [N]; and, where
-//               RowGoals.scratch_bytes(N) is not 0 and the call needs the goals of instances, on CUDA a uint8 scratch of
-//               at least that size (the CPU ignores it)
+//               RowGoals.scratch_bytes(N) is not 0 and the call needs the goals of instances, on CUDA a uint8 scratch
+//               of at least that size (the CPU ignores it)
 // An invalid row gets its marker value and its status bits on both platforms (rl/row_status.hpp).
 //
-// The target mymyr_row_goals_sync takes the same arrays without a scratch. It evaluates the goals of a table whose axioms
-// the device cannot run (RowGoals.host_axioms) on the host, which waits for the device, so XLA runs it outside command
-// buffers.
+// The target mymyr_row_goals_sync takes the same arrays without a scratch. It evaluates the goals of a table whose
+// axioms the device cannot run (RowGoals.host_axioms) on the host, which waits for the device, so XLA runs it outside
+// command buffers.
 //
 // State and lifetime: the instantiate stage looks the handle up once and keeps the entry as the call's state, which XLA
 // destroys with the executable: a compiled function works on after its table is gone. The initialize stage uploads the
@@ -157,8 +157,8 @@ struct RowsEntry : FfiEntry
     std::mutex devices_mutex;
     std::map<int, std::shared_ptr<Device>> devices;
 
-    /// The goals on device `ordinal`. With `create` they are uploaded if no call has done so, which allocates and waits:
-    /// outside a capture. Without it null for a device that does not have them.
+    /// The goals on device `ordinal`. With `create` they are uploaded if no call has done so, which allocates and
+    /// waits: outside a capture. Without it null for a device that does not have them.
     std::shared_ptr<Device> device(int ordinal, bool create)
     {
         std::lock_guard lock(devices_mutex);
@@ -216,7 +216,7 @@ enum class What : i64
     Status,
 };
 
-/// The state of one call site of an executable. Each platform's XLA runtime assigns its own type ids: 0 the CPU, 1 CUDA.
+/// The state of one call site of an executable. Each platform's XLA runtime assigns its own type ids: 0 CPU, 1 CUDA.
 template<int Platform>
 struct RowGoalsCall
 {
@@ -260,9 +260,9 @@ ffi::ErrorOr<std::unique_ptr<Call>> instantiate(ffi::Dictionary attrs)
     auto call = std::make_unique<Call>();
     call->entry = ffi_registry().find_as<RowsEntry>(handle.value());
     if (!call->entry)
-        return ffi::Error::InvalidArgument("mymyr: row goals: no table is registered under handle " +
-                                           std::to_string(handle.value()) +
-                                           " (it was collected; keep the table alive until its functions are compiled)");
+        return ffi::Error::InvalidArgument(
+            "mymyr: row goals: no table is registered under handle " + std::to_string(handle.value()) +
+            " (it was collected; keep the table alive until its functions are compiled)");
     call->what = static_cast<What>(what.value());
     return call;
 }
@@ -527,8 +527,8 @@ void bind_rl_rows_jax(nb::module_& parent)
                 return std::string();
 #endif
             },
-            "Why a CUDA device does not evaluate the goals of this table's instances (empty: it does): mymyr_row_goals_sync "
-            "runs them on the host.")
+            "Why a CUDA device does not evaluate the goals of this table's instances (empty: it does): "
+            "mymyr_row_goals_sync runs them on the host.")
         .def(
             "scratch_bytes",
             [](const PyRowGoals& r, u64 rows) -> u64

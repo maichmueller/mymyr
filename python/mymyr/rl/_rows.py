@@ -31,7 +31,8 @@ HOLDS, COUNT, STATUS = range(3)
 _HOST_GOALS = (_rl_rows.is_goal, _rl_rows.num_unsatisfied_goals, _rl_rows.row_status)
 
 
-def _goals(what: int, table: TableLike, states: Any, task_ids: Any, goals: Optional[tuple[Any, Any]], *pool: Any) -> Any:
+def _goals(what: int, table: TableLike, states: Any, task_ids: Any, goals: Optional[tuple[Any, Any]],
+           *pool: Any) -> Any:
     """:func:`is_goal`, :func:`num_unsatisfied_goals` or :func:`row_status`, where the arrays are."""
     masks = tuple(goals) if isinstance(goals, (tuple, list)) else ()
     if _framework_of(states) == "torch":
@@ -112,8 +113,8 @@ def row_status(table: TableLike, states: Any, task_ids: Optional[Any] = None, *,
 
     The first three are also the bits of the action masks' status. Of an atom slot past the instance's, the bit is found
     in the word of its last slot; the words after that one are padding, which nothing reads. ``goals`` are the masks
-    of :func:`is_goal`. The arrays' shapes and types are checked as there, and arrays on a device and in a trace are read
-    by its rules, for every table without a wait."""
+    of :func:`is_goal`. The arrays' shapes and types are checked as there, and arrays on a device and in a trace are
+    read by its rules, for every table without a wait."""
     return _goals(STATUS, table, states, task_ids, goals)
 
 

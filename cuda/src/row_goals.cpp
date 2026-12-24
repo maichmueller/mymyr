@@ -73,7 +73,8 @@ std::string RowGoals::unsupported(const rl::TaskSuite& suite)
         if (!suite.instance(g).goal_derived)
             continue;
         if (const std::string why = goal_why(*suite.task(g)); !why.empty())
-            return "the goal of instance " + std::to_string(g) + " has derived literals, and the device cannot run " + why;
+            return "the goal of instance " + std::to_string(g) + " has derived literals, and the device cannot run " +
+                   why;
     }
     return {};
 }
@@ -113,8 +114,9 @@ RowGoals::RowGoals(ContextPtr ctx, rl::TaskSuitePtr suite) : m_ctx(std::move(ctx
     const rl::RowGoalArrays goals(*m_suite);
     const u32 I = m_suite->size();
     Block block;
-    const u64 instances = block.add(goals.instances), fluent = block.add(goals.fluent), derived = block.add(goals.derived),
-              code = block.add(goals.code), consts = block.add(goals.consts), checks = block.add(goals.checks);
+    const u64 instances = block.add(goals.instances), fluent = block.add(goals.fluent),
+              derived = block.add(goals.derived), code = block.add(goals.code), consts = block.add(goals.consts),
+              checks = block.add(goals.checks);
     // the task arrays of the instances whose axioms are evaluated
     const auto needed = [&](u32 k) { return m_unsupported.empty() && goals.uses_derived(k); };
     std::vector<std::optional<rl::ArrayBundle>> arrays(I);
@@ -170,7 +172,8 @@ void RowGoals::use(cudaStream_t s) const
     m_streams.push_back(s);
 }
 
-void RowGoals::run(const Batch& b, const Masks* goals, const rl::RowGoalOutputs& out, void* scratch, cudaStream_t s) const
+void RowGoals::run(const Batch& b, const Masks* goals, const rl::RowGoalOutputs& out, void* scratch,
+                   cudaStream_t s) const
 {
     const auto refuse = [](const std::string& why) { throw std::invalid_argument("mymyr: row goals: " + why); };
     if (b.stride < u64{b.words} + m_suite->numeric_words())
@@ -229,8 +232,9 @@ void RowGoals::run_on_host(const Batch& b, const rl::RowGoalOutputs& out, cudaSt
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     check(cudaStreamIsCapturing(s, &capture), "cudaStreamIsCapturing");
     if (capture != cudaStreamCaptureStatusNone)
-        throw std::invalid_argument(std::string("mymyr: ") + call + ": this " + m_suite->noun() + " runs on the host (" +
-                                    m_unsupported + "), which cannot be captured into a CUDA graph");
+        throw std::invalid_argument(std::string("mymyr: ") + call + ": this " + m_suite->noun() +
+                                    " runs on the host (" + m_unsupported +
+                                    "), which cannot be captured into a CUDA graph");
     if (b.rows == 0)
         return;
     const WaitScope scope(call, m_unsupported.c_str());
