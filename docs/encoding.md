@@ -1712,7 +1712,8 @@ assert tight.sizes["capacity_overflow"] and not tight.relation_args.any()
 
 ### Capacity bounds
 
-`encoder.capacity_bounds(table_or_suite, graphs, *, actions=True, drop_noops=False, history=0)` computes capacities
+`encoder.capacity_bounds(table_or_suite, graphs, *, actions=True, drop_noops=False, history=0, input_shapes=None,
+input_totals=None)` computes capacities (the last two for the [inputs of a definition](#sizes-and-capacities))
 that no batch of `graphs` rows exceeds, from the instances and the schema alone (no rollout, nothing encoded):
 `table_or_suite` is a `Task`, `TaskHandle` or `TaskTable` of the encoder's domain, or a `TaskSuite` (its tables whose
 catalog is the encoder's). The bounds of one graph are the largest over the instances, whether a row has its
@@ -2021,9 +2022,12 @@ The arrays come in one of three forms, and equal rows give equal batches in all 
   slot. A list of objects alone without `keep_last` takes no ring.
 - **Ragged:** `{"offsets": offsets, "<column>": array, ...}`, `offsets` int32 `[G + 1]` from 0: the arrays have no
   padding, graph `g` has the rows `[offsets[g], offsets[g + 1])`. One graph of a million rows beside many empty ones
-  costs its rows alone. `encode`, the streams and the device rings take this form, of host and of device arrays. The
-  calls inside compiled functions ([the torch op](#the-call-of-a-relation-definition), JAX) and the inputs of
-  environments have a row per graph and take the other two.
+  costs its rows alone. `encode`, the streams and the device rings take this form, of host and of device arrays (a
+  ring keeps the rows of its `input_shapes` for every graph). The calls inside compiled functions ([the torch
+  op](#the-call-of-a-relation-definition), JAX) and the inputs of environments have a row per graph and take the other
+  two: `encoding.pad_rows(rows, most)` gives the padded form of ragged rows in the framework they are in, inside a
+  compiled function too, since `most`, the most rows of a graph, fixes the shapes. A graph with more rows is refused by
+  the host and flagged by the calls that wait for nothing.
 
 An input can have one column of signed masks and one of bindings, and any number of the others.
 
@@ -2123,14 +2127,16 @@ below = encoding.horizon(blocks, rows[:1], depth=2)
 grown = searching.encode(inputs={"tree": below})
 assert grown.relation("leads").counts().tolist() == [len(below.edge_src)]
 assert len(grown.target_entity) == len(below.nodes) - 1
+padded = encoding.pad_rows(below, (len(below.nodes), len(below.edge_src)))   # what a compiled function takes
+assert np.array_equal(searching.encode(inputs={"tree": padded}).relation_args, grown.relation_args)
 ```
 
 Every relation of a [horizon encoder](#horizons-and-transitions) can be written this way, for each mode and root policy.
 The horizon encoders are the fast path of those forms.
 
 **On devices** a view [built on the device](#horizons-on-the-device) is taken as it is, exact and with capacities. The
-JAX function takes the tree as padded rows or rings, `encode(encoder, inputs={"tree": {"nodes": ..., "edges": ...}})`,
-and so does the torch op. A tree without a node has no root: the host raises `ValueError`, and a call of device arrays
+JAX function takes the tree as padded rows, `encode(encoder, inputs={"tree": {"nodes": ..., "edges": ...}})`,
+and the torch op the operands of its two inputs: `encoding.pad_rows(view, (nodes, edges))` gives them from a view. A tree without a node has no root: the host raises `ValueError`, and a call of device arrays
 reports the row as invalid.
 
 ### The states after the actions
@@ -2324,7 +2330,9 @@ retained + Σ tuples of the log's relations` entities, those tuples at most `ret
 predicates + 1)` (the literals of both signs and, with actions, the action of each retained event): sizing it from the
 retained items alone overflows. `encoder.capacity_bounds(table, graphs, input_shapes={name: extent})` gives capacities
 that no batch of `graphs` rows exceeds, from the most rows that a graph has in each input of rows (a definition with
-such inputs needs them); they include `collections={name: ...}`, which `capacities=` of a call takes as well. The
+such inputs needs them); they include `collections={name: ...}`, which `capacities=` of a call takes as well. Where a
+few graphs have many rows and the others none, `input_totals={name: rows}` says how many rows all graphs have together,
+and what is made of the rows is bounded by them instead of by `graphs` times the most rows of one graph. The
 capacities of a call with `actions=True` also bound its expansion: an action needs the room of its node, or of its tuple
 if it has none, and an action that the definition does not read that of an entity or of one argument. Relation-major
 batches keep `G * R + 1` offsets, so the relations of a large catalog cost offsets in every graph even where they are
@@ -2335,6 +2343,12 @@ bounds = defined.capacity_bounds(blocks, 2, input_shapes={"candidates": 4, "trac
 bounded = defined.encode(rows, inputs={previous: rows[[0, 0]], trace: trace_arrays}, capacities=bounds)
 assert bounded.sizes["args"] == defined_batch.relation_arg_offsets[-1] and not bounded.sizes["overflow"]
 assert bounded.sizes["collections"] == {"step": 4} and bounds["collections"] == {"step": 6}
+
+long = {"offsets": np.array([0, 5000, 5000], np.int32), "act": np.zeros(5000, np.int32),
+        "aim": np.full(5000, aims_of[0], np.int32), "about": np.ones((5000, 1), np.int32)}  # 5000 rows, and none
+most = noting.capacity_bounds(blocks, 2, input_shapes={"note": 5000}, input_totals={"note": 5000})
+assert noting.encode(rows, actions=True, inputs={"note": long}, capacities=most).sizes["overflow"] == 0
+assert most.relation_tuples["note"] == 5000
 ```
 
 ### Captured loops

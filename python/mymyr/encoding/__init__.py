@@ -84,7 +84,7 @@ op ``mymyr::encode_flat_v2`` and the XLA FFI target ``mymyr_encode_flat_v2`` tak
 source, slots, native operator, kernel and bound of every relation and the nodes of the graphs with the relations that
 carry them (Explanation). ``encoder.encode(states, task_ids, inputs={handle: arrays}, ...)`` encodes a custom schema,
 with each input given by its handle or name (rows padded, ragged or in the ring layout of RowRing, a tree as a
-HorizonView): on the CPU for rows in host memory, and on the device for rows and inputs in CUDA memory (int32 tensors,
+HorizonView; ``pad_rows`` pads ragged rows for calls inside compiled functions): on the CPU for rows in host memory, and on the device for rows and inputs in CUDA memory (int32 tensors,
 state words as 64-bit words; exact, with capacities, or captured into a CUDA graph). ``encoder.capacity_bounds(...,
 input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and ``batch.nodes(handle)`` view a relation's tuples
 and the nodes of a declared set (RelationView, NodeSetView) in the batch's own arrays, on the device for a device batch.
@@ -180,6 +180,7 @@ from mymyr.encoding._spec import (
     StateWords,
     Tree,
     event_relations,
+    pad_rows,
 )
 from mymyr.encoding._suite import SuiteBatch, SuiteEncoder
 from mymyr.encoding import wl

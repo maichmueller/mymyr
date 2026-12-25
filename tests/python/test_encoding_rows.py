@@ -369,20 +369,172 @@ def padded_trees():
     words = np.asarray(task.encode([task.initial_state, *task.successor_states(task.initial_state)[:2]]))
     view = encoding.horizon(task, words, 1, merge=False)
 
-    def padded(offsets, columns):
-        count = np.diff(offsets)
-        out = {"count": count.astype(np.int32)}
-        for name, column in columns.items():
-            out[name] = np.zeros((len(count), count.max() + 1, *column.shape[1:]), column.dtype)
-            for g, (a, b) in enumerate(zip(offsets, offsets[1:])):
-                out[name][g, :b - a] = column[a:b]
+    most = tuple(int(np.diff(np.asarray(x)).max()) + 1 for x in (view.node_offsets, view.edge_offsets))
+    tree = encoding.pad_rows(view, most)
+    return FlatRelationEncoder(task, spec=changes_of_a_tree()), tree
+
+
+FRAMEWORKS = ["numpy", "torch-cpu", "torch-cuda", *(f"jax-{dev}" for dev in jax_devices())]
+
+
+def framework_of(name):
+    """The arrays of a framework: ``put(array)`` and ``compiled(function)``, or a skip without it."""
+    if name == "numpy":
+        return (lambda x: x), (lambda f: f)
+    if name.startswith("torch"):
+        torch = pytest.importorskip("torch")
+        dev = name.removeprefix("torch-")
+        if dev == "cuda":
+            from test_encoding_cuda import gpu
+
+            dev = gpu()
+        return (lambda x: torch.from_numpy(x.view(np.int64) if x.dtype == np.uint64 else x).to(dev)), (lambda f: f)
+    jax = pytest.importorskip("jax")
+    dev = jax.devices(name.removeprefix("jax-").replace("cuda", "gpu"))[0]
+    return (lambda x: jax.device_put(x.view(np.uint32) if x.dtype == np.uint64 else x, dev)), jax.jit
+
+
+def ragged_and_padded(extra=2):
+    """Rows without padding, one graph without any, and their padded form with room for ``extra`` more."""
+    words = np.arange(24, dtype=np.uint64).reshape(6, 4)
+    rows = {"offsets": np.array([1, 4, 4, 6], np.int32), "dt": np.arange(6, dtype=np.int32),
+            "about": np.arange(12, dtype=np.int32).reshape(6, 2), "seen": {"pos": words, "neg": words + np.uint64(30)},
+            "at": words, "first": np.array([7, 0, 2], np.int32)}
+    most = 3 + extra
+
+    def padded(x):
+        out = np.zeros((3, most, *x.shape[1:]), x.dtype)
+        out[0, :3], out[2, :2] = x[1:4], x[4:6]
         return out
 
-    nodes = padded(np.asarray(view.node_offsets), {"state": np.asarray(view.nodes)})
-    columns = {"src": view.edge_src, "dst": view.edge_dst, "schema": view.edge_schema, "binding": view.edge_binding}
-    edges = padded(np.asarray(view.edge_offsets), {name: np.asarray(x) for name, x in columns.items()})
-    edges["actions"] = {name: edges.pop(name) for name in ("schema", "binding")}
-    return FlatRelationEncoder(task, spec=changes_of_a_tree()), {"nodes": nodes, "edges": edges}
+    want = {name: rows[name] if name == "first" else moved(rows[name], padded) for name in rows if name != "offsets"}
+    return rows, {"count": np.array([3, 0, 2], np.int32), **want}, most
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_rows_are_padded_in_their_framework(framework):
+    """The columns of every form, on the device of the rows, and counts that an encoder refuses for more rows than
+    there is room for and for offsets outside the arrays."""
+    put, compiled = framework_of(framework)
+
+    def expect(got, want):
+        assert set(got) == set(want)
+        for name, array in want.items():
+            if isinstance(array, dict):
+                expect(got[name], array)
+                continue
+            like, have = put(array), got[name]
+            assert have.dtype == like.dtype and getattr(have, "device", None) == getattr(like, "device", None)
+            assert np.array_equal(have.cpu() if hasattr(have, "cpu") else have, like.cpu() if hasattr(like, "cpu") else like)
+
+    for extra in (2, 0):
+        rows, want, most = ragged_and_padded(extra)
+        expect(compiled(lambda rows, most=most: encoding.pad_rows(rows, most))(moved(rows, put)), want)
+    few = encoding.pad_rows(moved(rows, put), 2)
+    expect({"count": few["count"], "dt": few["dt"]}, {"count": want["count"], "dt": want["dt"][:, :2]})
+    outside = moved({"offsets": np.array([-1, 2, 9, 3], np.int32), "dt": rows["dt"]}, put)
+    expect({"count": encoding.pad_rows(outside, 4)["count"]}, {"count": np.array([-1, -1, -6], np.int32)})
+    nothing = moved({"offsets": np.zeros(3, np.int32), "about": np.zeros((0, 2), np.int32)}, put)
+    for most in (0, 2):
+        expect(encoding.pad_rows(nothing, most),
+               {"count": np.zeros(2, np.int32), "about": np.zeros((2, most, 2), np.int32)})
+    no_graph = moved({"offsets": np.zeros(1, np.int32), "dt": np.zeros(0, np.int32)}, put)
+    expect(encoding.pad_rows(no_graph, 2), {"count": np.zeros(0, np.int32), "dt": np.zeros((0, 2), np.int32)})
+
+
+def test_what_is_not_ragged_is_not_padded():
+    rows, padded, most = ragged_and_padded()
+    for given in (padded, {**rows, "head": rows["first"]}, [1, 2], {"dt": rows["dt"]}):
+        with pytest.raises(TypeError, match="mymyr: encoding: pad_rows takes rows without padding"):
+            encoding.pad_rows(given, most)
+    for most in (-1, True, "2"):
+        with pytest.raises(ValueError, match="mymyr: encoding: pad_rows needs the most rows"):
+            encoding.pad_rows(rows, most)
+
+
+def test_padded_rows_encode_like_the_ragged_ones():
+    """Those of random definitions, on the host and as the operands of a framework call, which takes no ragged rows."""
+    seen = 0
+    for seed in range(8000, 8024):
+        rng, definition, encoder = linked_definition(seed)
+        call = reference.random_call(rng, definition, encoder, 4)
+        if any(world.first for world in call.worlds):  # the serial numbers of a ring
+            continue
+        call.forms.update({name: ("ragged", 0, form[2]) for name, form in call.forms.items()})
+        given = call.arguments()
+        ragged = {name: x for name, x in (given.get("inputs") or {}).items() if isinstance(x, dict) and "offsets" in x}
+        if not ragged:
+            continue
+        seen += 1
+        batch = call.encode()
+        with pytest.raises(ValueError, match="pad_rows"):
+            _call.operands(encoder, given["states"], given["task_ids"],
+                           **{name: x for name, x in given.items() if name not in ("states", "task_ids")})
+        for extra in (0, 2):
+            given["inputs"] = {**given["inputs"], **{
+                name: encoding.pad_rows(rows, int(np.diff(rows["offsets"]).max()) + extra)
+                for name, rows in ragged.items()}}
+            assert_same(encoder.encode(**given), batch)
+            more = {name: x for name, x in given.items() if name not in ("states", "task_ids")}
+            operands = _call.operands(encoder, given["states"], given["task_ids"], **more)
+            capacities = {**needed(batch), "graphs": 4}
+            same(host_call(encoder, operands, capacities), call.encode(capacities=capacities))
+        name, rows = max(ragged.items(), key=lambda item: np.diff(item[1]["offsets"]).max())
+        if np.diff(rows["offsets"]).max() > 0:
+            given["inputs"][name] = encoding.pad_rows(rows, int(np.diff(rows["offsets"]).max()) - 1)
+            with pytest.raises(ValueError, match="count"):
+                encoder.encode(**given)
+    assert seen > 6
+
+
+def test_the_bounds_of_rows_that_few_graphs_have():
+    """One graph with many rows beside empty ones needs the room of its rows: a total says so, and no batch of rows
+    within it exceeds the bounds, which stay what they are where the total says nothing new."""
+    looser = 0
+    for seed in range(8100, 8130):
+        rng, definition, encoder = linked_definition(seed)
+        call = reference.random_call(rng, definition, encoder, 5, fixed=False)  # no literals of fixed truth
+        if any(world.first for world in call.worlds):  # the serial numbers of a ring
+            continue
+        call.forms.update({name: ("ragged", 0, form[2]) for name, form in call.forms.items()})
+        given = call.arguments()
+        rows = {name: np.diff(x["offsets"]) if "offsets" in x else x["count"]
+                for name, x in (given.get("inputs") or {}).items() if isinstance(x, dict)}
+        shapes = {name: int(count.max()) for name, count in rows.items()}
+        shapes.update({x["name"]: 0 for x in encoder.signature["inputs"]
+                       if x["kind"] != "state_words" and x["name"] not in rows})
+        bounds = encoder.capacity_bounds(reference.table(), 5, input_shapes=shapes)
+        same_bounds = encoder.capacity_bounds(reference.table(), 5, input_shapes=shapes,
+                                              input_totals={name: 5 * most for name, most in shapes.items()})
+        assert same_bounds == bounds and same_bounds.relation_tuples == bounds.relation_tuples
+        totals = {name: int(count.sum()) for name, count in rows.items()}
+        tight = encoder.capacity_bounds(reference.table(), 5, input_shapes=shapes, input_totals=totals)
+        batch = encoder.encode(**given)
+        for key, need in needed(batch).items():
+            for need_of, most, before in ([(need, tight[key], bounds[key])] if key != "collections" else
+                                          [(n, tight[key][name], bounds[key][name]) for name, n in need.items()]):
+                assert before is None or need_of <= most <= before, key
+                looser += before is not None and most < before
+        for name, most in tight.relation_tuples.items():
+            assert most is None or batch.relation(name).counts().sum() <= most <= bounds.relation_tuples[name]
+    assert looser > 20
+
+
+def test_a_total_of_rows_that_cannot_be_is_refused():
+    spec = EncodingSpec()
+    before, rows = spec.input.state_words("before"), spec.input.rows("rows")
+    spec.relation("on", rows, rows.objects("objects", 2) + rows.objects("others", 1))
+    was = before.facts("at-robby", arity=1)
+    spec.relation("was_at", was, was.objects)
+    encoder = FlatRelationEncoder(two_rooms(), spec=spec)
+    bounds = encoder.capacity_bounds(two_rooms(), 1000, input_shapes={rows: 50000}, input_totals={rows: 60000})
+    assert bounds.relation_tuples["on"] == 60000 and bounds["args"] == 3 * 60000 + bounds.relation_tuples["was_at"]
+    for totals, error, message in (({before: 3}, ValueError, "state words"), ({"rows": "3"}, TypeError, "an int"),
+                                   ({"others": 3}, ValueError, "no input 'others'"), ({rows: -1}, ValueError, "rows")):
+        with pytest.raises(error, match=message):
+            encoder.capacity_bounds(two_rooms(), 2, input_shapes={rows: 5}, input_totals=totals)
+    with pytest.raises(ValueError, match="input_totals are given"):
+        FlatRelationEncoder(two_rooms()).capacity_bounds(two_rooms(), 2, input_totals={"rows": 5})
 
 
 @pytest.mark.parametrize("live", [True, False])
@@ -419,7 +571,7 @@ def notes_on_choices():
     return FlatRelationEncoder(two_rooms(), spec=spec)
 
 
-@pytest.mark.parametrize("framework", ["numpy", "torch-cpu", "torch-cuda", *(f"jax-{dev}" for dev in jax_devices())])
+@pytest.mark.parametrize("framework", FRAMEWORKS)
 def test_the_choices_of_a_model_come_back_as_references(framework):
     """The action of a chosen target and the key of a chosen goal are what the columns of the next call hold: no
     lookup on the host lies between them, and the tuple names the nodes that were chosen."""

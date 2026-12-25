@@ -83,13 +83,14 @@ def _count(name: str, value: Any, least: int) -> int:
 
 
 def capacity_bounds(encoder: Any, table_or_suite: Any, graphs: Any, actions: bool = True, drop_noops: bool = False,
-                    history: Any = 0, input_shapes: Any = None) -> CapacityBounds:
+                    history: Any = 0, input_shapes: Any = None, input_totals: Any = None) -> CapacityBounds:
     """The bounds of ``encoder.capacity_bounds`` (its docstring has the arguments)."""
     graphs = _count("graphs", graphs, 1)
     history = _count("history", history, 0)
     merged: Optional[dict] = None
     for table in _tables(encoder, table_or_suite):
-        counts = _encoding._capacity_counts(encoder, table, graphs, bool(actions), history, input_shapes)
+        counts = _encoding._capacity_counts(encoder, table, graphs, bool(actions), history, input_shapes,
+                                            input_totals)
         if merged is None:
             merged = counts
             continue

@@ -55,6 +55,23 @@ u64 history_steps(const EncodingSchema& schema, u64 given)
     return given;
 }
 
+/// What grows with the rows of the inputs whose rows of the whole batch are bounded (CapacityBoundsOptions::input_totals):
+/// per input the bounds of one graph with the most rows a graph can have, the largest over the instances and cell lists.
+/// The bound u of a graph is at least proportional to its rows (a rate that does not fall with more rows), so that
+/// graphs with at most e rows each and M rows together have at most u(e) * M / e.
+struct RowShares
+{
+    u64 entities = 0, args = 0, targets = 0;
+    std::vector<u64> tuples, collections;  // per relation, per collection
+};
+
+/// The bound of `graphs` graphs with at most `rows` rows each and `total` together, of a bound `most` of one graph.
+u64 share(u64 most, u64 rows, u64 total, u64 graphs)
+{
+    const u64 every = sat_mul(graphs, most), all = sat_mul(most, total);
+    return rows == 0 || most == k_unbounded || all == k_unbounded ? every : std::min(every, all / rows);
+}
+
 }  // namespace
 
 CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBoundsOptions& options)
@@ -83,6 +100,15 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
         inputs[k].arity = input.list_arity();
         inputs[k].extent = input.kind == InputKind::StateWords ? 0 : options.input_extents[k];
     }
+    if (!options.input_totals.empty() && options.input_totals.size() != num_inputs)
+        invalid("the bounds' input_totals are one per input of the schema's definition: " + std::to_string(num_inputs) +
+                " inputs, " + std::to_string(options.input_totals.size()) + " totals are given");
+    // the inputs with a total that says more than the rows of each graph do, and their shares (else none)
+    std::vector<std::optional<RowShares>> most(num_inputs), one(num_inputs);
+    for (usize k = 0; k < num_inputs && !options.input_totals.empty(); ++k)
+        if (inputs[k].kind != ed::k_input_words && options.input_totals[k] < sat_mul(options.graphs, inputs[k].extent))
+            most[k] = RowShares{0, 0, 0, std::vector<u64>(schema.num_relations(), 0),
+                                std::vector<u64>(program->collections.size(), 0)};
     const ed::CustomView custom = program ? context.custom_view() : ed::CustomView{};
     const u64 steps = history_steps(schema, options.history_steps);
     const bool actions = options.actions && schema.reads_actions();
@@ -232,20 +258,48 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                                    : e.input == ed::k_action_input ? expansion
                                                                    : ed::used_items(inputs[e.input]));
                 };
+                // the shares of the cells over the rows of input `k`; null for the other cells
+                const auto shares = [&](u32 k) { return k < num_inputs && one[k] ? &*one[k] : nullptr; };
+                const auto cell_shares = [&](const ed::CustomCell& cell) -> RowShares*
+                {
+                    switch (static_cast<ed::CustomOp>(cell.op))
+                    {
+                    case ed::CustomOp::Rows:
+                    case ed::CustomOp::Items:
+                    case ed::CustomOp::Pairs:
+                    case ed::CustomOp::ItemLiterals:
+                    case ed::CustomOp::ItemActions:
+                    case ed::CustomOp::Distinct:
+                    case ed::CustomOp::DistinctActions:
+                    case ed::CustomOp::Siblings:
+                    case ed::CustomOp::Cousins: return shares(cell.operand);
+                    case ed::CustomOp::Expression: return shares(schema.nodes().expressions[cell.operand].input);
+                    default: return nullptr;
+                    }
+                };
+                for (usize k = 0; k < num_inputs; ++k)
+                    if (most[k])
+                        one[k] = RowShares{0, 0, 0, std::vector<u64>(relations, 0),
+                                           std::vector<u64>(collections.size(), 0)};
                 bool auxiliary = nullary && inst.nullary_auxiliary;
                 for (u32 c = 0; c < cells.count; ++c)
                 {
                     const ed::CustomCell& cell = cells.cells[c];
                     const u64 n = cell_bound(cell);
-                    tuples[cell.relation] = std::max(tuples[cell.relation], n);
+                    RowShares* const own = cell_shares(cell);
+                    u64& in_relation = own ? own->tuples[cell.relation] : tuples[cell.relation];
+                    in_relation = std::max(in_relation, n);
                     inexact[cell.relation] = inexact[cell.relation] || cell.op != static_cast<u32>(ed::CustomOp::StaticFacts);
-                    graph_args = sat_add(graph_args, sat_mul(n, cell.arity));
+                    u64& in_args = own ? own->args : graph_args;
+                    in_args = sat_add(in_args, sat_mul(n, cell.arity));
                     // a per-tuple target is an entity and an entry of the target arrays
                     const ed::CustomCellInfo& info = ed::cell_info(custom, cell);
                     if (info.target_group != ed::k_no_target_group)
                     {
-                        graph_entities = sat_add(graph_entities, n);
-                        graph_targets = sat_add(graph_targets, n);
+                        u64& in_entities = own ? own->entities : graph_entities;
+                        u64& in_targets = own ? own->targets : graph_targets;
+                        in_entities = sat_add(in_entities, n);
+                        in_targets = sat_add(in_targets, n);
                     }
                     if (!auxiliary && n != 0 && (info.flags & ed::k_cell_auxiliary) != 0u)
                     {
@@ -256,21 +310,46 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                 // the nodes of the definition's sets, and its targets
                 std::vector<u64> nodes(collections.size(), 0);
                 for (usize k = 0; k < nodes.size(); ++k)
-                    if (program->collections[k].input != SpecProgram::k_none)
-                        nodes[k] = ed::used_items(inputs[program->collections[k].input]);
+                    if (const u32 input = program->collections[k].input; input != SpecProgram::k_none)
+                    {
+                        RowShares* const own = shares(input);
+                        (own ? own->collections[k] : nodes[k]) = ed::used_items(inputs[input]);
+                    }
                 for (const ed::NodeCell& cell : schema.nodes().cells)
                 {
                     const u64 n =
                         ed::node_cell_bound(custom, inst, cell, inputs.data(), row_goals, of_schemas, expansion);
+                    RowShares* const own = shares(cell.input);
                     if (cell.block == static_cast<u32>(ed::NodeBlock::Own))
-                        nodes[cell.collection] = sat_add(nodes[cell.collection], n);
+                    {
+                        u64& in_nodes = own ? own->collections[cell.collection] : nodes[cell.collection];
+                        in_nodes = sat_add(in_nodes, n);
+                    }
                     if (cell.targets != 0)
-                        graph_targets = sat_add(graph_targets, n);
+                    {
+                        u64& in_targets = own ? own->targets : graph_targets;
+                        in_targets = sat_add(in_targets, n);
+                    }
                 }
                 for (usize k = 0; k < nodes.size(); ++k)
                 {
                     graph_entities = sat_add(graph_entities, nodes[k]);
                     collections[k] = std::max(collections[k], nodes[k]);
+                }
+                const auto grow = [](u64& a, u64 b) { a = std::max(a, b); };
+                for (usize k = 0; k < num_inputs; ++k)
+                {
+                    if (!one[k])
+                        continue;
+                    for (const u64 n : one[k]->collections)
+                        one[k]->entities = sat_add(one[k]->entities, n);
+                    grow(most[k]->entities, one[k]->entities);
+                    grow(most[k]->args, one[k]->args);
+                    grow(most[k]->targets, one[k]->targets);
+                    for (usize r = 0; r < relations; ++r)
+                        grow(most[k]->tuples[r], one[k]->tuples[r]);
+                    for (usize c = 0; c < collections.size(); ++c)
+                        grow(most[k]->collections[c], one[k]->collections[c]);
                 }
             }
             entities = std::max(entities, graph_entities);
@@ -304,6 +383,20 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
     }
     for (const u64 nodes : collections)
         out.collections.push_back(sat_mul(graphs, nodes));
+    for (usize k = 0; k < num_inputs; ++k)
+    {
+        if (!most[k])
+            continue;
+        const auto add = [&](u64& to, u64 n)
+        { to = sat_add(to, share(n, ed::used_items(inputs[k]), options.input_totals[k], graphs)); };
+        add(out.entities, most[k]->entities);
+        add(out.args, most[k]->args);
+        add(out.targets, most[k]->targets);
+        for (u32 r = 0; r < relations; ++r)
+            add(out.relation_tuples[r], most[k]->tuples[r]);
+        for (usize c = 0; c < collections.size(); ++c)
+            add(out.collections[c], most[k]->collections[c]);
+    }
     return out;
 }
 }  // namespace mymyr::encoding

@@ -78,6 +78,7 @@ __all__ = [
     "StateWords",
     "Tree",
     "event_relations",
+    "pad_rows",
 ]
 
 
@@ -222,6 +223,68 @@ class RowRing:
         return f"RowRing(fields={sorted(self.fields)})"
 
 
+def pad_rows(rows: Any, most: int | tuple[int, int]) -> dict[str, Any]:
+    """The padded form of rows without padding, for a call that takes no other: one inside a compiled function.
+
+    ``rows`` is the ragged form of an input, ``{"offsets": offsets, "<column>": array, ...}``, of NumPy, torch or JAX
+    arrays, and the result ``{"count": count, "<column>": array, ...}`` has the columns ``[G, most, ...]`` in the same
+    framework and on the same device, zero past the rows of a graph, for every form that a column takes. ``rows`` may be
+    a HorizonView too: the result is then the ``{"nodes": ..., "edges": ...}`` of a tree, and ``most`` a pair (nodes,
+    edges) or an int for both; the view's task ids are for the caller to pass on.
+
+    ``most`` is an int, so that the shapes do not depend on the values: the function compiles (torch.compile, jax.jit)
+    and waits for no device. A graph with more rows than ``most`` keeps its count, and offsets outside the arrays give
+    the count -1: the encoder refuses both, or flags the row (``sizes['invalid_input']``) where it waits for nothing."""
+    if hasattr(rows, "node_offsets"):
+        nodes, edges = (most, most) if hasattr(most, "__index__") else most
+        tree = _tree_rows(rows)
+        return {"nodes": pad_rows(tree["nodes"], nodes), "edges": pad_rows(tree["edges"], edges)}
+    if not isinstance(rows, Mapping) or rows.get("offsets") is None or "head" in rows or "count" in rows:
+        raise TypeError("mymyr: encoding: pad_rows takes rows without padding, {'offsets': offsets, '<column>': "
+                        "array, ...}, or a HorizonView")
+    if isinstance(most, bool) or not hasattr(most, "__index__") or most.__index__() < 0:
+        raise ValueError(f"mymyr: encoding: pad_rows needs the most rows of a graph, an int of at least 0, not {most!r}")
+    most = most.__index__()
+    offsets = rows["offsets"]
+    on_torch = hasattr(offsets, "detach")
+    device = {"device": offsets.device} if on_torch else {}
+    xp: Any = np
+    if on_torch:
+        import torch as xp
+    elif hasattr(offsets, "at"):
+        import jax.numpy as xp
+    else:
+        offsets = np.asarray(offsets)
+    begin, end = offsets[:-1], offsets[1:]
+    slots = begin[:, None] + xp.arange(most, dtype=offsets.dtype, **device)[None]
+    inside = (slots < end[:, None]) & (begin[:, None] >= 0)
+    held: list[int] = []
+
+    def padded(column: Any) -> Any:
+        if column is None:
+            return None
+        if isinstance(column, Mapping):
+            return {part: padded(array) for part, array in column.items()}
+        if isinstance(column, (tuple, list)):
+            return tuple(padded(array) for array in column)
+        column = column if on_torch else xp.asarray(column)
+        held.append(column.shape[0])
+        if held[-1] == 0:
+            shape = (*slots.shape, *column.shape[1:])
+            if on_torch:
+                return column.new_zeros(shape)
+            nothing = slots.reshape(*slots.shape, *(1,) * (column.ndim - 1)) * 0  # on the device of the offsets
+            return xp.broadcast_to(nothing, shape).astype(column.dtype)
+        taken = column[slots.clip(0, held[-1] - 1)]
+        return xp.where(inside.reshape(*inside.shape, *(1,) * (taken.ndim - 2)), taken, xp.zeros_like(taken))
+
+    out = {name: value if name == "first" else padded(value) for name, value in rows.items() if name != "offsets"}
+    valid = begin >= 0
+    if held:
+        valid = valid & (end <= min(held))
+    return {"count": xp.where(valid, end - begin, xp.full_like(begin, -1)), **out}
+
+
 def _tree_rows(view: Any) -> dict[str, Any]:
     """The rows of a tree in the ragged form, from a HorizonView."""
     if isinstance(view.nodes, (list, tuple)):
@@ -259,8 +322,10 @@ def _roots(name: str, nodes: Any, task_ids: Any) -> tuple[Any, Any]:
     if hasattr(bounds, "clamp") and not hasattr(bounds, "at"):  # torch
         import torch
 
+        from mymyr.encoding._device import _cuda_tensor
+
         where, zeros = torch.where, lambda like: torch.zeros_like(like, dtype=torch.int32)
-        task_ids = None if task_ids is None else torch.as_tensor(task_ids, device=bounds.device)
+        task_ids = None if task_ids is None else _cuda_tensor(torch, task_ids, "task_ids", [])
         place = None if offsets is None else offsets[:-1].clamp(0, max(held - 1, 0)).long()
     else:
         import jax.numpy as jnp

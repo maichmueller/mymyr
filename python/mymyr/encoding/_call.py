@@ -192,7 +192,7 @@ def _field_names(name: str, kind: str, fields: tuple) -> list[str]:
     if kind == "state_words":
         return [name]
     if kind == "objects":
-        return [f"{name}.count", f"{name}.objects"]
+        return [f"{name}.count", f"{name}.first", f"{name}.objects"]
     out = [f"{name}.count", f"{name}.head"]
     if all(field != "first" for field, _ in fields):  # an older definition can have a column of that name
         out.append(f"{name}.first")
@@ -207,19 +207,20 @@ def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, A
     if kind == "state_words":
         return {"": value}
     if kind == "objects":
-        if isinstance(value, Mapping) and set(value) <= {"count", "objects"}:
-            return {"count": value.get("count"), "objects": value.get("objects")}
+        if isinstance(value, Mapping) and set(value) <= {"count", "objects", "first"}:
+            return {"count": value.get("count"), "objects": value.get("objects"), "first": value.get("first")}
         if isinstance(value, (tuple, list)) and len(value) == 2:
             return {"count": value[0], "objects": value[1]}
         raise _error(f"the input '{name}' is rows of objects, in a framework call (count, objects) or {{'count': "
-                     "count, 'objects': objects}, count int32 [N] and objects int32 [N, K, arity]")
+                     "count, 'objects': objects} with an optional 'first', count int32 [N] and objects int32 "
+                     "[N, K, arity]; rows without padding (offsets) are padded by mymyr.encoding.pad_rows")
     if isinstance(getattr(value, "fields", None), Mapping) and hasattr(value, "count") and hasattr(value, "head"):
         count, head, named = value.count, value.head, dict(value.fields)  # a RowRing or a recorder's Trace
         first = getattr(value, "first", None)
     elif isinstance(value, Mapping):
         if "offsets" in value:
             raise _error(f"the input '{name}' is rows without padding (offsets), which a framework call does not take: "
-                         "pass padded rows")
+                         "pass padded rows (mymyr.encoding.pad_rows)")
         controls = ("count", "head") if any(f == "first" for f, _ in fields) else ("count", "head", "first")
         count, head, first = value.get("count"), value.get("head"), value.get("first") if len(controls) == 3 else None
         named = {k: v for k, v in value.items() if k not in controls}
@@ -342,6 +343,8 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
                 continue
             name, kind, _, fields = t.inputs[k]
             for part, array in _input_parts(name, kind, fields, value).items():
+                if part == "first" and f"{name}.first" not in t.index:
+                    continue  # the serial numbers of rows that nothing refers to
                 put(f"{name}.{part}" if part else name, array)
     slots[-1] = live
     return slots

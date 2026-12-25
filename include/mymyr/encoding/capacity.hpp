@@ -32,7 +32,9 @@
 // object rows the K rows of the input, items min(H, keep_last) and pairs that many items less the larger offset; a
 // conjunction of masks the atom slots of its predicate (per item: times min(H, keep_last)) and, of a goal, its literals
 // of fixed truth; the actions of the state the bound of an action relation. A node set has the sum of the bounds of its
-// sources, and every node of a listed source counts as a target. Every sum and product saturates at k_unbounded.
+// sources, and every node of a listed source counts as a target. Where the rows of an input are bounded over the whole
+// batch too (CapacityBoundsOptions::input_totals), what is made of them is bounded by its share of these rows instead of
+// `graphs` times the most of one graph. Every sum and product saturates at k_unbounded.
 
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/context.hpp"
@@ -57,6 +59,9 @@ struct CapacityBoundsOptions
     /// most rows that a graph has (an entry for state words is ignored). Required when the definition has
     /// inputs; empty otherwise.
     std::vector<u64> input_extents{};
+    /// Per input likewise, the most rows that all graphs of a batch have together, of inputs whose rows few graphs may
+    /// have (ragged rows); empty, or an entry of `graphs` times the extent or more: every graph may have the most.
+    std::vector<u64> input_totals{};
 };
 
 struct CapacityBounds

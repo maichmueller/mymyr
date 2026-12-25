@@ -1352,6 +1352,8 @@ using CapacitiesArg = std::optional<nb::typed<nb::dict, std::string, ann::Encodi
 using InputsArg = std::optional<nb::typed<nb::dict, ann::EncodingInputKey, ann::Any>>;
 /// capacity_bounds' `input_shapes`: the extent of each input of a custom schema's definition, by handle or name.
 using InputShapesArg = std::optional<nb::typed<nb::dict, ann::EncodingInputKey, ann::EncodingInputShape>>;
+/// capacity_bounds' `input_totals`: the rows of all graphs together of inputs of rows, by handle or name.
+using InputTotalsArg = std::optional<nb::typed<nb::dict, ann::EncodingInputKey, nb::int_>>;
 
 /// The capacities of a call: the batch's and, with shared statics, those of the static blocks.
 struct Capacities
@@ -1448,6 +1450,30 @@ std::vector<u64> input_extents(const encoding::EncodingSchema& schema, const Inp
             throw nb::value_error(("mymyr: encoding: the bounds of the definition need input_shapes['" +
                                    program.inputs[k].name + "']: the most rows of a graph")
                                       .c_str());
+    return out;
+}
+
+/// The rows that all graphs have together in each input of a custom schema's definition (capacity_bounds'
+/// input_totals), k_unbounded where nothing is said; empty without any.
+std::vector<u64> input_totals(const encoding::EncodingSchema& schema, const InputTotalsArg& totals)
+{
+    if (!totals || totals->size() == 0)
+        return {};
+    if (!schema.custom())
+        throw nb::value_error(
+            "mymyr: encoding: input_totals are given, but the schema binds no relation definition with inputs");
+    const encoding::SpecProgram& program = *schema.spec();
+    std::vector<u64> out(program.inputs.size(), encoding::k_unbounded);
+    for (auto [key, value] : *totals)
+    {
+        const u32 k = definition_index(schema, key, false, "input_totals");
+        const std::string what = "input_totals['" + program.inputs[k].name + "']";
+        if (program.inputs[k].kind == encoding::InputKind::StateWords)
+            throw nb::value_error(("mymyr: encoding: " + what + ": the input is state words, one row per graph").c_str());
+        if (!nb::isinstance<nb::int_>(value) || PyBool_Check(value.ptr()))
+            throw nb::type_error(("mymyr: encoding: " + what + " is the most rows of all graphs together, an int").c_str());
+        out[k] = int_arg<u64>(value, what.c_str());
+    }
     return out;
 }
 
@@ -4658,8 +4684,9 @@ void bind_encoding(nb::module_& parent)
     module.def(
         "_capacity_counts",
         [](const PyFlatEncoder& self, Arg<ann::EncodingTableSource> table, u64 graphs, bool actions,
-           u64 history, const InputShapesArg& input_shapes) -> ResultDict
+           u64 history, const InputShapesArg& input_shapes, const InputTotalsArg& totals_of) -> ResultDict
         {
+            const std::vector<u64> totals = input_totals(self.encoder->schema(), totals_of);
             const std::vector<u64> extents = input_extents(self.encoder->schema(), input_shapes);
             nb::object source = nb::borrow(table);
             if ((nb::isinstance<PyTask>(source) || nb::isinstance<PyHandle>(source)) &&
@@ -4674,7 +4701,7 @@ void bind_encoding(nb::module_& parent)
                 const auto context = reference.table.get() == &encoder.table()
                                          ? encoder.context_ptr()
                                          : encoding::EncodingContext::create(reference.table, encoder.schema_ptr());
-                b = encoding::capacity_bounds(*context, {graphs, actions, history, extents});
+                b = encoding::capacity_bounds(*context, {graphs, actions, history, extents, totals});
             }
             const encoding::EncodingSchema& schema = encoder.schema();
             auto value = [](u64 v) { return v == encoding::k_unbounded ? nb::none() : nb::object(nb::int_(v)); };
@@ -4711,20 +4738,23 @@ void bind_encoding(nb::module_& parent)
             return nb::borrow<ResultDict>(out);
         },
         "encoder"_a, "table"_a, "graphs"_a, "actions"_a, "history"_a, "input_shapes"_a = nb::none(),
+        "input_totals"_a = nb::none(),
         "The bounds of encoding::capacity_bounds for `encoder`'s schema over `table` (None: unbounded); "
         "encoding.FlatRelationEncoder.capacity_bounds wraps them.");
     encoder_class.def(
         "capacity_bounds",
         [](nb::handle self, Arg<ann::EncodingBoundsSource> table_or_suite, IntArg graphs, bool actions,
-           bool drop_noops, IntArg history, const InputShapesArg& input_shapes) -> ResultDict
+           bool drop_noops, IntArg history, const InputShapesArg& input_shapes,
+           const InputTotalsArg& totals) -> ResultDict
         {
             return nb::borrow<ResultDict>(
                 nb::module_::import_("mymyr.encoding._capacity")
                     .attr("capacity_bounds")(self, table_or_suite, graphs, actions, drop_noops, history,
-                                             input_shapes ? nb::object(*input_shapes) : nb::none()));
+                                             input_shapes ? nb::object(*input_shapes) : nb::none(),
+                                             totals ? nb::object(*totals) : nb::none()));
         },
         "table_or_suite"_a, "graphs"_a, nb::kw_only(), "actions"_a = true, "drop_noops"_a = false, "history"_a = 0,
-        "input_shapes"_a = nb::none(),
+        "input_shapes"_a = nb::none(), "input_totals"_a = nb::none(),
         "Capacities that no batch of `graphs` rows over `table_or_suite` (a Task, TaskHandle or TaskTable of this "
         "encoder's domain, or a TaskSuite: its tables of this domain) exceeds, computed from the instances and the "
         "schema alone: a mymyr.encoding.CapacityBounds, a dict usable as `capacities` of encode and as "
@@ -4734,7 +4764,9 @@ void bind_encoding(nb::module_& parent)
         "(obs_drop_noops=True). history: with history relations, the most steps of a row (0: history_max_steps). "
         "input_shapes: for a schema bound to a relation definition, the most rows that a graph has in each input of "
         "rows, by handle or name: an int, or the shape [N, K, ...] of a column; the dict then has 'collections', the "
-        "entities of each collection by name, for capacities.");
+        "entities of each collection by name, for capacities. input_totals: the most rows of such an input that all "
+        "graphs have together, by handle or name, where few of them have many rows (ragged rows): what is made of the "
+        "rows is then bounded by these rows, not by `graphs` times the most rows of one.");
     encoder_class
         .def("encode", &encode, "states"_a = nb::none(), "task_ids"_a = nb::none(), nb::kw_only(),
              "derived"_a = nb::none(), "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(),
