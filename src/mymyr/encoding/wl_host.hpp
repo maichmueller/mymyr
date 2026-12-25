@@ -60,7 +60,7 @@ private:
     static void grow(std::vector<u64>& array, u64 extent)
     {
         if (extent > array.size())
-            array.resize(std::max(extent, 2 * array.size()));
+            array.resize(std::max<u64>(extent, 2 * array.size()));
     }
 
     std::vector<Cell<I>> m_cells;
