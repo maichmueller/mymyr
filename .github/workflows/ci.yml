@@ -106,7 +106,8 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     container: gcc:16.1@sha256:d8dec2859f964120119abd1380563247bf02c5d64f5bcdea496dbace1f48c6f0
-    timeout-minutes: 60
+    # long enough for a run that also compiles the wheels cached below
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -151,9 +152,32 @@ jobs:
         run: |
           CMAKE_ARGS="-DMYMYR_DEPS_PREFIX=$GITHUB_WORKSPACE/.ci-deps/release" \
             uv pip install --python .venv/bin/python -v ".[test]" 2>&1 | tee build.log
+      # Some requirements have no wheel for a free-threaded interpreter; compiling grpcio alone takes over 20 minutes.
+      # The cache holds the wheels that uv built from source. It is saved by a run that built one, before the tests.
+      - name: Restore the wheels built from source
+        if: matrix.runtimes == 'rl'
+        id: wheels
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ci-uv
+          key: uv-wheels-gcc16.1-${{ matrix.python }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: uv-wheels-gcc16.1-${{ matrix.python }}-
       - name: Install the tested RL runtimes
         if: matrix.runtimes == 'rl'
-        run: uv pip install --python .venv/bin/python -r ci/rl-requirements.txt
+        id: runtimes
+        run: |
+          export UV_CACHE_DIR="$GITHUB_WORKSPACE/.ci-uv"
+          uv pip install --python .venv/bin/python --color never -r ci/rl-requirements.txt 2>&1 | tee runtimes.log
+          if grep -qE '^ *Built ' runtimes.log; then
+            uv cache prune --ci
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save the wheels built from source
+        if: steps.runtimes.outputs.built == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ci-uv
+          key: ${{ steps.wheels.outputs.cache-primary-key }}
       - name: Build with RL framework support
         if: matrix.runtimes == 'rl'
         run: |
