@@ -467,8 +467,8 @@ _GRAPH_ENTITIES = ("relation_args", "target_entity")  # batch-global entity ids
 
 
 def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[str, Optional[int]]:
-    """The extent of each object-rows and sequence input of a definition (``spec.to_dict()``), as capacity_bounds'
-    ``input_shapes`` takes it: a recorder's capacity, the K or H of an external producer's arrays (``probe``: the
+    """The most rows of a graph in each input of rows of a definition (``spec.to_dict()``), as capacity_bounds'
+    ``input_shapes`` takes it: a recorder's capacity, the K of an external producer's arrays (``probe``: the
     arrays of one row), 0 for an optional input without a provider and None where the arrays do not say."""
     from mymyr.rl._inputs import Trace, TransitionRecorder
 
@@ -483,8 +483,9 @@ def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[st
             out[name] = 0
         elif isinstance(provider, TransitionRecorder):
             out[name] = provider.capacity
-        elif kind == "object_rows":
-            out[name] = int(np.shape(probe[name][1])[1])
+        elif isinstance(probe[name], (tuple, list)) and not isinstance(probe[name], Trace):
+            shapes = [np.shape(c) for c in probe[name][1:] if hasattr(c, "shape") and np.ndim(c) >= 2]
+            out[name] = int(shapes[0][1]) if shapes else None
         else:
             value = probe[name]
             columns = (list(value.fields.values()) + [value.words, value.schema, value.binding]
@@ -550,7 +551,7 @@ class GraphObserver:
             definition = self.encoder.spec.to_dict()
             extents = _input_extents(definition, self.attachments, initial)
             # the entities of one graph with those of the node sets; entity_ref of a node of an input's row is the
-            # index of the row (in the window of a sequence)
+            # index of the row (in the window of a ring)
             bound = None
             if None not in extents.values():
                 bound = self.encoder.capacity_bounds(problems.domain_table(), 1, actions=self.actions,

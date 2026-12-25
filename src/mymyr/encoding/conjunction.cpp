@@ -75,7 +75,7 @@ bool inside(const Conjunction& x, const Home& home, std::span<const Conjunction>
 {
     std::vector<Conjunction> about;
     for (const Conjunction& part : parts)
-        if (home_of(part) == home && covers(part, x, c))
+        if (home_of(part) == home && covers(part, x, c) && (home.rows.empty() || part.from <= x.from))
             about.push_back(part);
     std::vector<MaskId> variables;
     return !some_truth(c, {std::span(&x, 1), about}, variables,
@@ -151,7 +151,7 @@ Naming naming(const Conjunction& x, std::span<const Conjunction> parts)
                   { return std::ranges::none_of(parts, [&](const Conjunction& part) { return home_of(part) == home; }); });
     Naming out;
     const std::vector<PredicateClass> all = classes(x);
-    std::vector<u8> used(homes.size(), 0), spare(homes.size(), 0);
+    std::vector<u8> used(homes.size(), 0), spare(homes.size(), 0), both;
     usize named = 0, twice = 0;
     const bool masked = std::ranges::any_of(x.terms, [](const MaskTerm& t)
                                             { return t.mask.source == TermSource::Masks && t.holds; });
@@ -168,13 +168,17 @@ Naming naming(const Conjunction& x, std::span<const Conjunction> parts)
         const bool idle = none || found > 1 || (masked && c.kind == PredicateKind::Static);
         for (usize h = 0; h < homes.size(); ++h)
             (idle ? spare : used)[h] |= mine[h];
+        if (found > 1 && both.empty())
+            both = mine;
         named += found > 0 ? 1 : 0;
         twice += found > 1 ? 1 : 0;
     }
     // every member of a family has its node; whether a named predicate does may depend on what it is in the domain
     out.verdict = x.filter && named < all.size() ? Verdict::No : verdict(named, all.size());
     out.twice = x.filter ? twice > 0 : named > 0 && twice == named;
-    if (std::ranges::none_of(used, [](u8 u) { return u != 0; }))
+    if (out.twice)
+        used = std::move(both);  // the two nodes that the refusal names
+    else if (std::ranges::none_of(used, [](u8 u) { return u != 0; }))
         used = std::move(spare);
     for (usize h = 0; h < homes.size(); ++h)
         if (used[h])
@@ -209,6 +213,32 @@ Verdict shared(const Conjunction& a, const Conjunction& b)
         return Verdict::No;
     // two families share the members of a class; a named predicate may be of another class than the shared ones
     return x.filter || yes == all.size() ? Verdict::Yes : Verdict::Depends;
+}
+
+std::string home_text(const Home& home, std::string_view predicate)
+{
+    const std::string name = home_name(home, predicate);
+    if (home.rows.empty())
+        return name;
+    return home.rows == k_action_rows ? name + " of each action" : name + " of each row of " + home.rows;
+}
+
+Conjunction in_named_row(Conjunction x, std::string_view column, std::string_view to)
+{
+    const std::string named = "[" + std::string(column) + "]";
+    for (MaskTerm& t : x.terms)
+        if (t.mask.source == TermSource::States || t.mask.source == TermSource::Masks)
+        {
+            // what the item's own row says is said of no other row
+            if (t.mask.source == TermSource::States && t.mask.name.ends_with(named))
+                t.mask.name.resize(t.mask.name.size() - named.size());
+            else
+                t.mask.name += " of the item's row";
+        }
+    std::ranges::sort(x.terms);
+    x.rows = to;
+    x.from = k_max_view_start;
+    return x;
 }
 
 std::string home_name(const Home& home, std::string_view predicate)

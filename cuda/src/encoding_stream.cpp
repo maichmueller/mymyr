@@ -285,8 +285,8 @@ struct DeviceRowStream::Impl
         const usize n = program.inputs.size();
         if (extents.size() != n)
             throw std::invalid_argument("mymyr: encoding: a device stream of a definition with " + std::to_string(n) +
-                                        " inputs needs input_extents: per input the rows of object rows or the items "
-                                        "of a sequence (0 for state words), not " + std::to_string(extents.size()));
+                                        " inputs needs input_extents: per input the most rows of a graph (0 for state "
+                                        "words), not " + std::to_string(extents.size()));
         inputs.assign(n, encoding::InputArrays{});
         input_fields.assign(n, {});
         const u32 W = table.words(), D = table.derived_words(), B = table.label_width();
@@ -305,19 +305,20 @@ struct DeviceRowStream::Impl
             if (extent > std::numeric_limits<u32>::max())
                 throw std::invalid_argument("mymyr: encoding: the input_extents entry of the input '" + input.name +
                                             "' is past 32 bits");
-            switch (input.kind)
+            if (input.kind == encoding::InputKind::StateWords)
             {
-            case encoding::InputKind::StateWords:
                 a.words = words(W);
                 a.width = W;
                 a.stride = W;
-                break;
-            case encoding::InputKind::ObjectRows:
+            }
+            else if (const u32 arity = input.list_arity(); arity != 0)
+            {
                 a.count = ints(1);
                 a.rows = extent;
-                a.objects = ints(std::max<u64>(1, extent * input.arity));
-                break;
-            case encoding::InputKind::Sequence:
+                a.objects = ints(std::max<u64>(1, extent * arity));
+            }
+            else
+            {
                 a.count = ints(1);
                 a.head = ints(1);
                 a.items = input.fields.empty() ? k_fieldless_items : extent;
@@ -344,9 +345,9 @@ struct DeviceRowStream::Impl
                         a.binding = B ? ints(extent * B) : nullptr;
                         a.binding_width = B;
                         break;
+                    default: break;  // DeviceEncoder::check_schema refuses every other column
                     }
                 a.fields = input_fields[k].data();
-                break;
             }
         }
         ring.inputs = inputs.data();
@@ -354,7 +355,7 @@ struct DeviceRowStream::Impl
     }
 
     /// The columns that copy the inputs `given` of `rows` appended rows into the ring. Throws std::invalid_argument for
-    /// inputs that are not the definition's, a missing required input, and more rows or items, or other widths, than
+    /// inputs that are not the definition's, a missing required input, and more rows, or other widths, than
     /// the ring holds.
     std::vector<RingColumn> input_columns(const encoding::SpecProgram& program, const encoding::InputArrays* given,
                                           u32 num_given, u64 rows) const
@@ -375,16 +376,19 @@ struct DeviceRowStream::Impl
             const bool present = input.kind == encoding::InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
             if (!present && !input.optional && rows)
                 throw std::invalid_argument(name + " is required: the append does not give it");
-            switch (input.kind)
+            if (a.linked() || a.states)
+                throw std::invalid_argument(name +
+                                            " is given without padding (offsets), with serial numbers (first) or "
+                                            "with states, which the device does not encode");
+            if (input.kind == encoding::InputKind::StateWords)
             {
-            case encoding::InputKind::StateWords:
                 if (present && (a.width != r.width || a.stride < a.width))
                     throw std::invalid_argument(name + " has " + std::to_string(a.width) +
                                                 " words, the device ring holds " + std::to_string(r.width));
                 out.push_back({present ? units(a.words) : nullptr, ring_units(r.words), a.stride * 2, 0, u64{r.width} * 2,
                                nullptr, nullptr, r.width * 2u, 0, 0, RingColumnKind::Row});
-                break;
-            case encoding::InputKind::ObjectRows:
+            }
+            else if (const u32 arity = input.list_arity(); arity != 0)
             {
                 if (present && a.rows > r.rows)
                     throw std::invalid_argument(name + " has " + std::to_string(a.rows) +
@@ -394,17 +398,15 @@ struct DeviceRowStream::Impl
                 out.push_back({nullptr, ring_units(r.count), 0, 0, 1, present ? a.count : nullptr, nullptr, 1,
                                given_rows, static_cast<u32>(r.rows), RingColumnKind::Count});
                 if (given_rows)
-                    out.push_back({units(a.objects), ring_units(r.objects), u64{given_rows} * input.arity, 0,
-                                   r.rows * input.arity, nullptr, nullptr, given_rows * input.arity, 0, 0,
-                                   RingColumnKind::Row});
-                break;
+                    out.push_back({units(a.objects), ring_units(r.objects), u64{given_rows} * arity, 0, r.rows * arity,
+                                   nullptr, nullptr, given_rows * arity, 0, 0, RingColumnKind::Row});
             }
-            case encoding::InputKind::Sequence:
+            else
             {
                 const bool fieldless = input.fields.empty();
                 if (present && !fieldless && a.items > r.items)
                     throw std::invalid_argument(name + " has " + std::to_string(a.items) +
-                                                " items, the device ring holds " + std::to_string(r.items) +
+                                                " rows, the device ring holds " + std::to_string(r.items) +
                                                 " (input_extents)");
                 const u32 items = present && !fieldless ? static_cast<u32>(a.items) : 0u;
                 const u32 H = fieldless ? 0u : static_cast<u32>(r.items);
@@ -420,7 +422,7 @@ struct DeviceRowStream::Impl
                 };
                 for (usize j = 0; j < input.fields.size(); ++j)
                 {
-                    const std::string field = name + ", field '" + input.fields[j].name + "',";
+                    const std::string field = name + ", column '" + input.fields[j].name + "',";
                     switch (input.fields[j].type)
                     {
                     case encoding::FieldType::I32:
@@ -457,10 +459,9 @@ struct DeviceRowStream::Impl
                             item_column(a.binding, r.binding, a.items * r.binding_width, r.binding_width,
                                         r.binding_width);
                         break;
+                    default: break;
                     }
                 }
-                break;
-            }
             }
         }
         return out;

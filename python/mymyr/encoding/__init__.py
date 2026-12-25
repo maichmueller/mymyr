@@ -72,24 +72,25 @@ arities, lanes and slot roles, and a fingerprint. It is a function of the domain
 
 EncodingSpec is a relation definition: what an encoding's relations are made of, declared once from typed handles (the
 facts of the encoded and of the previous state, the literals of the goal and the subgoals, the applicable actions,
-inputs passed beside the states, and views over them such as conjunctions of masks and the pairs of a sequence), node
-sets over any of them (``spec.entities``), relations with any number of their nodes in each tuple
-(``spec.relation(name, both, fact[both] + goal[both])``) and target groups (``spec.targets``). It is bound to a table by
-``FlatRelationEncoder(table, spec=spec)``. ``EncodingSpec.preset(**options)`` is the catalog of the keyword options;
-declarations added to it extend that catalog into a custom schema (``schema.custom``). ``schema.relation_id(handle)`` maps a relation handle to its id, ``schema.signature`` gives the
-ordered operands and results of an encode call, ``call_signature(encoder, present, ...)`` those of a framework call
-(version 2: the operands a call passes, as the torch op ``mymyr::encode_flat_v2`` and the XLA FFI target
-``mymyr_encode_flat_v2`` take them), and ``encoder.explain()`` the source, slots, native operator, kernel and bound of
-every relation and the nodes of the graphs with the relations that carry them (Explanation). ``encoder.encode(states,
-task_ids, inputs={handle: arrays}, ...)`` encodes a custom schema, with each input given by its handle or name (a
-sequence also in the ring layout of SequenceRing): on the CPU for rows in host memory, and on the device for rows and
-inputs in CUDA memory (int32 tensors, state words as 64-bit words; exact, with capacities, or captured into a CUDA
-graph). ``encoder.capacity_bounds(..., input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and
-``batch.nodes(handle)`` view a relation's tuples and the nodes of a declared set (RelationView, NodeSetView) in the
-batch's own arrays, on the device for a device batch. ``mymyr.encoding.jax.encode(..., inputs=...)`` encodes a custom
-schema inside JAX, and ``SuiteEncoder.encode(..., inputs=...)`` the rows of a suite with each domain's share of the
-inputs. Device collation concatenates the node sets of device batches, and a device stream (``input_shapes=``) keeps
-the inputs of its rows.
+inputs passed beside the states: state words, rows with columns (``spec.input.rows``) and search trees
+(``spec.input.tree``), and views over them such as conjunctions of masks and pairs of rows), node sets over any of them
+(``spec.entities``), relations with any number of their nodes in each tuple, also nodes that reference columns name
+(``spec.relation(name, both, fact[both] + goal[both])``), and target groups (``spec.targets``). It is bound to a table
+by ``FlatRelationEncoder(table, spec=spec)``. ``EncodingSpec.preset(**options)`` is the catalog of the keyword options;
+declarations added to it extend that catalog into a custom schema (``schema.custom``). ``schema.relation_id(handle)``
+maps a relation handle to its id, ``schema.signature`` gives the ordered operands and results of an encode call,
+``call_signature(encoder, present, ...)`` those of a framework call (version 2: the operands a call passes, as the torch
+op ``mymyr::encode_flat_v2`` and the XLA FFI target ``mymyr_encode_flat_v2`` take them), and ``encoder.explain()`` the
+source, slots, native operator, kernel and bound of every relation and the nodes of the graphs with the relations that
+carry them (Explanation). ``encoder.encode(states, task_ids, inputs={handle: arrays}, ...)`` encodes a custom schema,
+with each input given by its handle or name (rows padded, ragged or in the ring layout of RowRing, a tree as a
+HorizonView): on the CPU for rows in host memory, and on the device for rows and inputs in CUDA memory (int32 tensors,
+state words as 64-bit words; exact, with capacities, or captured into a CUDA graph). ``encoder.capacity_bounds(...,
+input_shapes=...)`` bounds its batches, ``batch.relation(handle)`` and ``batch.nodes(handle)`` view a relation's tuples
+and the nodes of a declared set (RelationView, NodeSetView) in the batch's own arrays, on the device for a device batch.
+``mymyr.encoding.jax.encode(..., inputs=...)`` encodes a custom schema inside JAX, and ``SuiteEncoder.encode(...,
+inputs=...)`` the rows of a suite with each domain's share of the inputs. Device collation concatenates the node sets of
+device batches, and a device stream (``input_shapes=``) keeps the inputs of its rows.
 """
 
 from mymyr._core._encoding import (
@@ -148,11 +149,14 @@ from mymyr.encoding._record import schema_from_dict, schema_to_dict
 from mymyr.encoding._spec import (
     ActionFamily,
     BindingItems,
+    Bindings,
     EncodingSpec,
+    Ends,
     EventNames,
     EventRelations,
     Explanation,
     Facts,
+    Field,
     InputRequirement,
     LiteralSource,
     NameTemplate,
@@ -160,24 +164,21 @@ from mymyr.encoding._spec import (
     NodeRef,
     NodeSet,
     NodeSetView,
-    ObjectRows,
-    Pairs,
-    PositionRef,
     PredicateFamily,
+    RefColumn,
     RelationHandle,
     RelationPlan,
     RelationView,
-    SequenceField,
-    SequenceInput,
-    SequenceRing,
-    SignedMasks,
+    RowRef,
+    RowRing,
+    Rows,
     Slots,
     SpecActions,
     SpecHandle,
     SpecNodes,
     StateSource,
     StateWords,
-    TaggedBindings,
+    Tree,
     event_relations,
 )
 from mymyr.encoding._suite import SuiteBatch, SuiteEncoder
@@ -186,6 +187,7 @@ from mymyr.encoding import wl
 __all__ = [
     "ActionFamily",
     "BindingItems",
+    "Bindings",
     "CapacityBounds",
     "DeviceCollator",
     "DeviceFlatBatch",
@@ -193,10 +195,12 @@ __all__ = [
     "DeviceHGraphView",
     "EncodingSchema",
     "EncodingSpec",
+    "Ends",
     "EventNames",
     "EventRelations",
     "Explanation",
     "Facts",
+    "Field",
     "FlatBatch",
     "FlatHorizonEncoder",
     "FlatMutableStream",
@@ -218,17 +222,14 @@ __all__ = [
     "NodeRef",
     "NodeSet",
     "NodeSetView",
-    "ObjectRows",
-    "Pairs",
-    "PositionRef",
     "PredicateFamily",
+    "RefColumn",
     "RelationHandle",
     "RelationPlan",
     "RelationView",
-    "SequenceField",
-    "SequenceInput",
-    "SequenceRing",
-    "SignedMasks",
+    "RowRef",
+    "RowRing",
+    "Rows",
     "SimpleEncoder",
     "Slots",
     "SpecActions",
@@ -238,7 +239,7 @@ __all__ = [
     "StateWords",
     "SuiteBatch",
     "SuiteEncoder",
-    "TaggedBindings",
+    "Tree",
     "TupleColumns",
     "action_entities",
     "action_entities_of",

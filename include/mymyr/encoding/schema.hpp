@@ -314,6 +314,7 @@ struct BoundNodes
     std::vector<u32> schemas;
     std::vector<std::string> names;  // per cell: the plain relation name of its items (`at`, `[+]at[g]`, the action's
                                      // relation name), empty for rows
+    std::vector<detail::NodeName> links;  // the nodes that slots name (detail::k_slot_named)
 
     [[nodiscard]] bool empty() const noexcept { return expressions.empty() && cells.empty(); }
 };
@@ -563,6 +564,9 @@ public:
     {
         return m_options.include_actions || (m_spec && m_spec->reads_actions());
     }
+    /// Whether the definition reads the states that the actions lead to: a call gives its expansion rows with them
+    /// (rl::Expansion::succ).
+    [[nodiscard]] bool reads_after() const noexcept { return m_spec && m_spec->reads_after(); }
     /// What the expansion rows of a call take of a batch's capacities, for a schema that reads_actions(). `arities`:
     /// the parameters of the domain's action schemas (rl::TaskTable::schema_arities).
     [[nodiscard]] ActionCosts action_costs(std::span<const u32> arities) const;

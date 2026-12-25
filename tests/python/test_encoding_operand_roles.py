@@ -85,13 +85,13 @@ def test_state_words_named_like_core_operands_are_inputs(table, name):
 
 
 @pytest.mark.parametrize("name", ["subgoal_log", "history_log", "action_log"])
-def test_sequences_and_object_rows_named_like_core_operands_are_inputs(table, name):
+def test_rows_named_like_core_operands_are_inputs(table, name):
     spec = EncodingSpec()
-    log = spec.input.sequence(name, keep_last=2)
+    log = spec.input.rows(name, keep_last=2)
     entry = spec.entities("entry", log)
     spec.relation("entry_item", each=log, slots=entry[log.item])
-    rows_input = spec.input.object_rows(name.replace("_log", "_candidates"), arity=2)
-    spec.relation("candidate", each=rows_input, slots=rows_input.objects)
+    rows_input = spec.input.rows(name.replace("_log", "_candidates"))
+    spec.relation("candidate", each=rows_input, slots=rows_input.objects("objects", 2))
     encoder = FlatRelationEncoder(table, spec=spec)
     rows, states, ids = rows_of(table, 4)
     G = len(rows)
@@ -104,21 +104,25 @@ def test_sequences_and_object_rows_named_like_core_operands_are_inputs(table, na
     same(host_call(encoder, _call.operands(encoder, states, ids, inputs=inputs), caps), want)
 
 
-@pytest.mark.parametrize("field", ["count", "head", "objects"])
-def test_the_control_names_of_a_sequence_are_not_field_names(field):
+@pytest.mark.parametrize("field", ["count", "head", "first", "objects"])
+def test_the_control_names_of_rows_are_no_column_names(field):
     spec = EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=2)
-    with pytest.raises(ValueError, match="field"):
+    trace = spec.input.rows("trace", keep_last=2)
+    with pytest.raises(ValueError, match="column"):
         trace.field(field)
-    with pytest.raises(ValueError, match="field"):
-        trace.signed_atom_masks(field)
+    with pytest.raises(ValueError, match="column"):
+        trace.signed_masks(field)
     # nor in a record
     spec = EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=2)
+    trace = spec.input.rows("trace", keep_last=2)
     step = spec.entities("step", trace, fields={"value": trace.field("value")})
     spec.relation("step_item", each=trace, slots=step[trace.item])
     record = json.loads(json.dumps(spec.to_dict()).replace('"value"', f'"{field}"'))
-    with pytest.raises(ValueError, match="field"):
+    if field == "first":  # a stored text may have a column of this name: its rows then have no operand ``first``
+        restored = EncodingSpec.from_dict(record)
+        assert restored.to_dict() == record
+        return
+    with pytest.raises(ValueError, match="column"):
         EncodingSpec.from_dict(record)
 
 
@@ -141,7 +145,7 @@ def test_inputs_whose_names_end_like_masks_are_independent(table):
 
 def test_a_field_named_like_derived_masks_is_given_with_its_sequence(table):
     spec = EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=2, optional=True)
+    trace = spec.input.rows("trace", keep_last=2, optional=True)
     step = spec.entities("step", trace,
                          fields={"a": trace.field("derived_pos"), "b": trace.field("pos")})
     spec.relation("step_item", each=trace, slots=step[trace.item])
@@ -158,7 +162,7 @@ def test_an_absent_optional_sequence_with_fields_is_an_empty_collection(table):
     spec = EncodingSpec()
     clear = spec.state.facts("clear", arity=1)
     spec.relation("clear_now", each=clear, slots=clear.objects)
-    trace = spec.input.sequence("trace", keep_last=2, optional=True)
+    trace = spec.input.rows("trace", keep_last=2, optional=True)
     step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     spec.relation("step_item", each=trace, slots=step[trace.item])
     encoder = FlatRelationEncoder(table, spec=spec)

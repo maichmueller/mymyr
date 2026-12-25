@@ -22,13 +22,17 @@ std::string_view custom_op_name(SpecOp op, PredicateKind kind)
     case SpecOp::InputFacts: return "input_slots";
     case SpecOp::Difference: return "mask_difference";
     case SpecOp::Intersection: return "mask_intersection";
-    case SpecOp::Rows: return "object_rows";
-    case SpecOp::Items: return "sequence_items";
-    case SpecOp::Pairs: return "sequence_pairs";
+    case SpecOp::Rows: return "row_items";
+    case SpecOp::Items: return "row_items";
+    case SpecOp::Pairs: return "row_pairs";
     case SpecOp::ItemLiterals: return "item_literals";
     case SpecOp::ItemActions: return "item_actions";
     case SpecOp::Expression: return "mask_conjunction";
     case SpecOp::Actions: return "ground_actions";
+    case SpecOp::Distinct: return "distinct_pairs";
+    case SpecOp::Siblings: return "siblings";
+    case SpecOp::Cousins: return "cousins";
+    case SpecOp::DistinctActions: return "distinct_actions";
     }
     return "";
 }
@@ -181,8 +185,15 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
         return custom && std::ranges::any_of(custom->slots,
                                              [&](const detail::CustomSlot& s)
                                              {
+                                                 const std::span<const detail::NodeCell> cells = schema.nodes().cells;
+                                                 if (s.kind == detail::k_slot_named)
+                                                 {
+                                                     const detail::NodeName& name = schema.nodes().links[s.column];
+                                                     return std::ranges::any_of(
+                                                         cells.subspan(name.first_cell, name.cells), take);
+                                                 }
                                                  return (s.kind == detail::k_slot_node || s.kind == detail::k_slot_row_node) &&
-                                                        take(schema.nodes().cells[s.column]);
+                                                        take(cells[s.column]);
                                              });
     };
     const auto has_role = [&](const detail::NodeCell& cell, u8 role)
@@ -436,9 +447,39 @@ Explanation explain(const EncodingContext& context)
             plan.source = op.key;
             plan.op = std::string(custom_op_name(op.op, resolved.kind));
             plan.kernel = std::string(kernels[id]);
+            const u32 over = custom->expression != SpecProgram::k_none
+                                 ? local->nodes().expressions[custom->expression].input
+                             : op.op == SpecOp::Siblings || op.op == SpecOp::Cousins || op.op == SpecOp::DistinctActions
+                                 ? program->operators[op.a].input
+                                 : op.input;
+            const auto set_of = [&](const detail::NodeCell& cell) -> std::string
+            {
+                return cell.collection != detail::k_no_node_input ? program->collections[cell.collection].name
+                       : cell.block == static_cast<u32>(detail::NodeBlock::Goal)    ? "goal"
+                       : cell.block == static_cast<u32>(detail::NodeBlock::Subgoal) ? "subgoal"
+                                                                                    : "action";
+            };
             for (const detail::CustomSlot& slot : custom->slots)
                 switch (slot.kind)
                 {
+                case detail::k_slot_row_object:
+                    plan.slots.push_back(program->inputs[over].fields[slot.collection].name + " " +
+                                         std::to_string(slot.column));
+                    break;
+                case detail::k_slot_named:
+                {
+                    static constexpr std::string_view k_places[] = {"item", "left", "right", "first", "last"};
+                    const detail::NodeName& name = local->nodes().links[slot.column];
+                    const std::string set = name.collection != detail::k_no_node_input
+                                                ? program->collections[name.collection].name
+                                            : name.cells == 0 ? "no node"
+                                                              : set_of(local->nodes().cells[name.first_cell]);
+                    const std::string place = name.what == detail::k_name_key || name.where == detail::k_at_ref
+                                                  ? program->inputs[over].fields[name.field].name
+                                                  : std::string(k_places[name.where]);
+                    plan.slots.push_back(set + (name.what == detail::k_name_fact ? "[item, " : "[") + place + "]");
+                    break;
+                }
                 case detail::k_slot_object: plan.slots.push_back("object " + std::to_string(slot.column)); break;
                 case detail::k_slot_entity:
                     plan.slots.push_back(program->collections[slot.collection].name + "[" +
@@ -446,21 +487,20 @@ Explanation explain(const EncodingContext& context)
                     break;
                 case detail::k_slot_node:
                 case detail::k_slot_row_node:
-                {
-                    const detail::NodeCell& cell = local->nodes().cells[slot.column];
-                    const std::string set = cell.collection != detail::k_no_node_input
-                                                ? program->collections[cell.collection].name
-                                            : cell.block == static_cast<u32>(detail::NodeBlock::Goal)    ? "goal"
-                                            : cell.block == static_cast<u32>(detail::NodeBlock::Subgoal) ? "subgoal"
-                                                                                                         : "action";
-                    plan.slots.push_back(set + "[" + std::string(to_string(static_cast<Position>(slot.position))) + "]");
+                    plan.slots.push_back(set_of(local->nodes().cells[slot.column]) + "[" +
+                                         std::string(to_string(static_cast<Position>(slot.position))) + "]");
                     break;
-                }
                 case detail::k_slot_predicate: plan.slots.emplace_back("predicate"); break;
                 case detail::k_slot_auxiliary: plan.slots.emplace_back("auxiliary"); break;
                 default: plan.slots.push_back("target " + relation.target); break;
                 }
-            const std::string input = op.input == SpecProgram::k_none ? "" : program->inputs[op.input].name;
+            // the retained rows of the relation's input, but the first `from`
+            const std::string input = over == SpecProgram::k_none || over == detail::k_action_input
+                                          ? ""
+                                          : program->inputs[over].name;
+            const u32 keep = input.empty() ? k_keep_all : program->inputs[over].keep_last;
+            const std::string window =
+                "min(count[" + input + "], " + (keep == k_keep_all ? "H" : std::to_string(keep)) + ")";
             if (custom->expression != SpecProgram::k_none)
             {
                 const detail::MaskExpression& e = local->nodes().expressions[custom->expression];
@@ -472,11 +512,14 @@ Explanation explain(const EncodingContext& context)
                 for (u32 i = 0; i < view.num_instances; ++i)
                     bound = std::max(bound, detail::expression_bound(detail::instance_view(view, i), e, false));
                 plan.max_tuples = bound;
-                if (e.input != detail::k_no_node_input)
+                if (e.input == detail::k_action_input)
                 {
-                    const u32 keep = program->inputs[e.input].keep_last;
-                    plan.bound = "min(count[" + input + "], " + (keep == k_keep_all ? "H" : std::to_string(keep)) +
-                                 ") * " + plan.bound;
+                    plan.bound = "the ground actions * " + plan.bound;
+                    plan.max_tuples = 0;
+                }
+                else if (e.input != detail::k_no_node_input)
+                {
+                    plan.bound = window + " * " + plan.bound;
                     plan.max_tuples = keep == k_keep_all ? 0 : bound * keep;
                 }
             }
@@ -494,26 +537,27 @@ Explanation explain(const EncodingContext& context)
                 break;
             case SpecOp::Rows: plan.bound = "min(count[" + input + "], K[" + input + "])"; break;
             case SpecOp::Items:
-            {
-                const u32 keep = program->inputs[op.input].keep_last;
-                plan.bound = "min(count[" + input + "], " + std::to_string(keep) + ")";
-                plan.max_tuples = keep;
+            case SpecOp::Distinct:
+            case SpecOp::DistinctActions:
+                plan.bound = window;
+                plan.max_tuples = keep == k_keep_all ? 0 : keep;
                 break;
-            }
+            case SpecOp::Siblings:
+            case SpecOp::Cousins:
+                plan.bound = window + " * (" + window + " - 1)";
+                plan.max_tuples = keep == k_keep_all ? 0 : u64{keep} * (keep - 1);
+                break;
             case SpecOp::Pairs:
             {
-                const u32 keep = program->inputs[op.input].keep_last, gap = std::max(op.left, op.right);
-                plan.bound = "max(min(count[" + input + "], " + std::to_string(keep) + ") - " + std::to_string(gap) +
-                             ", 0)";
-                plan.max_tuples = keep > gap ? keep - gap : 0;
+                const u32 gap = std::max(op.left, op.right);
+                plan.bound = "max(" + window + " - " + std::to_string(gap) + ", 0)";
+                plan.max_tuples = keep == k_keep_all ? 0 : keep > gap ? keep - gap : 0;
                 break;
             }
             case SpecOp::ItemLiterals:
             case SpecOp::ItemActions:
             {
-                const u32 keep = program->inputs[op.input].keep_last;
-                const std::string items =
-                    "min(count[" + input + "], " + (keep == k_keep_all ? "H" : std::to_string(keep)) + ")";
+                const std::string& items = window;
                 if (op.op == SpecOp::ItemActions)
                 {
                     plan.bound = items;

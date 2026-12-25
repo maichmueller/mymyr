@@ -24,19 +24,28 @@ enum class CustomOp : u32
     InputFacts = 3,    // the set bits of state-words input `operand - k_words_input` in fluent slots [a, b)
     Difference = 4,    // the bits of source `operand` that source `operand2` does not have, in slots [a, b)
     Intersection = 5,  // the bits both sources have, in slots [a, b)
-    Rows = 6,          // the first count[g] rows of object-rows input `operand`, in input order
-    Items = 7,         // the retained items of sequence input `operand`, oldest first
-    Pairs = 8,         // the pairs (j + a, j + b) of the retained positions of sequence input `operand`
-    ItemLiterals = 9,  // per retained item of sequence input `operand`, oldest first, the set bits of its signed masks
+    Rows = 6,          // the first count[g] rows of the plain list of objects `operand`, in input order
+    Items = 7,         // the retained items of rows input `operand`, oldest first
+    Pairs = 8,         // the pairs (j + a, j + b) of the retained positions of rows input `operand`
+    ItemLiterals = 9,  // per retained item of rows input `operand`, oldest first, the set bits of its signed masks
                        // (mask `operand2`, k_item_mask_*) in slots [a, b), ascending
-    ItemActions = 10,  // the retained items of sequence input `operand` whose action schema is one of the entries
+    ItemActions = 10,  // the retained items of rows input `operand` whose action schema is one of the entries
                        // [a, b) of CustomView::schemas, oldest first
     Expression = 11,   // the atoms or literals of expression `operand` (MaskExpression), in the order of their objects,
                        // those over the signed masks of a sequence item by item; [a, b): the slots (static rows) of the
                        // predicate in the instance
     Actions = 12,      // the distinct ground actions among the graph's expansion rows of the schemas [a, b) of
                        // CustomView::schemas, by their bindings
+    // The items of definitions with links (row_links.hpp). `operand2` of Items, Pairs, ItemActions and these: the first
+    // retained rows left out in its low 16 bits, and for DistinctActions the reference column above them.
+    Distinct = 13,         // the distinct pairs of rows that the reference columns a and b of input `operand` name
+    Siblings = 14,         // the pairs of siblings in the graph whose parent edges are these pairs
+    Cousins = 15,          // its pairs of cousins
+    DistinctActions = 16,  // the distinct pairs of a named row and an action of the schemas [a, b) of
+                           // CustomView::schemas
 };
+inline constexpr u32 k_view_start_bits = 16;
+inline constexpr u32 k_view_start_mask = (1u << k_view_start_bits) - 1u;
 
 /// The mask of an item that an ItemLiterals cell reads: bit 0 the negative literals, bit 1 the derived slots.
 inline constexpr u32 k_item_mask_negative = 1;
@@ -84,6 +93,10 @@ inline constexpr u32 k_slot_target = 4;
 /// (NodeCell), and the node of the row that `position` refers to in node cell `column`, a cell over rows.
 inline constexpr u32 k_slot_node = 5;
 inline constexpr u32 k_slot_row_node = 6;
+/// The slots of definitions with links: object `column` of the objects column `collection` of the item's row, which has
+/// `position` objects, and the node that entry `column` of the names (NodeName) names, if there is one.
+inline constexpr u32 k_slot_row_object = 7;
+inline constexpr u32 k_slot_named = 8;
 
 /// What the executor reads of a custom cell's slots, resolved when the context is built (one per CustomCell, at the
 /// same index): the target group of its per-tuple targets and the layout of its tuples. An item cell (ItemLiterals,
@@ -104,19 +117,19 @@ inline constexpr u32 k_cell_plain = 2;      // the tuples have the plain layout 
 inline constexpr u32 k_cell_target = 4;     // the plain layout: the per-tuple target first
 inline constexpr u32 k_cell_predicate = 8;  // the plain layout: the predicate after the item
 inline constexpr u32 k_cell_trailing_auxiliary = 16;  // the plain layout: the auxiliary entity last
-inline constexpr u32 k_cell_general = 32;  // an expression, actions, or a slot that is a node of a node cell: the cell
+inline constexpr u32 k_cell_general = 32;  // an expression, actions, or a slot that is a named node: the cell
                                            // is counted and written by the rules of detail/node_sets.hpp
 
 /// The CustomCellInfo of a cell of operator `op` (CustomOp) with the `arity` slots `slots`.
 MYMYR_HD CustomCellInfo custom_cell_info(const CustomSlot* slots, u32 arity, u32 op)
 {
     CustomCellInfo info{k_no_target_group, 0u, 0u, 0u};
-    if (op == static_cast<u32>(CustomOp::Expression) || op == static_cast<u32>(CustomOp::Actions))
+    if (op >= static_cast<u32>(CustomOp::Expression))
         info.flags |= k_cell_general;
     for (u32 k = 0; k < arity; ++k)
         if (slots[k].kind == k_slot_auxiliary)
             info.flags |= k_cell_auxiliary;
-        else if (slots[k].kind == k_slot_node || slots[k].kind == k_slot_row_node)
+        else if (slots[k].kind >= k_slot_node)
             info.flags |= k_cell_general;
     u32 s = 0;
     u32 layout = 0;
@@ -159,20 +172,25 @@ enum class MaskSource : u32
     Words,
     Goal,
     Items,
+    States,  // a column of states: of the item's row, or of the row that a reference column of its row names
+    After,   // the state that the item's action leads to
 };
 /// Bit 3 of a term's code: the items are in the mask (else they are not). The bits from k_term_index_shift on hold the
-/// input (Words) or the goal level (Goal).
+/// input (Words), the goal level (Goal), or for States the input of the column, the column and 1 + the reference column
+/// (0: the item's own row), k_term_column_bits each.
 inline constexpr u32 k_term_holds = 8;
 inline constexpr u32 k_term_index_shift = 4;
 inline constexpr u32 k_max_terms_of_expression = 4;
+inline constexpr u32 k_term_column_bits = 7;
 
 /// A conjunction of masks over the atoms or literals of one predicate. A table of the definition, the same for every
 /// instance: the slots of the predicate are those of the instance's literal section.
 struct MaskExpression
 {
     u32 predicate;  // domain predicate
-    u32 flags;      // k_mask_*
-    u32 input;      // the sequence whose items the facts are of, k_no_node_input for facts of a graph
+    u32 flags;      // k_mask_*, and from k_mask_from_shift on the first retained rows without facts
+    u32 input;      // the input whose rows the facts are of, k_action_input for the actions of the call,
+                    // k_no_node_input for facts of a graph
     u32 num_terms;
     u32 terms[k_max_terms_of_expression];  // sorted by source and index
 };
@@ -181,6 +199,7 @@ static_assert(sizeof(MaskExpression) == 32);
 inline constexpr u32 k_mask_derived = 1;   // the predicate is derived
 inline constexpr u32 k_mask_static = 2;    // the predicate is static: its atoms are rows, not slots
 inline constexpr u32 k_mask_negative = 4;  // the literals are negative
+inline constexpr u32 k_mask_from_shift = 8;
 
 /// What the nodes of a node cell are of.
 enum class NodeCellKind : u32
@@ -216,8 +235,9 @@ struct NodeCell
     u32 first_part, parts;      // the entries of NodeTables::parts: the expression and the entity role of its nodes. A
                                 // cell of another kind than Facts has one part, without an expression.
     u32 first_target, targets;  // the entries of NodeTables::targets: the expression (k_no_node_input: every node of
-                                // the cell) and the target group
-    u32 reserved;
+                                // the cell; of rows and their actions: the first retained rows that are no targets)
+                                // and the target group
+    u32 from;  // the first retained rows without nodes
 };
 static_assert(sizeof(NodeCell) == 48);
 
@@ -229,8 +249,52 @@ struct NodePart
 static_assert(sizeof(NodePart) == 8);
 
 inline constexpr u32 k_no_node_input = ~u32{0};
+inline constexpr u32 k_action_input = ~u32{1};
 /// The most parts, and the most targets, of one node cell.
 inline constexpr u32 k_max_node_parts = 8;
+
+/// A column of a rows input, as the references are read (LinkTables::columns).
+struct LinkColumn
+{
+    u32 type;     // encoding::FieldType
+    u32 flags;    // the target (encoding::RefTarget), k_ref_optional
+    u32 to;       // a reference to rows: the input; to nodes: the first node cell of the set
+    u32 of;       // to rows: the first retained rows that are none of them; to nodes: the node cells of the set
+    u32 literals;  // to nodes: 1 for goal literals, 0 for atoms
+    u32 arity;    // Objects
+};
+static_assert(sizeof(LinkColumn) == 24);
+inline constexpr u32 k_column_objects = 3;  // encoding::FieldType::Objects and Ref
+inline constexpr u32 k_column_ref = 4;
+inline constexpr u32 k_ref_target_mask = 3;  // encoding::RefTarget: 0 rows, 1 actions, 2 nodes
+inline constexpr u32 k_ref_nodes = 2;
+inline constexpr u32 k_ref_optional = 4;
+
+/// The node that a slot names (k_slot_named).
+struct NodeName
+{
+    u32 what;        // k_name_*
+    u32 where;       // k_at_*: the row it is of
+    u32 collection;  // a set over all retained rows of one input: the set; k_no_node_input otherwise
+    u32 cell;        // k_name_row: the node cell over the rows, k_no_node_input for the nodes of their actions;
+                     // k_name_fact: the node cell of the fact
+    u32 first_cell;  // the node cells of the set
+    u32 cells;
+    u32 input;       // the input of the row, k_action_input for an action
+    u32 field;       // k_at_ref: the reference column of the item's row
+    u32 from;        // k_at_first: the first retained rows left out
+    u32 reserved;
+};
+static_assert(sizeof(NodeName) == 40);
+inline constexpr u32 k_name_row = 0;   // the node of the row, or of its action
+inline constexpr u32 k_name_key = 1;   // the node of the literal whose key the reference column has
+inline constexpr u32 k_name_fact = 2;  // the node of the item, a fact, in the row
+inline constexpr u32 k_at_item = 0;
+inline constexpr u32 k_at_left = 1;
+inline constexpr u32 k_at_right = 2;
+inline constexpr u32 k_at_first = 3;
+inline constexpr u32 k_at_last = 4;
+inline constexpr u32 k_at_ref = 5;
 
 /// The tables of a definition's expressions and node cells in one array of words: a header of k_node_header entries,
 /// then each table at its offset.
@@ -242,7 +306,9 @@ enum NodeHeader : u32
     k_node_parts_at,
     k_node_targets_at,
     k_node_schemas_at,
-    k_node_header = 8,  // the expressions follow
+    k_node_families_at,  // per action schema of the table its family: the first schema of the same name and arity
+    k_node_links_at,     // 0 without links: the names, then per input where its columns are
+    k_node_header = 8,   // the expressions follow
 };
 
 /// The typed tables of a CustomView::nodes array.
@@ -255,9 +321,26 @@ struct NodeTables
     const u32* schemas;
     u32 num_expressions;
     u32 num_cells;
+    const u32* families;
+    const u32* links;
+
+    [[nodiscard]] MYMYR_HD const NodeName& name(u32 k) const
+    {
+        return reinterpret_cast<const NodeName*>(links + links[0])[k];
+    }
+    [[nodiscard]] MYMYR_HD const LinkColumn* columns(u32 input) const
+    {
+        return reinterpret_cast<const LinkColumn*>(links + links[1u + input]);
+    }
 };
 
 // ------------------------------------------------------------------------------------------------ views
+
+/// The kinds of inputs, as executors tell them apart: state words, a plain list of objects
+/// (SpecProgram::Input::list_arity), and any other rows.
+inline constexpr u32 k_input_words = 0;
+inline constexpr u32 k_input_rows = 1;
+inline constexpr u32 k_input_sequence = 2;
 
 /// A traversal entry with this bit set is a custom cell (the rest: its index among the instance's custom cells);
 /// without it, the index of a native cell in the list the traversal belongs to.
@@ -280,12 +363,12 @@ enum CustomInstanceColumn : u32
 /// (SpecProgram::inputs order) as a device executor reads them, without the extents and arrays of a call.
 enum CustomInputColumn : u32
 {
-    k_input_kind,       // encoding::InputKind
-    k_input_arity,      // object rows: the objects of a row
-    k_input_keep_last,  // sequence: the newest items retained
-    k_input_fields,     // sequence: its fields
-    k_input_masks,      // sequence: its signed masks field, k_no_field for none
-    k_input_binding,    // sequence: its tagged binding field, k_no_field for none
+    k_input_kind,       // k_input_words, k_input_rows or k_input_sequence
+    k_input_arity,      // a plain list of objects: the objects of a row
+    k_input_keep_last,  // the newest rows retained
+    k_input_fields,     // the columns
+    k_input_masks,      // its signed masks, k_no_field for none
+    k_input_binding,    // its tagged binding, k_no_field for none
     k_input_columns,
 };
 
@@ -343,6 +426,8 @@ MYMYR_HD NodeTables node_tables(const CustomView& view)
             reinterpret_cast<const NodePart*>(n + n[k_node_targets_at]),
             n + n[k_node_schemas_at],
             n[k_node_num_expressions],
-            n[k_node_num_cells]};
+            n[k_node_num_cells],
+            n + n[k_node_families_at],
+            n + n[k_node_links_at]};
 }
 }

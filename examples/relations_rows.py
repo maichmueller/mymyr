@@ -1,4 +1,4 @@
-"""A temporal sequence: the newest steps of a trace become entities with fields, linked by relations between steps."""
+"""Rows with fields: the newest steps of a trace become entities with fields, linked by relations between steps."""
 
 from pathlib import Path
 
@@ -12,7 +12,7 @@ DATA = ROOT / "tests/data/pddl/blocks"
 task = mymyr.Task.from_pddl(DATA / "domain.pddl", DATA / "probBLOCKS-8-0.pddl")
 
 spec = encoding.EncodingSpec()
-trace = spec.input.sequence("trace", keep_last=3)  # the newest three items of each row's trace are kept
+trace = spec.input.rows("trace", keep_last=3)  # the newest three items of each row's trace are kept
 step = spec.entities("step", trace,
                      fields={"dt": trace.field("dt"), "act": trace.field("act")})
 spec.relation("step_item", each=trace, slots=step[trace.item])
@@ -25,7 +25,7 @@ words = np.asarray(task.encode([task.initial_state]))
 count, head = np.array([4], np.int32), np.array([2], np.int32)
 dt = np.array([[30, 40, 10, 20]], np.int32)  # logical order 10, 20, 30, 40
 act = np.array([[3, 4, 1, 2]], np.int32)
-batch = encoder.encode(words, inputs={trace: encoding.SequenceRing(count, head, dt=dt, act=act)})
+batch = encoder.encode(words, inputs={trace: encoding.RowRing(count, head, dt=dt, act=act)})
 
 steps = batch.nodes("step").decode()[0]  # the kept items, oldest first
 print("steps", {k: v.tolist() for k, v in steps.items()})

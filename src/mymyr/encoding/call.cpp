@@ -227,9 +227,16 @@ std::vector<std::vector<u64>> CallExtents::results() const
 
 namespace
 {
-/// Graph g of `in` as a batch of one row (`fields` holds the field arrays of its sequence inputs).
+/// The column arrays of the inputs of a call.
+struct ColumnArrays
+{
+    std::vector<std::vector<const i32*>> fields;
+    std::vector<std::vector<StateColumn>> states;
+};
+
+/// Graph g of `in` as a batch of one row (`columns` holds the columns of its rows inputs).
 EncodeInput row_input(const EncodeInput& in, const SpecProgram* program, u64 g, std::vector<InputArrays>& inputs,
-                      std::vector<std::vector<const i32*>>& fields)
+                      ColumnArrays& columns)
 {
     EncodeInput r = in;
     r.states.data = in.states.row(g);
@@ -282,16 +289,25 @@ EncodeInput row_input(const EncodeInput& in, const SpecProgram* program, u64 g, 
     if (in.history.action_binding)
         r.history.action_binding = in.history.action_binding + g * steps * in.history.action_width;
     inputs.assign(in.inputs, in.inputs + in.num_inputs);
-    fields.assign(in.num_inputs, {});
+    columns.fields.assign(in.num_inputs, {});
+    columns.states.assign(in.num_inputs, {});
     for (u32 k = 0; k < in.num_inputs; ++k)
     {
         InputArrays& a = inputs[k];
         if (a.words)
             a.words += g * a.stride;
+        if (a.first)
+            a.first += g;
+        if (a.offsets)
+        {
+            // the rows of a graph are a slice of the arrays
+            a.offsets += g;
+            continue;
+        }
         if (a.count)
             a.count += g;
         if (a.objects)
-            a.objects += g * a.rows * program->inputs[k].arity;
+            a.objects += g * a.rows * program->inputs[k].list_arity();
         if (a.head)
             a.head += g;
         if (a.masks.pos)
@@ -311,8 +327,21 @@ EncodeInput row_input(const EncodeInput& in, const SpecProgram* program, u64 g, 
         if (a.fields)
         {
             for (usize f = 0; f < program->inputs[k].fields.size(); ++f)
-                fields[k].push_back(a.fields[f] ? a.fields[f] + g * a.items : nullptr);
-            a.fields = fields[k].data();
+                columns.fields[k].push_back(
+                    a.fields[f] ? a.fields[f] + g * a.items * std::max(program->inputs[k].fields[f].arity, 1u)
+                                : nullptr);
+            a.fields = columns.fields[k].data();
+        }
+        if (a.states)
+        {
+            for (usize f = 0; f < program->inputs[k].fields.size(); ++f)
+            {
+                StateColumn s = a.states[f];
+                s.words = s.words ? s.words + g * a.items * s.stride : nullptr;
+                s.derived = s.derived ? s.derived + g * a.items * s.derived_stride : nullptr;
+                columns.states[k].push_back(s);
+            }
+            a.states = columns.states[k].data();
         }
     }
     r.inputs = in.num_inputs ? inputs.data() : nullptr;
@@ -338,6 +367,11 @@ bool row_actions(const rl::Expansion& x, u64 g, rl::Expansion& row, std::array<i
     row.schema = x.schema + first;
     row.binding = x.binding + static_cast<u64>(first) * x.label_width;
     row.index = x.index ? x.index + first : nullptr;
+    row.words = x.words;
+    row.numeric_words = x.numeric_words;
+    row.derived_words = x.derived_words;
+    row.succ = x.succ ? x.succ + static_cast<u64>(first) * (u64{x.words} + x.numeric_words) : nullptr;
+    row.derived = x.derived ? x.derived + static_cast<u64>(first) * x.derived_words : nullptr;
     return true;
 }
 }  // namespace
@@ -360,12 +394,12 @@ FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
     FlatSizes total;
     std::vector<u64> collections(collection_capacities.size(), 0);
     std::vector<InputArrays> inputs;
-    std::vector<std::vector<const i32*>> fields;
+    ColumnArrays columns;
     rl::Expansion actions;
     std::array<i32, 2> offsets{};
     for (u64 g = 0; g < in.states.rows; ++g)
     {
-        EncodeInput row = row_input(in, program, g, inputs, fields);
+        EncodeInput row = row_input(in, program, g, inputs, columns);
         if (in.actions)
         {
             if (!row_actions(*in.actions, g, actions, offsets))
@@ -423,6 +457,9 @@ HostCall::HostCall(std::shared_ptr<const FlatEncoder> encoder, CallSignature sig
         if (role == OperandRole::States && e[1] < table.numeric_words())
             invalid("the states have " + std::to_string(e[1]) + " words, fewer than the " +
                     std::to_string(table.numeric_words()) + " numeric words of the table");
+        if (role == OperandRole::ActionSucc && e[1] < table.numeric_words())
+            invalid("the states after the actions have " + std::to_string(e[1]) + " words, fewer than the " +
+                    std::to_string(table.numeric_words()) + " numeric words of the table");
         if (role == OperandRole::Previous && e != m_logical.front())
             invalid("the previous states have rows of " + std::to_string(e[1]) + " words, the states of " +
                     std::to_string(m_logical.front()[1]));
@@ -462,9 +499,14 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
     rl::Expansion actions;
     const i32* action_status = nullptr;
     std::vector<InputArrays> inputs(num_inputs);
-    std::vector<std::vector<const i32*>> input_fields(num_inputs);
+    ColumnArrays columns;
+    columns.fields.resize(num_inputs);
+    columns.states.resize(num_inputs);
     for (usize k = 0; k < num_inputs; ++k)
-        input_fields[k].assign(program->inputs[k].fields.size(), nullptr);
+    {
+        columns.fields[k].assign(program->inputs[k].fields.size(), nullptr);
+        columns.states[k].assign(program->inputs[k].fields.size(), {});
+    }
     for (usize i = 0; i < operands.size(); ++i)
     {
         const SignatureArray& a = s.operands[i];
@@ -579,6 +621,15 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         case R::ActionParent: actions.parent = const_cast<i32*>(ints); break;
         case R::ActionIndex: actions.index = const_cast<i32*>(ints); break;
         case R::ActionStatus: action_status = ints; break;
+        case R::ActionSucc:
+            actions.numeric_words = m_encoder->table().numeric_words();
+            actions.words = static_cast<u32>(e[1] - actions.numeric_words);
+            actions.succ = p ? const_cast<u64*>(words) : reinterpret_cast<u64*>(g_empty);
+            break;
+        case R::ActionSuccDerived:
+            actions.derived_words = static_cast<u32>(e[1]);
+            actions.derived = p ? const_cast<u64*>(words) : reinterpret_cast<u64*>(g_empty);
+            break;
         case R::InputWords:
         {
             InputArrays& arrays = inputs[a.input];
@@ -589,18 +640,34 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         }
         case R::InputCount:
             inputs[a.input].count = ints;
-            if (program->inputs[a.input].kind == InputKind::Sequence && program->inputs[a.input].fields.empty())
+            if (program->inputs[a.input].kind == InputKind::Rows && program->inputs[a.input].fields.empty())
                 inputs[a.input].items = k_fieldless_items;
             break;
         case R::InputObjects:
-            inputs[a.input].objects = ints;
-            inputs[a.input].rows = e[1];
-            break;
-        case R::InputHead: inputs[a.input].head = ints; break;
+            if (program->inputs[a.input].list_arity() != 0)
+            {
+                inputs[a.input].objects = ints;
+                inputs[a.input].rows = e[1];
+                break;
+            }
+            [[fallthrough]];
         case R::InputField:
             inputs[a.input].items = e[1];
-            input_fields[a.input][a.field] = ints;
+            columns.fields[a.input][a.field] = ints;
             break;
+        case R::InputHead: inputs[a.input].head = ints; break;
+        case R::InputFirst: inputs[a.input].first = ints; break;
+        case R::InputStates:
+        case R::InputStatesDerived:
+        {
+            inputs[a.input].items = e[1];
+            StateColumn& column = columns.states[a.input][a.field];
+            const bool derived = a.role == R::InputStatesDerived;
+            (derived ? column.derived : column.words) = words;
+            (derived ? column.derived_stride : column.stride) = e[2];
+            (derived ? column.derived_width : column.width) = static_cast<u32>(e[2]);
+            break;
+        }
         case R::InputMaskPos:
         case R::InputMaskNeg:
         case R::InputMaskDerivedPos:
@@ -621,10 +688,15 @@ void HostCall::encode(std::span<const void* const> operands, std::span<void* con
         default: invalid("the operand '" + a.name + "' has no host binding");
         }
     }
-    // the fields of a present sequence: an absent one has no arrays
+    // the columns of the rows given: an input that is not has no arrays
     for (usize k = 0; k < num_inputs; ++k)
-        if (!input_fields[k].empty() && inputs[k].count)
-            inputs[k].fields = input_fields[k].data();
+        if (inputs[k].count && !columns.fields[k].empty() && program->inputs[k].list_arity() == 0)
+        {
+            inputs[k].fields = columns.fields[k].data();
+            if (std::ranges::any_of(program->inputs[k].fields,
+                                    [](const SpecProgram::Field& f) { return f.type == FieldType::States; }))
+                inputs[k].states = columns.states[k].data();
+        }
     if (num_inputs)
     {
         in.inputs = inputs.data();

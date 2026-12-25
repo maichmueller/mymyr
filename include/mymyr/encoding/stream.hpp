@@ -19,12 +19,12 @@
 //
 // Inputs of a definition. With a custom schema, the rows also give the inputs of its definition (EncodeInput::inputs),
 // checked at the append as an encode checks them; which optional inputs are given is part of the set of inputs above.
-// The stream stores what the definition reads of each row: its state words, its live object rows, and the retained
-// items of a sequence (the newest keep_last ones) in logical order, oldest first, so that a ring's items are captured
-// in their order whatever its head, with the row's count. A flush gives each sequence in the plain layout, with the
-// retained items at their logical positions, so that the source index of an item (a collection's entity_ref) is the
-// one the append gave. Derived masks of a sequence's items that a row does not give are stored as zero masks, which
-// hold no literal.
+// The stream stores what the definition reads of each row: its state words and the retained
+// rows of its inputs (the newest keep_last ones, or every row of a definition whose columns refer to rows) in logical
+// order, oldest first, so that a ring's rows are captured in their order whatever its head, with their count. A flush
+// gives the rows in the plain layout, with the retained ones at their logical positions, so that the index of a row (a
+// collection's entity_ref) is the one the append gave. Derived masks that a row does not give are stored as zero masks,
+// which hold no literal.
 //
 // Action rows. An appended expansion row names the state it belongs to; the stream stores the labels of the rows
 // (schema and binding) of each state and their canonical index (the expansion's `index`, else the row's position among

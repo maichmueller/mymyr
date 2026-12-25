@@ -93,7 +93,7 @@ class JaxInputs:
         self.label_width = label_width
         self.recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
         if len(self.recorders) > _MAX_RINGS:
-            raise ValueError(f"mymyr: a JAX environment records at most {_MAX_RINGS} sequence inputs")
+            raise ValueError(f"mymyr: a JAX environment records at most {_MAX_RINGS} inputs of rows")
         self.previous = any(isinstance(a.provider, PreviousObservation) for a in attachments)
         self.stage = self.previous or any(a.provider.words or a.provider.effects for a in self.recorders)
         self.stage_steps = any(a.provider.timestamp for a in self.recorders)

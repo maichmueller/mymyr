@@ -16,7 +16,7 @@ import pytest
 
 import mymyr
 from mymyr import rl
-from mymyr.encoding import DeviceCollator, EncodingSpec, EventNames, FlatRelationEncoder, SequenceRing, collate
+from mymyr.encoding import DeviceCollator, EncodingSpec, EventNames, FlatRelationEncoder, RowRing, collate
 
 from conftest import cuda_graph, no_host_waits, walk
 from test_encoding_cuda import gpu, same_batch, to_device, torch
@@ -42,15 +42,15 @@ def int32(array, dev):
 
 
 def device_inputs(inputs, dev):
-    """The inputs of call_inputs in CUDA memory: state words as int64, the rest int32, the ring a SequenceRing of
+    """The inputs of call_inputs in CUDA memory: state words as int64, the rest int32, the ring a RowRing of
     device arrays."""
     out = {}
     for key, value in inputs.items():
         if value is None:
             out[key] = None
-        elif isinstance(value, SequenceRing):
-            out[key] = SequenceRing(int32(value.count, dev), int32(value.head, dev),
-                                    **{field: int32(a, dev) for field, a in value.fields.items()})
+        elif isinstance(value, RowRing):
+            out[key] = RowRing(int32(value.count, dev), int32(value.head, dev),
+                               **{field: int32(a, dev) for field, a in value.fields.items()})
         elif isinstance(value, dict):
             out[key] = {field: int32(a, dev) for field, a in value.items()}
         elif isinstance(value, tuple):
@@ -155,7 +155,7 @@ def test_a_captured_encode_replays_the_inputs_changed_in_place(table, layout):
     again = Call(table, h, changed, 4, 2, True, dev)
     for key, value in again.device_inputs.items():  # into the captured arrays
         old = call.device_inputs[key]
-        if isinstance(value, SequenceRing):
+        if isinstance(value, RowRing):
             pairs = [(old.count, value.count), (old.head, value.head),
                      *((old.fields[f], value.fields[f]) for f in value.fields)]
         elif isinstance(value, dict):
@@ -225,7 +225,7 @@ def copy_inputs(old, new):
         if value is None:
             continue
         before = old[key]
-        if isinstance(value, SequenceRing):
+        if isinstance(value, RowRing):
             pairs = [(before.count, value.count), (before.head, value.head),
                      *((before.fields[f], value.fields[f]) for f in value.fields)]
         elif isinstance(value, dict):
@@ -276,7 +276,7 @@ def test_a_device_stream_flushes_the_batch_of_its_rows_with_their_inputs(table, 
     call = Call(table, h, rows, H, K, True, dev)
     with pytest.raises(ValueError, match="the input 'candidates' is required"):
         ring.append(call.device_words, call.device_ids, inputs={h["previous"]: call.device_inputs[h["previous"]]})
-    with pytest.raises(ValueError, match=r"has 4 items, the device ring holds 3 \(input_shapes\)"):
+    with pytest.raises(ValueError, match=r"has 4 rows, the device ring holds 3 \(input_shapes\)"):
         encoder.device_stream(6, device=dev, input_shapes={**shapes, h["trace"]: 3}).append(
             call.device_words, call.device_ids, inputs=call.device_inputs)
 
@@ -339,8 +339,8 @@ def masks_definition(keep_last=2):
     """A sequence of signed atom masks per item, whose positive literals are tuples of their item's entity; a
     keep_last of None retains every item (the record's form of such a sequence)."""
     spec = EncodingSpec()
-    events = spec.input.sequence("events", keep_last=2 if keep_last is None else keep_last)
-    seen = events.signed_atom_masks("seen")
+    events = spec.input.rows("events", keep_last=2 if keep_last is None else keep_last)
+    seen = events.signed_masks("seen")
     moment = spec.entities("moment", events)
     predicates = spec.each_domain_predicate()
     facts = seen.facts(predicates, +1)
@@ -521,7 +521,7 @@ def test_inputs_are_device_arrays_of_the_rows_device(table):
     wide = {**call.device_inputs, "candidates": tuple(t.to(torch.int64) for t in call.device_inputs["candidates"])}
     with pytest.raises(ValueError, match="'candidates.count' must be int32"):
         encoder.encode(call.device_words, task_ids=call.device_ids, inputs=wide)
-    with pytest.raises(ValueError, match=r"needs input_shapes\['candidates'\]: K, its rows"):
+    with pytest.raises(ValueError, match=r"needs input_shapes\['candidates'\]: the most rows"):
         encoder.device_stream(4)
 
 
@@ -560,7 +560,7 @@ def test_derived_facts_are_equal_supplied_or_evaluated_on_the_device():
 def other_definition(table):
     """Another definition with a collection `a` and a relation `r1`: (its collection, its relation)."""
     spec = EncodingSpec()
-    s1 = spec.input.sequence("s1", keep_last=3)
+    s1 = spec.input.rows("s1", keep_last=3)
     a = spec.entities("a", s1)
     r1 = spec.relation("r1", each=s1, slots=a[s1.item])
     FlatRelationEncoder(table, spec=spec)
@@ -646,7 +646,7 @@ def test_a_collection_may_take_the_name_of_a_size_word(table):
     """A collection named `entities` (a size word of every batch) has its own entry in the device sizes."""
     dev = gpu()
     spec = EncodingSpec()
-    s = spec.input.sequence("s", keep_last=3)
+    s = spec.input.rows("s", keep_last=3)
     c = spec.entities("entities", s, fields={"x": s.field("x")})
     spec.relation("r", each=s, slots=c[s.item])
     encoder = FlatRelationEncoder(table, spec=spec)

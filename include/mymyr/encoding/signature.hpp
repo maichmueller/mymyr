@@ -6,8 +6,9 @@
 //
 // Operands: the core arrays in a fixed order (states, task_ids, derived; the row goals with goal relations; the subgoal
 // layers with subgoal relations; the history steps with history; the expansion rows with action relations), then the
-// definition's inputs sorted by name: state words as one array, object rows as their count and objects, a sequence as
-// its count, its ring head and then its fields by name, each as the arrays of its type (FieldType): an int32 field as
+// definition's inputs sorted by name: state words as one array, rows as their count,
+// their ring head (a list of objects has none), for rows that columns refer to the serial numbers `name.first` [G] of
+// the oldest ones, and then their columns by name, each as the arrays of its type (FieldType): an int32 field as
 // `name.field` [G, H[name]], signed masks as `name.field.pos` and `name.field.neg` [G, H[name], W] and the optional
 // `name.field.derived_pos` and `name.field.derived_neg` [G, H[name], D], a tagged binding as `name.field.schema`
 // [G, H[name]] and `name.field.binding` [G, H[name], B[name.field]]. The arrays of an input are given together, but for
@@ -18,7 +19,9 @@
 // action_index the optional parent and canonical index of each row, and action_status the expansion's status word (bit
 // 0: more successors than rows, bit 1: an invalid row), which the size words' status reports. Without them a graph
 // has no action entities. A schema with added or kept parts of the goals has the core operands `previous` (required)
-// and `previous_derived` after these (EncodeInput::previous). The constant literals of the rows are the last core
+// and `previous_derived` after these (EncodeInput::previous), one that reads the states after the actions `action_succ`
+// [X, W], required with the expansion rows, and `action_succ_derived` [X, D]. The constant literals of the rows are the
+// last core
 // operands: `goal_constants` [G, Cg, Mg] with goal relations and `subgoal_constants` [G, Cs, Ms] with subgoal relations
 // (ConstantInput: at most Cg or Cs literals per row, each a row of Mg or Ms entries), each given only with its masks.
 // Results: the schema's base arrays in the order of the flat batch (task_ids, num_objects, the entity arrays, the
@@ -31,9 +34,9 @@
 // steps), Cg, Mg, Cs and Ms (the constant literals per row and their width, of the goals and of the subgoal layers), B
 // (the history binding width), X (expansion rows), Bx (their binding width), R (relations), E (entities), A
 // (arguments), T (targets), S (history steps of the batch), N (numeric values), I (instances of the static blocks), Rs
-// (static relations), As (static block arguments), K[name] and H[name] (the rows of an object-rows input, the items of
-// a sequence), B[name.field] (the binding width of a tagged binding) and C[name] (a collection's entities), products
-// and sums of them (`G*R+1`), and decimal constants (an arity). The masks of a pair have the same extents.
+// (static relations), As (static block arguments), K[name] and H[name] (the rows of a plain list of objects and of any
+// other rows input), B[name.field] (the binding width of a tagged binding) and C[name] (a collection's entities),
+// products and sums of them (`G*R+1`), and decimal constants (an arity). The masks of a pair have the same extents.
 
 #include "mymyr/encoding/schema.hpp"
 
@@ -76,18 +79,23 @@ enum class OperandRole : u8
     ActionStatus,
     Previous,             // the previous states, of a schema with added or kept parts of the goals
     PreviousDerived,
+    ActionSucc,           // the states that the expansion rows lead to, of a definition that reads them
+    ActionSuccDerived,
     GoalConstants,        // the constant literals of the row goals (EncodeInput::goal_constants)
     SubgoalConstants,     // those of the subgoal layers
     InputWords,           // the words of a state-words input
-    InputCount,           // the count of an object-rows input or a sequence
-    InputObjects,         // the objects of an object-rows input
-    InputHead,            // the ring head of a sequence
-    InputField,           // an int32 field of a sequence
-    InputMaskPos,         // the masks of a signed-masks field
+    InputCount,           // the count of a rows input
+    InputHead,            // its ring head
+    InputFirst,           // the serial number of its oldest row, of an input that reference columns name rows of
+    InputObjects,         // the objects of a column of them
+    InputField,           // an int32 column: a field or a reference
+    InputStates,          // the states of a column of them
+    InputStatesDerived,   // their derived words
+    InputMaskPos,         // the masks of a signed-masks column
     InputMaskNeg,
     InputMaskDerivedPos,  // its derived masks
     InputMaskDerivedNeg,
-    InputSchema,          // the schemas of a tagged-binding field
+    InputSchema,          // the schemas of a tagged-binding column
     InputBinding,         // its bindings
     Live,                 // the live rows of a call (CallForm::live)
     Result,               // a result
@@ -134,19 +142,23 @@ struct LogicalSignature
 /// expansion arrays): an input of a definition does not take it, so that every operand name is unique.
 [[nodiscard]] bool is_core_operand(std::string_view name) noexcept;
 
-/// Whether `name` is a control name of a sequence (its count and ring head, and `objects`, the rows of object-rows
-/// inputs): a field does not take it, so that every operand name is unique.
-[[nodiscard]] bool is_sequence_control_name(std::string_view name) noexcept;
+/// Whether `name` is a control name of rows (their count, their ring head and the serial number of their oldest row): a
+/// column does not take it, so that every operand name is unique.
+[[nodiscard]] bool is_rows_control_name(std::string_view name) noexcept;
 
-/// The operands of `input` in a signature: one for state words, two for object rows, and for a sequence its count, its
-/// head and the arrays of its fields.
-[[nodiscard]] usize input_operand_count(const SpecProgram::Input& input) noexcept;
+/// Whether the input `k` has the operand `first` (OperandRole::InputFirst): a reference column names rows of it.
+[[nodiscard]] bool has_first_operand(const SpecProgram& program, u32 k) noexcept;
+
+/// The operands of the input `k` in a signature: one for state words; for rows their count, their head (but for a plain
+/// list of objects), their oldest serial number (has_first_operand) and the arrays of their columns.
+[[nodiscard]] usize input_operand_count(const SpecProgram& program, u32 k) noexcept;
 
 /// Checks which operands of `signature` (the logical signature of `schema`) a call gives (`present`, one entry per
 /// operand): every required operand; the masks of a pair together; the expansion rows with their offsets, schemas and
 /// bindings together, their parents, indices and status only with them; history steps (masks, dt, actions) with
 /// their dt, the derived masks with the masks, the action schemas and bindings together, and the dt only with masks
-/// or actions; constant literals only with the goal or subgoal masks; the operands of an input together, but for a
-/// sequence's ring head (only with its count) and the derived masks of a field. Throws std::invalid_argument naming the first violation.
+/// or actions; constant literals only with the goal or subgoal masks; the states after the actions with the expansion
+/// rows; the operands of an input together, but for the ring head and the oldest serial number of rows (only with their
+/// count) and the derived words of a column. Throws std::invalid_argument naming the first violation.
 void check_presence(const EncodingSchema& schema, const LogicalSignature& signature, std::span<const u8> present);
 }

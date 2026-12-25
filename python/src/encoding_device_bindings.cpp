@@ -217,7 +217,7 @@ cuda::DeviceEncodeInput input_of(const Rows& r, u32 numeric_words = 0)
 constexpr usize k_output_fields = 33;
 
 /// The inputs of a custom schema's definition (`program`) from the device arrays of a call, one list per input: its
-/// words, width, count, objects, rows, head and items, then per field of a sequence its parts: an int32 field's
+/// words, width, count, objects, rows, head and items, then per column of rows its parts: an int32 column's
 /// array, signed masks as their positive, negative, derived positive and derived negative masks (0: none) and the words
 /// of an item's masks and derived masks, a tagged binding as its schemas, bindings and binding width. An input that is
 /// not given has its seven entries alone.
@@ -248,12 +248,12 @@ SpecInputs spec_inputs_of(const encoding::SpecProgram* program, const std::vecto
         if (f.size() == 7)
             continue;
         if (!program || k >= program->inputs.size())
-            refuse("expected the fields of a sequence of the definition");
+            refuse("expected the columns of rows of the definition");
         usize at = 7;
         const auto next = [&]
         {
             if (at >= f.size())
-                refuse("expected the parts of every field of a sequence of the definition");
+                refuse("expected the parts of every column of rows of the definition");
             return f[at++];
         };
         for (const encoding::SpecProgram::Field& field : program->inputs[k].fields)
@@ -278,9 +278,10 @@ SpecInputs spec_inputs_of(const encoding::SpecProgram* program, const std::vecto
                 a.binding = ptr<const i32>(next());
                 a.binding_width = static_cast<u32>(next());
                 break;
+            default: refuse("the device does not encode a column of this type");
             }
         if (at != f.size())
-            refuse("expected the parts of every field of a sequence of the definition");
+            refuse("expected the parts of every column of rows of the definition");
         if (!out.fields[k].empty())
             a.fields = out.fields[k].data();
     }

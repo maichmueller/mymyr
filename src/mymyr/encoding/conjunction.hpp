@@ -15,13 +15,14 @@
 
 namespace mymyr::encoding::detail
 {
-/// One mask over the ground atoms: a state (of the call, the previous one, a state-words input) or the literals of a
-/// sign at a goal level or in the signed masks of an input.
+/// One mask over the ground atoms: a state (of the call, the previous one, a state-words input, of a row or after an
+/// action) or the literals of a sign at a goal level or in the signed masks of an input.
 struct MaskId
 {
     TermSource source = TermSource::State;
     u32 level = 0;     // Goal
-    std::string name;  // Words: the input; Masks: `<input>.<field>`
+    std::string name;  // Words: the input; Masks, States: `<input>.<column>`, with `[<input>.<reference>]` behind it
+                       // for the state of the row that a reference column names; After: `actions.after`
     i32 sign = 0;      // Goal, Masks
 
     [[nodiscard]] bool literal() const noexcept { return source == TermSource::Goal || source == TermSource::Masks; }
@@ -51,9 +52,14 @@ struct Conjunction
     std::optional<PredicateKind> kind;      // the declared kind of the predicate, if any
     std::optional<PredicateClass> known;    // the predicate of a domain
     i32 sign = 0;                           // of literals
-    std::string rows;                       // the input whose items the facts are of, empty for facts of a graph
+    std::string rows;                       // the input whose rows the facts are of, k_action_rows for those of the
+                                            // successor states, empty for facts of a graph
+    u32 from = 0;                           // the first retained rows without facts
     std::vector<MaskTerm> terms;            // sorted, each mask once
 };
+
+/// Conjunction::rows of facts per action of the call: not the name of an input.
+inline constexpr std::string_view k_action_rows = "the actions";
 
 /// What an item of a facts source is: the literal of its lowest literal term (goal, subgoal levels, then the signed
 /// masks of an input), or the atom.
@@ -90,7 +96,7 @@ struct Naming
 {
     Verdict verdict = Verdict::No;  // whether every item has a node; a family's: Yes or No
     bool twice = false;             // an item has two nodes, in every domain that names them
-    std::vector<Home> homes;        // what the items are there, for some predicate
+    std::vector<Home> homes;        // what the items are there, for some predicate; two at least if `twice`
 };
 [[nodiscard]] Naming naming(const Conjunction& x, std::span<const Conjunction> parts);
 /// Whether an item can be in both conjunctions (they have one home).
@@ -99,6 +105,11 @@ struct Naming
 [[nodiscard]] Verdict shared(const Conjunction& a, const Conjunction& b);
 /// The plain name of what the items are: `at`, `[+]at[g]`, `[-]at` for the literals of an input.
 [[nodiscard]] std::string home_name(const Home& home, std::string_view predicate);
+/// The name of a home among others: with the rows it is of.
+[[nodiscard]] std::string home_text(const Home& home, std::string_view predicate);
+/// The facts `x` of the rows of an input as facts of the rows of `to`, in the row that the reference column `column`
+/// ("<input>.<column>") names: the states that x reads by the column are the states of those rows.
+[[nodiscard]] Conjunction in_named_row(Conjunction x, std::string_view column, std::string_view to);
 
 /// The conjunctions of the nodes, or with `targets` of the targets, that a preset gives the literals of its goal or of
 /// its subgoal levels.

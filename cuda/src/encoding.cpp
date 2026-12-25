@@ -253,8 +253,8 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
     }
     // a custom schema's definition, or a preset's history run as declarations: its cells over the facts of an instance
     // are bounded by the instance's slot ranges and static rows, its cells over inputs and its collections by a call's
-    // inputs
-    if (host.program())
+    // inputs; check_schema refuses a definition with links, whose facts serve needs_derived alone
+    if (host.program() && !host.program()->has_links())
     {
         const ed::CustomView custom = host.custom_view();
         facts.declared = host.declares_history();
@@ -870,7 +870,7 @@ u32 custom_addresses(const encoding::SpecProgram& program)
     for (const encoding::SpecProgram::Input& input : program.inputs)
         if (input.kind == encoding::InputKind::StateWords)
             n += 1u;
-        else if (input.kind == encoding::InputKind::ObjectRows)
+        else if (input.list_arity() != 0)
             n += 2u;
         else
         {
@@ -888,7 +888,11 @@ u32 item_inputs(const encoding::SpecProgram& program)
     u32 n = 0;
     for (const encoding::SpecProgram::Input& input : program.inputs)
         if (std::ranges::any_of(input.fields,
-                                [](const encoding::SpecProgram::Field& f) { return f.type != encoding::FieldType::I32; }))
+                                [](const encoding::SpecProgram::Field& f)
+                                {
+                                    return f.type == encoding::FieldType::SignedMasks ||
+                                           f.type == encoding::FieldType::TaggedBinding;
+                                }))
             ++n;
     return n;
 }
@@ -1079,6 +1083,10 @@ void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
     if (schema.has_horizon() && schema.emits_simple()) refuse("Simple horizons");
     if (schema.custom())
     {
+        if (schema.spec()->has_links())
+            refuse("this definition: it has columns of references, of states or of objects beside others, pairs or "
+                   "nodes of the rows that references name, some of the rows of an input, or the states that actions "
+                   "lead to. Encode it on the CPU");
         if (const u32 n = detail::custom_addresses(*schema.spec()); n > detail::k_custom_addresses)
             throw std::invalid_argument("mymyr: encoding: the inputs and collections of the definition have " +
                                         std::to_string(n) + " arrays, more than the " +
@@ -1086,7 +1094,7 @@ void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
                                         " one device launch passes (DeviceEncoder::address_limit)");
         if (const u32 n = detail::item_inputs(*schema.spec()); n > detail::k_custom_item_inputs)
             throw std::invalid_argument("mymyr: encoding: the definition has " + std::to_string(n) +
-                                        " sequences with signed masks or tagged bindings, more than the " +
+                                        " inputs with signed masks or tagged bindings, more than the " +
                                         std::to_string(detail::k_custom_item_inputs) + " one device launch passes");
     }
 }
@@ -1376,10 +1384,10 @@ std::vector<u64> input_extents(const encoding::SpecProgram& program, const Devic
     for (u32 k = 0; k < in.num_inputs; ++k)
     {
         const encoding::InputArrays& a = in.inputs[k];
-        const encoding::InputKind kind = program.inputs[k].kind;
-        extents[k] = kind == encoding::InputKind::StateWords   ? a.width
-                     : kind == encoding::InputKind::ObjectRows ? a.rows
-                                                               : a.items;
+        const encoding::SpecProgram::Input& input = program.inputs[k];
+        extents[k] = input.kind == encoding::InputKind::StateWords ? a.width
+                     : input.list_arity() != 0                     ? a.rows
+                                                                   : a.items;
     }
     return extents;
 }
@@ -1422,6 +1430,7 @@ detail::CustomBlock declared_block(const encoding::SpecProgram& program, const d
             block.address[at++] = h.action_schema;
             block.address[at++] = h.action_binding;
             break;
+        default: break;  // no other column (EncodingSpec::preset_history)
         }
         ++input_fields;
     }
@@ -1467,7 +1476,7 @@ detail::CustomBlock custom_block(const encoding::SpecProgram& program, const det
     f.custom_counts = static_cast<u32>(facts.bounds.cells);
     f.addresses = addresses;
     if (const u32 items = detail::item_inputs(program); items > detail::k_custom_item_inputs)
-        invalid("the definition has " + std::to_string(items) + " sequences with signed masks or tagged bindings, more "
+        invalid("the definition has " + std::to_string(items) + " inputs with signed masks or tagged bindings, more "
                 "than the " + std::to_string(detail::k_custom_item_inputs) + " one launch passes");
     u32 at = 0, item = 0, input_fields = 0, collection_fields = 0;
     for (u32 k = 0; k < n; ++k)
@@ -1479,9 +1488,11 @@ detail::CustomBlock custom_block(const encoding::SpecProgram& program, const det
         // an empty batch reads no input, whose arrays may then have no data
         if (!present && !input.optional && rows)
             invalid(name + " is required: the call does not give it");
-        switch (input.kind)
+        if (a.linked() || a.states)
+            invalid(name + " is given without padding (offsets), with serial numbers (first) or with states, which the "
+                           "device does not encode");
+        if (input.kind == encoding::InputKind::StateWords)
         {
-        case encoding::InputKind::StateWords:
             if (a.count || a.objects || a.head || a.fields)
                 invalid(name + " is state words: it takes words, not counts, objects, heads or fields");
             if (present && a.stride < a.width)
@@ -1489,33 +1500,34 @@ detail::CustomBlock custom_block(const encoding::SpecProgram& program, const det
             f.extent[k] = a.width;
             f.stride[k] = a.stride;
             block.address[at++] = a.words;
-            break;
-        case encoding::InputKind::ObjectRows:
+        }
+        else if (input.list_arity() != 0)
+        {
             if (a.words || a.head || a.fields)
-                invalid(name + " is object rows: it takes a count and objects");
+                invalid(name + " is a list of objects: it takes a count and objects");
             if (present && rows && a.rows != 0 && !a.objects)
                 invalid(name + " has " + std::to_string(a.rows) + " rows but no objects");
             f.extent[k] = a.rows;
             block.address[at++] = present ? a.count : nullptr;
             block.address[at++] = present ? a.objects : nullptr;
-            break;
-        case encoding::InputKind::Sequence:
+        }
+        else
         {
             if (a.words || a.objects)
-                invalid(name + " is a sequence: it takes a count, its fields and optionally ring heads");
+                invalid(name + " is rows: it takes a count, its columns and optionally ring heads");
             const auto i32_field = [](const encoding::SpecProgram::Field& field)
             { return field.type == encoding::FieldType::I32; };
             // the items of a batch with rows are read
             const bool live = present && rows && a.items != 0;
             if (live && !a.fields && std::ranges::any_of(input.fields, i32_field))
-                invalid(name + " has " + std::to_string(a.items) + " items but no fields");
+                invalid(name + " has " + std::to_string(a.items) + " rows but no columns");
             f.extent[k] = a.items;
             block.address[at++] = present ? a.count : nullptr;
             block.address[at++] = present ? a.head : nullptr;
             detail::CustomItemInput* items = std::ranges::all_of(input.fields, i32_field) ? nullptr : &f.items[item++];
             for (usize j = 0; j < input.fields.size(); ++j)
             {
-                const std::string field = "the field '" + input.fields[j].name + "' of " + name;
+                const std::string field = "the column '" + input.fields[j].name + "' of " + name;
                 switch (input.fields[j].type)
                 {
                 case encoding::FieldType::I32:
@@ -1559,11 +1571,10 @@ detail::CustomBlock custom_block(const encoding::SpecProgram& program, const det
                     if (live)
                         items->binding_width = a.binding_width;
                     break;
+                default: break;  // check_schema refuses every other column
                 }
             }
             input_fields += static_cast<u32>(input.fields.size());
-            break;
-        }
         }
     }
     if (C && !count_only && (!out.arrays.collections || !out.collection_capacities))

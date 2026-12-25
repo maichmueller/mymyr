@@ -164,9 +164,11 @@ enum RowParts : u32
 {
     k_row_layers = 1,    // subgoal layers or history steps
     k_row_previous = 2,  // a previous state each, for the added and kept parts of the goals
+    k_row_links = 4,     // a relation definition whose rows refer to each other (row_links.hpp)
 };
 MYMYR_HD constexpr bool has_layers(u32 rows) { return (rows & k_row_layers) != 0; }
 MYMYR_HD constexpr bool has_previous(u32 rows) { return (rows & k_row_previous) != 0; }
+MYMYR_HD constexpr bool has_links(u32 rows) { return (rows & k_row_links) != 0; }
 
 /// What a cell's tuples come from. The values are stable within a build: the device copy of a context uses them.
 enum class CellOp : u32
@@ -1148,6 +1150,8 @@ inline constexpr u32 k_graph_bad_constants = 128u;  // the row's constant litera
 inline constexpr u32 k_graph_omitted_literal = 256u;  // the derived part of the row's goal, subgoal layers or history
                                                       // steps lists a predicate the encoding leaves out
                                                       // (has_omitted_bits)
+inline constexpr u32 k_graph_too_many_pairs = 1024u;  // a relation of siblings or cousins has more tuples than 32
+                                                      // bits count
 inline constexpr u32 k_graph_part_targets = 512u;  // the targets of part_cells are not in the totals yet
 
 MYMYR_HD u32 popcount64(u64 x)

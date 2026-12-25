@@ -187,9 +187,9 @@ public:
 
     /// The rows of level k after 0 .. rounds rounds. Fewer rounds (`rounds` empty): until no graph gets a new colour,
     /// and one more.
-    Rows refine(u32 k, std::optional<u32> rounds)
+    RoundRows refine(u32 k, std::optional<u32> rounds)
     {
-        Rows out;
+        RoundRows out;
         std::vector<Graph> graphs;
         for (u64 g = 0; g < m.graphs; ++g)
             graphs.push_back(graph(g, k));
@@ -348,7 +348,7 @@ private:
         g.color = next;
     }
 
-    void row(const std::vector<Graph>& graphs, u32 k, Rows& out)
+    void row(const std::vector<Graph>& graphs, u32 k, RoundRows& out)
     {
         Words graph, entity(m.entities, 0), tuple(m.tuples, 0);
         for (const Graph& g : graphs)
@@ -446,12 +446,12 @@ TEST(Wl, TheHashIsVersionOne)
     EXPECT_EQ(wl::name_color("relation", "on"), 0xb58022e181d192a6u);
     ThreadPool pool(1);
     const OnGraph one("(on a b)");
-    const Rows first = refine(*one.rule, one.batch, pool, 1, 1);
+    const RoundRows first = refine(*one.rule, one.batch, pool, 1, 1);
     EXPECT_EQ(first.graph, (std::vector<Words>{{0xc6302bfaefa08879}, {0x61ae2e54d83a4091}}));
     EXPECT_EQ(first.entity, (std::vector<Words>{{0x564239df43e7de64, 0x564239df43e7de64},
                                                 {0x336d4d940a123d50, 0x0d28586e4ff78d2d}}));
     EXPECT_EQ(first.tuple, (std::vector<Words>{{0x3a9c28c5ab9e8a5c}, {0xb879b51f2e848088}}));
-    const Rows second = refine(*one.rule, one.batch, pool, 2, 1);
+    const RoundRows second = refine(*one.rule, one.batch, pool, 2, 1);
     EXPECT_EQ(second.graph, (std::vector<Words>{{0x5f55b67483bf6ee0}, {0x3daca7d9eb34dc13}}));
     EXPECT_EQ(second.entity, (std::vector<Words>{{0xf45d96e52205f81c, 0xf45d96e52205f81c},
                                                  {0x95707265cec131ad, 0x73321e2b31a4324e}}));
@@ -508,13 +508,13 @@ TEST(WlTuples, TheRoundsOfTheHashAreVersionOne)
     const auto expect = [&](const OnGraph& on, Neighbors neighbors, u32 k, Variant variant, const Stable& row)
     {
         const auto rule = wl::Rule::create(on.encoder->schema(), ignoring({}, neighbors));
-        const Rows got = refine(*rule, on.batch, pool, k, 1, {}, variant);
+        const RoundRows got = refine(*rule, on.batch, pool, k, 1, {}, variant);
         EXPECT_EQ(got.graph[1], row.graph) << k << " " << to_string(variant) << " " << to_string(neighbors);
         EXPECT_EQ(got.entity[1], row.entity) << k << " " << to_string(variant) << " " << to_string(neighbors);
         EXPECT_EQ(got.tuple[1], row.tuple) << k << " " << to_string(variant) << " " << to_string(neighbors);
     };
     const OnGraph one("(on a b)"), loop("(on a b) (on b a)"), fork("(on a b) (on a c)", "a b c");
-    const Rows labels = refine(*one.rule, one.batch, pool, 3, 0);
+    const RoundRows labels = refine(*one.rule, one.batch, pool, 3, 0);
     EXPECT_EQ(labels.graph[0], (Words{0x3299370c38625a91}));
     EXPECT_EQ(labels.entity[0], Words(2, 0xc377b043e2024a51));
     EXPECT_EQ(labels.tuple[0], (Words{0x63dbbeb4b6e848ac}));
@@ -590,7 +590,7 @@ void drop_static(const Model& model, std::vector<Words>& tuple)
         row.resize(model.stored);
 }
 
-void expect_same(const Rows& a, const Rows& b)
+void expect_same(const RoundRows& a, const RoundRows& b)
 {
     ASSERT_EQ(a.graph.size(), b.graph.size());
     for (usize i = 0; i < a.graph.size(); ++i)
@@ -610,11 +610,11 @@ void compare(const rl::ArrayBundle& bundle, const EncodingSchema& schema, const 
     const auto batch = wl::BatchArrays::of(bundle, schema);
     const auto rule = wl::Rule::create(schema, options);
     Exact exact(model, schema, options, variant);
-    Rows reference = exact.refine(k, rounds);
+    RoundRows reference = exact.refine(k, rounds);
     drop_static(model, reference.tuple);
     expect_same(refine(*rule, batch, pool, k, rounds, {}, variant), reference);
     // a stable colour holds that of the graph
-    Rows last = exact.refine(k, std::nullopt);
+    RoundRows last = exact.refine(k, std::nullopt);
     drop_static(model, last.tuple);
     const Stable got = stable(*rule, batch, pool, k, variant);
     ASSERT_TRUE(same_classes(got.graph, last.graph.back()));
@@ -792,7 +792,7 @@ TEST(Wl, ColorsDoNotDependOnHowABatchIsStored)
                             const auto bundle = encoder->encode(em::host_input(rows, rows.count, config.inputs));
                             const auto batch = wl::BatchArrays::of(*bundle, encoder->schema());
                             const auto rule = wl::Rule::create(encoder->schema(), ignoring({}, neighbors));
-                            const Rows rounds = refine(*rule, batch, pool, 1, 2);
+                            const RoundRows rounds = refine(*rule, batch, pool, 1, 2);
                             const Stable last = stable(*rule, batch, pool, 1);
                             const Model model(*bundle, encoder->schema());
                             std::vector<Words> got = rounds.graph, own;
@@ -814,7 +814,7 @@ TEST(Wl, ColorsDoNotDependOnHowABatchIsStored)
 /// Adds the colours up, so that a node that two lanes report has the sum of two colours.
 struct AddingSink
 {
-    Rows& rows;
+    RoundRows& rows;
     u64 g;
 
     static void put(u64& at, u64 color) { std::atomic_ref(at).fetch_add(color, std::memory_order_relaxed); }
@@ -897,7 +897,7 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
             for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
             {
                 const auto rule = wl::Rule::create(encoder->schema(), ignoring({}, neighbors));
-                const Rows reference = refine(*rule, batch, pool, 1, 2);
+                const RoundRows reference = refine(*rule, batch, pool, 1, 2);
                 const Stable final_reference = stable(*rule, batch, pool, 1);
                 for (const u32 lanes : {3u, 8u})
                 {
@@ -905,7 +905,7 @@ TEST(Wl, SeveralLanesPerGraphGiveTheColorsOfOne)
                                                       << " lanes " << lanes);
                     const u64 E = batch.entities;
                     Below<i32> below(rule->view(), view);
-                    Rows got{std::vector(3, Words(batch.graphs, 0)), std::vector(3, Words(E, 0)),
+                    RoundRows got{std::vector(3, Words(batch.graphs, 0)), std::vector(3, Words(E, 0)),
                              std::vector(3, Words(batch.tuples, 0))};
                     Stable last{Words(batch.graphs, 0), Words(E, 0), Words(batch.tuples, 0),
                                 std::vector<i32>(batch.graphs, 0), 0, std::vector<u8>(batch.graphs, 0)};
@@ -1133,12 +1133,12 @@ TEST(Wl, UnusedCapacityHasNoColor)
         expected.round.resize(5, -1);
         expected.settled = {expected.settled[0], expected.settled[1], expected.settled[2], 0, 0};
         EXPECT_EQ(stable(*rule, batch, pool, k, variant), expected);
-        Rows rounds = refine(*rule, live, pool, k, 2, {}, variant);
+        RoundRows rounds = refine(*rule, live, pool, k, 2, {}, variant);
         for (Words& row : rounds.graph)
             row.resize(5, 0);
         for (Words& row : rounds.entity)
             row.resize(E + 9, 0);
-        const Rows got = refine(*rule, batch, pool, k, 2, {}, variant);
+        const RoundRows got = refine(*rule, batch, pool, k, 2, {}, variant);
         EXPECT_EQ(got.graph, rounds.graph);
         EXPECT_EQ(got.entity, rounds.entity);
         EXPECT_EQ(got.tuple, rounds.tuple);
@@ -1278,8 +1278,8 @@ TEST(Wl, ThreadsGiveTheResultsOfOne)
         {
             const auto rule = wl::Rule::create(encoder->schema(), ignoring({}, neighbors));
             EXPECT_EQ(stable(*rule, batch, one, k, variant), stable(*rule, batch, four, k, variant));
-            const Rows a = refine(*rule, batch, one, k, 2, {}, variant);
-            const Rows b = refine(*rule, batch, four, k, 2, {}, variant);
+            const RoundRows a = refine(*rule, batch, one, k, 2, {}, variant);
+            const RoundRows b = refine(*rule, batch, four, k, 2, {}, variant);
             EXPECT_EQ(a.graph, b.graph);
             EXPECT_EQ(a.entity, b.entity);
             EXPECT_EQ(a.tuple, b.tuple);
@@ -1378,7 +1378,7 @@ TEST(WlTuples, EachStepTellsMoreApart)
 /// `wide` of them to a line of the folklore fold, which go on from graph to graph without a sync() of their own. The
 /// scratch begins at `epoch`, with entries of earlier ones in its slots.
 template<class I, class Memory = AtomicMemory>
-std::pair<Rows, Stable> by_lanes(const wl::Rule& rule, const wl::BatchArrays& batch, const wl::BatchView<I>& view,
+std::pair<RoundRows, Stable> by_lanes(const wl::Rule& rule, const wl::BatchArrays& batch, const wl::BatchView<I>& view,
                                  u32 k, Variant variant, u32 rounds, u32 lanes, u32 wide, u32 epoch = 1,
                                  const Memory& memory = {})
 {
@@ -1389,7 +1389,7 @@ std::pair<Rows, Stable> by_lanes(const wl::Rule& rule, const wl::BatchArrays& ba
     Words label(most), color(size), heard(size), work(wl::work_extent(k, variant, most)),
         pairs(k == 3 ? most * most : 0), message(args), slot(2 * args, 0), lines(u64{lanes / wide} * 2 * most);
     below.leave_entries(slot, epoch);
-    Rows rows{std::vector(rounds + 1, Words(G, 0)), std::vector(rounds + 1, Words(E, 0)),
+    RoundRows rows{std::vector(rounds + 1, Words(G, 0)), std::vector(rounds + 1, Words(E, 0)),
               std::vector(rounds + 1, Words(T, 0))};
     Stable last{Words(G, 0), Words(E, 0), Words(T, 0), std::vector<i32>(G, 0), 0, std::vector<u8>(G, 0)};
     const auto crew_of = [&](u32 members) { return std::make_unique<Crew>(members, [&memory] { memory.land(); }); };
@@ -1463,7 +1463,7 @@ TEST(WlTuples, SeveralLanesPerGraphGiveTheColorsOfOne)
         SCOPED_TRACE(::testing::Message() << "k=" << k << " " << to_string(variant) << " lanes " << lanes << "/"
                                           << wide);
         const auto [rows, last] = by_lanes(rule, batch, view, k, variant, 1, lanes, wide);
-        const Rows reference = refine(rule, batch, pool, k, 1, {}, variant);
+        const RoundRows reference = refine(rule, batch, pool, k, 1, {}, variant);
         EXPECT_EQ(rows.graph, reference.graph);
         EXPECT_EQ(rows.entity, reference.entity);
         EXPECT_EQ(rows.tuple, reference.tuple);
@@ -1501,7 +1501,7 @@ TEST(WlTuples, AWriteMayReachTheOtherLanesAsLateAsTheNextSync)
     {
         SCOPED_TRACE(::testing::Message() << "k=" << k << " " << to_string(variant));
         const auto [rows, last] = by_lanes(rule, batch, batch.narrow, k, variant, 1, 4, 2, 1, LateMemory{&writes});
-        const Rows reference = refine(rule, batch, pool, k, 1, {}, variant);
+        const RoundRows reference = refine(rule, batch, pool, k, 1, {}, variant);
         EXPECT_EQ(rows.graph, reference.graph);
         EXPECT_EQ(rows.entity, reference.entity);
         EXPECT_EQ(rows.tuple, reference.tuple);
@@ -1773,10 +1773,10 @@ TEST(WlTuples, TheFoldsAgreeForEverySize)
     for (const auto neighbors : {Neighbors::Multiset, Neighbors::Set})
     {
         const auto rule = drawn.rule(neighbors);
-        const Rows reference = refine(*rule, drawn.batch, pool, 2, 1);
+        const RoundRows reference = refine(*rule, drawn.batch, pool, 2, 1);
         EXPECT_EQ(by_lanes(*rule, drawn.batch, drawn.batch.narrow, 2, Variant::Folklore, 1, 1, 1).first.graph,
                   reference.graph);
-        const Rows triples = refine(*rule, few.batch, pool, 3, 1);
+        const RoundRows triples = refine(*rule, few.batch, pool, 3, 1);
         EXPECT_EQ(by_lanes(*rule, few.batch, few.batch.narrow, 3, Variant::Folklore, 1, 1, 1).first.graph,
                   triples.graph);
     }
@@ -1789,7 +1789,7 @@ TEST(WlTuples, TheTablesOfAScratchStartAgainWhenItsEpochsEnd)
     const auto rule = drawn.rule(Neighbors::Set);
     for (const auto& [k, variant] : std::span(k_all_steps).subspan(1))
     {
-        const Rows reference = refine(*rule, drawn.batch, pool, k, 1, {}, variant);
+        const RoundRows reference = refine(*rule, drawn.batch, pool, k, 1, {}, variant);
         const Stable final_reference = stable(*rule, drawn.batch, pool, k, variant);
         // the epochs end at another place of the call each time
         for (u32 before = 1; before <= 40; ++before)
@@ -1999,8 +1999,8 @@ TEST(Wl, ABatchOfTheSimpleGraphAloneHasTheColorsOfItsRelations)
                     {
                         const auto x = wl::Rule::create(relations->schema(), ignoring(ignore, neighbors));
                         const auto y = wl::Rule::create(simple->schema(), ignoring(ignore, neighbors));
-                        const Rows r = refine(*x, a, pool, k, 1, {}, variant);
-                        const Rows s = refine(*y, b, pool, k, 1, {}, variant);
+                        const RoundRows r = refine(*x, a, pool, k, 1, {}, variant);
+                        const RoundRows s = refine(*y, b, pool, k, 1, {}, variant);
                         EXPECT_EQ(r.graph, s.graph);
                         EXPECT_EQ(r.entity, s.entity);
                         EXPECT_EQ(r.tuple, s.tuple);

@@ -70,6 +70,6 @@ struct type_caster<mymyr::python::ann::EncodingCallEncoder>
 template<>
 struct type_caster<mymyr::python::ann::EncodingDefinitionKey>
 {
-    static constexpr auto Name = const_name("StateWords | ObjectRows | SequenceInput | Collection | str");
+    static constexpr auto Name = const_name("StateWords | Rows | NodeSet | str");
 };
 }

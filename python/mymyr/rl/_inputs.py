@@ -1,14 +1,14 @@
 """Rollout inputs of relation definitions: providers that an environment attaches to the inputs of an encoder's
 definition (``mymyr.encoding.EncodingSpec``), and their host implementation over CpuEnvPool batches.
 
-A definition can read inputs beside the states: state words aligned with the row's task, bounded object rows and
-sequences of steps. In a rollout an environment supplies them through providers attached once, by input handle, when
+A definition can read inputs beside the states: state words aligned with the row's task, and rows with
+columns. In a rollout an environment supplies them through providers attached once, by input handle, when
 the environment (its observer) is built:
 
 - :class:`PreviousObservation` for a ``state_words`` input: each environment's previous observed state. An environment
   attaches one itself, under the name ``previous``, for an encoder that compares the goals with a previous state
   (``encoder.reads_previous``: the added and kept parts of the goals);
-- :class:`TransitionRecorder` for a ``sequence`` input: a ring of each environment's executed transitions;
+- :class:`TransitionRecorder` for a ``rows`` input: a ring of each environment's executed transitions;
 - :class:`ExternalInput` for any input: arrays that the caller produces.
 
 The environments (``mymyr.rl.torch.BatchedEnv``, ``mymyr.rl.jax.Env``, the Gymnasium environments and
@@ -42,10 +42,10 @@ __all__ = [
 # The name of the attachment that an encoder with added or kept parts of the goals reads.
 PREVIOUS = "previous"
 
-# The int32 columns a recorder can give a sequence field.
+# The int32 columns a recorder can give a field of the rows.
 FIELD_COLUMNS = ("age", "clock", "timestamp")
-# The columns a recorder can give an item field, by the field's type: the transition's effects for signed atom masks,
-# its label for tagged bindings.
+# The columns a recorder can give another column of the rows, by its type: the transition's effects for signed atom
+# masks, its label for tagged bindings.
 ITEM_COLUMNS = {"effects": "signed_atom_masks", "action": "tagged_binding"}
 
 
@@ -67,7 +67,7 @@ class PreviousObservation:
 
 @dataclass(frozen=True, init=False)
 class TransitionRecorder:
-    """The provider of a ``sequence`` input: per environment a ring of its last ``capacity`` executed transitions in
+    """The provider of a ``rows`` input: per environment a ring of its last ``capacity`` executed transitions in
     the current episode, oldest first.
 
     A step appends exactly the transitions it executes: those whose emitted label (the step's ``schema``) is not -1.
@@ -80,12 +80,12 @@ class TransitionRecorder:
 
     The ring stores only the declared columns:
 
-    - ``fields`` maps each field of the sequence to a column of the recorder. An int32 field takes one of the clocks:
+    - ``fields`` maps each column of the rows to one of the recorder. An int32 column takes one of the clocks:
       ``"clock"`` is the transition's index among the episode's executed transitions (the default age clock),
       ``"age"`` the executed transitions from it to the observation (1 for the newest item), ``"timestamp"`` the
       episode's step counter when the transition was taken (``steps`` before the step: invalid actions count,
-      absorbing steps do not). A field of signed atom masks takes ``"effects"``: ``pos`` the atoms the transition made
-      true, ``neg`` those it made false (state words on the environment's task; no derived masks). A field of tagged
+      absorbing steps do not). A column of signed masks takes ``"effects"``: ``pos`` the atoms the transition made
+      true, ``neg`` those it made false (state words on the environment's task; no derived masks). A column of
       bindings takes ``"action"``: the transition's label;
     - ``words=True`` the pre-step state words of each transition (on the environment's task);
     - ``action=True`` the transition's label: its schema id (of the environment's domain) and its binding
@@ -110,7 +110,7 @@ class TransitionRecorder:
         pairs = []
         for name, column in dict(fields or {}).items():
             if not isinstance(name, str) or (column not in FIELD_COLUMNS and column not in ITEM_COLUMNS):
-                raise ValueError(f"mymyr: a TransitionRecorder maps sequence fields to one of "
+                raise ValueError(f"mymyr: a TransitionRecorder maps the columns of the rows to one of "
                                  f"{FIELD_COLUMNS + tuple(ITEM_COLUMNS)}, not {name!r}: {column!r}")
             pairs.append((name, column))
         object.__setattr__(self, "capacity", int(capacity))
@@ -144,7 +144,7 @@ class TransitionRecorder:
         return 12 + self.capacity * item
 
     def trace_fields(self, columns: Mapping[str, Any]) -> dict[str, Any]:
-        """The sequence's fields from the ring's columns (``clock``, ``age``, ``timestamp``, ``added``,
+        """The columns of the rows from those of the ring (``clock``, ``age``, ``timestamp``, ``added``,
         ``removed``, ``schema``, ``binding``): an int32 field its column, signed masks ``{"pos": added, "neg":
         removed}``, tagged bindings ``{"schema": schema, "binding": binding}``."""
         out: dict[str, Any] = {}
@@ -161,9 +161,9 @@ class TransitionRecorder:
 @dataclass(frozen=True, eq=False)
 class ExternalInput:
     """An input that the caller produces: ``value`` holds its arrays in the form the encoder takes for the input
-    (state words [N, W]; object rows ``(count [N], objects [N, K, arity])``; a sequence ``{"count": [N], field:
-    [N, H], ...}`` with signed masks as ``{"pos", "neg", "derived_pos", "derived_neg"}`` of ``[N, H, words]`` and tagged
-    bindings as ``{"schema": [N, H], "binding": [N, H, B]}``, or a :class:`Trace`), row ``i`` for environment ``i``.
+    (state words [N, W]; rows ``{"count": [N], column: [N, K, ...], ...}``, or for one column of objects ``(count [N],
+    objects [N, K, arity])``, with signed masks as ``{"pos", "neg", "derived_pos", "derived_neg"}`` of ``[N, K, words]``
+    and bindings as ``{"schema": [N, K], "binding": [N, K, B]}``, or a :class:`Trace`), row ``i`` for environment ``i``.
 
     The torch and host environments read ``value`` at every observation, so the producer writes into these arrays in
     place before each step (on a device on the environments' stream: the encoding depends on the producer's work in
@@ -202,7 +202,7 @@ class Trace(NamedTuple):
 class Attachment(NamedTuple):
     """A provider attached to an input of a definition, resolved once when the environment is built.
 
-    ``kind`` is the input's kind (``"state_words"``, ``"object_rows"``, ``"sequence"``), or ``"state_rows"`` for the
+    ``kind`` is the input's kind (``"state_words"``, ``"rows"``), or ``"state_rows"`` for the
     previous states ``previous`` that the environment attaches itself for an encoder that compares the goals with them.
     ``rows`` and ``task`` give the row and task mapping (row ``i`` of every array is environment ``i``, numbered by
     the environment's task), ``dtypes`` the arrays and their dtypes, ``device`` where they live, ``time`` when the
@@ -221,12 +221,27 @@ class Attachment(NamedTuple):
     time: str
 
 
-_KINDS = {PreviousObservation: ("state_words",), TransitionRecorder: ("sequence",)}
+_KINDS = {PreviousObservation: ("state_words",), TransitionRecorder: ("rows",)}
 _TIME = {PreviousObservation: "previous observation", TransitionRecorder: "after the transition", ExternalInput: "caller"}
 
 
 def _input_records(spec: Any) -> dict[str, dict]:
-    return {record["name"]: record for record in spec.to_dict()["inputs"]}
+    """The record of each input of a definition by name, with the kind ``state_words`` or ``rows`` and per column of
+    rows its name, type and, for objects, arity, whichever form the definition is written in."""
+    out = {}
+    for record in spec.to_dict()["inputs"]:
+        if record["kind"] == "object_rows":
+            record = {**record, "kind": "rows", "fields": [{"name": "objects", "type": "objects",
+                                                            "arity": record["arity"]}]}
+        elif record["kind"] == "sequence":
+            record = {**record, "kind": "rows"}
+        out[record["name"]] = record
+    return out
+
+
+def object_list(record: dict) -> bool:
+    """Whether the rows of ``record`` have the column of objects ``objects`` alone."""
+    return [(f["name"], f["type"]) for f in record.get("fields", ())] == [("objects", "objects")]
 
 
 def declared_inputs(encoder: Any) -> frozenset:
@@ -248,7 +263,7 @@ def _dtypes(record: dict, provider: Any, words_dtype: str) -> tuple:
     kind, name = record["kind"], record["name"]
     if kind in ("state_words", "state_rows"):
         return ((name, words_dtype),)
-    if kind == "object_rows":
+    if object_list(record):
         return ((name + ".count", "int32"), (name + ".objects", "int32"))
     recorded = isinstance(provider, TransitionRecorder)
     out = [(name + ".count", "int32"), (name + ".head", "int32")]
@@ -259,8 +274,10 @@ def _dtypes(record: dict, provider: Any, words_dtype: str) -> tuple:
             out += [(f"{field}.{p}", words_dtype) for p in parts]
         elif f["type"] == "tagged_binding":
             out += [(field + ".schema", "int32"), (field + ".binding", "int32")]
+        elif f["type"] == "states":
+            out += [(field, words_dtype), (field + ".derived", words_dtype)]
         else:
-            out.append((field, f["type"]))
+            out.append((field, "int32"))
     if recorded:
         if provider.words:
             out.append((record["name"] + ".words", words_dtype))
@@ -281,7 +298,7 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
 
     Raises TypeError for a key that is no input handle or a value that is no provider, and ValueError for a handle of
     another definition, an input that the definitions declare differently, a provider of another input kind, a
-    recorder whose fields do not cover the sequence's fields exactly, and, given encoders, a required input of their
+    recorder whose fields do not cover the columns of the rows exactly, and, given encoders, a required input of their
     definitions without a provider."""
     inputs = {} if inputs is None else inputs
     if not isinstance(inputs, Mapping):
@@ -296,7 +313,7 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
         for name, record in _input_records(spec).items():
             other = declared.setdefault(name, record)
             if other["kind"] != record["kind"]:
-                raise ValueError(f"mymyr: the input '{name}' is a {other['kind']} in one domain's definition and a "
+                raise ValueError(f"mymyr: the input '{name}' is {other['kind']} in one domain's definition and "
                                  f"{record['kind']} in another")
             if _contract(other) != _contract(record):
                 raise ValueError(f"mymyr: the input '{name}' is declared differently in the definitions of two domains "
@@ -309,7 +326,7 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
     for handle, provider in inputs.items():
         if not isinstance(handle, SpecHandle) or handle.kind != "input":
             raise TypeError(f"mymyr: obs_inputs keys are input handles of a definition (spec.input.state_words, "
-                            f"object_rows, sequence), not {type(handle).__name__}")
+                            f"spec.input.rows), not {type(handle).__name__}")
         if not isinstance(provider, (PreviousObservation, TransitionRecorder, ExternalInput)):
             raise TypeError(f"mymyr: the provider of the input '{handle.key}' is a PreviousObservation, a "
                             f"TransitionRecorder or an ExternalInput, not {type(provider).__name__}")
@@ -328,18 +345,18 @@ def attach(inputs: Optional[Mapping[Any, Any]], encoders: Optional[list], *, dev
             raise ValueError(f"mymyr: the input '{name}' has two providers")
         allowed = _KINDS.get(type(provider))
         if allowed is not None and kind not in allowed:
-            raise ValueError(f"mymyr: a {type(provider).__name__} provides a {allowed[0]} input; '{name}' is a {kind}")
+            raise ValueError(f"mymyr: a {type(provider).__name__} provides a {allowed[0]} input; '{name}' is {kind}")
         if isinstance(provider, TransitionRecorder):
             types = {f["name"]: f["type"] for f in record.get("fields", ())}
             mapped = sorted(f for f, _ in provider.fields)
             if sorted(types) != mapped:
-                raise ValueError(f"mymyr: the recorder of the sequence '{name}' maps the fields {mapped}; the sequence "
-                                 f"declares {sorted(types)} (each field needs one recorder column)")
+                raise ValueError(f"mymyr: the recorder of the rows '{name}' maps the columns {mapped}; the rows "
+                                 f"declare {sorted(types)} (each column needs one of the recorder)")
             for field, column in provider.fields:
                 want = ITEM_COLUMNS.get(column, "int32")
                 if types[field] != want:
                     allowed = [c for c, t in ITEM_COLUMNS.items() if t == types[field]] or list(FIELD_COLUMNS)
-                    raise ValueError(f"mymyr: the field '{field}' of the sequence '{name}' is {types[field]}: a "
+                    raise ValueError(f"mymyr: the column '{field}' of the rows '{name}' is {types[field]}: a "
                                      f"recorder gives it {' or '.join(repr(c) for c in allowed)}, not {column!r}")
         optional = name not in required if specs else bool(record["optional"])
         out[name] = Attachment(name, kind, provider, optional, record, "env", "row",
@@ -710,7 +727,7 @@ def encode_inputs(encoder: Any, inputs: Optional[Mapping[str, Any]]) -> dict[str
 
     ``previous`` are the previous states of an encoder that compares the goals with them (``encoder.reads_previous``),
     ``inputs`` the arrays of its definition's inputs by name (an encode call reads a recorder's :class:`Trace` as it
-    reads a ``SequenceRing``, the logical window oldest first). Empty (None or no arrays): no keywords."""
+    reads a ``RowRing``, the logical window oldest first). Empty (None or no arrays): no keywords."""
     given = dict(inputs or {})
     out: dict[str, Any] = {}
     if encoder.reads_previous and PREVIOUS in given:

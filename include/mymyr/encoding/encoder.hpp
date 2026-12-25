@@ -147,12 +147,12 @@
 // Relation definitions. A custom schema (EncodingSchema::custom: the binding of an EncodingSpec) has the relations of
 // its preset, encoded as above, and the relations of its definition, sorted together in one catalog. The tuples of a
 // definition's relation come from the row's state words (its fluent, derived and static facts, and differences and
-// intersections of them with state-words inputs) or from the call's inputs (EncodeInput::inputs: object rows, sequences
-// and the pairs of their retained positions); detail/relations.hpp has the rules. Graph g's cells of both kinds are
+// intersections of them with state-words inputs) or from the call's inputs (EncodeInput::inputs: rows with columns, and
+// pairs of them); detail/relations.hpp has the rules. Graph g's cells of both kinds are
 // written in relation order, so an entity_ref that is a tuple index counts the tuples of a definition's relations
 // before it. After the entities above, a graph has one block per collection of the definition, in collection order: one
-// entity per retained item of the collection's sequence, oldest first, with the collection's entity role and its item's
-// source index as entity_ref. Such a batch has the arrays of logical_signature(schema) in its result order: the arrays
+// entity per retained row of the collection's input, oldest first, with the collection's entity role and the row's
+// index as entity_ref. Such a batch has the arrays of logical_signature(schema) in its result order: the arrays
 // above, then per collection (in name order)
 //   <name>_offsets       I   [G + 1]   graph g's entities of the collection are entries [offsets[g], offsets[g + 1])
 //   <name>_entity        I   [C]       the batch-global id of each
@@ -180,9 +180,9 @@ namespace mymyr::encoding
 /// The graphs of a horizon batch: G graphs, each a root state and the nodes below it, as rows of one state batch, and
 /// the edges between the nodes. The rows of graph g are [node_offsets[g], node_offsets[g + 1]) of `nodes`; the first of
 /// them is the graph's root, so every graph has at least one node, and node k of graph g is row node_offsets[g] + k.
-/// The edges of graph g are the entries [edge_offsets[g], edge_offsets[g + 1]) of the edge arrays: edge e leads from node
-/// edge_src[e] to node edge_dst[e] (graph-local node indices) by the ground action of schema edge_schema[e] with the
-/// objects edge_binding[e * label_width ...] (the first arity-of-the-schema entries; the others are not read). The
+/// The edges of graph g are the entries [edge_offsets[g], edge_offsets[g + 1]) of the edge arrays: edge e leads from
+/// node edge_src[e] to node edge_dst[e] (graph-local node indices) by the ground action of schema edge_schema[e] with
+/// the objects edge_binding[e * label_width ...] (the first arity-of-the-schema entries; the others are not read). The
 /// edges are given as they are: a node may have several incoming edges, or none. rl::expand's rows have this form
 /// (schema, binding, label_width).
 /// `node_offsets` and `edge_offsets` start at 0. `edge_schema` and `edge_binding` are needed only for a schema with

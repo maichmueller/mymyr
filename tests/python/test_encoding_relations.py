@@ -13,7 +13,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from mymyr.encoding import EncodingSpec, FlatBatch, FlatRelationEncoder, SequenceRing, collate
+from mymyr.encoding import EncodingSpec, FlatBatch, FlatRelationEncoder, RowRing, collate
 
 from conftest import ROOT, walk
 
@@ -52,12 +52,13 @@ def definition(spec=None):
     h["kept_on"] = spec.relation("kept_on", each=kept_on, slots=kept_on.objects)
     clear = spec.state.facts("clear", arity=1)
     h["clear_now"] = spec.relation("clear_now", each=clear, slots=clear.objects)
-    candidates = h["candidates"] = spec.input.object_rows("candidates", arity=2)
-    h["proposed"] = spec.relation("proposed", each=candidates, slots=candidates.objects)
-    h["proposed_twice"] = spec.relation("proposed_twice", each=candidates, slots=(candidates.objects, candidates.objects))
-    picks = h["picks"] = spec.input.object_rows("picks", arity=1, optional=True)
-    h["picked"] = spec.relation("picked", each=picks, slots=picks.objects)
-    trace = h["trace"] = spec.input.sequence("trace", keep_last=KEEP)
+    candidates = h["candidates"] = spec.input.rows("candidates")
+    h["proposed"] = spec.relation("proposed", each=candidates, slots=candidates.objects("objects", 2))
+    pair = candidates.objects("objects", 2)
+    h["proposed_twice"] = spec.relation("proposed_twice", each=candidates, slots=(pair, pair))
+    picks = h["picks"] = spec.input.rows("picks", optional=True)
+    h["picked"] = spec.relation("picked", each=picks, slots=picks.objects("objects"))
+    trace = h["trace"] = spec.input.rows("trace", keep_last=KEEP)
     step = h["step"] = spec.entities("step", trace,
                                      fields={"dt": trace.field("dt"), "act": trace.field("act")})
     h["step_item"] = spec.relation("step_item", each=trace, slots=step[trace.item])
@@ -200,7 +201,7 @@ def call_inputs(h, rows, H, K, ring, width):
     else:
         inputs["picks"] = None
     if ring:
-        inputs[h["trace"]] = SequenceRing(count, head, dt=dt, act=act)
+        inputs[h["trace"]] = RowRing(count, head, dt=dt, act=act)
     else:
         inputs["trace"] = (count, act, dt)  # the fields in name order
     return inputs
@@ -300,7 +301,7 @@ def test_a_batch_encoded_into_again_has_the_changed_inputs(table):
         if value is None:
             continue
         old = inputs[key]
-        if isinstance(value, SequenceRing):
+        if isinstance(value, RowRing):
             for a, b in ((old.count, value.count), (old.head, value.head), (old.fields["dt"], value.fields["dt"]),
                          (old.fields["act"], value.fields["act"])):
                 a[...] = b
@@ -326,9 +327,9 @@ def test_a_batch_without_rows_needs_no_inputs(table, dev):
     states, ids = np.zeros((0, table.words), np.uint64), np.zeros(0, np.int32)
 
     def tensors(value):
-        if isinstance(value, SequenceRing):
-            return SequenceRing(tensors(value.count), tensors(value.head),
-                                **{name: tensors(field) for name, field in value.fields.items()})
+        if isinstance(value, RowRing):
+            return RowRing(tensors(value.count), tensors(value.head),
+                           **{name: tensors(field) for name, field in value.fields.items()})
         if isinstance(value, tuple):
             return tuple(tensors(x) for x in value)
         if value is None:
@@ -369,7 +370,7 @@ def test_malformed_inputs_raise_naming_the_row_and_the_input(table):
         i["candidates"][1][0, 0] = (0, n0)
 
     refused(bad_object, f"has the object {n0} in column 1 of its live row 0")
-    refused(lambda i: i[h["trace"]].fields.pop("act"), "the field 'act' of the input 'trace' is missing")
+    refused(lambda i: i[h["trace"]].fields.pop("act"), "the column 'act' of the input 'trace' is missing")
     refused(lambda i: i.pop(h["previous"]), "the input 'previous' is required")
     refused(lambda i: i.update(unknown=None), "the definition has no input 'unknown'")
     refused(lambda i: i.update({h["step"]: None}), "is an input of the definition, not 'step'", TypeError)
@@ -419,7 +420,7 @@ def test_a_definition_of_a_collection_alone_writes_its_entities_and_fields(table
     """A definition without relations, its trace's retained items the entities of a collection: each graph has its
     objects and the collection's entities after them, with their fields, eagerly and within capacities."""
     spec = EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=KEEP)
+    trace = spec.input.rows("trace", keep_last=KEEP)
     spec.entities("step", trace, fields={"dt": trace.field("dt"), "act": trace.field("act")})
     custom = FlatRelationEncoder(table, spec=spec, **physical)
     rows = random_rows(table, random.Random(f"alone-{ring}"), 7, 5, 1, picks=False)
@@ -495,7 +496,7 @@ def prefixed(table, seed=11):
     other's arrays (a_b_x, a_b_offsets), and a call of four rows: (spec, (s1, s2), rows, inputs by handle, what each
     collection holds per graph)."""
     spec = EncodingSpec()
-    s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
+    s1, s2 = spec.input.rows("s1", keep_last=3), spec.input.rows("s2", keep_last=3)
     a = spec.entities("a", s1, fields={"b_x": s1.field("x")})
     ab = spec.entities("a_b", s2, fields={"y": s2.field("y")})
     spec.relation("r1", each=s1, slots=a[s1.item])
@@ -586,7 +587,7 @@ def test_a_horizon_encodes_alike_after_a_definition_with_a_collection_on_the_sam
     view = encoding.horizon(task, [task.initial_state], depth=1)
     before = horizon.encode(view)
     spec = EncodingSpec()
-    s = spec.input.sequence("s", keep_last=3)
+    s = spec.input.rows("s", keep_last=3)
     c = spec.entities("c", s, fields={"x": s.field("x")})
     spec.relation("item", each=s, slots=c[s.item])
     custom = FlatRelationEncoder(task, spec=spec)
@@ -605,7 +606,7 @@ def test_a_sequence_without_field_arrays_gives_its_collection_no_entities(given,
     reads the sequence, has no entities, as when the sequence is given with counts of 0 and its fields."""
     task = mymyr.Task.from_pddl(BLOCKS / "domain.pddl", BLOCKS / "smedium.pddl").frozen()
     spec = EncodingSpec()
-    s = spec.input.sequence("s", keep_last=4, optional=True)
+    s = spec.input.rows("s", keep_last=4, optional=True)
     c = spec.entities("c", s, fields={"x": s.field("dt")})
     spec.relation("item", each=s, slots=c[s.item])
     clear = spec.state.facts("clear", arity=1)

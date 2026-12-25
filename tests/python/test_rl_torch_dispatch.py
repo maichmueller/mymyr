@@ -188,7 +188,7 @@ def test_step_into_invalidates_saved_tensors(final):
 
     spec = encoding.EncodingSpec()
     inputs = {spec.input.state_words("previous"): rl.PreviousObservation(),
-              spec.input.sequence("trace", keep_last=2): rl.TransitionRecorder(3)}
+              spec.input.rows("trace", keep_last=2): rl.TransitionRecorder(3)}
     table = rl.TaskTable([text_task("gripper__prob05"), text_task("gripper__prob05")])
     env = rt.BatchedEnv(table, 4, goals=True, track_visited=True, max_steps=3, obs_inputs=inputs, costs=True)
     try:

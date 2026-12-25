@@ -85,6 +85,11 @@ an encode call from the inputs of an observation.
 
 A definition declares [node sets](encoding.md#node-sets) over facts, goal and subgoal literals, actions and the rows of
 its inputs, and a relation takes any number of nodes of any of them, on the CPU, on CUDA devices, in torch and in JAX.
+One declaration, `spec.input.rows(name)`, stands for lists of objects, sequences and [rows that refer to each
+other](encoding.md#rows-that-refer-to-each-other), to actions and to goal literals; `spec.input.tree()` for [search
+trees](encoding.md#trees), so that a tree encoding can be written as a definition; and
+[`spec.actions.after`](encoding.md#the-states-after-the-actions) for what each action changes. Rows may be padded,
+ragged or a ring. References, states of rows, views and the states after the actions are encoded on the CPU.
 Definitions stored by an earlier release load with the same fingerprint, relations and batches.
 
 The [call of an encoder](encoding.md#the-call-of-a-relation-definition) with goals or subgoal layers has the optional
@@ -95,9 +100,14 @@ of a definition can no longer have one of these two names.
 | Before | Now |
 |---|---|
 | `spec.relation(name, each=, slots=spec.slots(a, b))` | `spec.relation(name, each, a + b)`, or a tuple of slots |
+| `spec.input.object_rows(name, arity=2)`, `rows.objects` | `rows = spec.input.rows(name)`, `rows.objects("objects", 2)` |
+| `spec.input.sequence(name, keep_last=)`, `seq.item` in a node | `spec.input.rows(name, keep_last=)`, the rows themselves |
+| `signed_atom_masks`, `tagged_bindings(...).bindings(...)` of a sequence | `signed_masks`, `bindings(...).of(...)` |
+| `SequenceRing(count, head, **fields)` | `RowRing(count, head, **columns)`, with `first=` for references |
+| `event_relations(...)` with a target per tuple | also `event="name"`: a node per literal and action of the log |
 | `step = spec.entities(...)`, `step[...]` of the item of a sequence | the same; `step` is a `NodeSet`, and `step[facts]` names the node of a literal's item, too |
 | `spec.collection(name)`, `batch.collection(name)` | `spec.nodes[name]`, `batch.nodes(name)`, with the sets of a preset |
-| `sequence.source_index` as a field | the `entity_ref` of the nodes |
+| `source_index` as a field | the `entity_ref` of the nodes |
 | `spec.predicate_slots(...)`, `spec.binding_slots(...)` | `facts.objects`, `actions.objects`; `objects_as("arity0")` for another nullary policy |
 | `relation.prepend_tuple_target(group)` | `event_relations(..., targets=True)` for an event log; else `spec.targets(group, nodes)` |
 | `ItemFacts`, `ItemBindings`, `Collection`, `EntityRef` | `Facts`, `BindingItems`, `NodeSet`, `NodeRef` |

@@ -311,12 +311,12 @@ struct type_caster<mymyr::python::ann::EncodingRelationKey>
 template<>
 struct type_caster<mymyr::python::ann::EncodingCollectionKey>
 {
-    static constexpr auto Name = const_name("Collection | str");
+    static constexpr auto Name = const_name("NodeSet | str");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingInputKey>
 {
-    static constexpr auto Name = const_name("StateWords | ObjectRows | SequenceInput | str");
+    static constexpr auto Name = const_name("StateWords | Rows | str");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingInputShape>
@@ -326,7 +326,7 @@ struct type_caster<mymyr::python::ann::EncodingInputShape>
 template<>
 struct type_caster<mymyr::python::ann::EncodingCapacity>
 {
-    static constexpr auto Name = const_name("int | dict[Collection | str, int]");
+    static constexpr auto Name = const_name("int | dict[NodeSet | str, int]");
 };
 template<>
 struct type_caster<mymyr::python::ann::EncodingRelationView>
@@ -1413,8 +1413,8 @@ u32 definition_index(const encoding::EncodingSchema& schema, nb::handle key, boo
                              .c_str());
 }
 
-/// The declared extent of each input of a custom schema's definition (capacity_bounds' input_shapes): K of object rows,
-/// H of a sequence, from an int or a shape whose second entry it is; empty for another schema.
+/// The declared rows of each input of a custom schema's definition (capacity_bounds' input_shapes), from an int or the
+/// shape [N, K, ...] of a column; empty for another schema.
 std::vector<u64> input_extents(const encoding::EncodingSchema& schema, const InputShapesArg& shapes)
 {
     if (!schema.custom())
@@ -1439,16 +1439,14 @@ std::vector<u64> input_extents(const encoding::EncodingSchema& schema, const Inp
                 out[k] = int_arg<u64>(value, what.c_str());
             else
                 throw nb::type_error(("mymyr: encoding: " + what +
-                                      " is K (object rows) or H (a sequence), or the shape of the input's objects "
-                                      "[N, K, arity] or fields [N, H]")
+                                      " is the most rows of a graph, an int, or the shape [N, K, ...] of a column of "
+                                      "the input")
                                          .c_str());
         }
     for (usize k = 0; k < out.size(); ++k)
         if (!seen[k] && program.inputs[k].kind != encoding::InputKind::StateWords)
             throw nb::value_error(("mymyr: encoding: the bounds of the definition need input_shapes['" +
-                                   program.inputs[k].name + "']: " +
-                                   (program.inputs[k].kind == encoding::InputKind::ObjectRows ? "K, its rows"
-                                                                                              : "H, its items"))
+                                   program.inputs[k].name + "']: the most rows of a graph")
                                       .c_str());
     return out;
 }
@@ -1766,7 +1764,8 @@ struct ImportedRows
     std::array<std::vector<i32>, 6> action_copies;     // the arrays of given action rows converted to int32
     bool actions_overflowed = false;                   // the given action rows did not fit their expansion: not encoded
     std::vector<encoding::InputArrays> spec_inputs;    // a custom schema: the inputs of its definition
-    std::vector<std::vector<const i32*>> spec_fields;  // the field arrays of each sequence input
+    std::vector<std::vector<const i32*>> spec_fields;  // the arrays of the columns of each input of rows
+    std::vector<std::vector<encoding::StateColumn>> spec_states;  // and its columns of states
     std::deque<std::vector<i32>> spec_copies;          // inputs converted to int32
     encoding::EncodeInput input;
 };
@@ -2060,224 +2059,291 @@ void run_on_pool(PyFlatEncoder& self, u32 threads, PoolArg pool_in, Work&& work)
     work(held ? *held->pool : *own);
 }
 
-/// Whether `value` is a sequence input in the ring layout: a mymyr.encoding.SequenceRing, or an object with its count,
-/// head and dict of fields (a recorder's mymyr.rl.Trace).
-bool is_sequence_ring(nb::handle value)
+/// Whether `value` gives rows in the ring form: a mymyr.encoding.RowRing, or an object with its count, head and dict of
+/// fields (a recorder's mymyr.rl.Trace).
+bool is_row_ring(nb::handle value)
 {
-    static const nb::handle ring =
-        nb::object(nb::module_::import_("mymyr.encoding._spec").attr("SequenceRing")).release();
+    static const nb::handle ring = nb::object(nb::module_::import_("mymyr.encoding._spec").attr("RowRing")).release();
     if (PyObject_IsInstance(value.ptr(), ring.ptr()) == 1)
         return true;
     return nb::hasattr(value, "count") && nb::hasattr(value, "head") && nb::hasattr(value, "fields") &&
            nb::isinstance<nb::dict>(value.attr("fields"));
 }
 
-/// The arrays of input `k` of the definition (`input`) from its value in encode's `inputs`, into rows.spec_inputs[k].
-void import_spec_input(ImportedRows& rows, const encoding::SpecProgram::Input& input, u32 k, nb::handle value, u64 G)
+/// The rows input `k` of the definition (`input`) from its value in encode's `inputs`, into rows.spec_inputs[k].
+class RowsImport
 {
-    encoding::InputArrays& a = rows.spec_inputs[k];
-    const i64 g = static_cast<i64>(G);
-    const std::string& name = input.name;
-    const auto ints = [&](nb::handle array, const std::string& what, std::initializer_list<i64> shape,
-                          std::vector<i64>* extents = nullptr)
-    { return rows.imports.ints32(array, what.c_str(), shape, rows.spec_copies.emplace_back(), extents); };
-    const auto refuse = [&](const std::string& forms)
-    { throw nb::type_error(("mymyr: encoding: the input '" + name + "' is " + forms).c_str()); };
-    const auto entry = [&](const nb::dict& d, const char* key) -> nb::object
-    { return d.contains(key) ? nb::borrow(d[key]) : nb::none(); };
-    const bool sequence_like = nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value);
-    switch (input.kind)
+public:
+    RowsImport(ImportedRows& rows, const encoding::SpecProgram::Input& input, u32 k, u64 graphs)
+        : m_rows(rows), m_input(input), m_arrays(rows.spec_inputs[k]), m_fields(rows.spec_fields[k]),
+          m_states(rows.spec_states[k]), m_graphs(static_cast<i64>(graphs)), m_columns(input.fields.size(), nb::none()),
+          m_parts(input.fields.size())
     {
-    case encoding::InputKind::StateWords:
-    {
-        std::vector<i64> lead;
-        u32 words = 0;
-        a.words = rows.imports.words_nd(value, name.c_str(), {g}, false, lead, words, &a.stride);
-        a.width = words;
-        return;
     }
-    case encoding::InputKind::ObjectRows:
+
+    void read(nb::handle value)
     {
-        constexpr const char* forms = "object rows: (count, objects) or {'count': count, 'objects': objects}, count "
-                                      "int32 [N] and objects int32 [N, K, arity]";
-        nb::object count, objects;
-        if (nb::isinstance<nb::dict>(value))
+        nb::object count = nb::none(), head = nb::none(), offsets = nb::none(), first = nb::none();
+        const auto control = [&](const nb::dict& d, const char* key, nb::object& out)
         {
-            const nb::dict d = nb::borrow<nb::dict>(value);
-            for (auto [key, item] : d)
-                if (!nb::isinstance<nb::str>(key) || (nb::cast<std::string>(key) != "count" &&
-                                                     nb::cast<std::string>(key) != "objects"))
-                    refuse(forms);
-            count = entry(d, "count");
-            objects = entry(d, "objects");
-        }
-        else if (sequence_like && nb::len(value) == 2)
-        {
-            count = nb::borrow(value[0]);
-            objects = nb::borrow(value[1]);
-        }
-        if (!count.is_valid() || count.is_none() || objects.is_none())
-            refuse(forms);
-        std::vector<i64> extents;
-        a.count = ints(count, name + ".count", {g});
-        a.objects = ints(objects, name + ".objects", {g, -1, static_cast<i64>(input.arity)}, &extents);
-        a.rows = static_cast<u64>(extents[1]);
-        return;
-    }
-    case encoding::InputKind::Sequence:
-    {
-        constexpr const char* forms =
-            "a sequence: (count, *fields) with its fields in name order, {'count': count, '<field>': values, ...} "
-            "with an optional 'head', or a mymyr.encoding.SequenceRing or a mymyr.rl.Trace; count int32 [N], fields "
-            "int32 [N, H]";
-        const usize F = input.fields.size();
-        nb::object count, head = nb::none();
-        std::vector<nb::object> fields(F, nb::none());
-        const auto named = [&](const nb::dict& d, bool keys_are_fields)
-        {
-            for (auto [key, item] : d)
-            {
-                const std::string field = nb::isinstance<nb::str>(key) ? nb::cast<std::string>(key) : std::string();
-                if (!keys_are_fields && (field == "count" || field == "head"))
-                    continue;
-                usize f = 0;
-                while (f < F && input.fields[f].name != field)
-                    ++f;
-                if (f == F)
-                    throw nb::value_error(("mymyr: encoding: the input '" + name + "' has no field " +
-                                           nb::cast<std::string>(nb::repr(key)))
-                                              .c_str());
-                fields[f] = nb::borrow(item);
-            }
+            if (d.contains(key))
+                out = nb::borrow(d[key]);
         };
-        if (is_sequence_ring(value))
+        const usize F = m_input.fields.size();
+        if (is_row_ring(value))
         {
             count = value.attr("count");
             head = value.attr("head");
-            named(nb::borrow<nb::dict>(value.attr("fields")), true);
+            if (nb::hasattr(value, "first"))
+                first = value.attr("first");
+            name_columns(nb::borrow<nb::dict>(value.attr("fields")), true);
         }
         else if (nb::isinstance<nb::dict>(value))
         {
             const nb::dict d = nb::borrow<nb::dict>(value);
-            count = entry(d, "count");
-            head = entry(d, "head");
-            named(d, false);
+            control(d, "count", count);
+            control(d, "head", head);
+            control(d, "offsets", offsets);
+            if (!has_column("first"))  // an older definition can have a column of that name
+                control(d, "first", first);
+            name_columns(d, false);
         }
-        else if (sequence_like && nb::len(value) == 1 + F)
+        else if ((nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value)) && nb::len(value) == 1 + F)
         {
             count = nb::borrow(value[0]);
             for (usize f = 0; f < F; ++f)
-                fields[f] = nb::borrow(value[1 + f]);
+                m_columns[f] = nb::borrow(value[1 + f]);
         }
-        if (!count.is_valid() || count.is_none())
-            refuse(forms);
-        a.count = ints(count, name + ".count", {g});
+        if (count.is_none() == offsets.is_none())
+            throw nb::type_error(
+                ("mymyr: encoding: the input '" + m_input.name +
+                 "' is rows: (count, *columns) with its columns in name order, {'count': count, '<column>': values, "
+                 "...} with an optional 'head' and 'first', {'offsets': "
+                 "offsets, '<column>': values, ...}, or a mymyr.encoding.RowRing or a mymyr.rl.Trace; count int32 [N], "
+                 "offsets int32 [N + 1], a column [N, K, ...], or [offsets[N], ...] with offsets")
+                    .c_str());
+        m_ragged = !offsets.is_none();
+        if (m_ragged)
+            m_arrays.offsets = ints(offsets, "offsets", {m_graphs + 1});
+        else
+            m_arrays.count = ints(count, "count", {m_graphs});
         if (!head.is_none())
-            a.head = ints(head, name + ".head", {g});
-        std::vector<const i32*>& arrays = rows.spec_fields[k];
-        arrays.assign(F, nullptr);
-        i64 H = -1;
-        // the parts of a field of signed masks or a tagged binding: a dict of them, or a tuple in this order
-        const auto parts = [&](const nb::object& value, const std::string& field,
-                               std::initializer_list<const char*> keys, usize required)
-        {
-            std::vector<nb::object> out(keys.size(), nb::none());
-            const std::string what = "mymyr: encoding: the field '" + field + "' of the input '" + name + "' ";
-            if (nb::isinstance<nb::dict>(value))
-            {
-                const nb::dict d = nb::borrow<nb::dict>(value);
-                for (auto [key, item] : d)
-                {
-                    const auto at = std::ranges::find_if(keys, [&](const char* k)
-                                                         { return nb::isinstance<nb::str>(key) &&
-                                                                  nb::cast<std::string>(key) == k; });
-                    if (at == keys.end())
-                        throw nb::value_error((what + "has no part " + nb::cast<std::string>(nb::repr(key))).c_str());
-                    out[static_cast<usize>(at - keys.begin())] = nb::borrow(item);
-                }
-            }
-            else if ((nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value)) &&
-                     nb::len(value) >= required && nb::len(value) <= keys.size())
-                for (usize i = 0; i < nb::len(value); ++i)
-                    out[i] = nb::borrow(value[i]);
-            for (usize i = 0; i < required; ++i)
-                if (out[i].is_none())
-                    throw nb::value_error(
-                        (what + "is missing its '" + std::string(*(keys.begin() + i)) + "' array").c_str());
-            return out;
-        };
+            m_arrays.head = ints(head, "head", {m_graphs});
+        if (!first.is_none())
+            m_arrays.first = ints(first, "first", {m_graphs});
+        m_fields.assign(F, nullptr);
         for (usize f = 0; f < F; ++f)
+            column(f);
+        if (m_input.list_arity() != 0)
         {
-            const std::string& field = input.fields[f].name;
-            if (fields[f].is_none())
-                throw nb::value_error(("mymyr: encoding: the field '" + field + "' of the input '" + name +
-                                       "' is missing")
-                                          .c_str());
-            std::vector<i64> extents;
-            switch (input.fields[f].type)
-            {
-            case encoding::FieldType::I32:
-                arrays[f] = ints(fields[f], name + "." + field, {g, H}, &extents);
-                H = extents[1];
-                break;
-            case encoding::FieldType::SignedMasks:
-            {
-                const std::vector<nb::object> masks =
-                    parts(fields[f], field, {"pos", "neg", "derived_pos", "derived_neg"}, 2);
-                const auto words = [&](const nb::object& array, const char* part, u64& stride, u32& width)
-                {
-                    std::vector<i64> lead;
-                    const u64* data = rows.imports.words_nd(array, (name + "." + field + "." + part).c_str(), {g, H},
-                                                            false, lead, width);
-                    H = lead[1];
-                    stride = static_cast<u64>(H) * width;
-                    return data;
-                };
-                a.masks.pos = words(masks[0], "pos", a.masks.stride, a.masks.words);
-                u64 stride = 0;
-                u32 width = 0;
-                a.masks.neg = words(masks[1], "neg", stride, width);
-                if (width != a.masks.words)
-                    throw nb::value_error(("mymyr: encoding: the masks of the field '" + field + "' of the input '" +
-                                           name + "' have different widths")
-                                              .c_str());
-                if (!masks[2].is_none() || !masks[3].is_none())
-                {
-                    if (masks[2].is_none() || masks[3].is_none())
-                        throw nb::value_error(("mymyr: encoding: the field '" + field + "' of the input '" + name +
-                                               "' needs both derived masks or neither")
-                                                  .c_str());
-                    a.masks.derived_pos = words(masks[2], "derived_pos", a.masks.derived_stride,
-                                                a.masks.derived_words);
-                    a.masks.derived_neg = words(masks[3], "derived_neg", stride, width);
-                    if (width != a.masks.derived_words)
-                        throw nb::value_error(("mymyr: encoding: the derived masks of the field '" + field +
-                                               "' of the input '" + name + "' have different widths")
-                                                  .c_str());
-                }
-                break;
-            }
-            case encoding::FieldType::TaggedBinding:
-            {
-                const std::vector<nb::object> tagged = parts(fields[f], field, {"schema", "binding"}, 2);
-                a.schema = ints(tagged[0], name + "." + field + ".schema", {g, H}, &extents);
-                H = extents[1];
-                a.binding = ints(tagged[1], name + "." + field + ".binding", {g, H, -1}, &extents);
-                a.binding_width = static_cast<u32>(extents[2]);
-                break;
-            }
-            }
+            m_arrays.objects = m_fields[0];
+            m_arrays.rows = static_cast<u64>(m_extent);
+            return;
         }
-        // a sequence without fields has no physical items: its counts are bounded by int32 alone
-        a.items = F == 0 ? static_cast<u64>(std::numeric_limits<i32>::max()) : static_cast<u64>(H);
-        a.fields = F == 0 ? nullptr : arrays.data();
-        return;
+        // rows without columns have no arrays: their counts are bounded by int32 alone
+        m_arrays.items = F == 0 ? static_cast<u64>(std::numeric_limits<i32>::max()) : static_cast<u64>(m_extent);
+        m_arrays.fields = F == 0 ? nullptr : m_fields.data();
+        m_arrays.states = m_states.empty() ? nullptr : m_states.data();
     }
+
+private:
+    [[nodiscard]] bool has_column(std::string_view name) const
+    { return std::ranges::any_of(m_input.fields, [&](const auto& f) { return f.name == name; }); }
+    [[nodiscard]] std::string column_text(const std::string& column) const
+    { return "mymyr: encoding: the column '" + column + "' of the input '" + m_input.name + "' "; }
+
+    /// The arrays of the columns of `d`: by name, or by `<column>.<part>` for a column of several arrays.
+    void name_columns(const nb::dict& d, bool columns_alone)
+    {
+        for (auto [key, item] : d)
+        {
+            const std::string name = nb::isinstance<nb::str>(key) ? nb::cast<std::string>(key) : std::string();
+            if (!columns_alone && !has_column(name) &&
+                (name == "count" || name == "head" || name == "offsets" || name == "first"))
+                continue;
+            const usize dot = name.find('.');
+            const std::string_view column = std::string_view(name).substr(0, dot);
+            const auto at = std::ranges::find_if(m_input.fields, [&](const auto& f) { return f.name == column; });
+            if (at == m_input.fields.end())
+                throw nb::value_error(("mymyr: encoding: the input '" + m_input.name + "' has no column " +
+                                       nb::cast<std::string>(nb::repr(key)))
+                                          .c_str());
+            const usize f = static_cast<usize>(at - m_input.fields.begin());
+            if (dot == std::string::npos)
+                m_columns[f] = nb::borrow(item);
+            else
+                m_parts[f][nb::str(name.substr(dot + 1).c_str())] = item;
+        }
     }
+
+    const i32* ints(nb::handle array, const std::string& part, std::initializer_list<i64> shape,
+                    std::vector<i64>* extents = nullptr)
+    {
+        return m_rows.imports.ints32(array, (m_input.name + "." + part).c_str(), shape,
+                                     m_rows.spec_copies.emplace_back(), extents);
+    }
+    /// An int32 column with the trailing extents `tail` (-1: any).
+    const i32* int_column(nb::handle array, const std::string& part, std::optional<i64> tail, i64* width = nullptr)
+    {
+        std::vector<i64> extents;
+        const i32* data = nullptr;
+        if (m_ragged)
+            data = tail ? ints(array, part, {m_extent, *tail}, &extents) : ints(array, part, {m_extent}, &extents);
+        else
+            data = tail ? ints(array, part, {m_graphs, m_extent, *tail}, &extents)
+                        : ints(array, part, {m_graphs, m_extent}, &extents);
+        m_extent = extents[m_ragged ? 0 : 1];
+        if (width)
+            *width = extents.back();
+        return data;
+    }
+    /// A column of words, `width` of them per row.
+    const u64* word_column(nb::handle array, const std::string& part, u32& width)
+    {
+        std::vector<i64> lead;
+        const std::string name = m_input.name + "." + part;
+        const u64* data = m_ragged ? m_rows.imports.words_nd(array, name.c_str(), {m_extent}, false, lead, width)
+                                   : m_rows.imports.words_nd(array, name.c_str(), {m_graphs, m_extent}, false, lead,
+                                                             width);
+        m_extent = lead[m_ragged ? 0 : 1];
+        return data;
+    }
+
+    /// The arrays of column f, which has the parts `keys` of which the first `required` must be given: a dict of them,
+    /// a tuple in this order, or the arrays given as `<column>.<part>`.
+    std::vector<nb::object> parts(usize f, std::initializer_list<const char*> keys, usize required) const
+    {
+        const std::string& column = m_input.fields[f].name;
+        const nb::object& value = m_columns[f];
+        std::vector<nb::object> out(keys.size(), nb::none());
+        const auto named = [&](const nb::dict& d)
+        {
+            for (auto [key, item] : d)
+            {
+                const auto at = std::ranges::find_if(keys, [&](const char* k)
+                                                     { return nb::isinstance<nb::str>(key) &&
+                                                              nb::cast<std::string>(key) == k; });
+                if (at == keys.end())
+                    throw nb::value_error(
+                        (column_text(column) + "has no part " + nb::cast<std::string>(nb::repr(key))).c_str());
+                out[static_cast<usize>(at - keys.begin())] = nb::borrow(item);
+            }
+        };
+        if (nb::isinstance<nb::dict>(value))
+            named(nb::borrow<nb::dict>(value));
+        else if ((nb::isinstance<nb::tuple>(value) || nb::isinstance<nb::list>(value)) && nb::len(value) >= required &&
+                 nb::len(value) <= keys.size())
+            for (usize i = 0; i < nb::len(value); ++i)
+                out[i] = nb::borrow(value[i]);
+        named(m_parts[f]);
+        for (usize i = 0; i < required; ++i)
+            if (out[i].is_none())
+                throw nb::value_error(
+                    (column_text(column) + "is missing its '" + std::string(*(keys.begin() + i)) + "' array").c_str());
+        return out;
+    }
+
+    void column(usize f)
+    {
+        const encoding::SpecProgram::Field& field = m_input.fields[f];
+        const std::string& name = field.name;
+        if (m_columns[f].is_none() && nb::len(m_parts[f]) == 0)
+            throw nb::value_error(
+                ("mymyr: encoding: the column '" + name + "' of the input '" + m_input.name + "' is missing").c_str());
+        switch (field.type)
+        {
+        case encoding::FieldType::I32:
+        case encoding::FieldType::Ref: m_fields[f] = int_column(m_columns[f], name, std::nullopt); return;
+        case encoding::FieldType::Objects:
+            m_fields[f] = int_column(m_columns[f], name, static_cast<i64>(field.arity));
+            return;
+        case encoding::FieldType::States: return states(f);
+        case encoding::FieldType::SignedMasks: return masks(f);
+        case encoding::FieldType::TaggedBinding:
+        {
+            const std::vector<nb::object> tagged = parts(f, {"schema", "binding"}, 2);
+            m_arrays.schema = int_column(tagged[0], name + ".schema", std::nullopt);
+            i64 width = 0;
+            m_arrays.binding = int_column(tagged[1], name + ".binding", -1, &width);
+            m_arrays.binding_width = static_cast<u32>(width);
+            return;
+        }
+        }
+    }
+
+    void states(usize f)
+    {
+        const std::string& name = m_input.fields[f].name;
+        if (m_columns[f].is_none())
+            throw nb::value_error((column_text(name) + "is missing its words").c_str());
+        nb::object derived = nb::none();
+        for (auto [key, item] : m_parts[f])
+        {
+            if (nb::cast<std::string>(key) != "derived")
+                throw nb::value_error(
+                    (column_text(name) + "has no part " + nb::cast<std::string>(nb::repr(key))).c_str());
+            derived = nb::borrow(item);
+        }
+        m_states.resize(m_input.fields.size());
+        encoding::StateColumn& c = m_states[f];
+        c.words = word_column(m_columns[f], name, c.width);
+        c.stride = c.width;
+        if (derived.is_none())
+            return;
+        c.derived = word_column(derived, name + ".derived", c.derived_width);
+        c.derived_stride = c.derived_width;
+    }
+
+    void masks(usize f)
+    {
+        const std::string& name = m_input.fields[f].name;
+        encoding::LayerInput& m = m_arrays.masks;
+        const std::vector<nb::object> masks = parts(f, {"pos", "neg", "derived_pos", "derived_neg"}, 2);
+        const auto pair = [&](const nb::object& pos, const nb::object& neg, const std::string& prefix, const u64*& p,
+                              const u64*& n, u32& width, u64& stride)
+        {
+            p = word_column(pos, name + "." + prefix + "pos", width);
+            u32 other = 0;
+            n = word_column(neg, name + "." + prefix + "neg", other);
+            if (other != width)
+                throw nb::value_error((column_text(name) + "has " + (prefix.empty() ? "" : "derived ") +
+                                       "masks of different widths")
+                                          .c_str());
+            stride = static_cast<u64>(m_extent) * width;
+        };
+        pair(masks[0], masks[1], "", m.pos, m.neg, m.words, m.stride);
+        if (masks[2].is_none() != masks[3].is_none())
+            throw nb::value_error((column_text(name) + "needs both derived masks or neither").c_str());
+        if (!masks[2].is_none())
+            pair(masks[2], masks[3], "derived_", m.derived_pos, m.derived_neg, m.derived_words, m.derived_stride);
+    }
+
+    ImportedRows& m_rows;
+    const encoding::SpecProgram::Input& m_input;
+    encoding::InputArrays& m_arrays;
+    std::vector<const i32*>& m_fields;
+    std::vector<encoding::StateColumn>& m_states;
+    i64 m_graphs = 0;
+    i64 m_extent = -1;  // the rows of a graph, or in the ragged form of all graphs
+    bool m_ragged = false;
+    std::vector<nb::object> m_columns;  // the value of each column
+    std::vector<nb::dict> m_parts;      // the arrays given as <column>.<part>
+};
+
+/// The arrays of input `k` of the definition (`input`) from its value in encode's `inputs`, into rows.spec_inputs[k].
+void import_spec_input(ImportedRows& rows, const encoding::SpecProgram::Input& input, u32 k, nb::handle value,
+                       u64 graphs)
+{
+    if (input.kind == encoding::InputKind::Rows)
+        return RowsImport(rows, input, k, graphs).read(value);
+    encoding::InputArrays& a = rows.spec_inputs[k];
+    std::vector<i64> lead;
+    a.words =
+        rows.imports.words_nd(value, input.name.c_str(), {static_cast<i64>(graphs)}, false, lead, a.width, &a.stride);
 }
 
-/// The inputs of a custom schema's definition from encode's `inputs` (a dict from an input handle or name to its arrays)
-/// into rows.input; nothing for another schema (encode refuses inputs given to it).
+/// The inputs of a custom schema's definition from encode's `inputs` (a dict from an input handle or name to its
+/// arrays) into rows.input; nothing for another schema (encode refuses inputs given to it).
 void import_spec_inputs(ImportedRows& rows, const encoding::EncodingSchema& schema, const InputsArg& inputs)
 {
     if (!schema.custom())
@@ -2286,6 +2352,7 @@ void import_spec_inputs(ImportedRows& rows, const encoding::EncodingSchema& sche
     const u32 n = static_cast<u32>(program.inputs.size());
     rows.spec_inputs.assign(n, encoding::InputArrays{});
     rows.spec_fields.assign(n, {});
+    rows.spec_states.assign(n, {});
     std::vector<u8> seen(n, 0);
     if (inputs)
         for (auto [key, value] : *inputs)
@@ -2556,13 +2623,48 @@ void need_previous(const encoding::EncodingSchema& schema, bool given, bool deri
                               "compares with them (goal_derivations, nodes and targets name no added or kept part)");
 }
 
+/// Replaces the groups of inputs (`{"tree": {"nodes": ..., "edges": ...}}`, a HorizonView) by the inputs of their
+/// names, and takes the states and task ids of a call without `states` from its tree
+/// (mymyr.encoding._spec.call_inputs).
+void resolve_input_groups(const encoding::EncodingSchema& schema, StatesLike& states, TaskIdsArg& task_ids,
+                          InputsArg& inputs)
+{
+    const auto names_group = [&](nb::handle key)
+    {
+        if (!nb::isinstance<nb::str>(key))
+            return false;
+        const std::string prefix = nb::cast<std::string>(key) + ".";
+        return std::ranges::any_of(schema.spec()->inputs, [&](const auto& in) { return in.name.starts_with(prefix); });
+    };
+    bool groups = false;
+    if (inputs && schema.custom())
+        for (auto [key, value] : *inputs)
+            groups = groups || names_group(key);
+    if (!groups)
+    {
+        if (states.is_none())
+            throw nb::type_error(
+                "mymyr: encoding: the call needs the states of its rows (only a tree supplies its own)");
+        return;
+    }
+    std::vector<std::string> names;
+    for (const encoding::SpecProgram::Input& in : schema.spec()->inputs)
+        names.push_back(in.name);
+    const nb::object out =
+        nb::module_::import_("mymyr.encoding._spec").attr("call_inputs")(states, task_ids, *inputs, names);
+    states = StatesLike(nb::object(out[0]));
+    task_ids = TaskIdsArg(nb::object(out[1]));
+    inputs = nb::cast<InputsArg>(nb::object(out[2]));
+}
+
 /// The rows of a call that has device arrays are encoded on the device (mymyr.encoding._device).
 Arg<ann::EncodingBatch> encode(PyFlatEncoder& self, StatesLike state_arg, TaskIdsArg task_ids, DerivedArg derived_arg,
                                GoalsArg goals_arg, ActionsArg actions_arg, SubgoalsArg subgoals_arg,
                                HistoryArg history_arg, Arg<ann::Framework> framework, IntArg threads_in,
                                PoolArg pool_in, CapacitiesArg capacities_in, Arg<PyFlatBatch> into,
-                               const InputsArg& inputs, StatesLike previous_arg, DerivedArg previous_derived_arg)
+                               InputsArg inputs, StatesLike previous_arg, DerivedArg previous_derived_arg)
 {
+    resolve_input_groups(self.encoder->schema(), state_arg, task_ids, inputs);
     const u32 threads = threads_arg(threads_in);
     need_previous(self.encoder->schema(), !previous_arg.is_none(), !previous_derived_arg.is_none());
     if (inputs && inputs->size() != 0 && !self.encoder->schema().custom())
@@ -3137,9 +3239,10 @@ PyFlatBatch flush_stream(Py& self, Arg<ann::Framework> framework, IntArg threads
 /// them and the inputs of a custom schema's definition.
 void import_stream_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, StatesLike states,
                         TaskIdsArg task_ids, DerivedArg derived, GoalsArg goals, ActionsArg actions,
-                        SubgoalsArg subgoals, HistoryArg history, const InputsArg& inputs, StatesLike previous,
+                        SubgoalsArg subgoals, HistoryArg history, InputsArg inputs, StatesLike previous,
                         DerivedArg previous_derived)
 {
+    resolve_input_groups(encoder.schema(), states, task_ids, inputs);
     if (inputs && inputs->size() != 0 && !encoder.schema().custom())
         throw nb::value_error(
             "mymyr: encoding: inputs are given, but the encoder's schema binds no relation definition with inputs");
@@ -3191,7 +3294,7 @@ constexpr const char* k_row_inputs_doc =
     "With `actions`, the rows of the expansion belong to the states of this call, in order (`actions.num_states` equals "
     "the number of rows): the stream keeps their schemas and bindings, graph by graph. With a custom schema, "
     "`inputs` gives the inputs of its definition as in `encode` (every row of the stream gives the same ones): the "
-    "stream keeps each row's state words, live object rows and retained items, a ring's items in logical order. "
+    "stream keeps each row's state words and retained rows, a ring's in logical order. "
     "`previous` and `previous_derived` are as in `encode`: the stream of an encoder that `reads_previous` keeps the "
     "state before each row. ";
 }  // namespace
@@ -4629,22 +4732,22 @@ void bind_encoding(nb::module_& parent)
         "exact in `exact`. actions: the rows bring expansion rows (obs_actions=True): the action relations get the "
         "ground actions that the delete relaxation reaches, and the dict 'successors' with drop_noops "
         "(obs_drop_noops=True). history: with history relations, the most steps of a row (0: history_max_steps). "
-        "input_shapes: for a schema bound to a relation definition, the extent of each object-rows and sequence "
-        "input, by handle or name: K rows or H items, or the shape of the input's objects [N, K, arity] or fields "
-        "[N, H]; the dict then has 'collections', the entities of each collection by name, for capacities.");
+        "input_shapes: for a schema bound to a relation definition, the most rows that a graph has in each input of "
+        "rows, by handle or name: an int, or the shape [N, K, ...] of a column; the dict then has 'collections', the "
+        "entities of each collection by name, for capacities.");
     encoder_class
-        .def("encode", &encode, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
-             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
-             "framework"_a = nb::none(), "threads"_a = 1, "pool"_a = nb::none(),
+        .def("encode", &encode, "states"_a = nb::none(), "task_ids"_a = nb::none(), nb::kw_only(),
+             "derived"_a = nb::none(), "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(),
+             "history"_a = nb::none(), "framework"_a = nb::none(), "threads"_a = 1, "pool"_a = nb::none(),
              "capacities"_a = nb::none(), "into"_a = nb::none(), "inputs"_a = nb::none(), "previous"_a = nb::none(),
              "previous_derived"_a = nb::none(),
-             "Encodes the rows `states` (an array of state words [N, W] of any DLPack framework, u64 words or u32 halves "
-             "[N, 2W], or a State or list of States) into one graph each. task_ids: the instance of each row (required "
-             "for a table of several instances). previous: the state before each row, in the form of the states, for "
-             "an encoder with added or kept parts of the goals (`reads_previous`), which needs it, and for no other "
-             "one: the goals of a row are compared with the same goals in it. At the first state of an episode pass "
-             "the state itself: then no goal is newly satisfied or unsatisfied. previous_derived: their derived "
-             "atom words, as `derived`. derived: the derived atom words of each row [N, D] (default: evaluated "
+             "Encodes the rows `states` (an array of state words [N, W] of any DLPack framework, u64 words or u32 "
+             "halves [N, 2W], or a State or list of States) into one graph each. task_ids: the instance of each row "
+             "(required for a table of several instances). previous: the state before each row, in the form of the "
+             "states, for an encoder with added or kept parts of the goals (`reads_previous`), which needs it, and for "
+             "no other one: the goals of a row are compared with the same goals in it. At the first state of an "
+             "episode pass the state itself: then no goal is newly satisfied or unsatisfied. previous_derived: their "
+             "derived atom words, as `derived`. derived: the derived atom words of each row [N, D] (default: evaluated "
              "here). goals: a goal for every row instead of its instance's goal, (goal_pos, goal_neg) or "
              "(goal_pos, goal_neg, goal_derived_pos, goal_derived_neg): masks over the fluent (derived) atom slots "
              "[N, W] ([N, D]), or [1, W] for one goal shared by all rows, as `rl.goal_masks` returns them, or the "
@@ -4692,32 +4795,33 @@ void bind_encoding(nb::module_& parent)
              "capacities: a dict with the keys 'graphs', 'entities', 'args' (and 'targets' with `targets`, "
              "'history' with history, 'numeric' with numeric values, 'static_instances' and 'static_args' with "
              "statics='shared'); the batch then has relation_args, the entity arrays, the target arrays, the "
-             "history arrays and numeric_values of exactly the capacities' sizes (the first sizes['entities'] / sizes['args'] / "
-             "sizes['targets'] / sizes['history'] entries hold the encoding, the rest is "
-             "zero) and `sizes` reports the true sizes. The Simple arrays have 'entities' + 'args' nodes and 2 * 'args' "
-             "edges (edge_index is [2, 2 * 'args']), the first sizes['entities'] + sizes['tuples'] nodes and "
+             "history arrays and numeric_values of exactly the capacities' sizes (the first sizes['entities'] / "
+             "sizes['args'] / sizes['targets'] / sizes['history'] entries hold the encoding, the rest is "
+             "zero) and `sizes` reports the true sizes. The Simple arrays have 'entities' + 'args' nodes and 2 * "
+             "'args' edges (edge_index is [2, 2 * 'args']), the first sizes['entities'] + sizes['tuples'] nodes and "
              "2 * sizes['args'] edges holding the graph. A batch that does not fit its "
              "capacities (or the index type) is all zero and has sizes['overflow'] "
              "set; nothing raises. into: a FlatBatch that an earlier call with the same capacities made for the same "
-             "number of rows of this schema and table; the encoding then overwrites its arrays in place (all of them, the "
-             "static blocks of the call's instances included) and the call returns it, with `sizes` updated (it needs "
-             "capacities; ValueError if the batch does not fit the call). Every array "
-             "or tensor exported from that batch changes with it and nothing waits for readers, so use it only once the "
-             "batch's previous contents are no longer read. Rows (and task_ids, derived, goals, subgoals, history) in "
-             "CUDA memory are encoded on the device into torch tensors: a DeviceFlatBatch is returned, actions is "
+             "number of rows of this schema and table; the encoding then overwrites its arrays in place (all of them, "
+             "the static blocks of the call's instances included) and the call returns it, with `sizes` updated (it "
+             "needs capacities; ValueError if the batch does not fit the call). Every array "
+             "or tensor exported from that batch changes with it and nothing waits for readers, so use it only once "
+             "the batch's previous contents are no longer read. Rows (and task_ids, derived, goals, subgoals, history) "
+             "in CUDA memory are encoded on the device into torch tensors: a DeviceFlatBatch is returned, actions is "
              "their expansion on the device, into and pool are refused and threads has no effect. inputs: the inputs "
              "of a schema bound to a relation definition (FlatRelationEncoder(table, spec=...)), a dict from an input "
-             "handle or name to its arrays (int32 counts and objects; other integer types are converted): state words "
-             "[N, W] like the states; object rows (count [N], objects [N, K, arity]) or {'count': ..., "
-             "'objects': ...}; a sequence (count [N], *fields [N, H] in field name order), {'count': ..., "
-             "'<field>': ..., 'head': ...} or mymyr.encoding.SequenceRing(count, head, **fields) or a recorder's "
-             "mymyr.rl.Trace for the ring layout. "
+             "handle or name to its arrays (int32; other integer types are converted): state words [N, W] like the "
+             "states; rows as (count [N], *columns [N, K, ...] in name order), {'count': ..., '<column>': ..., 'head': "
+             "..., 'first': ...}, {'offsets': [N + 1], '<column>': [offsets[N], ...]} without padding, or for the ring "
+             "layout mymyr.encoding.RowRing(count, head, **columns) or a recorder's mymyr.rl.Trace (Rows describes the "
+             "columns). A tree (spec.input.tree) takes a HorizonView, or {'nodes': ..., 'edges': ...}, and supplies "
+             "the states: the call leaves `states` out, and the task ids of a view are those of the call. "
              "A missing optional input (absent "
-             "or None) is empty. Counts outside [0, K] / [0, H], objects of live rows outside the row's instance and "
-             "ring heads outside [0, H) raise ValueError naming the row and the input; rows and items past a count are "
-             "never read. The batch then has each collection's <name>_offsets, <name>_entity and <name>_<field> "
-             "arrays and the size words `sizes` (FlatBatch.relation and FlatBatch.nodes view them); with "
-             "capacities, capacities['collections'] gives the entities of each collection by name or handle.")
+             "or None) is empty. Counts outside [0, K], ring heads outside [0, K), and of live rows objects outside "
+             "the row's instance and references outside what they name raise ValueError naming the row and the input; "
+             "rows past a count are never read. The batch then has each collection's <name>_offsets, <name>_entity and "
+             "<name>_<field> arrays and the size words `sizes` (FlatBatch.relation and FlatBatch.nodes view them); "
+             "with capacities, capacities['collections'] gives the entities of each collection by name or handle.")
         .def(
             "reserve_device",
             [](nb::handle self, IntArg graphs, Arg<ann::Any> device, StreamArg stream)
@@ -4773,8 +4877,8 @@ void bind_encoding(nb::module_& parent)
             "every append then gives the expansion of its rows. history: the history "
             "steps each row can hold (needs a schema with history), with their literal masks (history_literals; False: "
             "steps of actions alone, for history_actions), their derived masks (history_derived) and, with "
-            "history_actions, their actions. input_shapes: with a custom schema whose definition has inputs, K of each "
-            "object-rows input and H of each sequence that a row can hold, by handle or name; appends then take "
+            "history_actions, their actions. input_shapes: with a custom schema whose definition has inputs, the "
+            "most rows that a graph has in each input of rows, by handle or name; appends then take "
             "inputs= as encode does.")
         .def(
             "mutable_stream",
@@ -4885,14 +4989,15 @@ void bind_encoding(nb::module_& parent)
         "for an encoder with the same options. task_ids, derived, goals, subgoals, framework, threads, pool and capacities "
         "are as in FlatRelationEncoder.encode (derived: the derived atom words of the rows; it needs `actions` with "
         "derived atoms, rl.expand(..., derived=True)). actions: the rl.Expansion of the same states over the same table "
-        "(default: expanded here); its successor rows are encoded, so an expansion made with witness_pruning=True gives "
-        "the pruned transitions. A state's successor equal to the state is a node of its own and the edge leads to it.";
+        "(default: expanded here); its successor rows are encoded, so an expansion made with witness_pruning=True "
+        "gives the pruned transitions. A state's successor equal to the state is a node of its own and the edge leads "
+        "to it.";
     nb::class_<PyFlatTransitionEncoder> transition_class(
         module, "FlatTransitionEncoder", nb::is_weak_referenceable(),
         "Encodes the transitions of states: one graph per state holding the state and its successors as state entities "
-        "next to the instance's objects, each successor with its facts (horizon_mode 'full') and the action that leads to "
-        "it (the action relations). The state itself is not encoded by default (root_policy 'exclude'): a graph is the "
-        "state's successors.");
+        "next to the instance's objects, each successor with its facts (horizon_mode 'full') and the action that leads "
+        "to it (the action relations). The state itself is not encoded by default (root_policy 'exclude'): a graph is "
+        "the state's successors.");
     static const std::string transition_doc =
         std::string("The transition encoder of a Task, TaskHandle or one-domain TaskTable under the options of "
                     "EncodingSchema. root_policy ('exclude', 'encode_only' or 'include') says how the state takes part "
@@ -4916,9 +5021,9 @@ void bind_encoding(nb::module_& parent)
         "self-loop included) instead of its facts.");
     static const std::string effects_doc =
         std::string("The transition effects encoder of a Task, TaskHandle or one-domain TaskTable under the options of "
-                    "EncodingSchema. The goal derivations 'added_satisfied' and 'added_unsatisfied' are the goal literals "
-                    "that a transition adds. unsatisfied_at changes nothing here: only the full mode lists the "
-                    "unsatisfied goals at every node. ") +
+                    "EncodingSchema. The goal derivations 'added_satisfied' and 'added_unsatisfied' are the goal "
+                    "literals that a transition adds. unsatisfied_at changes nothing here: only the full mode lists "
+                    "the unsatisfied goals at every node. ") +
         k_option_doc;
     define_init<HorizonArgs::TransitionEffects>(
         effects_class,
@@ -4945,13 +5050,14 @@ void bind_encoding(nb::module_& parent)
         "`FlatRelationEncoder.encode` returns for those rows in the order of the appends, and empties the stream. "
         "Calls are safe from several threads (they take turns).");
     stream_class
-        .def("append", &append_to_stream, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
-             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
-             "inputs"_a = nb::none(), "previous"_a = nb::none(), "previous_derived"_a = nb::none(),
+        .def("append", &append_to_stream, "states"_a = nb::none(), "task_ids"_a = nb::none(), nb::kw_only(),
+             "derived"_a = nb::none(), "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(),
+             "history"_a = nb::none(), "inputs"_a = nb::none(), "previous"_a = nb::none(),
+             "previous_derived"_a = nb::none(),
              (std::string("Appends the rows `states`. ") + k_row_inputs_doc +
               "A call that raises appends nothing. Errors that only the encoder sees (a state bit the instance has no "
-              "atom for, actions out of canonical order, labels of another instance) raise at the flush, which then keeps "
-              "the rows: `clear()` drops them.")
+              "atom for, actions out of canonical order, labels of another instance) raise at the flush, which then "
+              "keeps the rows: `clear()` drops them.")
                  .c_str())
         .def(
             "flush", &flush_stream<PyFlatStream>, nb::kw_only(), "framework"_a = nb::none(), "threads"_a = 1,
@@ -4989,7 +5095,7 @@ void bind_encoding(nb::module_& parent)
                                       [](encoding::FlatMutableStream& stream, std::span<const i64> at,
                                          const encoding::EncodeInput& in) { stream.append(at, in); });
             },
-            "indices"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
+            "indices"_a, "states"_a = nb::none(), "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
             "inputs"_a = nb::none(), "previous"_a = nb::none(), "previous_derived"_a = nb::none(),
             (std::string("Stores row k of `states` under `indices[k]` (an int, an integer array or a sequence of ints; "
@@ -5008,7 +5114,7 @@ void bind_encoding(nb::module_& parent)
                                       [](encoding::FlatMutableStream& stream, std::span<const i64> at,
                                          const encoding::EncodeInput& in) { stream.update(at, in); });
             },
-            "indices"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
+            "indices"_a, "states"_a = nb::none(), "task_ids"_a = nb::none(), nb::kw_only(), "derived"_a = nb::none(),
             "goals"_a = nb::none(), "actions"_a = nb::none(), "subgoals"_a = nb::none(), "history"_a = nb::none(),
             "inputs"_a = nb::none(), "previous"_a = nb::none(), "previous_derived"_a = nb::none(),
             (std::string("Replaces the rows under `indices` with the rows `states`, with all their inputs. ") +

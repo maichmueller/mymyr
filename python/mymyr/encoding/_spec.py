@@ -2,12 +2,13 @@
 
 An EncodingSpec declares what an encoding's relations are made of; FlatRelationEncoder(table, spec=spec) binds it to a
 table. The definition classes are native (mymyr._core._encoding); this module adds the plain records of
-``encoder.explain()``, the ring layout of a sequence input (SequenceRing) and the views of a batch's relations and
-node sets (``batch.relation(handle)``, ``batch.nodes(handle)``).
+``encoder.explain()``, the ring layout of an input of rows (RowRing), the inputs of a call by name (call_inputs) and the
+views of a batch's relations and node sets (``batch.relation(handle)``, ``batch.nodes(handle)``).
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,29 +17,29 @@ import numpy as np
 from mymyr._core._encoding import (
     ActionFamily,
     BindingItems,
+    Bindings,
     EncodingSpec,
+    Ends,
     EventNames,
     EventRelations,
     Facts,
+    Field,
     LiteralSource,
     NameTemplate,
     NodeRef,
     NodeSet,
-    ObjectRows,
-    Pairs,
-    PositionRef,
     PredicateFamily,
+    RefColumn,
     RelationHandle,
-    SequenceField,
-    SequenceInput,
-    SignedMasks,
+    RowRef,
+    Rows,
     Slots,
     SpecActions,
     SpecHandle,
     SpecNodes,
     StateSource,
     StateWords,
-    TaggedBindings,
+    Tree,
     event_relations,
 )
 from mymyr._waits import to_numpy
@@ -46,11 +47,14 @@ from mymyr._waits import to_numpy
 __all__ = [
     "ActionFamily",
     "BindingItems",
+    "Bindings",
     "EncodingSpec",
+    "Ends",
     "EventNames",
     "EventRelations",
     "Explanation",
     "Facts",
+    "Field",
     "InputRequirement",
     "LiteralSource",
     "NameTemplate",
@@ -58,24 +62,21 @@ __all__ = [
     "NodeRef",
     "NodeSet",
     "NodeSetView",
-    "ObjectRows",
-    "Pairs",
-    "PositionRef",
     "PredicateFamily",
+    "RefColumn",
     "RelationHandle",
     "RelationPlan",
     "RelationView",
-    "SequenceField",
-    "SequenceInput",
-    "SequenceRing",
-    "SignedMasks",
+    "RowRef",
+    "RowRing",
+    "Rows",
     "Slots",
     "SpecActions",
     "SpecHandle",
     "SpecNodes",
     "StateSource",
     "StateWords",
-    "TaggedBindings",
+    "Tree",
     "event_relations",
 ]
 
@@ -186,37 +187,118 @@ def _explanation(record: dict[str, Any]) -> Explanation:
     )
 
 
-class SequenceRing:
-    """A sequence input in the ring layout, for ``encode(inputs={sequence: SequenceRing(count, head, **fields)})``.
+class RowRing:
+    """Rows in the ring layout, for ``encode(inputs={rows: RowRing(count, head, **columns)})``.
 
-    ``count`` int32 [N] is the live items of each row (0 <= count <= H), ``head`` int32 [N] the physical slot of the
-    oldest live item (0 <= head < H when H > 0), and each field an int32 array of physical shape [N, H]: the item at
-    logical position j of row g (0 the oldest live item) is at slot ``(head[g] + j) % H``. Nothing is shifted when an
-    item is appended: a recorder writes the new item at ``(head + count) % H`` and advances ``head`` once the window is
-    full. The retained items are the newest ``min(count, keep_last)`` of the logical window, and the
-    entity_ref of a node set over the sequence is the logical position, never the physical slot. The plain form
-    (oldest first) is the ring with ``head`` 0. The arrays are checked as in the plain form: a count outside [0, H] or a head outside
-    [0, H) raises ValueError naming the row and the input. Importing ``mymyr.rl.jax`` or ``mymyr.encoding.jax``
-    registers it as a JAX pytree.
+    ``count`` int32 [N] is the live rows of each graph (0 <= count <= K), ``head`` int32 [N] the physical slot of the
+    oldest live one (0 <= head < K when K > 0), and each column an array of physical shape [N, K, ...]: the live row at
+    logical position j of graph g (0 the oldest) is at slot ``(head[g] + j) % K``. Nothing is shifted when a row is
+    appended: a recorder writes the new row at ``(head + count) % K`` and advances ``head`` once the window is full. The
+    retained rows are the newest ``min(count, keep_last)`` of the logical window, and the entity_ref of a node set over
+    the rows is the logical position, never the physical slot. ``first`` int32 [N] (optional) is the serial number of
+    the oldest live row: references to the rows then hold serial numbers, so that an append changes none of them; one to
+    a row that the ring has dropped names nothing. The plain form (oldest first) is the ring with ``head`` 0. A count
+    outside [0, K] or a head outside [0, K) raises ValueError naming the graph and the input. Importing ``mymyr.rl.jax``
+    or ``mymyr.encoding.jax`` registers it as a JAX pytree.
     """
 
-    __slots__ = ("count", "head", "fields")
+    __slots__ = ("count", "head", "fields", "first")
 
-    def __init__(self, count: Any, head: Any, **fields: Any) -> None:
+    def __init__(self, count: Any, head: Any, first: Any = None, **fields: Any) -> None:
         self.count = count
         self.head = head
         self.fields = fields
+        self.first = first
 
-    def tree_flatten(self) -> tuple[tuple[Any, Any, dict[str, Any]], None]:
-        return (self.count, self.head, self.fields), None
+    def tree_flatten(self) -> tuple[tuple[Any, Any, dict[str, Any], Any], None]:
+        return (self.count, self.head, self.fields, self.first), None
 
     @classmethod
-    def tree_unflatten(cls, _: None, children: tuple[Any, Any, dict[str, Any]]) -> SequenceRing:
-        count, head, fields = children
-        return cls(count, head, **fields)
+    def tree_unflatten(cls, _: None, children: tuple[Any, Any, dict[str, Any], Any]) -> RowRing:
+        count, head, fields, first = children
+        return cls(count, head, first, **fields)
 
     def __repr__(self) -> str:
-        return f"SequenceRing(fields={sorted(self.fields)})"
+        return f"RowRing(fields={sorted(self.fields)})"
+
+
+def _tree_rows(view: Any) -> dict[str, Any]:
+    """The rows of a tree in the ragged form, from a HorizonView."""
+    if isinstance(view.nodes, (list, tuple)):
+        raise TypeError("mymyr: encoding: the nodes of a tree are an array of state words [M, W] here, not States "
+                        "(mymyr.encoding.horizon builds a HorizonView of such arrays)")
+    return {
+        "nodes": {"offsets": view.node_offsets, "state": view.nodes},
+        "edges": {"offsets": view.edge_offsets, "src": view.edge_src, "dst": view.edge_dst,
+                  "actions": {"schema": view.edge_schema, "binding": view.edge_binding}},
+    }
+
+
+def _roots(name: str, nodes: Any) -> Any:
+    """The states of the roots of a tree: of the first row of each graph's nodes."""
+    states = nodes.get("state") if isinstance(nodes, Mapping) else None
+    if states is None or nodes.get("head") is not None:
+        raise ValueError(f"mymyr: encoding: the nodes of the tree '{name}' are {{'count': count, 'state': states}} or "
+                         "{'offsets': offsets, 'state': states}")
+    offsets, count = nodes.get("offsets"), nodes.get("count")
+    bounds = count if offsets is None else offsets
+    if isinstance(bounds, np.ndarray) or getattr(getattr(bounds, "device", None), "type", None) == "cpu":
+        rows = np.asarray(bounds) if offsets is None else np.diff(np.asarray(bounds))
+        empty = np.flatnonzero(rows < 1)
+        if empty.size:
+            raise ValueError(f"mymyr: encoding: the tree '{name}' of row {empty[0]} has no node: a tree has at least "
+                             "its root, node 0")
+        if offsets is not None and np.asarray(bounds)[-1] > states.shape[0]:
+            raise ValueError(f"mymyr: encoding: the offsets of the tree '{name}' end at {int(np.asarray(bounds)[-1])}, "
+                             f"it has {states.shape[0]} nodes")
+    return states[:, 0] if offsets is None else states[offsets[:-1]]
+
+
+def call_inputs(states: Any, task_ids: Any, inputs: Mapping[Any, Any],
+                names: Sequence[str]) -> tuple[Any, Any, dict[Any, Any]]:
+    """The states, task ids and inputs of a call whose inputs may be groups: a group ``{"tree": {"nodes": ...,
+    "edges": ...}}`` becomes the inputs ``tree.nodes`` and ``tree.edges``, a HorizonView the rows of such a tree. A tree
+    supplies the states of a call, those of its roots, and a view its task ids. ``names`` are those of the definition's
+    inputs."""
+    flat: dict[Any, Any] = {}
+    trees = []
+
+    def add(name: str, value: Any) -> None:
+        nonlocal task_ids
+        if not any(own.startswith(f"{name}.") for own in names):
+            flat[name] = value
+            return
+        if not isinstance(value, Mapping):
+            if not hasattr(value, "node_offsets"):
+                raise TypeError(f"mymyr: encoding: the inputs '{name}' are a dict of the inputs under this name, or a "
+                                f"HorizonView for a tree, not {type(value).__name__}")
+            if value.task_ids is not None:
+                if task_ids is not None:
+                    raise ValueError(f"mymyr: encoding: the view '{name}' has the task ids of the call: leave out "
+                                     "task_ids")
+                task_ids = value.task_ids
+            value = _tree_rows(value)
+        if "nodes" in value and "edges" in value:
+            trees.append((name, value["nodes"]))
+        for part, rows in value.items():
+            add(f"{name}.{part}", rows)
+
+    for key, value in inputs.items():
+        if isinstance(key, str):
+            add(key, value)
+        else:
+            flat[key] = value
+    if trees:
+        if states is not None:
+            raise ValueError("mymyr: encoding: a tree supplies its own states: leave out states")
+        if len(trees) > 1:
+            raise ValueError(f"mymyr: encoding: the trees '{trees[0][0]}' and '{trees[1][0]}' would both supply the "
+                             f"states: pass states, and the rows of each tree as '{trees[0][0]}.nodes' and "
+                             f"'{trees[0][0]}.edges'")
+        states = _roots(*trees[0])
+    elif states is None:
+        raise TypeError("mymyr: encoding: the call needs the states of its rows (only a tree supplies its own)")
+    return states, task_ids, flat
 
 
 def _host(array: Any) -> np.ndarray:
@@ -278,7 +360,7 @@ class RelationView:
 class NodeSetView:
     """The nodes of one declared set of a definition in a FlatBatch (``batch.nodes(handle_or_name)``), without a copy:
     ``offsets`` [G + 1] (graph g's entries are [offsets[g], offsets[g + 1])), ``entity`` [C] (their batch-global
-    entity ids, in order: of a set over a sequence its items, oldest first) and ``fields`` (a dict of each exported
+    entity ids, in order: of a set over rows those retained, oldest first) and ``fields`` (a dict of each exported
     field's int32 [C] values), the batch's resident arrays in its framework. ``decode()`` copies them to the host per graph.
 
     ``arrays`` names the set's arrays in the batch: its offsets, its entity ids, then one per field (in the

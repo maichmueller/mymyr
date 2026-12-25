@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -28,7 +29,10 @@ struct Inputs
     bool goals = false;          // the goal masks over the fluent slots
     bool derived_goals = false;  // and over the derived slots
     bool actions = false;        // the action rows of each row's state
-    std::vector<u8> custom;      // a custom schema: per input of its definition, whether the rows give it
+    bool action_derived = false;  // the derived words of the states after them
+    std::vector<u64> custom;     // a custom schema: per input of its definition, whether the rows give it (bit 0),
+                                 // their oldest serial number (bit 1) and the derived words of the states of column f
+                                 // (bit 2 + f)
     [[nodiscard]] friend bool operator==(const Inputs&, const Inputs&) noexcept = default;
 };
 
@@ -48,10 +52,12 @@ struct Inputs
     if (inputs.goals)
         add(inputs.derived_goals ? "goals with derived masks" : "goals");
     if (inputs.actions)
-        add("actions");
+        add(inputs.action_derived ? "actions with the derived words after them" : "actions");
     for (usize k = 0; k < inputs.custom.size(); ++k)
         if (inputs.custom[k])
-            add(("the input '" + program->inputs[k].name + "'").c_str());
+            add(("the input '" + program->inputs[k].name + "'" + (inputs.custom[k] & 2u ? " with first" : "") +
+                 (inputs.custom[k] >> 2 ? " with derived words" : ""))
+                    .c_str());
     return out.empty() ? "no per-row inputs" : out;
 }
 
@@ -83,15 +89,15 @@ template<class T>
 }
 
 /// The inputs of a custom schema's definition (SpecProgram::inputs) that the rows of a stream give, by slot: a row's
-/// state words in a fixed-width row of the table's words, and the live rows of an object-rows input and the retained
-/// items of a sequence in an arena of the input, where a slot owns one span of entries, beside the row's count. The
-/// retained items of a sequence are stored oldest first (the items of a ring in logical order), with their int32
-/// fields, their signed masks over the table's words and derived words (zero derived masks for rows without them: they
-/// hold no literal) and their tagged bindings at the table's label width (-1 past a schema's arity, as the encoder
-/// requires of a binding). A flush gathers them in the plain layout of InputArrays: the object rows and the items of
-/// every row padded to the largest count of the flush, a retained item at its logical position (the positions before a
-/// row's window are padding, never read), so that an item's source index, a collection's entity_ref, is the one its
-/// append gave. Not synchronized.
+/// state words in a fixed-width row of the table's words, and the rows of a rows input in an arena of the input, where
+/// a slot owns one span of entries, beside the row's count. The retained rows are stored (every row for a definition
+/// with links, whose references name rows outside the window too) oldest first (those of a ring in logical order), with
+/// their int32 columns, their signed masks and states over the table's words and derived words (zero derived masks for
+/// rows without them: they hold no literal) and their tagged bindings at the table's label width (-1 past a schema's
+/// arity, as the encoder requires of a binding). A flush gathers them in the padded form of InputArrays: the rows of
+/// every graph padded to the largest count of the flush, a stored row at its logical position (the positions before a
+/// graph's window are padding, never read), so that a row's index, a collection's entity_ref, is the one its append
+/// gave. Not synchronized.
 class CustomInputs
 {
 public:
@@ -106,10 +112,10 @@ public:
         {
             const SpecProgram::Input& input = m_program->inputs[k];
             Stored& st = m_stored[k];
-            if (input.kind == InputKind::ObjectRows)
-                st.int_width.push_back(input.arity);
-            if (input.kind == InputKind::Sequence)
-                layout_sequence(st, input);
+            if (input.list_arity() != 0)
+                st.int_width.push_back(input.list_arity());
+            else if (input.kind == InputKind::Rows)
+                layout_columns(st, input);
             st.ints.resize(st.int_width.size());
             st.bits.resize(st.bit_width.size());
         }
@@ -120,7 +126,7 @@ public:
     /// Checks the definition's inputs that `in` gives as an encode of `in` checks them (their arrays, then each row's
     /// counts, heads, objects, masks and actions) and returns, per input, whether the rows give it. Throws
     /// std::invalid_argument.
-    [[nodiscard]] std::vector<u8> check(const EncodeInput& in) const
+    [[nodiscard]] std::vector<u64> check(const EncodeInput& in) const
     {
         if (!m_program)
         {
@@ -134,11 +140,28 @@ public:
         call.inputs = views.data();
         call.num_inputs = static_cast<u32>(views.size());
         const detail::ContextView view = m_encoder.context().view();
+        const bool links = m_program->has_links() || std::any_of(in.inputs, in.inputs + in.num_inputs,
+                                                                 [](const InputArrays& a) { return a.linked(); });
+        if (links)
+        {
+            call.custom = m_encoder.context().link_view();
+            if (in.actions && m_encoder.schema().reads_after())
+            {
+                if (!in.actions->succ && in.actions->offsets[in.states.rows] > 0)
+                    invalid("the definition reads the states that the actions lead to: the action expansion needs its "
+                            "successor states (succ)");
+                call.succ = in.actions->succ;
+                call.succ_stride = u64{in.actions->words} + in.actions->numeric_words;
+            }
+        }
         for (u64 g = 0; g < in.states.rows; ++g)
         {
             const detail::InstanceView v =
                 detail::instance_view(view, in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0u);
-            for (const detail::InputView& input : views)
+            if (links && detail::refuse_links(call, v, in.actions, g))
+                invalid(detail::link_input_fault_text(*m_program, call, v, in.actions, g, in.states.rows));
+            for (const detail::InputView& input :
+                 links ? std::span<const detail::InputView>() : std::span(std::as_const(views)))
             {
                 u64 row = 0;
                 u32 column = 0;
@@ -146,21 +169,27 @@ public:
                     invalid(detail::input_fault_text(*m_program, call, v, g));
             }
         }
-        std::vector<u8> given(views.size());
+        std::vector<u64> given(views.size(), 0);
         for (usize k = 0; k < views.size(); ++k)
-            given[k] = (views[k].kind == detail::k_input_words ? views[k].words != nullptr : views[k].count != nullptr)
-                           ? 1u
-                           : 0u;
+        {
+            const InputArrays& a = in.inputs[k];
+            if (!a.present())
+                continue;
+            given[k] = 1u | (a.first ? 2u : 0u);
+            for (u32 f = 0; a.states && f < std::min<usize>(m_program->inputs[k].fields.size(), 62); ++f)
+                given[k] |= u64{a.states[f].derived != nullptr} << (2u + f);
+        }
         return given;
     }
 
     /// Makes room for `slots` slots of rows that give the inputs `given`.
-    void resize(u64 slots, const std::vector<u8>& given)
+    void resize(u64 slots, const std::vector<u64>& given)
     {
         for (usize k = 0; k < m_stored.size(); ++k)
         {
             Stored& st = m_stored[k];
             st.count.resize(slots, 0);
+            st.first.resize(slots, 0);
             st.spans.resize(slots);
             if (given[k] && m_program->inputs[k].kind == InputKind::StateWords)
                 st.words.resize(slots * m_words);
@@ -168,7 +197,7 @@ public:
     }
 
     /// Stores the inputs `given` of row g of `in` (checked) into `slot`, which gives up what it held.
-    void write(u32 slot, const EncodeInput& in, u64 g, const std::vector<u8>& given)
+    void write(u32 slot, const EncodeInput& in, u64 g, const std::vector<u64>& given)
     {
         for (usize k = 0; k < m_stored.size(); ++k)
         {
@@ -183,23 +212,27 @@ public:
                 continue;
             }
             drop(st, slot);
-            const u32 count = static_cast<u32>(a.count[g]);
-            const u32 used = input.kind == InputKind::Sequence ? std::min(count, input.keep_last) : count;
+            const u32 count = static_cast<u32>(a.offsets ? a.offsets[g + 1] - a.offsets[g] : a.count[g]);
+            const u32 used = m_program->has_links() ? count : std::min(count, input.keep_last);
             st.count[slot] = static_cast<i32>(count);
+            st.first[slot] = a.first ? a.first[g] : 0;
             st.spans[slot] = {st.entries, used};
             st.entries += used;
-            if (input.kind == InputKind::ObjectRows)
+            if (const u32 arity = input.list_arity(); arity != 0)
             {
-                const i32* rows = a.objects + g * a.rows * input.arity;
-                st.ints[0].insert(st.ints[0].end(), rows, rows + u64{used} * input.arity);
+                const i32* rows = a.objects + (a.offsets ? static_cast<u64>(a.offsets[g]) : g * a.rows) * arity;
+                st.ints[0].insert(st.ints[0].end(), rows, rows + u64{used} * arity);
                 continue;
             }
             for (u32 p = count - used; p < count; ++p)
-                append_item(st, a, g, a.head ? (static_cast<u64>(a.head[g]) + p) % a.items : p);
+                if (a.offsets)
+                    append_row(st, a, 0, static_cast<u64>(a.offsets[g]) + p);
+                else
+                    append_row(st, a, g, a.head ? (static_cast<u64>(a.head[g]) + p) % a.items : p);
         }
     }
 
-    /// Gives up the object rows and items of `slot`.
+    /// Gives up the rows of `slot`.
     void drop(u32 slot)
     {
         for (Stored& st : m_stored)
@@ -213,6 +246,7 @@ public:
         {
             st.words.clear();
             st.count.clear();
+            st.first.clear();
             st.spans.clear();
             for (std::vector<i32>& column : st.ints)
                 column.clear();
@@ -256,7 +290,7 @@ public:
     /// The inputs of the rows in the order `order` (null: slots 0 .. n - 1) into `in`, in buffers of this object valid
     /// until the next call that changes the store or assembles. Rows that give no input of the definition (none held)
     /// give each input empty.
-    void assemble(const u32* order, u64 n, const std::vector<u8>& given, EncodeInput& in)
+    void assemble(const u32* order, u64 n, const std::vector<u64>& given, EncodeInput& in)
     {
         if (!m_program)
             return;
@@ -309,7 +343,14 @@ public:
             for (usize c = 0; c < st.bits.size(); ++c)
                 gather(st.gather_bits[c], st.bits[c], st.bit_width[c], u64{0});
             a.count = data_or_empty(st.gather_count);
-            if (input.kind == InputKind::ObjectRows)
+            if (n != 0 && (given[k] & 2u) != 0)
+            {
+                st.gather_first.resize(n);
+                for (u64 i = 0; i < n; ++i)
+                    st.gather_first[i] = st.first[slot_of(i)];
+                a.first = st.gather_first.data();
+            }
+            if (input.list_arity() != 0)
             {
                 a.objects = data_or_empty(st.gather_ints[0]);
                 a.rows = extent;
@@ -321,20 +362,35 @@ public:
                 if (st.field_column[f] != k_no_column)
                     st.gather_fields[f] = data_or_empty(st.gather_ints[st.field_column[f]]);
             a.fields = st.gather_fields.empty() ? nullptr : st.gather_fields.data();
-            if (!st.bits.empty())
+            if (st.mask_column != k_no_column)
             {
-                a.masks.pos = data_or_empty(st.gather_bits[0]);
-                a.masks.neg = data_or_empty(st.gather_bits[1]);
+                const u32 c = st.mask_column;
+                a.masks.pos = data_or_empty(st.gather_bits[c]);
+                a.masks.neg = data_or_empty(st.gather_bits[c + 1]);
                 a.masks.words = m_words;
                 a.masks.stride = extent * m_words;
-                if (st.bits.size() == 4)
+                if (m_derived_words)
                 {
-                    a.masks.derived_pos = data_or_empty(st.gather_bits[2]);
-                    a.masks.derived_neg = data_or_empty(st.gather_bits[3]);
+                    a.masks.derived_pos = data_or_empty(st.gather_bits[c + 2]);
+                    a.masks.derived_neg = data_or_empty(st.gather_bits[c + 3]);
                     a.masks.derived_words = m_derived_words;
                     a.masks.derived_stride = extent * m_derived_words;
                 }
             }
+            st.gather_states.assign(st.state_column.size(), {});
+            for (usize f = 0; f < st.state_column.size(); ++f)
+                if (const u32 c = st.state_column[f]; c != k_no_column)
+                {
+                    StateColumn& column = st.gather_states[f];
+                    column.words = data_or_empty(st.gather_bits[c]);
+                    column.stride = column.width = m_words;
+                    if (m_derived_words && n != 0 && f < 62 && (given[k] >> (2u + f) & 1u) != 0)
+                    {
+                        column.derived = data_or_empty(st.gather_bits[c + 1]);
+                        column.derived_stride = column.derived_width = m_derived_words;
+                    }
+                    a.states = st.gather_states.data();
+                }
             if (st.schema_column != k_no_column)
             {
                 a.schema = data_or_empty(st.gather_ints[st.schema_column]);
@@ -357,44 +413,64 @@ private:
     /// Entries of garbage in an arena below which it is not compacted.
     static constexpr u64 k_compact_entries = 4096;
 
-    /// The rows of one input. The arena of an object-rows input has one column, the objects of its rows; that of a
-    /// sequence the int32 fields, then the schema and binding of its tagged bindings, and the masks pos, neg, derived pos
-    /// and derived neg of its signed masks (the derived ones when the table has derived words).
+    /// The rows of one input. The arena of a plain list of objects has one column, the objects of its rows; that of
+    /// other rows the int32 columns (fields, references and objects) and the schema and binding of its tagged bindings,
+    /// and the masks pos, neg, derived pos and derived neg of its signed masks and the words and derived words of its
+    /// states (the derived ones when the table has derived words).
     struct Stored
     {
         std::vector<u64> words;              // state words: [slots, words]
-        std::vector<i32> count;              // [slots] the row's count of rows or items
-        std::vector<Span> spans;             // [slots] the row's live rows or retained items in the arena
+        std::vector<i32> count;              // [slots] the row's count of rows
+        std::vector<i32> first;              // [slots] the serial number of its oldest row
+        std::vector<Span> spans;             // [slots] the row's stored rows in the arena
         std::vector<u32> int_width, bit_width;
         std::vector<std::vector<i32>> ints;  // [entries, int_width[c]] per column c
         std::vector<std::vector<u64>> bits;  // [entries, bit_width[c]] per column c
-        std::vector<u32> field_column;       // sequence: per field, the column of an int32 field (k_no_column: none)
+        std::vector<u32> field_column;       // per column of the input, its int32 column (k_no_column: none)
+        std::vector<u32> state_column;       // per column of the input, the column of its states, their derived
+                                             // words next
+        u32 mask_column = k_no_column;       // the first column of the signed masks
         u32 schema_column = k_no_column;     // the schema column of the tagged bindings, their binding the next one
         u64 entries = 0;                     // the arena's entries
         u64 garbage = 0;                     // the entries no slot owns
         // the buffers of a flush
         std::vector<u64> gather_words;
-        std::vector<i32> gather_count;
+        std::vector<i32> gather_count, gather_first;
+        std::vector<StateColumn> gather_states;
         std::vector<std::vector<i32>> gather_ints;
         std::vector<std::vector<u64>> gather_bits;
         std::vector<const i32*> gather_fields;
     };
 
-    /// The columns of a sequence's arena: its int32 fields, its tagged bindings and its signed masks.
-    void layout_sequence(Stored& st, const SpecProgram::Input& input) const
+    /// The columns of the arena of rows that are no plain list of objects.
+    void layout_columns(Stored& st, const SpecProgram::Input& input) const
     {
         st.field_column.assign(input.fields.size(), k_no_column);
+        st.state_column.assign(input.fields.size(), k_no_column);
+        const auto bits = [&](std::initializer_list<u32> widths)
+        {
+            const u32 at = static_cast<u32>(st.bit_width.size());
+            st.bit_width.insert(st.bit_width.end(), widths);
+            return at;
+        };
         for (usize f = 0; f < input.fields.size(); ++f)
             switch (input.fields[f].type)
             {
             case FieldType::I32:
+            case FieldType::Ref:
+            case FieldType::Objects:
                 st.field_column[f] = static_cast<u32>(st.int_width.size());
-                st.int_width.push_back(1);
+                st.int_width.push_back(std::max(input.fields[f].arity, 1u));
                 break;
             case FieldType::SignedMasks:
-                st.bit_width = {m_words, m_words};
+                st.mask_column = bits({m_words, m_words});
                 if (m_derived_words)
-                    st.bit_width.insert(st.bit_width.end(), {m_derived_words, m_derived_words});
+                    bits({m_derived_words, m_derived_words});
+                break;
+            case FieldType::States:
+                st.state_column[f] = bits({m_words});
+                if (m_derived_words)
+                    bits({m_derived_words});
                 break;
             case FieldType::TaggedBinding:
                 st.schema_column = static_cast<u32>(st.int_width.size());
@@ -410,13 +486,16 @@ private:
         st.count[slot] = 0;
     }
 
-    /// Appends the item in physical slot `item` of row g of sequence `a` to the arena of `st`.
-    void append_item(Stored& st, const InputArrays& a, u64 g, u64 item)
+    /// Appends the row in physical slot `item` of graph g of `a` (of ragged rows graph 0 has all) to the arena of `st`.
+    void append_row(Stored& st, const InputArrays& a, u64 g, u64 item)
     {
         const u64 at = g * a.items + item;
         for (usize f = 0; f < st.field_column.size(); ++f)
-            if (st.field_column[f] != k_no_column)
-                st.ints[st.field_column[f]].push_back(a.fields[f][at]);
+            if (const u32 c = st.field_column[f]; c != k_no_column)
+            {
+                const i32* row = a.fields[f] + at * st.int_width[c];
+                st.ints[c].insert(st.ints[c].end(), row, row + st.int_width[c]);
+            }
         if (st.schema_column != k_no_column)
         {
             st.ints[st.schema_column].push_back(a.schema[at]);
@@ -437,13 +516,31 @@ private:
             copy_words(column.data() + begin, width, from ? from + g * stride + item * from_width : nullptr,
                        from ? from_width : 0u);
         };
-        append(st.bits[0], m_words, m.pos, m.stride, m.words);
-        append(st.bits[1], m_words, m.neg, m.stride, m.words);
-        if (st.bits.size() == 4)
+        if (const u32 c = st.mask_column; c != k_no_column)
         {
-            append(st.bits[2], m_derived_words, m.derived_pos, m.derived_stride, m.derived_words);
-            append(st.bits[3], m_derived_words, m.derived_neg, m.derived_stride, m.derived_words);
+            append(st.bits[c], m_words, m.pos, m.stride, m.words);
+            append(st.bits[c + 1], m_words, m.neg, m.stride, m.words);
+            if (m_derived_words)
+            {
+                append(st.bits[c + 2], m_derived_words, m.derived_pos, m.derived_stride, m.derived_words);
+                append(st.bits[c + 3], m_derived_words, m.derived_neg, m.derived_stride, m.derived_words);
+            }
         }
+        for (usize f = 0; f < st.state_column.size(); ++f)
+            if (const u32 c = st.state_column[f]; c != k_no_column)
+            {
+                const StateColumn& s = a.states[f];
+                const auto state = [&](std::vector<u64>& column, u32 width, const u64* from, u64 stride, u32 from_width)
+                {
+                    const usize begin = column.size();
+                    column.resize(begin + width);
+                    copy_words(column.data() + begin, width, from ? from + at * stride : nullptr,
+                               from ? from_width : 0u);
+                };
+                state(st.bits[c], m_words, s.words, s.stride, s.width);
+                if (m_derived_words)
+                    state(st.bits[c + 1], m_derived_words, s.derived, s.derived_stride, s.derived_width);
+            }
     }
 
     const FlatEncoder& m_encoder;
@@ -463,7 +560,7 @@ public:
         : m_encoder(encoder), m_words(encoder.table().words()), m_numeric_words(encoder.table().numeric_words()),
           m_row_words(m_words + m_numeric_words), m_derived_words(encoder.context().max_derived_words()),
           m_mask_derived_words(encoder.table().derived_words()), m_label_width(encoder.table().label_width()),
-          m_previous(encoder.schema().reads_previous()),
+          m_previous(encoder.schema().reads_previous()), m_after(encoder.schema().reads_after()),
           m_subgoals(encoder.schema().has_subgoals()),
           m_history(encoder.schema().has_history()),
           m_history_actions(encoder.schema().has_history() && encoder.schema().options().history_actions),
@@ -536,6 +633,9 @@ public:
                 invalid("the action expansion's label width " + std::to_string(x->label_width) +
                         " is below the table's largest action arity " + std::to_string(m_label_width));
             given.actions = true;
+            given.action_derived = m_after && x->derived && m_mask_derived_words != 0;
+            if (m_after && x->derived && x->derived_words < m_mask_derived_words)
+                invalid("the derived words of the states after the actions are fewer than those of an instance");
         }
         std::vector<u64> mapped_state;
         for (u64 g = 0; g < n; ++g)
@@ -849,6 +949,25 @@ public:
             else
                 for (u32 r = 0; r < count; ++r)
                     m_index.push_back(static_cast<i32>(r));
+            if (m_after)
+            {
+                const u64 stride = u64{x.words} + x.numeric_words;
+                m_succ.resize((begin + count) * m_row_words);
+                for (u32 r = 0; r < count; ++r)
+                {
+                    const u64* state = x.succ + (first + r) * stride;
+                    u64* row = m_succ.data() + (begin + r) * m_row_words;
+                    copy_words(row, m_words, state, x.words);
+                    std::copy_n(state + x.words, m_numeric_words, row + m_words);
+                }
+            }
+            if (m_inputs.action_derived)
+            {
+                m_succ_derived.resize((begin + count) * m_mask_derived_words);
+                for (u32 r = 0; r < count; ++r)
+                    copy_words(m_succ_derived.data() + (begin + r) * m_mask_derived_words, m_mask_derived_words,
+                               x.derived + (first + r) * x.derived_words, m_mask_derived_words);
+            }
             m_binding.resize((begin + count) * m_label_width);
             for (u32 r = 0; r < count && m_label_width; ++r)
                 std::memcpy(&m_binding[(begin + r) * m_label_width], x.binding + (first + r) * x.label_width,
@@ -1002,12 +1121,22 @@ public:
         if (!m_inputs.actions || m_garbage < k_compact_rows || m_garbage * 2 < m_schema.size())
             return;
         std::vector<i32> schema, index, binding;
+        std::vector<u64> succ, succ_derived;
+        const auto keep = [](std::vector<u64>& to, const std::vector<u64>& from, const Span& span, u64 width)
+        {
+            to.insert(to.end(), from.begin() + static_cast<std::ptrdiff_t>(span.begin * width),
+                      from.begin() + static_cast<std::ptrdiff_t>((span.begin + span.count) * width));
+        };
         schema.reserve(m_schema.size() - m_garbage);
         index.reserve(m_schema.size() - m_garbage);
         binding.reserve((m_schema.size() - m_garbage) * m_label_width);
         for (Span& span : m_spans)
         {
             const u64 begin = schema.size();
+            if (m_after)
+                keep(succ, m_succ, span, m_row_words);
+            if (m_inputs.action_derived)
+                keep(succ_derived, m_succ_derived, span, m_mask_derived_words);
             schema.insert(schema.end(), m_schema.begin() + static_cast<std::ptrdiff_t>(span.begin),
                           m_schema.begin() + static_cast<std::ptrdiff_t>(span.begin + span.count));
             index.insert(index.end(), m_index.begin() + static_cast<std::ptrdiff_t>(span.begin),
@@ -1019,6 +1148,8 @@ public:
         m_schema = std::move(schema);
         m_index = std::move(index);
         m_binding = std::move(binding);
+        m_succ = std::move(succ);
+        m_succ_derived = std::move(succ_derived);
         m_garbage = 0;
     }
 
@@ -1373,6 +1504,30 @@ private:
         m_expansion.index = const_cast<i32*>(index);
         m_expansion.binding = const_cast<i32*>(binding);
         m_expansion.offsets = m_action_offsets.data();
+        const auto states = [&](const std::vector<u64>& rows, std::vector<u64>& gathered, u64 width) -> u64*
+        {
+            if (contiguous)
+                return const_cast<u64*>(data_or_empty(rows)) + (total != 0 ? m_spans[0].begin * width : 0u);
+            gathered.clear();
+            for (u64 i = 0; i < n; ++i)
+            {
+                const Span span = m_spans[order ? order[i] : i];
+                gathered.insert(gathered.end(), rows.begin() + static_cast<std::ptrdiff_t>(span.begin * width),
+                                rows.begin() + static_cast<std::ptrdiff_t>((span.begin + span.count) * width));
+            }
+            return const_cast<u64*>(data_or_empty(gathered));
+        };
+        if (m_after)
+        {
+            m_expansion.words = m_words;
+            m_expansion.numeric_words = m_numeric_words;
+            m_expansion.succ = states(m_succ, m_gather_succ, m_row_words);
+        }
+        if (m_inputs.action_derived)
+        {
+            m_expansion.derived_words = m_mask_derived_words;
+            m_expansion.derived = states(m_succ_derived, m_gather_succ_derived, m_mask_derived_words);
+        }
         in.actions = &m_expansion;
     }
 
@@ -1391,6 +1546,7 @@ private:
     u32 m_mask_derived_words;  // of the literals of goals, layers and inputs: read also without those of the state
     u32 m_label_width;
     bool m_previous;             // the schema compares with previous states: the store holds the row's
+    bool m_after;                // it reads the states after the actions: the store holds them with the action rows
     bool m_subgoals, m_history;  // the schema has subgoal / history relations: the store holds the rows' layers / steps
     bool m_history_actions;      // the schema has history actions: the store holds the actions of the steps
     u32 m_levels;                // the subgoal layers stored per row: the schema's levels
@@ -1404,6 +1560,8 @@ private:
     // the action arena: the schema of each row, its canonical index (its position in the full expansion of its state)
     // and its binding [rows, label width]
     std::vector<i32> m_schema, m_index, m_binding;
+    std::vector<u64> m_succ, m_succ_derived;  // of a schema that reads them: the states after the rows [rows,
+                                              // row words]
     u64 m_garbage = 0;                     // rows of the arena that no slot owns
     std::vector<u64> m_sub_pos, m_sub_neg, m_sub_derived_pos, m_sub_derived_neg;  // [slots, levels * words]
     std::vector<u8> m_has_layers;  // [slots] whether the row holds subgoal layers
@@ -1421,7 +1579,7 @@ private:
     u64 m_history_garbage = 0;  // steps of the arena that no slot owns
     // the buffers of a flush
     std::vector<u64> m_gather_states, m_gather_derived, m_gather_goal_pos, m_gather_goal_neg, m_gather_goal_derived_pos,
-        m_gather_goal_derived_neg, m_gather_previous, m_gather_previous_derived;
+        m_gather_goal_derived_neg, m_gather_previous, m_gather_previous_derived, m_gather_succ, m_gather_succ_derived;
     std::vector<u64> m_gather_sub_pos, m_gather_sub_neg, m_gather_sub_derived_pos, m_gather_sub_derived_neg;
     std::vector<u64> m_gather_history_pos, m_gather_history_neg, m_gather_history_derived_pos,
         m_gather_history_derived_neg;

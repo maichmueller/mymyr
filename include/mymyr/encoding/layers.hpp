@@ -8,6 +8,19 @@
 
 namespace mymyr::encoding
 {
+/// The states of a column of rows (InputArrays::states): those of row r are the first `width` words at
+/// `words + r * stride`, and their derived words, where given, the first `derived_width` at `derived + r *
+/// derived_stride`.
+struct StateColumn
+{
+    const u64* words = nullptr;
+    const u64* derived = nullptr;
+    u64 stride = 0;
+    u64 derived_stride = 0;
+    u32 width = 0;
+    u32 derived_width = 0;
+};
+
 /// Masks in layers, one set of layers per row: the subgoal layers of the rows, or (in HistoryInput) their history
 /// steps. A row's layer l is the pair of masks pos[row * stride + l * words ...] and neg[...] over the fluent slots,
 /// optionally the same over the derived slots (derived_pos, derived_neg, `derived_words` wide, `derived_stride` per
@@ -28,9 +41,9 @@ struct LayerInput
 
 /// The history of each row: steps of literals and actions, oldest first. `masks` has one set of layers per row, as many
 /// as the longest history (`masks.layers`, the steps H), and a nonzero stride of at least layers * words
-/// (derived_stride likewise): rows never share. `dt` [rows, H] is the dt of each step and `count` [rows] the valid steps
-/// of each row, a prefix of its steps (null: all of them). Only the newest FlatOptions::history_max_steps of a row's
-/// valid steps are encoded (all of them when it is not set).
+/// (derived_stride likewise): rows never share. `dt` [rows, H] is the dt of each step and `count` [rows] the valid
+/// steps of each row, a prefix of its steps (null: all of them). Only the newest FlatOptions::history_max_steps of a
+/// row's valid steps are encoded (all of them when it is not set).
 ///
 /// With FlatOptions::history_actions a step may carry one action: `action_schema` [rows, H] is the table's schema id
 /// of each step's action, -1 for a step without one, and `action_binding` [rows, H, action_width] its objects

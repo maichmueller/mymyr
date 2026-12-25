@@ -78,8 +78,8 @@ struct ExtraSizes
 inline constexpr u32 k_overflow_capacity = 1;  // some size exceeds its capacity
 inline constexpr u32 k_overflow_index = 2;     // some size or count does not fit the index type
 inline constexpr u32 k_overflow_input = 4;     // a row is invalid: a task id outside the table, a state row or goal mask
-                                               // narrower than its instance, or a bit its instance does not have. Device
-                                               // calls report it here, host calls throw
+                                               // narrower than its instance, or a bit its instance does not have.
+                                               // Device calls report it here, host calls throw
 
 /// The true sizes of a batch (not clipped to any capacity) and whether the batch can be written. A POD, so that a
 /// device call can return it in the same form; its six 64-bit words are entities, tuples, args, targets, history
@@ -98,10 +98,10 @@ struct FlatSizes
 static_assert(sizeof(FlatSizes) == 6 * sizeof(u64));
 
 /// The destination arrays of one collection of a custom schema's definition: `offsets` [G + 1] and `entity` [C] in the
-/// index type, and one int32 [C] array per exported field of the collection (`fields`, in the collection's field order).
-/// Graph g's entities of the collection are the entries [offsets[g], offsets[g + 1]): entity[k] is the batch-global
-/// entity id and fields[f][k] the value of field f of its item. `entity` and the fields hold at least the collection's
-/// entities (ExtraSizes::collections).
+/// index type, and one int32 [C] array per exported field of the collection (`fields`, in the collection's field
+/// order). Graph g's entities of the collection are the entries [offsets[g], offsets[g + 1]): entity[k] is the
+/// batch-global entity id and fields[f][k] the value of field f of its item. `entity` and the fields hold at least the
+/// collection's entities (ExtraSizes::collections).
 struct CollectionBuffers
 {
     void* offsets = nullptr;
@@ -111,20 +111,29 @@ struct CollectionBuffers
 
 /// The arrays of one input of a custom schema's definition (SpecProgram::Input) for a call of G rows; the caller owns
 /// them. State words: `words` [G, stride] (u64), the first `width` words of a row being its fluent words, numbered by
-/// the row's task like the states. Object rows: `count` [G] (int32) and `objects` [G, rows, arity] (int32,
-/// instance-local object ids): the first count[g] rows of graph g, count[g] in [0, rows]. Sequence: `count` [G] and one
-/// [G, items] int32 array per field of the input (`fields`, in the input's field order): the first count[g] items of
-/// graph g, count[g] in [0, items], oldest first; with `head` [G] (the ring layout) the item at logical position p of
-/// graph g (0 the oldest) is at physical slot (head[g] + p) mod items, head[g] in [0, items) when items > 0. An
-/// item's index (a collection's entity_ref) is its logical position. A missing optional input has null `words` or
-/// `count`: no bit, no row, no item. Rows and items past a count are padding and never read.
+/// the row's task like the states.
 ///
-/// The fields of other types are not in `fields` (their entries are null): a SignedMasks field is `masks`, whose
-/// `pos`/`neg` [G, items, words] (u64, the item's literals over the fluent slots of the row's task, `stride` the words
-/// of a row, `words` of an item) and optional `derived_pos`/`derived_neg` [G, items, derived_words] (`layers` unused);
-/// a TaggedBinding field is `schema` [G, items] (int32: a table schema id, or -1 for an item without an action) and
-/// `binding` [G, items, binding_width] (int32: the action's instance-local objects up to its schema's arity, -1
-/// past it).
+/// Rows: `count` [G] (int32) and per column an array [G, items, ...]: the first count[g] rows of graph g, count[g] in
+/// [0, items], oldest first. With `head` [G] (the ring form) row p of graph g (0 the oldest) is at physical slot
+/// (head[g] + p) mod items, head[g] in [0, items) when items > 0. With `offsets` [G + 1] (int32) in place of `count`
+/// (the ragged form) the arrays are [items, ...] and graph g has the rows [offsets[g], offsets[g + 1]). A row's index
+/// (a collection's entity_ref, and what references to it hold) is its place p; with `first` [G] references hold
+/// first[g] + p, the serial numbers of a log whose oldest row left has the number first[g], and one below first[g]
+/// names no row. Rows past a count are padding and never read. A missing optional input has null `words`, or neither
+/// `count` nor `offsets`: no bit, no row.
+///
+/// `fields` has one array per column, in the input's order. An I32 or Ref column is [G, items] (int32), an Objects
+/// column [G, items, arity] (int32, instance-local object ids). The entries of the columns of other types are null: a
+/// SignedMasks column is `masks`, whose `pos`/`neg` [G, items, words] (u64, the row's literals over the fluent slots of
+/// the graph's task, `stride` the words of a graph, `words` of a row) and optional `derived_pos`/`derived_neg`
+/// [G, items, derived_words] (`layers` unused); a TaggedBinding column is `schema` [G, items] (int32: a table schema
+/// id, or -1 for a row without an action) and `binding` [G, items, binding_width] (int32: the action's instance-local
+/// objects up to its schema's arity, -1 past it); and the States columns are in `states`, an array with an entry per
+/// column of the input (those of other types unused): `words` [G, items, stride], the first `width` of a row its fluent
+/// words, and `derived` [G, items, derived_stride], its derived words; without them they are evaluated here.
+///
+/// A plain list of objects (SpecProgram::Input::list_arity) has its one column in `objects` [G, rows, arity] and `rows`
+/// in place of `items`.
 struct InputArrays
 {
     const u64* words = nullptr;
@@ -140,6 +149,14 @@ struct InputArrays
     const i32* schema = nullptr;
     const i32* binding = nullptr;
     u32 binding_width = 0;
+    const i32* offsets = nullptr;
+    const i32* first = nullptr;
+    const StateColumn* states = nullptr;
+
+    /// The call gives the input: its words, or its rows in one of their forms.
+    [[nodiscard]] bool present() const noexcept { return words || count || offsets; }
+    /// Rows in a form that the executor of row links alone reads (detail/row_links.hpp).
+    [[nodiscard]] bool linked() const noexcept { return offsets || first; }
 };
 
 /// The destination arrays of a batch of G graphs and R relations, typed by the index type of the options (int32 or

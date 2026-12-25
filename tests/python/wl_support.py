@@ -117,8 +117,8 @@ def moved(value: Any, put: Any) -> Any:
         return put(value)
     if isinstance(value, dict):
         return {name: moved(each, put) for name, each in value.items()}
-    if isinstance(value, encoding.SequenceRing):
-        return encoding.SequenceRing(put(value.count), put(value.head), **moved(value.fields, put))
+    if isinstance(value, encoding.RowRing):
+        return encoding.RowRing(put(value.count), put(value.head), **moved(value.fields, put))
     if isinstance(value, encoding.HorizonView):
         fields = ("nodes", "node_offsets", "edge_offsets", "edge_src", "edge_dst", "edge_schema", "edge_binding",
                   "task_ids")

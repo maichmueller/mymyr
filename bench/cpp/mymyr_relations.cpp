@@ -206,21 +206,22 @@ EncodingSpec definition_of(const Parts& p, u32 extra, const rl::TaskTable& table
     EncodingSpec spec;
     if (p.events)
     {
-        const Sequence log = spec.sequence("log", k_keep);
-        const SignedMasks observed = log.signed_atom_masks("observed");
-        const TaggedBindings taken = log.tagged_bindings("taken");
+        const Rows log = spec.rows("log", k_keep);
+        const LiteralSource observed = log.signed_masks("observed");
+        const Bindings taken = log.bindings("taken");
         const NodeSet step = spec.entities("step", {log}, {{"dt", log.field("dt")}});
         (void)event_relations(spec, step, observed, taken, event_names(), p.targets);
         return spec;
     }
     if (extra)
     {
-        const ObjectRows absent = spec.object_rows("absent", 1, true);
+        const Rows absent = spec.rows("absent", k_keep_all, true);
+        const Slots absent_objects = absent.objects("objects", 1);
         for (u32 i = 0; i < extra; ++i)
         {
             char name[32];
             std::snprintf(name, sizeof name, "zz_absent_%05u", i);
-            spec.relation(name, absent, absent.objects());
+            spec.relation(name, absent, absent_objects);
         }
     }
     if (p.facts)
@@ -237,17 +238,18 @@ EncodingSpec definition_of(const Parts& p, u32 extra, const rl::TaskTable& table
     }
     if (p.rows)
     {
-        const ObjectRows candidates = spec.object_rows("candidates", 2);
-        spec.relation("proposed", candidates, candidates.objects());
-        spec.relation("proposed_twice", candidates, candidates.objects() + candidates.objects());
+        const Rows candidates = spec.rows("candidates");
+        const Slots candidates_objects = candidates.objects("objects", 2);
+        spec.relation("proposed", candidates, candidates_objects);
+        spec.relation("proposed_twice", candidates, candidates_objects + candidates_objects);
     }
     if (p.sequence)
     {
-        const Sequence trace = spec.sequence("trace", k_keep);
+        const Rows trace = spec.rows("trace", k_keep);
         const NodeSet step =
             spec.entities("step", {trace}, {{"dt", trace.field("dt")}, {"act", trace.field("act")}});
         spec.relation("step_item", trace, step[trace.item()]);
-        const Pairs pair = trace.pairs(0, 1);
+        const Ends pair = trace.pairs(0, 1);
         spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
     }
     return spec;

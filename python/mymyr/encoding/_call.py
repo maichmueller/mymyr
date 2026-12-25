@@ -5,10 +5,11 @@ the XLA FFI target ``mymyr_encode_flat_v2`` (``mymyr.encoding.jax``).
 The positional list has one slot per operand of the encoder's logical signature (``encoder.signature["operands"]``:
 the states, task ids, derived words, the goal, subgoal, history and expansion arrays the schema has, the previous states
 and their derived words where it compares the goals with them, the constant literals of the goals and the subgoal
-layers, then the definition's inputs by name: state words as one array, object rows as ``<name>.count`` and
-``<name>.objects``, a sequence as ``<name>.count``, ``<name>.head`` and one ``<name>.<field>`` per field by name), then
-one slot for the live rows; None marks an absent operand. Which slots are given (the presence bitmap) selects the variant: a present operand
-may be empty (extent 0), and changing the bitmap selects another variant. The results are the arrays the schema stores
+layers, then the definition's inputs by name: state words as one array, rows as ``<name>.count``, ``<name>.head``
+(``<name>.first`` for rows that columns refer to) and the arrays of each column by name, ``<name>.<column>`` or
+``<name>.<column>.<part>``), then one slot for the live rows; None marks an absent operand. Which slots are given (the
+presence bitmap) selects the variant: a present operand may be empty (extent 0), and changing the bitmap selects another
+variant. The results are the arrays the schema stores
 in the order of the flat batch, then each collection's offsets, entity ids and fields, then ``sizes``.
 
 :func:`operands` binds the arguments of ``FlatRelationEncoder.encode`` to the slots by input handle or name once per
@@ -24,6 +25,7 @@ from typing import Any, Optional
 
 from mymyr._core import _encoding
 from mymyr.encoding._device import _BINDING_PARTS, _MASK_PARTS, _definition, _field_parts, _need_previous
+from mymyr.encoding._spec import call_inputs
 
 __all__ = ["CallBinding", "Template", "capacities_of", "operands", "template"]
 
@@ -66,7 +68,7 @@ class Template:
     """What the calls of an encoder share: its logical operands, the slots of its inputs and collections, and its
     variants by presence bitmap and form."""
 
-    __slots__ = ("encoder", "names", "index", "inputs", "input_index", "required", "collections", "relations",
+    __slots__ = ("encoder", "names", "index", "inputs", "input_index", "groups", "required", "collections", "relations",
                  "reads_previous", "variants", "lock", "__weakref__")
 
     def __init__(self, encoder: Any) -> None:
@@ -78,16 +80,17 @@ class Template:
         self.index = {name: k for k, name in enumerate(self.names)}
         if encoder.custom:
             inputs, self.collections = _definition(encoder)
-            # per input its name, kind, arity and its fields (name, dtype)
+            # per input its name, kind, arity and its columns (name, type)
             self.inputs = inputs
         else:
             self.inputs, self.collections = (), ()
         self.input_index = {entry[0]: k for k, entry in enumerate(self.inputs)}
+        self.groups = frozenset(name[:k] for name, *_ in self.inputs for k, c in enumerate(name) if c == ".")
         # per required input the slots of its arrays, and the slot, dtype and shape over no rows of those it must have
         self.required = []
         given = signature["operands"]
         for name, kind, _, fields in self.inputs:
-            slots = [self.index[part] for part in _field_names(name, kind, fields)]
+            slots = [self.index[part] for part in _field_names(name, kind, fields) if part in self.index]
             arrays = [(k, given[k]["dtype"], tuple(int(e) if e.isdigit() else 0 for e in given[k]["extents"]))
                       for k in slots if not given[k]["optional"]]
             if arrays:
@@ -178,57 +181,76 @@ def capacities_of(encoder: Any, capacities: Mapping[str, Any]) -> tuple[int, ...
     return (*out, *(int(n) for n in per))
 
 
+# The arrays of a column that has several, by the type of the column.
+_PARTS = {"signed_atom_masks": tuple(f".{p}" for p in _MASK_PARTS),
+          "tagged_binding": tuple(f".{p}" for p in _BINDING_PARTS), "states": ("", ".derived")}
+
+
 def _field_names(name: str, kind: str, fields: tuple) -> list[str]:
-    """The operand names of one input: its words, its count and objects, or its count, head and the arrays of its
-    fields (``<field>.pos`` ... of signed masks, ``<field>.schema`` and ``<field>.binding`` of a tagged binding)."""
+    """The operand names of one input: its words, its count and objects, or its count, head and first (an operand of
+    rows that columns refer to alone) and the arrays of its columns (_PARTS)."""
     if kind == "state_words":
         return [name]
-    if kind == "object_rows":
+    if kind == "objects":
         return [f"{name}.count", f"{name}.objects"]
     out = [f"{name}.count", f"{name}.head"]
-    for field, dtype in fields:
-        parts = _MASK_PARTS if dtype == "signed_atom_masks" else _BINDING_PARTS if dtype == "tagged_binding" else ("",)
-        out += [f"{name}.{field}.{p}" if p else f"{name}.{field}" for p in parts]
+    if all(field != "first" for field, _ in fields):  # an older definition can have a column of that name
+        out.append(f"{name}.first")
+    for field, kind in fields:
+        out += [f"{name}.{field}{p}" for p in _PARTS.get(kind, ("",))]
     return out
 
 
 def _input_parts(name: str, kind: str, fields: tuple, value: Any) -> dict[str, Any]:
     """The arrays of one input's value by part: ``{"": words}``, ``{"count", "objects"}`` or ``{"count", "head",
-    <field>...}``, with ``<field>.pos`` ... for signed masks and ``<field>.schema``, ``<field>.binding`` for a tagged
-    binding."""
+    "first", <column>...}``, with ``<column>.pos`` ... for a column of several arrays (_PARTS)."""
     if kind == "state_words":
         return {"": value}
-    if kind == "object_rows":
+    if kind == "objects":
         if isinstance(value, Mapping) and set(value) <= {"count", "objects"}:
             return {"count": value.get("count"), "objects": value.get("objects")}
         if isinstance(value, (tuple, list)) and len(value) == 2:
             return {"count": value[0], "objects": value[1]}
-        raise _error(f"the input '{name}' is object rows: (count, objects) or {{'count': count, 'objects': "
-                     "objects}, count int32 [N] and objects int32 [N, K, arity]")
+        raise _error(f"the input '{name}' is rows of objects, in a framework call (count, objects) or {{'count': "
+                     "count, 'objects': objects}, count int32 [N] and objects int32 [N, K, arity]")
     if isinstance(getattr(value, "fields", None), Mapping) and hasattr(value, "count") and hasattr(value, "head"):
-        count, head, named = value.count, value.head, dict(value.fields)  # a SequenceRing or a recorder's Trace
+        count, head, named = value.count, value.head, dict(value.fields)  # a RowRing or a recorder's Trace
+        first = getattr(value, "first", None)
     elif isinstance(value, Mapping):
-        count, head = value.get("count"), value.get("head")
-        named = {k: v for k, v in value.items() if k not in ("count", "head")}
+        if "offsets" in value:
+            raise _error(f"the input '{name}' is rows without padding (offsets), which a framework call does not take: "
+                         "pass padded rows")
+        controls = ("count", "head") if any(f == "first" for f, _ in fields) else ("count", "head", "first")
+        count, head, first = value.get("count"), value.get("head"), value.get("first") if len(controls) == 3 else None
+        named = {k: v for k, v in value.items() if k not in controls}
     elif isinstance(value, (tuple, list)) and len(value) == 1 + len(fields):
-        count, head, named = value[0], None, dict(zip((f for f, _ in fields), value[1:], strict=True))
+        count, head, first, named = value[0], None, None, dict(zip((f for f, _ in fields), value[1:], strict=True))
     else:
-        raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
-                     "{'count': count, '<field>': values, ...} with an optional 'head', or a "
-                     "mymyr.encoding.SequenceRing or a mymyr.rl.Trace; count int32 [N], fields int32 [N, H]")
+        raise _error(f"the input '{name}' is rows, in a framework call (count, *columns) with its columns in name "
+                     "order, {'count': count, '<column>': values, ...} with an optional 'head' and 'first', or a "
+                     "mymyr.encoding.RowRing or a mymyr.rl.Trace; count int32 [N], a column [N, K, ...]")
+    derived = {f: named.pop(f"{f}.derived") for f, kind in fields if kind == "states" and f"{f}.derived" in named}
+    for f, dtype in fields:  # the arrays of a column by name: `<column>.<part>` for {<column>: {<part>: ...}}
+        parts = {"signed_atom_masks": _MASK_PARTS, "tagged_binding": _BINDING_PARTS}.get(dtype, ())
+        if f not in named and (given := {p: named.pop(f"{f}.{p}") for p in parts if f"{f}.{p}" in named}):
+            named[f] = given
     unknown = set(named) - {f for f, _ in fields}
     if unknown:
-        raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")
+        raise _error(f"the input '{name}' has no column {sorted(unknown, key=str)[0]!r}")
     missing = [f for f, _ in fields if f not in named]
     if missing:
-        raise _error(f"the field '{missing[0]}' of the input '{name}' is missing")
+        raise _error(f"the column '{missing[0]}' of the input '{name}' is missing")
     out = {"count": count, "head": head}
+    if first is not None:
+        out["first"] = first
     for field, dtype in fields:
         if dtype in ("signed_atom_masks", "tagged_binding"):
             parts = _MASK_PARTS if dtype == "signed_atom_masks" else _BINDING_PARTS
             out.update(zip((f"{field}.{p}" for p in parts), _field_parts(named[field], name, field, parts, 2)))
         else:
             out[field] = named[field]
+            if field in derived:
+                out[f"{field}.derived"] = derived[field]
     return out
 
 
@@ -260,6 +282,8 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
     encoder that ``reads_previous``, and ``previous_derived`` their derived words. With the encoder's template ``of``
     and inputs by name, the placement calls nothing native (it traces under torch.compile)."""
     t = template(encoder) if of is None else of
+    if inputs and t.groups and any(isinstance(key, str) and key in t.groups for key in inputs):
+        states, task_ids, inputs = call_inputs(states, task_ids, inputs, tuple(t.input_index))
     slots: list = [None] * (len(t.names) + 1)
     _need_previous(t, previous is not None, previous_derived is not None)
 
@@ -294,6 +318,12 @@ def operands(encoder: Any, states: Any, task_ids: Any = None, *, derived: Any = 
     if actions is not None:
         for part in ("offsets", "schema", "binding", "parent", "index", "status"):
             put(f"action_{part}", getattr(actions, part, None))
+        if "action_succ" in t.index:  # the definition reads the states that the actions lead to
+            if getattr(actions, "succ", None) is None:
+                raise _error("the definition reads the states that the actions lead to: pass the expansion with its "
+                             "successor states (mymyr.rl.expand), not its labels alone")
+            put("action_succ", actions.succ)
+            put("action_succ_derived", getattr(actions, "derived", None))
     if inputs:
         if not t.inputs:
             raise _error("inputs are given, but the encoder's schema binds no relation definition with inputs")
@@ -337,6 +367,8 @@ class CallBinding:
             k = _encoding.definition_index(encoder, key, False)
             name, kind, _, fields = t.inputs[k]
             for part in _field_names(name, kind, fields):
+                if part not in t.index:
+                    continue
                 slots.append(t.index[part])
                 resolved.append(part)
         if live:

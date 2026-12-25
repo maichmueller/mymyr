@@ -314,7 +314,7 @@ struct OperandShape
 /// of the outputs (`capacities.graphs` is the graph capacity of the per-graph results, at least `graphs`;
 /// `collections` the capacity of each collection's entity and field arrays, SpecProgram::collections order;
 /// `statics` the capacities of the static blocks of a schema with shared statics, zero for any other).
-/// A sequence without fields has no extent H among the operands: it takes any count in [0, 2^31). The expansion rows
+/// Rows without columns have no extent H among the operands: they take any count in [0, 2^31). The expansion rows
 /// (action_offsets, action_schema and action_binding) are given together or not at all; their row count X is the
 /// capacity of the expansion, of which the offsets delimit the rows of each graph.
 struct PreparedShape
@@ -382,14 +382,15 @@ public:
     /// and the Simple graph of a horizon.
     static void check_schema(const encoding::EncodingSchema& schema);
     /// Throws std::invalid_argument for an encoder the device cannot encode: a schema it does not encode, or one whose
-    /// predicate virtual nodes or relations need more shared memory than a block has for the default launch. Computed on the host, without uploading a context (without a CUDA device the shared
-    /// memory is not checked).
+    /// predicate virtual nodes or relations need more shared memory than a block has for the default launch. Computed
+    /// on the host, without uploading a context (without a CUDA device the shared memory is not checked).
     static void check_encoder(const encoding::FlatEncoder& encoder);
     /// The most arrays of a definition's inputs and collections that one encode of a custom schema passes (L): an
     /// encode passes their addresses by value with each launch, beside its fixed parameters, within a portable 4 KiB
-    /// parameter budget, so it needs no device-side table of them. A state-words input has one array, object rows two
-    /// (count, objects), a sequence two plus its fields (count, ring head, fields), a collection two plus its exported
-    /// fields (offsets, entity ids, fields). A definition with more is refused before any device work.
+    /// parameter budget, so it needs no device-side table of them. A state-words input has one array, a list of objects
+    /// two (count, objects), other rows two plus those of their columns (count, ring head, columns), a collection two
+    /// plus its exported fields (offsets, entity ids, fields). A definition with more is refused before any device
+    /// work.
     [[nodiscard]] static u32 address_limit() noexcept;
 
     /// Each stream has its own scratch.
@@ -426,11 +427,12 @@ public:
     /// The exact byte count for a held generation, including one held across refresh().
     [[nodiscard]] u64 scratch_bytes(const EncodingAcquisition& context, const BatchShape& shape,
                                     DerivedWords derived = DerivedWords::Evaluated) const;
-    /// Whether the rows of some instance of `encoder` need their derived words supplied (DeviceEncodeInput::derived): their
-    /// graphs read derived atoms (for rows without goal masks, with goal masks over the fluent slots, or with derived
-    /// goal masks too; and with subgoal layers that have derived masks, or without) and the device cannot evaluate the
-    /// axioms (they exceed the matcher limits or the object-bitset widths), so that such rows without supplied words
-    /// are flagged invalid (a batch without task ids is refused). Computed on the host, without uploading a context.
+    /// Whether the rows of some instance of `encoder` need their derived words supplied (DeviceEncodeInput::derived):
+    /// their graphs read derived atoms (for rows without goal masks, with goal masks over the fluent slots, or with
+    /// derived goal masks too; and with subgoal layers that have derived masks, or without) and the device cannot
+    /// evaluate the axioms (they exceed the matcher limits or the object-bitset widths), so that such rows without
+    /// supplied words are flagged invalid (a batch without task ids is refused). Computed on the host, without
+    /// uploading a context.
     [[nodiscard]] static bool needs_derived(const encoding::FlatEncoder& encoder, bool goal_masks,
                                             bool derived_goal_masks, bool derived_layer_masks);
 
@@ -455,16 +457,16 @@ public:
 
     /// Encodes the rows into `out` on the workspace's stream: a clear, a count and fill kernel per active width class,
     /// and a shared scan (two kernels), with no allocation, synchronization or stream or event operation. It may be
-    /// captured in a CUDA graph (acquire the workspace before capture and hold it through the last replay). The batch writes
-    /// `out.sizes` with its true sizes; if they exceed the capacities or the index type, or a row is invalid (a task id
-    /// outside the table, a row or goal mask narrower than its instance, a bit its instance does not have), nothing of
-    /// the batch is written and sizes.overflow says why. With `out.zero_unused`, the unused tails are zero and
-    /// overflow zeros all output arrays. The rows, outputs and `launch.order` are device memory the
+    /// captured in a CUDA graph (acquire the workspace before capture and hold it through the last replay). The batch
+    /// writes `out.sizes` with its true sizes; if they exceed the capacities or the index type, or a row is invalid (a
+    /// task id outside the table, a row or goal mask narrower than its instance, a bit its instance does not have),
+    /// nothing of the batch is written and sizes.overflow says why. With `out.zero_unused`, the unused tails are zero
+    /// and overflow zeros all output arrays. The rows, outputs and `launch.order` are device memory the
     /// stream may read and write. Throws std::invalid_argument for input that can be checked without reading device
-    /// memory (more graphs than the workspace or output shape, arrays that do not match the schema, rows without task ids
-    /// and without supplied derived words whose instance 0 has axioms beyond the device limits, a launch that needs more
-    /// shared memory than a block has). Rows of another instance beyond those limits, without supplied derived words,
-    /// set the input flag of the batch.
+    /// memory (more graphs than the workspace or output shape, arrays that do not match the schema, rows without task
+    /// ids and without supplied derived words whose instance 0 has axioms beyond the device limits, a launch that needs
+    /// more shared memory than a block has). Rows of another instance beyond those limits, without supplied derived
+    /// words, set the input flag of the batch.
     void encode(const EncodingWorkspace& workspace, const DeviceEncodeInput& in, const DeviceOutput& out,
                 const LaunchConfig& launch = {}) const;
     /// The same on `stream` with a workspace acquired for this one call: requires a reservation for the stream.
@@ -575,11 +577,11 @@ struct RingSubgoals
 class DeviceRowStream
 {
 public:
-    /// `input_extents`: for a custom schema whose definition has inputs, per input (SpecProgram::inputs order) the rows
-    /// of object rows or the items of a sequence the ring holds per row (state words: 0, the ring holds the table's
-    /// words). The ring keeps each row's inputs: an append gives them in DeviceEncodeInput::inputs (at most as many
-    /// rows or items, the table's words, a missing optional input empty), a sequence's items in logical order, and a
-    /// count or ring head the encode refuses is kept as such a count.
+    /// `input_extents`: for a custom schema whose definition has inputs, per input (SpecProgram::inputs order) the most
+    /// rows of the input that the ring holds per row (state words: 0, the ring holds the table's words). The ring keeps
+    /// each row's inputs: an append gives them in DeviceEncodeInput::inputs (at most as many rows, the table's words, a
+    /// missing optional input empty), the rows of a ring in logical order, and a count or ring head the encode refuses
+    /// is kept as such a count.
     DeviceRowStream(ContextPtr context, std::shared_ptr<const encoding::FlatEncoder> encoder, u64 capacity,
                     cudaStream_t stream = nullptr, bool goals = false, bool derived = false, bool derived_goals = false,
                     u32 constant_literals = 0, const RingHistory& history = {},
@@ -607,10 +609,10 @@ private:
 /// concatenated like the target arrays (DeviceOutput::capacities.history bounds the steps), and so are the collections
 /// of a custom schema's definition: their offsets rebuilt, entity ids shifted and fields copied into
 /// DeviceOutput::arrays.collections, each bounded by its DeviceOutput::collection_capacities entry, with the size
-/// words of each collection after the FlatSizes (count: after `sizes`, before `numeric_size`). Construct outside capture.
-/// encode/count/fill only launch count, scan and fill kernels, with caller-owned 256-byte-aligned scratch, and may be
-/// captured. Keep the collator, source arrays, scratch, output and stream alive through the final replay. No host loop
-/// visits individual graphs.
+/// words of each collection after the FlatSizes (count: after `sizes`, before `numeric_size`). Construct outside
+/// capture. encode/count/fill only launch count, scan and fill kernels, with caller-owned 256-byte-aligned scratch, and
+/// may be captured. Keep the collator, source arrays, scratch, output and stream alive through the final replay. No
+/// host loop visits individual graphs.
 class DeviceCollator
 {
 public:

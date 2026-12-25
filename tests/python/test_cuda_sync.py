@@ -417,15 +417,15 @@ def on_a_cpu_default(call):
 
 def sequence_encoder(c):
     """The rows as JAX halves committed to host memory, an encoder of a definition with a sequence input, the sequence
-    as a SequenceRing on the GPU, and an environment on the CPU with this observation."""
+    as a RowRing on the GPU, and an environment on the CPU with this observation."""
     rows, _ = cpu_jax_rows(c)
     import mymyr.rl.jax as rj
 
     spec = encoding.EncodingSpec()
-    events = spec.input.sequence("events", keep_last=2)
+    events = spec.input.rows("events", keep_last=2)
     spec.entities("moment", events, fields={"dt": events.field("dt")})
     count, head, dt = np.full(4, 2, np.int32), np.array([0, 1, 1, 0], np.int32), np.arange(8, dtype=np.int32)
-    ring = encoding.SequenceRing(default_jax(count), default_jax(head), dt=default_jax(dt.reshape(4, 2)))
+    ring = encoding.RowRing(default_jax(count), default_jax(head), dt=default_jax(dt.reshape(4, 2)))
     e = encoding.FlatRelationEncoder(c.table, spec=spec)
     env = rj.Env(c.table, device="cpu", observation=e, obs_inputs={events: rl.ExternalInput()},
                      obs_capacities=dict(CAPS, collections=RING_CAPS["collections"]))

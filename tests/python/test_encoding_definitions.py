@@ -155,48 +155,53 @@ def test_random_definitions_give_the_graphs_of_the_reference(seed):
     assert {"an item has no node", "no atom can be there"} <= refused
 
 
+def check_other_paths(definition, encoder, call):
+    """Exactly the capacities that a batch of four rows needs hold it and one less of any flags it; the bounds hold
+    every batch; a restored definition encodes alike; single graphs collate to the batch of all, and a stream flushes
+    it."""
+    batch = call.encode()
+    need = needed(batch)
+    fixed = call.encode(capacities=need)
+    assert not fixed.sizes["overflow"] and fixed.sizes["entities"] == need["entities"]
+    assert fixed.sizes.get("collections", {}) == need.get("collections", {})
+    assert graphs_of(fixed) == graphs_of(batch)
+    for name in ("entities", "args", "targets"):
+        if need.get(name):
+            assert call.encode(capacities={**need, name: need[name] - 1}).sizes["overflow"]
+    for name, count in need.get("collections", {}).items():
+        if count:
+            less = {**need["collections"], name: count - 1}
+            assert call.encode(capacities={**need, "collections": less}).sizes["overflow"]
+    shapes = {"log": 4} if definition.log is not None else {}
+    shapes |= {name: max(len(world.rows[name]) for world in call.worlds) for name in call.forms}
+    bounds = encoder.capacity_bounds(reference.table(), len(call.words), **({"input_shapes": shapes} if shapes else {}))
+    assert all(bounds[name] >= need[name] for name in need if name != "collections")
+    assert all(bounds["collections"][name] >= count for name, count in need.get("collections", {}).items())
+
+    assert_same(call.encode(pickle.loads(pickle.dumps(encoder))), batch)
+    restored = EncodingSpec.from_dict(definition.spec.to_dict())
+    assert restored == definition.spec and restored.canonical == definition.spec.canonical
+
+    assert_same(encoding.FlatBatch.from_arrays(encoder.schema, batch.as_dict()), batch)
+
+    parts = [call.arguments(first, last) for first, last in ((0, 1), (1, 1), (1, 3), (3, 4))]
+    assert_same(encoding.collate([encoder.encode(**part) for part in parts]), batch)
+    stream = encoder.stream()
+    for part in parts:
+        stream.append(**part)
+    assert_same(stream.flush(), batch)
+
+
 @pytest.mark.parametrize("seed", range(4))
 def test_other_paths_of_random_definitions(seed):
-    """Exactly the capacities that a batch needs hold it and one less of any flags it; the bounds hold every batch; a
-    restored definition encodes alike; single graphs collate to the batch of all, and a stream flushes it."""
     for k in range(5):
         rng, definition, encoder = definition_of(9000 + 100 * seed + k)
-        call = reference.random_call(rng, definition, encoder, 4)
-        batch = call.encode()
-        need = needed(batch)
-        fixed = call.encode(capacities=need)
-        assert not fixed.sizes["overflow"] and fixed.sizes["entities"] == need["entities"]
-        assert fixed.sizes.get("collections", {}) == need.get("collections", {})
-        assert graphs_of(fixed) == graphs_of(batch)
-        for name in ("entities", "args", "targets"):
-            if need.get(name):
-                assert call.encode(capacities={**need, name: need[name] - 1}).sizes["overflow"]
-        for name, count in need.get("collections", {}).items():
-            if count:
-                less = {**need["collections"], name: count - 1}
-                assert call.encode(capacities={**need, "collections": less}).sizes["overflow"]
-        shapes = {"input_shapes": {"log": 4}} if definition.log is not None else {}
-        bounds = encoder.capacity_bounds(reference.table(), len(call.words), **shapes)
-        assert all(bounds[name] >= need[name] for name in need if name != "collections")
-        assert all(bounds["collections"][name] >= count for name, count in need.get("collections", {}).items())
-
-        assert_same(call.encode(pickle.loads(pickle.dumps(encoder))), batch)
-        restored = EncodingSpec.from_dict(definition.spec.to_dict())
-        assert restored == definition.spec and restored.canonical == definition.spec.canonical
-
-        assert_same(encoding.FlatBatch.from_arrays(encoder.schema, batch.as_dict()), batch)
-
-        parts = [call.arguments(first, last) for first, last in ((0, 1), (1, 1), (1, 3), (3, 4))]
-        assert_same(encoding.collate([encoder.encode(**part) for part in parts]), batch)
-        stream = encoder.stream()
-        for part in parts:
-            stream.append(**part)
-        assert_same(stream.flush(), batch)
+        check_other_paths(definition, encoder, reference.random_call(rng, definition, encoder, 4))
 
 
-@pytest.mark.parametrize("live", [True, False])
-def test_the_torch_operator_encodes_random_definitions_on_the_cpu(live):
-    """mymyr::encode_flat_v2 of CPU tensors, with more room than the batch needs and rows that are not live."""
+def check_torch_operator(encoder, call, live):
+    """mymyr::encode_flat_v2 of CPU tensors gives the graphs of a call, with more room than the batch needs and with
+    `live` rows that are not alive."""
     torch = pytest.importorskip("torch")
     rt = pytest.importorskip("mymyr.rl.torch")
 
@@ -204,25 +209,29 @@ def test_the_torch_operator_encodes_random_definitions_on_the_cpu(live):
         array = np.ascontiguousarray(array)
         return torch.from_numpy(array.view(np.int64) if array.dtype == np.uint64 else array)
 
+    given = call.arguments()
+    rows = 3 if live else 4
+    batch = encoder.encode(**{**call.arguments(0, rows)})
+    capacities = {name: size + 3 if name != "collections" else {n: c + 1 for n, c in size.items()}
+                  for name, size in {**needed(batch), "graphs": 4}.items()}
+    capacities["graphs"] = 4
+    sizes = list(_call.capacities_of(encoder, capacities))
+    slots = _call.operands(encoder, given.pop("states"), given.pop("task_ids"), **given,
+                           live=np.array([rows], np.int64) if live else None)
+    handle = rt.register(encoder)
+    try:
+        out = rt.encode_flat_v2(handle, [None if slot is None else tensor(slot) for slot in slots], sizes)
+    finally:
+        rt.unregister(handle)
+    given = encoding.DeviceFlatBatch.from_call(encoder, out, 4)
+    assert graphs_of(given, rows) == graphs_of(batch) and not given.sizes["overflow"]
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_the_torch_operator_encodes_random_definitions_on_the_cpu(live):
     for seed in range(400, 412):
         rng, definition, encoder = definition_of(seed)
-        call = reference.random_call(rng, definition, encoder, 4)
-        given = call.arguments()
-        rows = 3 if live else 4
-        batch = encoder.encode(**{**call.arguments(0, rows)})
-        capacities = {name: size + 3 if name != "collections" else {n: c + 1 for n, c in size.items()}
-                      for name, size in {**needed(batch), "graphs": 4}.items()}
-        capacities["graphs"] = 4
-        sizes = list(_call.capacities_of(encoder, capacities))
-        slots = _call.operands(encoder, given.pop("states"), given.pop("task_ids"), **given,
-                               live=np.array([rows], np.int64) if live else None)
-        handle = rt.register(encoder)
-        try:
-            out = rt.encode_flat_v2(handle, [None if slot is None else tensor(slot) for slot in slots], sizes)
-        finally:
-            rt.unregister(handle)
-        given = encoding.DeviceFlatBatch.from_call(encoder, out, 4)
-        assert graphs_of(given, rows) == graphs_of(batch) and not given.sizes["overflow"]
+        check_torch_operator(encoder, reference.random_call(rng, definition, encoder, 4), live)
 
 
 # ------------------------------------------------------------------------------------------------ written-out graphs
@@ -608,8 +617,8 @@ def test_targets_may_be_the_literals_that_the_items_of_an_input_hold():
     """That a named predicate may be static, whose atoms have one node per graph, does not matter to signed masks."""
     task = text_task("blocks__probBLOCKS-8-0")
     spec = EncodingSpec()
-    log = spec.input.sequence("log", keep_last=2)
-    seen = log.signed_atom_masks("seen")
+    log = spec.input.rows("log", keep_last=2)
+    seen = log.signed_masks("seen")
     clear = seen.facts("clear", 1, arity=1) & spec.previous.facts("clear", arity=1)
     item = spec.entities("item", {"fact": spec.state.facts(spec.each_domain_predicate()), "event": clear})
     spec.targets("event", item[clear])

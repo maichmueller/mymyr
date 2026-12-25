@@ -73,14 +73,15 @@ Example worked_example(EncodingSpec spec = EncodingSpec())
     const Facts on = spec.facts({"on", 2});
     const Facts new_on = on - previous.facts({"on", 2});
     e.added_on = spec.relation("added_on", new_on, new_on.objects());
-    const ObjectRows candidates = spec.object_rows("candidates", 2);
-    e.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
-    const Sequence trace = spec.sequence("trace", 4);
+    const Rows candidates = spec.rows("candidates");
+    const Slots candidates_objects = candidates.objects("objects", 2);
+    e.proposed_support = spec.relation("proposed_support", candidates, candidates_objects);
+    const Rows trace = spec.rows("trace", 4);
     const Field dt = trace.field("dt");
     const NodeSet step = spec.entities("step", {trace}, {{"dt", dt}});
-    const Pairs pair = trace.pairs(0, 1);
+    const Ends pair = trace.pairs(0, 1);
     e.next_step = spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
-    const Pairs back = trace.pairs(2, 0);
+    const Ends back = trace.pairs(2, 0);
     e.two_steps_back = spec.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
     return e;
 }
@@ -105,7 +106,7 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     // the operands of a state-words input take its name: the names of the core operands stay theirs
     for (const char* core : {"task_ids", "derived", "history_dt", "action_schema", "action_status"})
         expect_refused([&] { (void)spec.state_words(core); }, "is the name of a core operand of an encode call");
-    expect_refused([&] { (void)spec.sequence("action_offsets", 2); }, "'action_offsets' is the name of a core operand");
+    expect_refused([&] { (void)spec.rows("action_offsets", 2); }, "'action_offsets' is the name of a core operand");
 
     // a handle of another definition, also one at the same node index
     EncodingSpec other;
@@ -128,21 +129,22 @@ TEST(EncodingSpec, DeclarationsAreCheckedWhenTheyAreMade)
     const Facts clear = spec.facts({"clear", 1});
     expect_refused([&] { spec.relation("bad_objects", on, clear.objects()); }, "an invalid projection");
     expect_refused([&] { spec.relation("no_slots", on, Slots()); }, "has no slot");
-    const Sequence trace = spec.sequence("trace", 3);
-    const Sequence other_trace = spec.sequence("other_trace", 3);
+    const Rows trace = spec.rows("trace", 3);
+    const Rows other_trace = spec.rows("other_trace", 3);
     const NodeSet step = spec.entities("step", {trace});
-    const Pairs pair = trace.pairs(0, 1);
-    const Pairs other_pair = other_trace.pairs(0, 1);
-    expect_refused([&] { (void)step[other_pair.left()]; }, "the node set 'step' has no nodes of the items of 'other_trace'");
+    const Ends pair = trace.pairs(0, 1);
+    const Ends other_pair = other_trace.pairs(0, 1);
+    expect_refused([&] { (void)step[other_pair.left()]; },
+                   "the node set 'step' has no node of every row of 'other_trace'");
     expect_refused([&] { spec.relation("wrong_pairs", other_pair, step[pair.left()]); }, "an invalid projection");
     expect_refused([&] { (void)spec.entities("again", {trace}); }, "'trace' already has nodes in step");
     expect_refused([&] { (void)spec.entities("none", {}); }, "at least one source");
     EXPECT_NO_THROW((void)trace.pairs(1, 1));  // each retained position from the second with itself
     EXPECT_NO_THROW((void)trace.pairs(0, 3));  // past the retained window: a relation without pairs
-    expect_refused([&] { (void)spec.sequence("empty", 0); }, "retains at least one item");
-    for (const char* name : {"offsets", "entity", "count", "head", "objects"})
+    expect_refused([&] { (void)spec.rows("empty", 0); }, "retain at least one row");
+    for (const char* name : {"offsets", "entity", "count", "head", "first", "objects"})
         expect_refused([&] { (void)trace.field(name); },
-                       "other than 'offsets', 'entity', 'count', 'head' and 'objects'");
+                       "other than 'offsets', 'entity', 'count', 'head' and 'first'");
     (void)trace.field("dt");
     expect_refused([&] { (void)spec.entities("x", {other_trace}, {{"dt", trace.field("dt")}}); },
                    "is not a field of");
@@ -170,14 +172,15 @@ TEST(EncodingSpec, EqualDeclarationsInAnyOrderGiveEqualPrograms)
     const Example a = worked_example();
     // the same declarations, inputs and relations in reverse order
     EncodingSpec b;
-    const Sequence trace = b.sequence("trace", 4);
+    const Rows trace = b.rows("trace", 4);
     const NodeSet step = b.entities("step", {trace}, {{"dt", trace.field("dt")}});
-    const Pairs back = trace.pairs(2, 0);
+    const Ends back = trace.pairs(2, 0);
     b.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
-    const Pairs pair = trace.pairs(0, 1);
+    const Ends pair = trace.pairs(0, 1);
     b.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
-    const ObjectRows candidates = b.object_rows("candidates", 2);
-    b.relation("proposed_support", candidates, candidates.objects());
+    const Rows candidates = b.rows("candidates");
+    const Slots candidates_objects = candidates.objects("objects", 2);
+    b.relation("proposed_support", candidates, candidates_objects);
     const Facts on = b.facts({"on", 2});
     const StateWords previous = b.state_words("previous");
     const Facts new_on = on - previous.facts({"on", 2});
@@ -211,7 +214,7 @@ TEST(EncodingSpec, EqualDeclarationsInAnyOrderGiveEqualPrograms)
     const u64 extra_input = fingerprint_of([](EncodingSpec& s)
     {
         const Facts x = s.facts({"on", 2}) - s.state_words("previous").facts({"on", 2});
-        (void)s.object_rows("unused", 1);
+        (void)s.rows("unused").objects("objects", 1);
         s.relation("r", x, x.objects());
     });
     const u64 optional = fingerprint_of([](EncodingSpec& s)
@@ -231,9 +234,9 @@ TEST(EncodingSpec, EqualDeclarationsInAnyOrderGiveEqualPrograms)
     const auto pairs_of = [](u32 left, u32 right, u32 keep, bool swap)
     {
         EncodingSpec s;
-        const Sequence t = s.sequence("trace", keep);
+        const Rows t = s.rows("trace", keep);
         const NodeSet c = s.entities("step", {t});
-        const Pairs p = t.pairs(left, right);
+        const Ends p = t.pairs(left, right);
         s.relation("link", p, swap ? c[p.right()] + c[p.left()] : c[p.left()] + c[p.right()]);
         return s.fingerprint();
     };
@@ -680,7 +683,7 @@ TEST(EncodingSchema, RoleCodesOfCollectionsFitAByte)
     {
         EncodingSpec spec;
         for (u32 c = 0; c < collections; ++c)
-            (void)spec.entities("c" + std::to_string(1000 + c), {spec.sequence("s" + std::to_string(1000 + c), 2)});
+            (void)spec.entities("c" + std::to_string(1000 + c), {spec.rows("s" + std::to_string(1000 + c), 2)});
         return EncodingSchema::create(d, spec);
     };
     const u32 most = k_max_role_codes - static_cast<u32>(k_basic_entity_roles);
@@ -760,8 +763,8 @@ TEST(EncodingSpec, EveryArrayOfACollectionHasANameNoOtherArrayHas)
     for (const bool field_first : {true, false})
     {
         EncodingSpec spec;
-        const Sequence s1 = spec.sequence("s1", 3);
-        const Sequence s2 = spec.sequence("s2", 3);
+        const Rows s1 = spec.rows("s1", 3);
+        const Rows s2 = spec.rows("s2", 3);
         const std::function<void()> a = [&]
         { (void)spec.entities("a", {s1}, {{"b_offsets", s1.field("x")}}); };
         const std::function<void()> ab = [&] { (void)spec.entities("a_b", {s2}); };
@@ -774,8 +777,8 @@ TEST(EncodingSpec, EveryArrayOfACollectionHasANameNoOtherArrayHas)
     }
     // the entity ids and the fields alike
     EncodingSpec spec;
-    const Sequence s1 = spec.sequence("s1", 3);
-    const Sequence s2 = spec.sequence("s2", 3);
+    const Rows s1 = spec.rows("s1", 3);
+    const Rows s2 = spec.rows("s2", 3);
     (void)spec.entities("a_b", {s2}, {{"y", s2.field("y")}});
     expect_refused([&] { (void)spec.entities("a", {s1}, {{"b_entity", s1.field("x")}}); },
                    "two arrays are named 'a_b_entity'");
@@ -793,7 +796,7 @@ TEST(EncodingSpec, EveryArrayOfACollectionHasANameNoOtherArrayHas)
     EXPECT_EQ(arrays.fields, (std::vector<std::string>{"a_b_x"}));
     // a field may not take the name of an array of every batch either
     EncodingSpec batch;
-    const Sequence h = batch.sequence("h", 3);
+    const Rows h = batch.rows("h", 3);
     expect_refused([&] { (void)batch.entities("history", {h}); }, "built-in slot role");
     expect_refused([&] { (void)batch.entities("relation", {h}); }, "gives the output");
     expect_refused([&] { (void)batch.entities("num", {h}, {{"objects", h.field("x")}}); },
@@ -804,8 +807,8 @@ TEST(EncodingSpec, AStoredDefinitionMayHaveTwoSetsOverOneSequence)
 {
     // the first format let several sets number the items of one sequence: such a text keeps its meaning and fingerprint
     EncodingSpec spec;
-    const Sequence trace = spec.sequence("trace", 3);
-    const NodeSet a = spec.entities("a", {trace}), z = spec.entities("z", {spec.sequence("other", 3)});
+    const Rows trace = spec.rows("trace", 3);
+    const NodeSet a = spec.entities("a", {trace}), z = spec.entities("z", {spec.rows("other", 3)});
     spec.relation("both", trace, a[trace.item()]);
     std::string text = spec.program()->canonical;
     const auto swap = [&](const std::string& from, const std::string& to)
@@ -826,8 +829,8 @@ TEST(LogicalSignature, ACollectionsResultsAreAtThePositionsItsSignatureGives)
 {
     const DomainSignature d = blocks();
     EncodingSpec spec = EncodingSpec::preset(no_goals());
-    const Sequence s1 = spec.sequence("s1", 3);
-    const Sequence s2 = spec.sequence("s2", 3);
+    const Rows s1 = spec.rows("s1", 3);
+    const Rows s2 = spec.rows("s2", 3);
     const NodeSet a = spec.entities("a", {s1}, {{"b_x", s1.field("x")}});
     const NodeSet ab = spec.entities("a_b", {s2}, {{"y", s2.field("y")}});
     spec.relation("r1", s1, a[s1.item()]);

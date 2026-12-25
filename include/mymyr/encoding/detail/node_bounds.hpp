@@ -13,7 +13,8 @@
 
 namespace mymyr::encoding::detail
 {
-/// The items of input `in` that a graph uses at most: the retained ones of a sequence, or the object rows.
+/// The items of input `in` that a graph uses at most: the retained ones, or the rows of a plain list. Of ragged rows
+/// one graph can have all.
 inline u64 used_items(const InputView& in)
 {
     return in.kind == k_input_sequence ? std::min<u64>(in.extent, in.keep_last) : in.extent;
@@ -60,12 +61,16 @@ inline i32 literal_level(const MaskExpression& e)
 }
 
 /// The nodes of a node cell in one graph of an instance at most. `actions(schemas, count)` gives the ground actions of
-/// schemas, `inputs` the declared extents of the definition's inputs.
+/// schemas, `inputs` the declared extents of the definition's inputs, and `expansion_rows` the rows whose states the
+/// nodes of facts after actions are of.
 inline u64 node_cell_bound(const CustomView& custom, const InstanceView& v, const NodeCell& c, const InputView* inputs,
-                           bool row_goals, const std::function<u64(const u32*, u32)>& actions)
+                           bool row_goals, const std::function<u64(const u32*, u32)>& actions,
+                           u64 expansion_rows = 1)
 {
     const NodeTables tables = node_tables(custom);
-    const u64 items = c.input == k_no_node_input ? 1u : used_items(inputs[c.input]);
+    const u64 items = c.input == k_no_node_input  ? 1u
+                      : c.input == k_action_input ? expansion_rows
+                                                  : used_items(inputs[c.input]);
     switch (static_cast<NodeCellKind>(c.kind))
     {
     case NodeCellKind::Facts:

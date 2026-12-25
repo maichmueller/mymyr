@@ -38,8 +38,8 @@ def definition(names):
     over it named by ``names`` ("events": names of their own, "history": the history relations' names) and the
     order of consecutive steps."""
     spec = encoding.EncodingSpec()
-    events = spec.input.sequence("events", keep_last=KEEP)
-    seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
+    events = spec.input.rows("events", keep_last=KEEP)
+    seen, did = events.signed_masks("seen"), events.bindings("did")
     step = spec.entities("step", events, fields={"dt": events.field("dt")})
     if names == "history":
         given = EventNames.history()

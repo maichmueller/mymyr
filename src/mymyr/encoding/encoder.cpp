@@ -402,6 +402,18 @@ void FlatEncoder::check_layer_inputs(const EncodeInput& in) const
     }
 }
 
+namespace
+{
+/// The most rows of a graph with the offsets `offsets` (those that decrease are refused later).
+u64 most_rows(const i32* offsets, u64 graphs)
+{
+    i64 most = 0;
+    for (u64 g = 0; g < graphs; ++g)
+        most = std::max(most, i64{offsets[g + 1]} - offsets[g]);
+    return static_cast<u64>(most);
+}
+}  // namespace
+
 u64 FlatEncoder::graphs_of(const EncodeInput& in) const noexcept
 {
     return m_schema->has_horizon() ? in.horizon.graphs : in.states.rows;
@@ -499,7 +511,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         std::vector<u64> items;
         if (m_schema->custom())
             for (const detail::InputView& v : s.inputs)
-                items.push_back(detail::used_items(v));
+                items.push_back(v.offsets ? std::min<u64>(most_rows(v.offsets, graphs), v.keep_last)
+                                          : detail::used_items(v));
         context.check_counters(steps, literals, in.actions ? in.actions->capacity : 0, items);
     }
     const bool evaluate = !in.derived && context.max_derived_words() > 0;
@@ -535,7 +548,8 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     u64 bad_id = k_none, narrow = k_none, bad_bits = k_none, narrow_goal = k_none, bad_goal_bits = k_none;
     u64 bad_slice = k_none, bad_action_order = k_none, bad_action_label = k_none, bad_constants = k_none;
     u64 narrow_subgoals = k_none, bad_subgoal_bits = k_none, narrow_history = k_none, bad_history_bits = k_none,
-        bad_history_count = k_none, bad_history_action = k_none, omitted = k_none, bad_input = k_none;
+        bad_history_count = k_none, bad_history_action = k_none, omitted = k_none, bad_input = k_none,
+        too_many = k_none;
     const std::string* omitted_fault = nullptr;
     for (const Member& m : s.members)
     {
@@ -560,7 +574,10 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
         bad_goal_bits = std::min(bad_goal_bits, m.bad_goal_bits);
         bad_constants = std::min(bad_constants, m.bad_constants);
         if (pass.custom)
+        {
             bad_input = std::min(bad_input, m.bad_input);
+            too_many = std::min(too_many, m.too_many);
+        }
     }
     const rl::TaskTable& table = this->table();
     if (bad_id != k_none)
@@ -596,6 +613,13 @@ FlatSizes FlatEncoder::count(const EncodeInput& in, ThreadPool& pool, EncodeScra
     if (bad_history_action != k_none)
         invalid(history_action_fault(pass.view, pass.source, pass.instance_of(bad_history_action), bad_history_action,
                                      "the history of row " + std::to_string(bad_history_action)));
+    if (bad_input != k_none && pass.links)
+        invalid(detail::link_input_fault_text(*context.program(), s.call,
+                                              detail::instance_view(pass.view, pass.instance_of(bad_input)), in.actions,
+                                              bad_input, graphs));
+    if (too_many != k_none)
+        invalid("row " + std::to_string(too_many) +
+                " has more siblings, cousins or rows of an input than 32 bits count: give fewer rows");
     if (bad_input != k_none)
         invalid(detail::input_fault_text(*context.program(), s.call,
                                          detail::instance_view(pass.view, pass.instance_of(bad_input)), bad_input));

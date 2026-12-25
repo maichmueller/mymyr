@@ -58,14 +58,15 @@ def definition(name):
         clear = spec.state.facts("clear", arity=1)
         spec.relation("clear_now", each=clear, slots=clear.objects)
     if worked or name == "object-rows":
-        candidates = inputs["candidates"] = spec.input.object_rows("candidates", arity=2)
-        spec.relation("proposed", each=candidates, slots=candidates.objects)
-        spec.relation("proposed_twice", each=candidates, slots=(candidates.objects, candidates.objects))
+        candidates = inputs["candidates"] = spec.input.rows("candidates")
+        spec.relation("proposed", each=candidates, slots=candidates.objects("objects", 2))
+        pair = candidates.objects("objects", 2)
+        spec.relation("proposed_twice", each=candidates, slots=(pair, pair))
     if name in ("events", "events-targets"):
         from mymyr.encoding import EventNames, event_relations
 
-        log = inputs["log"] = spec.input.sequence("log", keep_last=KEEP)
-        observed, taken = log.signed_atom_masks("observed"), log.tagged_bindings("taken")
+        log = inputs["log"] = spec.input.rows("log", keep_last=KEEP)
+        observed, taken = log.signed_masks("observed"), log.bindings("taken")
         step = spec.entities("step", log, fields={"dt": log.field("dt")})
         names = EventNames(literal=lambda p, sign: ("+" if sign > 0 else "-") + p.name + "/" + p.arity,
                            action=lambda a: "do:" + a.name + "/" + a.arity, group="event")
@@ -86,7 +87,7 @@ def definition(name):
         spec.targets("unmet", goal[unmet])
         spec.targets("move", move)
     if worked or name == "sequence":
-        trace = inputs["trace"] = spec.input.sequence("trace", keep_last=KEEP)
+        trace = inputs["trace"] = spec.input.rows("trace", keep_last=KEEP)
         step = spec.entities("step", trace,
                              fields={"dt": trace.field("dt"), "act": trace.field("act")})
         spec.relation("step_item", each=trace, slots=step[trace.item])
@@ -152,8 +153,8 @@ def RelationCall(workload, context):  # noqa: N802 (a setup is called like a cla
                 if "candidates" in handles:
                     out["candidates"] = (put(arrays["cand_count"]), put(arrays["cand_objects"]))
                 if "trace" in handles:
-                    out["trace"] = encoding.SequenceRing(put(arrays["trace_count"]), put(arrays["trace_head"]),
-                                                         dt=put(arrays["trace_dt"]), act=put(arrays["trace_act"]))
+                    out["trace"] = encoding.RowRing(put(arrays["trace_count"]), put(arrays["trace_head"]),
+                                                    dt=put(arrays["trace_dt"]), act=put(arrays["trace_act"]))
                 if "log" in handles:
                     out["log"] = {"count": put(arrays["log_count"]), "head": put(arrays["log_head"]),
                                   "dt": put(arrays["log_dt"]),

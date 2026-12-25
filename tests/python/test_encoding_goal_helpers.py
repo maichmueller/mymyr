@@ -144,9 +144,9 @@ def test_the_target_groups_of_a_definition(group):
 
     source, rows, history = walked(seed=2, steps=[0, 2, 3, 1])
     spec = EncodingSpec.preset(targets=("goal",))
-    events = spec.input.sequence("events", keep_last=3)
+    events = spec.input.rows("events", keep_last=3)
     moment = spec.entities("moment", events)
-    event_relations(spec, moment, events.signed_atom_masks("seen"), events.tagged_bindings("did"),
+    event_relations(spec, moment, events.signed_masks("seen"), events.bindings("did"),
                     names=EventNames(literal=lambda p, sign: f"seen{sign:+d}" + p.name,
                                      action=lambda a: "did:" + a.qualified_name, group=group), targets=True)
     encoder = encoding.FlatRelationEncoder(source, spec=spec)

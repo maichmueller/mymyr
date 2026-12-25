@@ -116,9 +116,9 @@ def test_capacity_suite_capture_replays_changed_domain_counts_without_host_downl
 def device_inputs(inputs, device):
     out = {}
     for name, value in inputs.items():
-        if isinstance(value, encoding.SequenceRing):
-            out[name] = encoding.SequenceRing(tensor(value.count, device), tensor(value.head, device),
-                                              **{k: tensor(v, device) for k, v in value.fields.items()})
+        if isinstance(value, encoding.RowRing):
+            out[name] = encoding.RowRing(tensor(value.count, device), tensor(value.head, device),
+                                         **{k: tensor(v, device) for k, v in value.fields.items()})
         elif isinstance(value, dict):
             out[name] = {k: tensor(v, device) for k, v in value.items()}
         else:

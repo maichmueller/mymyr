@@ -285,8 +285,8 @@ def test_the_names_and_the_helpers_of_the_targets_know_the_parts(rows_of):
 def extended(preset):
     """A definition that extends ``preset`` with a relation over object rows, and the rows' input."""
     spec = encoding.EncodingSpec.preset(**preset)
-    pairs = spec.input.object_rows("pairs", arity=2)
-    spec.relation("listed_pair", each=pairs, slots=pairs.objects)
+    pairs = spec.input.rows("pairs")
+    spec.relation("listed_pair", each=pairs, slots=pairs.objects("objects", 2))
     return spec
 
 

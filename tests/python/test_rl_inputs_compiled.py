@@ -98,7 +98,7 @@ def gripper_definition():
     at = spec.state.facts("at-robby", arity=1)
     moved = at - previous.facts("at-robby", arity=1)
     spec.relation("arrived", each=moved, slots=moved.objects)
-    trace = spec.input.sequence("trace", keep_last=2)
+    trace = spec.input.rows("trace", keep_last=2)
     fields = {name: trace.field(name) for name in ("age", "clock", "stamp")}
     step = spec.entities("step", trace, fields=fields)
     pair = trace.pairs(0, 1)
@@ -583,7 +583,7 @@ def test_jax_external_inputs_are_resolved_against_the_attached_ones(table, dev):
         assert obs.inputs["candidates"] is given and obs.encoding.num_graphs == n
     other, _ = definition(capacity=3, keep_last=3, external=True)
     kinds = encoding.EncodingSpec()
-    rows = kinds.input.sequence("rows", keep_last=2)
+    rows = kinds.input.rows("rows", keep_last=2)
     collection = kinds.entities("candidates", rows)
     refused = (({other.input["candidates"]: given}, "belongs to another definition"),
                ({collection: given}, "keys are input handles"),

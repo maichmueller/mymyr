@@ -1867,9 +1867,9 @@ assert len(mutable) == 1
 - **Inputs of a definition.** With a custom schema (`spec=` with inputs), `append` and `update` take `inputs=` as
   `encode` does, and every row of a stream gives the same inputs (an optional input is given by all rows or none).
   They are checked when appended, with the errors of `encode`. The stream copies what the definition reads of each
-  row: its state words, its live object rows and the retained items of each sequence (the newest `keep_last`), oldest
-  first, so a `SequenceRing` is captured in logical order whatever its head and the ring's arrays can be reused at
-  once. A flush gives the definition the items at their positions in the sequence, so the `entity_ref`
+  row: its state words and the retained rows of each input of rows (the newest `keep_last`, or all of them), oldest
+  first, so an `encoding.RowRing` is captured in logical order whatever its head and the ring's arrays can be reused at
+  once. A flush gives the definition the rows at their places in the input, so the `entity_ref`
   of its node (the position) is the one appended; `capacities` take the node sets' capacities as in `encode`.
 - **Action rows.** The action rows of the appended expansions are copied and joined in row order, so a flushed batch
   is that of one expansion over all rows: the `entity_ref` of an action entity is what `encode` gives for the same
@@ -1910,9 +1910,9 @@ of the definition, and every path of the encoder takes it (the CPU encoder, devi
 collation, streams and the rollout environments; [what a definition encodes](#what-a-definition-encodes) has the
 exceptions). A definition is logical only: it names sources, relations and
 entities and nothing about how a batch is laid out, so the physical options (`layout`, `index_dtype`, `emit_counts`,
-...) stay the encoder's. The scripts `examples/relations_state.py`, `examples/relations_object_rows.py` and
-`examples/relations_sequence.py` show one source type each, and `examples/relations_nodes.py` nodes of facts, goals and
-actions in one definition.
+...) stay the encoder's. The scripts `examples/relations_state.py`, `examples/relations_candidates.py` and
+`examples/relations_rows.py` show one source type each, `examples/relations_nodes.py` nodes of facts, goals and actions
+in one definition, and `examples/relations_tree.py` a search tree.
 
 ```python
 blocks = mymyr.Task.from_text("tests/data/tasks/blocks__probBLOCKS-8-0.txt")
@@ -1920,9 +1920,9 @@ definition = encoding.EncodingSpec()
 previous = definition.input.state_words("previous")  # each row's previous state, on the row's task
 kept = definition.state.facts("on", arity=2) & previous.facts("on", arity=2)  # the `on` facts both states have
 definition.relation("kept_on", each=kept, slots=kept.objects)
-candidates = definition.input.object_rows("candidates", arity=2, optional=True)
-definition.relation("proposed", each=candidates, slots=candidates.objects)
-trace = definition.input.sequence("trace", keep_last=3)
+candidates = definition.input.rows("candidates", optional=True)
+definition.relation("proposed", each=candidates, slots=candidates.objects("objects", 2))
+trace = definition.input.rows("trace", keep_last=3)
 step = definition.entities("step", trace, fields={"dt": trace.field("dt")})
 pair = trace.pairs(0, 1)
 definition.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
@@ -1955,26 +1955,21 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
 - **Conjunctions.** Facts and literals of one predicate (or family) combine to those that are in some masks and not in
   others, at most four of them, whose literals are of one sign: `a & b` are the items of both, `a - b` those of `a` that
   `b` does not have (`b` may add one mask to those of `a`), and `literals.true_in(state)` and `literals.false_in(state)`
-  the literals that hold there or do not. `state` is `definition.state`, `definition.previous` or a state-words input. `goal.split(state)` gives
-  both parts of all literals of the goal. The order in which a conjunction is written does not matter: equal ones have
-  equal text and fingerprints.
-- **Object rows.** `definition.input.object_rows(name, arity=...)`: `count` int32 `[G]` and `objects` int32
-  `[G, K, arity]` of instance-local object ids. The first `count[g]` rows of graph `g` are its items, in input order and
-  with their duplicates; the rows past the count are never read.
-- **Sequences.** `definition.input.sequence(name, keep_last=...)`: `count` int32 `[G]` and an int32 `[G, H]` array per
-  field, the oldest item first. The newest `min(count[g], keep_last)` items are retained: `seq.item` gives one item
-  each, `seq.pairs(a, b)` the pairs `(j + a, j + b)` of retained positions (`max(retained - max(a, b), 0)` of them;
-  equal offsets pair a position with itself), `seq.field(name)` a field (any identifier but the names of the
-  sequence's arrays: `count`, `head`, `objects`, `offsets`, `entity`). In the ring layout the oldest item
-  of row `g` is at slot `head[g]` and logical item `p` at `(head[g] + p) % H`, so a full ring overwrites its oldest
-  item without moving the others: pass `encoding.SequenceRing(count, head, **fields)`, or the `mymyr.rl.Trace` of a
-  `TransitionRecorder` as it is (its count, head and fields; its `words`, `schema` and `binding` columns are not read).
-  Positions are always logical.
+  the literals that hold there or do not. `state` is `definition.state`, `definition.previous`, a state-words input, the
+  [states of rows](#rows-that-refer-to-each-other) or [those after the actions](#the-states-after-the-actions).
+  `goal.split(state)` gives both parts of all literals of the goal. The order in which a conjunction is written does not
+  matter: equal ones have equal text and fingerprints.
+- **Rows.** `rows = definition.input.rows(name, keep_last=None)`: a list per graph with columns of the caller, oldest
+  row first and duplicates kept: the candidates of a planner, the steps of a trace, the nodes of a search tree. With
+  `keep_last` the newest `min(count[g], keep_last)` rows are retained, else all. A relation over `rows` has a tuple per
+  retained row. The [columns](#rows-and-their-columns) say what a row holds; `rows.pairs(a, b)` are the pairs
+  `(j + a, j + b)` of retained positions (`max(retained - max(a, b), 0)` of them; equal offsets pair a position with
+  itself), with the ends `pair.left` and `pair.right`.
 - **Node sets.** `definition.entities(name, each, fields={...})` gives every item of a source an entity, see
-  [node sets](#node-sets). A batch has `<name>_offsets`, `<name>_entity` and, for a set over a sequence,
+  [node sets](#node-sets). A batch has `<name>_offsets`, `<name>_entity` and, for a set over rows,
   `<name>_<field>`; `batch.nodes(name)` reads them (`offsets`, `entity`, `decode()`).
 - **Relations.** `definition.relation(name, each, slots)` gives a tuple per item of `each`. The slots are the
-  objects of the item (`each.objects`) and nodes (`goal[each]`, `step[seq.item]`,
+  objects of the item (`each.objects`, or a column `rows.objects(name, arity)`) and nodes (`goal[each]`, `step[trace]`,
   `step[pair.left]`), any number of both in any order: `a + b` or a tuple of slots concatenates them.
   `batch.relation(name)` reads a relation's tuples (`counts()`, `decode()`). Without a preset the relation ids are the
   relation names in sorted order.
@@ -1984,25 +1979,176 @@ assert defined_batch.relation("next_step").counts().tolist() == [0, 2]
   In a definition that extends a preset with [predicate virtual nodes](#predicate-virtual-nodes), the objects of a
   literal start with the node of its predicate; those of an atom do not.
 
-A call passes `inputs={handle or name: arrays}`: state words as an array, object rows as `(count, objects)` or
-`{"count": ..., "objects": ...}`, a sequence as `{"count": ..., field: ...}` (with an optional `"head"`), a
-`SequenceRing` or a `mymyr.rl.Trace`, or positionally as `(count, *fields)`: the count, then one array per field in
-ascending order of the field names (`(count, act, dt)` for the fields `dt` and `act`), oldest item first, with no
-head. Declaring another
-field moves the positions of the fields after it, so the named forms are the ones to keep in code. An input declared
-with `optional=True` may be left out or `None`: missing object rows and sequences have no items, missing state words
+A call passes `inputs={handle or name: arrays}`: state words as an array, rows in one of the
+[forms](#rows-and-their-columns) below. An input declared
+with `optional=True` may be left out or `None`: missing rows have no items, missing state words
 no set bit. A call without rows reads no input, so it may leave out any of them, on the host and on a device, in a
 stream's `append`, in the torch op and inside JAX. Every input of a row is checked before it is read: words narrower
-than the instance or with a bit it does not have, a count outside `[0, K]` or `[0, H]`, an object outside the instance's
-objects or a ring head outside `[0, H)`. The host encoder raises `ValueError` naming the input and the row; device
+than the instance or with a bit it does not have, a count outside `[0, K]`, an object outside the instance's
+objects, a ring head outside `[0, K)` or a reference to nothing. The host encoder raises `ValueError` naming the input
+and the row; device
 calls, the torch op and the JAX target encode the row as an empty graph and set the flag 4 of their sizes
 (`sizes['invalid_input']`). In a rollout, providers attached to the environment produce the inputs at every step: see
 [rollout inputs of relation definitions](rl.md#rollout-inputs-of-relation-definitions).
 
+### Rows and their columns
+
+The columns of an input of rows are declared by methods, in any order; a name is any identifier but those of the arrays
+beside the columns (`count`, `head`, `first`, `offsets`, `entity`), and `objects` is the name of a column of objects.
+With `G` graphs of at most `K` rows a call passes these arrays:
+
+| Column | Arrays | Used as |
+|---|---|---|
+| `rows.field(name)` | int32 `[G, K]` | a value of the nodes over the rows (`fields={...}`) |
+| `rows.objects(name, arity=1)` | int32 `[G, K, arity]`, objects of the graph's instance | slots of a relation over the rows, or over facts of them |
+| `rows.signed_masks(name)` | `<name>.pos`, `<name>.neg` uint64 `[G, K, W]`, with derived predicates `<name>.derived_pos`, `<name>.derived_neg` `[G, K, D]` | the literals observed at a row: `.facts(predicate, sign, arity=...)`, an item per row and literal |
+| `rows.bindings(name)` | `<name>.schema` int32 `[G, K]` (-1: no action), `<name>.binding` int32 `[G, K, B]` | the action of a row: `.of(definition.each_normalized_action_family())` |
+| `rows.states(name)` | uint64 `[G, K, W]`, optional `<name>.derived` uint64 `[G, K, D]` | a state per row, [below](#rows-that-refer-to-each-other) |
+| `rows.ref(name, to, optional=False)` | int32 `[G, K]` | a reference to another row, an action or a node, [below](#rows-that-refer-to-each-other) |
+
+The arrays come in one of three forms, and equal rows give equal batches in all of them:
+
+- **Padded:** `{"count": count, "<column>": array, ...}`, `count` int32 `[G]`: the first `count[g]` rows of graph `g`
+  are its rows, and what lies past them is never read. A column of several arrays is a dict of them or its arrays by
+  their names (`{"seen": {"pos": ..., "neg": ...}}` or `{"seen.pos": ..., "seen.neg": ...}`). A tuple `(count,
+  *columns)` has the columns in ascending order of their names; another column moves those after it, so keep the names
+  in code.
+- **Ring:** the padded arrays with `"head"` int32 `[G]`: row `p` of graph `g` (0 the oldest) is at slot
+  `(head[g] + p) % K`, so a full ring overwrites its oldest row without moving the others. `encoding.RowRing(count,
+  head, **columns)` is the same as an object (a pytree in JAX), and the `mymyr.rl.Trace` of a `TransitionRecorder` is
+  taken as it is (its `words`, `schema` and `binding` are not read). Rows are always numbered from the oldest, never by
+  slot. A list of objects alone without `keep_last` takes no ring.
+- **Ragged:** `{"offsets": offsets, "<column>": array, ...}`, `offsets` int32 `[G + 1]` from 0: the arrays have no
+  padding, graph `g` has the rows `[offsets[g], offsets[g + 1])`. One graph of a million rows beside many empty ones
+  costs its rows alone. The host encoder and its streams take this form; device calls and the calls of the frameworks
+  take padded rows.
+
+An input can have one column of signed masks and one of bindings, and any number of the others.
+
+### Rows that refer to each other
+
+A tuple can hold the nodes of different items: the parent and the child of an edge, the action that a row chose and the
+goal it was chosen for. A **reference column** names one of them in every row:
+
+- `rows.ref(name, other_rows)`: a row of another input or of the same one, by its place in its input (0 the first row
+  that the call passes, whatever `keep_last` leaves out);
+- `rows.ref(name, definition.actions)`: an action of the call, by its canonical successor index;
+- `rows.ref(name, node_set)`: a node of a set of goal or subgoal literals, or of a set of atoms of the state, by its
+  [literal key](#nodes-and-targets) (`encoding.literal_keys`).
+
+`N[ref]` is the node that the column names in the row of the relation's item. It stands in any slot, beside others and
+objects:
+
+```python
+notes = encoding.EncodingSpec()
+wanted = notes.entities("goal", notes.goal)
+chosen = notes.entities("move", notes.actions.of(notes.each_normalized_action_family()))
+note = notes.input.rows("note")                              # "this action, for this goal, with this object"
+act, aim = note.ref("act", notes.actions), note.ref("aim", wanted, optional=True)
+notes.relation("note", note, chosen[act] + wanted[aim] + note.objects("about"))
+noting = encoding.FlatRelationEncoder(blocks, spec=notes)
+
+on = rl.as_table(blocks).predicate_names.index("on")
+aims_of = encoding.literal_keys(noting, np.array([on, on], np.int32), np.array([[0, 4], [1, 5]], np.int32),
+                                np.array([True, True]), 0, np.zeros(2, np.int32))  # the goals (on o0 o4), (on o1 o5)
+noted = noting.encode(rows[:1], actions=True, inputs={"note": {
+    "offsets": np.array([0, 3], np.int32), "act": np.array([0, 1, 1], np.int32),
+    "aim": np.array([aims_of[0], aims_of[1], -1], np.int32), "about": np.array([[1], [2], [0]], np.int32)}})
+assert noted.relation("note").counts().tolist() == [2]       # the third row names no goal
+```
+
+- **A tuple exists when every node it names does.** With `optional=True` the value -1 names nothing, and a tuple with
+  that node is left out. The same holds for a literal key whose literal is not in the set, for a row that `keep_last` or
+  a view leaves out, and for an action that the expansion left out (`drop_noops`).
+- **A value out of range is an error:** a place outside the rows of the call, an index outside the actions, a key that
+  is no literal of the instance (of a set of atoms: no atom), or -1 without `optional`. The host raises `ValueError`
+  naming the input, the row, the column and the value.
+- **In a ring**, places would change with every row that is overwritten. A ring whose rows are referred to has
+  `first` int32 `[G]`, the serial number of its oldest row, and the references hold serial numbers: a number below
+  `first[g]` is a row that the ring has dropped, and names nothing.
+
+**Views.** `rows[k:]` are the retained rows without the first `k`, as a source and as the target of a reference.
+`N[rows[0]]` and `N[rows[-1]]` are the nodes of the first and of the last row of the graph, in any relation. The last
+`k` rows are those of `keep_last=k`.
+
+**States of rows.** `S = rows.states(name)` is a [state](#sources-inputs-and-views) per row: `S.facts(predicate)` has an
+item per row and fact, `S.facts(p) - definition.state.facts(p)` the facts that a row's state adds to the encoded one and
+`goal.true_in(S)` the goal literals that hold in it. `S[ref]` is the state of the row that a reference names, read in
+the rows of the reference, so `S[dst].facts(p) - S[src].facts(p)` are the facts that an edge adds. (A reference that
+names no row gives a state of the static atoms alone; a row outside the reference's view still gives its state.)
+Without `<name>.derived` the host encoder evaluates the axioms of each state.
+
+**Nodes of rows.** A node set over rows has a node per row, and `N[x]` is the node of the row of a fact or an action `x`
+of these rows. A set over the facts of rows has a node per row and fact: with `F` over `S.facts(p)`, `F[ref, x]` is the
+node that the atom of `x` has in the row that `ref` names.
+
+**Pairs by reference.** `rows.distinct(a, b)` are the distinct pairs of rows that two columns name, ascending; with a
+column of parents and one of children `.siblings()` are the pairs of different children of one parent and `.cousins()`
+those whose parents are siblings, as in the [rooted horizons](#rooted-horizons). `actions.distinct(ref)`, for the
+actions of rows, has one item per distinct (row named by `ref`, objects), whose node is `N[ref]`.
+
+### Trees
+
+`tree = definition.input.tree(name="tree", root=True)` declares the two inputs of rows of a search tree (or any dag from
+a root): `tree.nodes` with the column `state`, node 0 the root, and `tree.edges` with the references `src` and `dst` to
+the nodes and the column of bindings `actions`. `tree.state`, `tree.src`, `tree.dst` and `tree.actions` are these
+columns. With `root=False` the root is no item: `tree.nodes` is the view without it.
+
+A call passes `inputs={"tree": view}`, a [`HorizonView`](#building-horizons), or the arrays as `{"tree": {"nodes":
+{...}, "edges": {...}}}`, each in any form of rows. The tree supplies the states of the call, which are those of its
+roots, and a view its task ids: `states` is left out.
+
+```python
+search = encoding.EncodingSpec()
+tree, p = search.input.tree(), search.each_domain_predicate(static=False)
+at_node, at_edge = search.entities("state", tree.nodes), search.entities("step", tree.edges)
+open_goal = search.entities("goal", search.goal)
+root = search.state.facts(p)
+search.relation(p.name, root, at_node[tree.nodes[0]] + root.objects)           # the facts of the root
+new = tree.state[tree.dst].facts(p) - tree.state[tree.src].facts(p)
+search.relation("[+]" + p.name, new, at_edge[new] + new.objects)               # what each edge adds
+met = search.goal.facts(p, 1).true_in(tree.state)
+search.relation("[+]" + p.name + "[met]", met, at_node[met] + open_goal[met])  # which goals hold in which node
+search.relation("leads", tree.edges, at_node[tree.src] + at_edge[tree.edges] + at_node[tree.dst])
+siblings = tree.edges.distinct(tree.src, tree.dst).siblings()
+search.relation("sibling", siblings, at_node[siblings.left] + at_node[siblings.right])
+search.targets("state", at_node[tree.nodes[1:]])                               # the root is no target
+searching = encoding.FlatRelationEncoder(blocks, spec=search)
+
+below = encoding.horizon(blocks, rows[:1], depth=2)
+grown = searching.encode(inputs={"tree": below})
+assert grown.relation("leads").counts().tolist() == [len(below.edge_src)]
+assert len(grown.target_entity) == len(below.nodes) - 1
+```
+
+Every relation of a [horizon encoder](#horizons-and-transitions) can be written this way, for each mode and root policy.
+The horizon encoders are the fast path of those forms and run on devices too.
+
+### The states after the actions
+
+`definition.actions.after` is a state per action of the call: the one it leads to, from the `succ` of the expansion.
+Facts over it have an item per action and fact, and a set of all actions names the action of each: what an action adds
+and which goals it reaches are relations of its node. A call with actions then passes the expansion with its successor
+states; rows of labels alone (`rl.ActionRows`, and the action rows of the JAX functions) are refused.
+
+```python
+effects = encoding.EncodingSpec()
+p, acts, state = effects.each_domain_predicate(static=False), effects.actions, effects.state
+move = effects.entities("move", acts.of(effects.each_normalized_action_family()))
+goal = effects.entities("goal", effects.goal)
+adds = acts.after.facts(p) - state.facts(p)
+effects.relation("[+]" + p.name, adds, move[adds] + adds.objects)
+gain = effects.goal.facts(p, 1).false_in(state).true_in(acts.after)
+effects.relation("reaches_" + p.name, gain, move[gain] + goal[gain])   # this action newly satisfies this goal
+
+affected = encoding.FlatRelationEncoder(blocks, spec=effects).encode(rows, actions=True)
+assert affected.relation("reaches_on").counts().tolist() == [0, 1]
+```
+
 ### Node sets
 
 `N = definition.entities(name, each)` declares one entity per item of `each`: facts, literals or a whole
-`definition.goal`, the actions, the items of a sequence or object rows, a list of these, or a dictionary that gives each
+`definition.goal`, the actions, the rows of an input, a list of these, or a dictionary that gives each
 its entity role. `N[x]` is the node of the item of a relation over `x`, and a relation may name nodes of several sets
 beside its objects:
 
@@ -2045,15 +2191,16 @@ relations of actions are those of the `actions` of the call, whatever the backen
   preset, share no item. A declaration that could break this is refused, with the source that has the nodes already.
 - **`N[x]` needs a node for every item.** `goal[want & now]` is fine for a set of all goal literals, and `fact[want]` is
   refused, since a goal literal need not be a fact: write the intersection. A conjunction of a literal and an atom has
-  a node in a set of literals and in one of atoms. The facts of a sequence's items name the node of their literal in a
-  set over them, or that of their item in a set over the sequence. What cannot be decided before the domain is known
+  a node in a set of literals and in one of atoms. The facts of rows name the node of their literal in a
+  set over them, or that of their row in a set over the rows. What cannot be decided before the domain is known
   (whether a named predicate is static) is decided when the definition is bound.
 - **The order.** A graph has its objects, the auxiliary entity, the nodes of a preset, then the declared sets by
   name. The nodes of a set are ordered by what they are about: the name (`at`, `[+]at[g]`, the action), the row and the
   objects. `entity_ref` is the literal key of a literal or atom (level and sign 0 for an atom; for a static one its
   place among the static atoms of the instance, those of its types included, in the order of `table.predicate_names` and
   then of their objects), the canonical successor index of an action and the position of a row in its input, also for the
-  literals that the masks of the row hold.
+  literals that the masks of the row hold. Nodes of the rows of several inputs are ordered by the names of the inputs,
+  those of the states after actions behind them.
 - **Targets.** `definition.targets(group, N)` lists every node of a set and `definition.targets(group, N[x])` those of
   the items of `x`, in entity order after the targets of a preset. A node is listed in one group.
 - **The functions of targets** know what the nodes of a definition stand for: `goal_of_target` gives the literal key of
@@ -2120,7 +2267,7 @@ instance, and neither maximum counts the literals of fixed truth of a row's own 
 
 ```python
 plan = defined.explain().relation("next_step")
-assert (plan.op, plan.kernel, plan.max_tuples) == ("sequence_pairs", "left_right", 2)
+assert (plan.op, plan.kernel, plan.max_tuples) == ("row_pairs", "left_right", 2)
 record = definition.to_dict()
 assert encoding.EncodingSpec.from_dict(record).fingerprint == definition.fingerprint
 
@@ -2137,7 +2284,7 @@ print(nodes.source, nodes.max_nodes)                        # the goal literals 
 | Outputs | the relation arrays and the node sets, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph with its `constant_labels` and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
 | Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
-| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and node set arrays |
+| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and node set arrays, and one with [references, states of rows, views](#rows-that-refer-to-each-other) or [states after actions](#the-states-after-the-actions) (the CPU encoder, the torch op on CPU tensors and JAX without a CUDA device encode these) |
 
 A definition may extend a preset that [compares the goals with the previous
 state](#goals-newly-reached-and-undone): its calls take `previous=`, and it can have no input named `previous` or
@@ -2153,20 +2300,20 @@ has `include_numeric=False`.
 ### Sizes and capacities
 
 A graph has the entities of its objects, its auxiliary entity (when a tuple has an auxiliary slot), those of its
-preset's parts, one per item of each node set (`Σ min(count[g], keep_last)` for one over a sequence), one target entity
+preset's parts, one per item of each node set (`Σ min(count[g], keep_last)` for one over rows), one target entity
 per tuple of an event log declared with `targets=True` (each is also one of the call's `targets`) and the predicate
 virtual entities of a preset that has them. The capacity of a node set counts its own entities only; the entity capacity
 of a call counts all of them. A relation has at most its `explain()` bound of tuples per graph: the slots of the
 predicate in the instance for state facts (the tuples of a static one), for a conjunction those of a mask that holds
-them, with the goal's literals of fixed truth, the ground actions of a family, `count[g] <= K` for object rows,
-`min(count[g], keep_last)` for the items of a sequence and `max(min(count[g], keep_last) - max(a, b), 0)` for its pairs;
+them, with the goal's literals of fixed truth, the ground actions of a family, `min(count[g], keep_last)` for the rows
+of an input and `max(min(count[g], keep_last) - max(a, b), 0)` for their pairs;
 per retained item, the literals of a sign of the item's signed masks (at most the predicate's slots in the instance per
 predicate relation) and one action per tagged binding (in its action family's relation); a tuple has as many arguments
 as the relation has slots, its target included. For an event log with targets, a graph has at most `objects + 1 +
 retained + Σ tuples of the log's relations` entities, those tuples at most `retained × (2 × Σ slots of the log's
 predicates + 1)` (the literals of both signs and, with actions, the action of each retained event): sizing it from the
 retained items alone overflows. `encoder.capacity_bounds(table, graphs, input_shapes={name: extent})` gives capacities
-that no batch of `graphs` rows exceeds, from `K` of each object-rows input and `H` of each sequence (a definition with
+that no batch of `graphs` rows exceeds, from the most rows that a graph has in each input of rows (a definition with
 such inputs needs them); they include `collections={name: ...}`, which `capacities=` of a call takes as well. The
 capacities of a call with `actions=True` also bound its expansion: an action needs the room of its node, or of its tuple
 if it has none, and an action that the definition does not read that of an entity or of one argument. Relation-major
@@ -2238,18 +2385,21 @@ it into a new catalog: the preset's relations and the declared ones are assemble
 relation may come before a preset relation and the preset's relation ids do not carry over. Resolve relations
 against the bound schema, by handle or name (`encoder.relation_id(handle_or_name)`, `batch.relation(...)`), never by
 the ids of the unchanged preset. The history of a preset (`history=True`, with `history_actions` and `history_order`)
-is itself a definition: the sequence `history` of the steps of a call's `history=` (keep_last `history_max_steps`, or
-every step) with the fields `dt`, `observed` (signed atom masks) and, with actions, `taken` (tagged action bindings); the node set `history` of its steps; the relations `[+]p[hist]` and
+is itself a definition: the rows `history` of the steps of a call's `history=` (keep_last `history_max_steps`, or
+every step) with the columns `dt`, `observed` (signed masks) and, with actions, `taken` (bindings); the node set
+`history` of its steps; the relations `[+]p[hist]` and
 `[-]p[hist]` of every predicate and `name[hist]` of every action family, which `encoding.event_relations` declares;
 and with `history_order` the relation `_hist_next_` over `pairs(0, 1)`. The device encoder executes these declarations
 for the history of a preset whose batches hold the relation arrays only, with repeated statics and no numeric
 relations; the host encoder, and the device for every other preset, encode the built-in history cells. Both give the
-same bytes. The same recipe declares an event log of a definition's own, under names of its own:
+same bytes. The same recipe declares an event log of a definition's own, under names of its own. With `event="name"` the
+literals and the actions of the log are the items of a node set of that name, whose node comes in front of each tuple
+(`event_relations(...).nodes`), so that other relations and targets can name them:
 
 ```python
 log = encoding.EncodingSpec()
-events = log.input.sequence("events", keep_last=2)
-seen = events.signed_atom_masks("seen")
+events = log.input.rows("events", keep_last=2)
+seen = events.signed_masks("seen")
 moment = log.entities("moment", events, fields={"at": events.field("at")})
 log_names = encoding.EventNames(literal=lambda p, sign: ("seen+" if sign > 0 else "seen-") + p.name,
                                 action=lambda a: "did:" + a.qualified_name, group="event")
@@ -2559,21 +2709,21 @@ registered op enables the GIL), while compiled functions, fake and meta tensors 
 words, goal, subgoal and history masks and expansion rows, `previous` and `previous_derived` of an encoder that reads
 the previous states, `goal_constants` and `subgoal_constants`, the constant literals of the
 [goals](#nodes-and-targets) and of the subgoal layers, int32 `[G, K, C]` with a row per state, then the definition's
-inputs by name: the state words of a `state_words` input, an object rows'
-`count` and `objects`, a sequence's `count`, ring `head` and fields: an int32 field as one array, signed masks as
-`<field>.pos`, `<field>.neg` and the optional `<field>.derived_pos`, `<field>.derived_neg`, a tagged binding as
-`<field>.schema` and `<field>.binding`), then the live rows (int64 `[1]`, or `None` for all rows). A live count is
-clamped to `[0, N]`: the call encodes the first `min(max(live, 0), N)` rows, so a negative count encodes none and a
-count past the rows all of them. Every call that takes a live count reads it so, here and in JAX, on the CPU and on
-CUDA, from the host or the device, and a batch's `device_graphs` is the clamped count. Which operands are given selects
-the variant of the call, and a given operand may be empty. A required input is `None` only in a call without rows, which
-is then a call of the variant that has it, with empty operands. `encoding.call_signature(encoder, present)` lists a
-variant's operands and results with their dtypes and symbolic extents (the version 2 call signature that the JAX target
-shares). Word operands are the int64 bit patterns of the u64 words, the others int32. `capacities` are entities, args,
-targets and history, then one per collection of the definition in its order. The results are the arrays the schema
-stores in the order of the batch, each collection's offsets, entity ids and fields, then `sizes` (int64: entities,
-tuples, args, targets, history, the status flags, then the entities of each collection);
-`DeviceFlatBatch.from_call(encoder, outputs, entity_capacity=None, live=None)` wraps them in a batch of their device.
+inputs by name: the state words of a `state_words` input, and of rows their `count`, the ring `head` (a list of objects
+alone has none), `first` where columns refer to them, and the arrays of their
+[columns](#rows-and-their-columns), those of several as `<column>.<part>`), then the live rows (int64 `[1]`, or `None`
+for all rows). A live count is clamped to `[0, N]`: the call encodes the first `min(max(live, 0), N)` rows, so a
+negative count encodes none and a count past the rows all of them. Every call that takes a live count reads it so, here
+and in JAX, on the CPU and on CUDA, from the host or the device, and a batch's `device_graphs` is the clamped count.
+Which operands are given selects the variant of the call, and a given operand may be empty. A required input is `None`
+only in a call without rows, which is then a call of the variant that has it, with empty operands.
+`encoding.call_signature(encoder, present)` lists a variant's operands and results with their dtypes and symbolic
+extents (the version 2 call signature that the JAX target shares). Word operands are the int64 bit patterns of the u64
+words, the others int32. `capacities` are entities, args, targets and history, then one per collection of the definition
+in its order. The results are the arrays the schema stores in the order of the batch, each collection's offsets, entity
+ids and fields, then `sizes` (int64: entities, tuples, args, targets, history, the status flags, then the entities of
+each collection); `DeviceFlatBatch.from_call(encoder, outputs, entity_capacity=None, live=None)` wraps them in a batch
+of their device.
 
 On CUDA the first call of a shape prepares it (outside any capture), and every call runs the prepared encode on torch's
 current stream with a scratch tensor of its own; on the CPU the op runs the host encoder (`threads` workers). Either
@@ -2590,7 +2740,7 @@ import mymyr.rl.torch as rt
 
 walk_task = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
 spec = encoding.EncodingSpec()
-trace = spec.input.sequence("trace", keep_last=2)
+trace = spec.input.rows("trace", keep_last=2)
 step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
 pair = trace.pairs(0, 1)
 spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
@@ -2640,10 +2790,10 @@ The ring of an encoder that [compares the goals with a previous state](#goals-ne
 state before each row, and with `derived=True` its derived words: every append gives them (`previous=`,
 `previous_derived=`).
 
-With a custom schema (`spec=`) whose definition has inputs, `input_shapes` gives `K` of each object-rows input and `H`
-of each sequence (by handle or name, as for `capacity_bounds`), and an append gives the inputs of its rows as `encode`
-takes them (`inputs=`). The ring keeps each row's state words, object rows and a sequence's items in logical order (a
-`SequenceRing`'s too), so that a flush gives the batch of its live rows with their inputs; an optional input that an
+With a custom schema (`spec=`) whose definition has inputs, `input_shapes` gives the most rows of a graph in each input
+of rows (by handle or name, as for `capacity_bounds`), and an append gives the inputs of its rows as `encode`
+takes them (`inputs=`). The ring keeps each row's state words and its rows, oldest first (those of a `RowRing` too), so
+that a flush gives the batch of its live rows with their inputs; an optional input that an
 append does not give is empty in its rows. A flush then also takes `capacities['collections']`.
 
 ```python needs-torch skip-if-no-cuda
@@ -2871,8 +3021,8 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   target `mymyr_encode_flat_v2`, whose operands and results are those of the encoder's call (`encoding.call_signature`,
   the version 2 signature of the torch op `mymyr::encode_flat_v2`): the rows, task ids, derived words, goal and history
   masks as above, and the definition's inputs, `inputs={input handle or name: arrays}` in the forms of `encoder.encode`
-  (state words as halves `[N, 2 W]` or 64-bit words, counts, objects and fields int32, a sequence as `{"count": ...,
-  field: ...}` oldest first or as a `SequenceRing`, which is a pytree like the other forms and so may be an argument of
+  (state words and masks as halves `[N, 2 W]` or 64-bit words, the others int32, rows padded as `{"count": ...,
+  column: ...}` oldest first or as a `RowRing`, which is a pytree like the other forms and so may be an argument of
   the jitted function). The capacities add `collections` (each collection's capacity by name or handle); the batch holds
   each collection's arrays (`batch.step_offsets`, ...) and its `device_sizes` a size word per collection after the six
   of the base arrays. The variant (which optional operands a call passes), the capacities and the encoder's handle are
@@ -3188,12 +3338,11 @@ derived_goals, constant_literals, history, input_extents, subgoals, action_rows)
 `clear`, and `status()`, its history steps a `cuda::RingHistory{steps, literals, derived}`, its subgoal layers a
 `cuda::RingSubgoals{layers, derived, constant_literals}`, `action_rows` the expansion rows of all live rows together
 (`DeviceEncodeInput::actions` of an append) and, for a definition with inputs,
-`input_extents` the rows of each object-rows input and the items of each sequence (0 for state words): an append gives
-the rows' inputs in `DeviceEncodeInput::inputs`, and the ring keeps them with their rows (a sequence's items in logical
-order); and `cuda::DeviceCollator(context, batch_views, stream)`
-with caller scratch sized by `scratch_bytes()`. The batch views come from
-`cuda::collation_batch(encoder, arrays, sizes, graphs)`, which refuses an encoder that the device does not encode.
-`DeviceOutput::graphs` optionally receives a live graph count.
+`input_extents` the most rows of a graph in each input of rows (0 for state words): an append gives
+the rows' inputs in `DeviceEncodeInput::inputs`, and the ring keeps them with their rows, oldest first; and
+`cuda::DeviceCollator(context, batch_views, stream)` with caller scratch sized by `scratch_bytes()`. The batch views
+come from `cuda::collation_batch(encoder, arrays, sizes, graphs)`, which refuses an encoder that the device does not
+encode. `DeviceOutput::graphs` optionally receives a live graph count.
 `DeviceEncodeInput::graphs_device` and the `live` of `PreparedEncode::encode` are device int64 counts, clamped to
 `[0, graphs]` like every live count ([the call of a relation definition](#the-call-of-a-relation-definition)).
 The native Python encoder handle's `graph_count` pointer is both input and output: it reads an int64 device scalar

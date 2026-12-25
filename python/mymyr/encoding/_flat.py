@@ -11,6 +11,7 @@ from typing import Any
 from mymyr._core import State
 from mymyr._core._encoding import FlatRelationEncoder
 from mymyr._core._rl import TaskTable
+from mymyr.encoding._spec import call_inputs
 from mymyr.rl._ops import host_array
 
 _native = FlatRelationEncoder.encode
@@ -147,9 +148,12 @@ def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: di
     return batch
 
 
-def encode(self: FlatRelationEncoder, states: Any, task_ids: Any = None, *, actions: Any = None,
+def encode(self: FlatRelationEncoder, states: Any = None, task_ids: Any = None, *, actions: Any = None,
            drop_noops: bool = False, witness_pruning: bool = False, **inputs: Any) -> Any:
     if actions is True:
+        if states is None and inputs.get("inputs") and self.signature:  # the states are those of the call's tree
+            names = [given["name"] for given in self.signature["inputs"]]
+            states, task_ids, inputs["inputs"] = call_inputs(states, task_ids, inputs["inputs"], names)
         return encode_expanded(self, states, task_ids, drop_noops=drop_noops, witness_pruning=witness_pruning, **inputs)
     if drop_noops or witness_pruning:
         raise ValueError(f"mymyr: encoding: {'drop_noops' if drop_noops else 'witness_pruning'} needs actions=True")

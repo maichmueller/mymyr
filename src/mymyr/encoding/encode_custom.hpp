@@ -15,6 +15,16 @@ void count_node_set_range(const FlatPass& p, u32 t);
 template<class I>
 void fill_node_set_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t);
 
+/// The rows of the calls with links (FlatPass::links): every part a definition can read.
+inline constexpr u32 k_link_rows = k_row_layers | k_row_previous | k_row_links;
+/// The passes of a member for these calls.
+void count_link_range(const FlatPass& p, u32 t);
+template<class I>
+void fill_link_range(const FlatPass& p, const FlatBuffers& b, const CollectionOut<I>* collections, u32 t);
+/// Completes the call of bind_inputs for these calls: the states after the actions, and room for the derived words of
+/// columns of states and of these states that the caller does not give.
+void bind_links(const EncodingContext& context, const EncodeInput& in, EncodeScratch::Impl& s);
+
 /// Pass two of a member for a custom schema: like fill_range, with each graph's native and custom cells written in one
 /// traversal (fill_graph_custom) and its collections' entities and arrays. Relation-major, the offsets of a tile's
 /// segments are scanned from the counts of both kinds of cells before the tile's graphs are filled. `Nodes` and
@@ -51,6 +61,8 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
         m.node_first.resize(p.call.custom.num_node_cells);
     u32* virtual_scratch = m.virtual_scratch.empty() ? nullptr : m.virtual_scratch.data();
     InstanceViews views(p.view);
+    [[maybe_unused]] detail::SpecCall linked = p.call;
+    const detail::SpecCall& call = has_links(Rows) ? linked : p.call;
     // fills graph g from its native and custom cell counts; `custom`: the graph has a custom part
     // (CustomTotals::present; the counts may be null when no graph of the call has a cell)
     auto fill_one = [&](u64 g, const u32* native_counts, const u32* custom_counts, bool custom)
@@ -65,6 +77,8 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
             m.action_cursors.data(), layers, m.mapped_state);
         if (has_layers(Rows) && row.layers)
             p.bind_levels(v, row, layers, m.effective);
+        if constexpr (has_links(Rows))
+            p.bind_link_tables(linked, g, m);
         entity_offsets[g] = static_cast<I>(entity);
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
         if (!custom)
@@ -84,7 +98,7 @@ void fill_custom_range(const FlatPass& p, const FlatBuffers& b, const Collection
             const auto fill_graph_of = [&](auto relation_major)
             {
                 detail::fill_graph_custom<I, Rows, relation_major, Nodes, Sets>(
-                    detail::SoloGroup{}, v, row, p.call, instance, g, g, tuple, arg, entity, totals, out, collections,
+                    detail::SoloGroup{}, v, row, call, instance, g, g, tuple, arg, entity, totals, out, collections,
                     m.collection_run.data(), m.collection_base.data(), target, virtual_scratch, native_counts,
                     custom_counts, history, detail::ArrayArgPositions<I>{out}, m.node_first.data());
             };

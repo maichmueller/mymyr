@@ -52,13 +52,18 @@ struct Binding
         ActionStatus,
         Previous,
         PreviousDerived,
+        ActionSucc,
+        ActionSuccDerived,
         GoalConstants,
         SubgoalConstants,
         InputWords,
         InputCount,
-        InputObjects,
         InputHead,
+        InputFirst,
+        InputObjects,
         InputField,
+        InputStates,
+        InputStatesDerived,
         InputMaskPos,
         InputMaskNeg,
         InputMaskDerivedPos,
@@ -297,7 +302,7 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     // the core operands, then each input's (logical_signature order)
     usize custom_operands = 0;
     for (usize k = 0; k < num_inputs; ++k)
-        custom_operands += encoding::input_operand_count(program->inputs[k]);
+        custom_operands += encoding::input_operand_count(*program, static_cast<u32>(k));
     const usize core = operands.size() - custom_operands;
     DeviceEncodeInput& in = state->in;
     in.graphs = G;
@@ -418,9 +423,8 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
             state->operands.push_back(b);
             ++i;
         };
-        switch (input.kind)
+        if (input.kind == encoding::InputKind::StateWords)
         {
-        case encoding::InputKind::StateWords:
             if (present(i))
             {
                 arrays.width = narrow(extent(i, 1), operands[i].name);
@@ -428,15 +432,17 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
             }
             extents[k] = arrays.width;
             bind(detail::Binding::InputWords, 0);
-            break;
-        case encoding::InputKind::ObjectRows:
+        }
+        else if (input.list_arity() != 0)
+        {
             if (present(i + 1))
                 arrays.rows = extent(i + 1, 1);
             extents[k] = arrays.rows;
             bind(detail::Binding::InputCount, 0);
             bind(detail::Binding::InputObjects, 0);
-            break;
-        case encoding::InputKind::Sequence:
+        }
+        else
+        {
             if (present(i))
                 arrays.items = input.fields.empty() ? k_fieldless_items : extent(i + 2, 1);
             extents[k] = arrays.items;
@@ -472,10 +478,10 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                         arrays.binding_width = narrow(extent(i, 2), operands[i].name);
                     bind(detail::Binding::InputBinding, field);
                     break;
+                default: break;  // DeviceEncoder::check_schema refuses every other column
                 }
             }
             input_fields += static_cast<u32>(input.fields.size());
-            break;
         }
     }
 
@@ -618,8 +624,9 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
     for (usize k = 0; k < s.inputs.size(); ++k)
     {
         inputs[k] = s.inputs[k];
-        // a sequence's fields (the other kinds have none)
-        if (!m_encoder->schema().spec()->inputs[k].fields.empty())
+        // the columns of rows; a list of objects has its one in `objects`
+        const encoding::SpecProgram::Input& input = m_encoder->schema().spec()->inputs[k];
+        if (!input.fields.empty() && input.list_arity() == 0)
             inputs[k].fields = input_fields.data() + s.input_fields[k];
     }
     for (usize k = 0; k < s.collection_capacities.size(); ++k)

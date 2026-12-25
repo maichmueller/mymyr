@@ -109,7 +109,7 @@ inline std::string history_action_fault(const ContextView& view, const LayerSour
 }
 
 /// The kin scratch of the graphs of a member's slice (horizon relations _sibling_ and _cousin_): per graph, the words
-/// of horizon_kin_words followed by its far lists, from the count to the fill. Made when the schema needs it, behind a
+/// of kin_words followed by its far lists, from the count to the fill. Made when the schema needs it, behind a
 /// pointer so that the members of the other schemas stay small.
 struct KinStore
 {
@@ -160,7 +160,9 @@ struct alignas(k_cache_line) Member
     std::vector<u64> collection_run;          // [collections] the running positions of the fill
     std::vector<u64> collection_base;         // [collections] the first entity of each in the graph being filled
     std::vector<u64> node_first;              // [node cells] the first entity of each in the graph being filled
+    std::vector<u32> links;                   // the tables of the graph being counted or filled (SpecCall::links)
     u64 bad_input = k_none;                   // the first graph with an input that input_fault refuses
+    u64 too_many = k_none;                    // the first graph with more pairs than 32 bits count
     // the lean passes (lean.hpp): the word sources of the graph being counted (k_words_*), the live rows of each
     // object-rows input and the retained items of each sequence in it, the objects of the rows of each object-rows
     // input with counts, and the inputs these change with the graph (the state-words inputs given and the object-rows
@@ -219,6 +221,19 @@ struct EncodeScratch::Impl
     // the entities of each collection in the counted batch
     std::vector<detail::InputView> inputs;
     detail::SpecCall call{};
+    // a call with links: copies of the columns of states with the derived words evaluated here, the columns these are
+    // of, and those of the states after the actions
+    bool links = false;
+    bool evaluate_after = false;
+    struct EvaluatedColumn
+    {
+        u32 input, field;
+        u64* derived;
+    };
+    std::vector<EvaluatedColumn> evaluated;
+    std::vector<std::vector<StateColumn>> state_columns;
+    std::vector<std::vector<u64>> column_derived;
+    std::vector<u64> after_derived;
     std::vector<u64> collection_sizes;
     std::vector<u32> single_counts;  // the cell counts of a call of one graph (detail::LeanSingle) that has many cells
 };
@@ -232,6 +247,42 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
 
 /// Why the inputs of graph g (of instance `v`) cannot be read: the first fault (input_fault) of the first input.
 std::string input_fault_text(const SpecProgram& program, const SpecCall& call, const InstanceView& v, u64 g);
+
+/// The expansion rows of graph g of `x` (null: none) as the references to them are checked: their number and index.
+[[nodiscard]] inline ActionRows reference_rows(const rl::Expansion* x, u64 g) noexcept
+{
+    ActionRows out{};
+    if (x)
+    {
+        out.count = static_cast<u32>(x->offsets[g + 1] - x->offsets[g]);
+        out.index = x->index ? x->index + x->offsets[g] : nullptr;
+    }
+    return out;
+}
+
+/// Whether graph g (of instance `v`) of a call with links cannot be encoded: the first fault of its inputs
+/// (link_fault), or a state after an action (SpecCall::succ, those of `x`) that is not one of the instance.
+[[nodiscard]] inline bool refuse_links(const SpecCall& call, const InstanceView& v, const rl::Expansion* x, u64 g)
+{
+    const ActionRows actions = reference_rows(x, g);
+    u64 row = 0;
+    u32 field = 0, column = 0;
+    for (u32 k = 0; k < call.num_inputs; ++k)
+        if (link_fault(call, v, actions, g, k, row, field, column) != InputFault::Valid)
+            return true;
+    if (!call.succ)
+        return false;
+    if (actions.count != 0 && x->words < v.words)
+        return true;
+    for (i32 r = x->offsets[g]; r < x->offsets[g + 1]; ++r)
+        if (has_foreign_atom_bits(v, call.succ + static_cast<u64>(r) * call.succ_stride))
+            return true;
+    return false;
+}
+
+/// Why refuse_links refuses graph g of a call of `graphs` graphs.
+std::string link_input_fault_text(const SpecProgram& program, const SpecCall& call, const InstanceView& v,
+                                  const rl::Expansion* x, u64 g, u64 graphs);
 
 /// The members that encode a batch of `graphs` graphs (a horizon batch: of nodes): all of the pool for a large batch,
 /// fewer for a small one, one (the calling thread) for a batch under the grain.

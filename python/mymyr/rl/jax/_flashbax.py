@@ -120,6 +120,6 @@ def transition_item(
         item["goal_pos"] = jnp.broadcast_to(gp, (n, gp.shape[-1]))
         item["goal_neg"] = jnp.broadcast_to(gn, (n, gn.shape[-1]))
     previous = None if obs.inputs is None else obs.inputs.get("previous")
-    if hasattr(previous, "shape"):  # state words, not the arrays of object rows or a sequence of that name
+    if hasattr(previous, "shape"):  # state words, not the arrays of rows of that name
         item["previous"] = previous
     return item

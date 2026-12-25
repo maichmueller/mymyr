@@ -53,8 +53,8 @@ def test_a_batch_is_encoded_into_only_by_an_encoder_of_its_physical_options(tabl
 def test_an_independent_event_log_with_the_history_target_names_reconstructs_and_collates():
     source, rows, history = walked(5, (4, 0, 2, 6))
     spec = EncodingSpec()
-    events = spec.input.sequence("events", keep_last=3)
-    seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
+    events = spec.input.rows("events", keep_last=3)
+    seen, did = events.signed_masks("seen"), events.bindings("did")
     moment = spec.entities("moment", events, fields={"at": events.field("at")})
     event_relations(spec, moment, seen, did, names=EventNames.history(), targets=True)
     encoder = FlatRelationEncoder(source, spec=spec)
@@ -178,7 +178,7 @@ def test_reconstruction_of_an_overflowed_batch_checks_its_two_accounts_of_the_si
 @pytest.mark.parametrize("offsets,pairs", [((0, 0), 3), ((1, 1), 2), ((0, 2), 1)])
 def test_the_pairs_of_a_sequence_may_relate_a_position_to_itself(table, offsets, pairs):
     spec = EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=3)
+    trace = spec.input.rows("trace", keep_last=3)
     step = spec.entities("step", trace)
     pair = trace.pairs(*offsets)
     spec.relation("pair", each=pair, slots=(step[pair.left], step[pair.right]))

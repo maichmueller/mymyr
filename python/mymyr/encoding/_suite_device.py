@@ -65,15 +65,20 @@ def _inputs(inputs: Any, idx: Any, count: int, keep: list) -> Any:
         return None
     if not isinstance(inputs, Mapping):
         raise d._error(f"inputs must be a dict {{input handle or name: arrays}}, not {type(inputs).__name__}")
+    for key, value in inputs.items():
+        if isinstance(value, Mapping) and "offsets" in value:
+            raise d._error(f"the input '{getattr(key, 'key', key)}' is rows without padding (offsets), which the "
+                           "device does not encode: pass padded rows")
     return {key: _input_part(value, idx, count, keep) for key, value in inputs.items()}
 
 
 def _input_part(value: Any, idx: Any, count: int, keep: list) -> Any:
-    from mymyr.encoding._spec import SequenceRing
+    from mymyr.encoding._spec import RowRing
 
-    if isinstance(value, SequenceRing):
-        return SequenceRing(_input_part(value.count, idx, count, keep), _input_part(value.head, idx, count, keep),
-                            **{name: _input_part(f, idx, count, keep) for name, f in value.fields.items()})
+    if isinstance(value, RowRing):
+        return RowRing(_input_part(value.count, idx, count, keep), _input_part(value.head, idx, count, keep),
+                       None if value.first is None else _input_part(value.first, idx, count, keep),
+                       **{name: _input_part(f, idx, count, keep) for name, f in value.fields.items()})
     if isinstance(value, Mapping):
         return {name: _input_part(part, idx, count, keep) for name, part in value.items()}
     return _input(value, idx, count, keep)

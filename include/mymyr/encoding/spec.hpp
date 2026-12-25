@@ -4,11 +4,12 @@
 // table at encoder construction.
 //
 // An EncodingSpec is built from typed handles. Its sources are the facts of the encoded state and of the previous one,
-// the literals of the goal and of the subgoal levels, the applicable actions, inputs that a call passes beside the
-// states (state words aligned with the row's task, bounded lists of object rows, sequences of steps with fields) and
-// the conjunctions of such masks. A node set (EncodingSpec::entities) gives each item of its sources one entity.
-// Relations name a source and the slots of each tuple: objects of the source's items and nodes of any number of sets,
-// in any order. EncodingSpec::targets lists the nodes of a set, or some of them, as targets. EncodingSpec::preset
+// the literals of the goal and of the subgoal levels, the applicable actions and the states they lead to, inputs that a
+// call passes beside the states (state words aligned with the row's task, and rows with columns: integers, objects,
+// states, literals, actions and references to other rows, actions and nodes) and the conjunctions of such masks. A node
+// set (EncodingSpec::entities) gives each item of its sources one entity. Relations name a source and the slots of each
+// tuple: objects of the source's items and nodes of any number of sets, in any order, also the nodes that references
+// name. EncodingSpec::targets lists the nodes of a set, or some of them, as targets. EncodingSpec::preset
 // (options) is the definition of the built-in catalog that the options give; declarations added to it extend that
 // catalog, and its node sets are among those of the definition (EncodingSpec::nodes).
 //
@@ -58,32 +59,51 @@ enum class PredicateKind : u8;
 /// has the oldest format that can say it. Format 1 names the targets of its preset in `target_sources`: one node for
 /// each target, those of the goals in the plain relations alone, and a node for each action of the action relations.
 /// Format 2 has `nodes`, `targets` and `goal_node_in` in its place, for every other choice of nodes, and it has the
-/// conjunctions, node sets over any source, node references and targets of a definition.
+/// conjunctions, node sets over any source, node references and targets of a definition. Both write rows without a
+/// limit whose one column is the objects `objects` as `object_rows`, and rows of integers, one column of signed masks
+/// and one of bindings as a `sequence`; format 2 has every other choice of columns.
 inline constexpr u32 k_spec_format = 2;
 
 /// The kinds of inputs a call passes beside the states. Each kind has a fixed array form (SpecProgram::Input).
 enum class InputKind : u8
 {
     StateWords,  // u64 [G, W]: fluent words of each row, numbered by the row's task like the states
-    ObjectRows,  // count i32 [G] and objects i32 [G, K, arity]: the first count[g] rows of graph g, in order
-    Sequence,    // count i32 [G] and one array [G, H] per field: the first count[g] items of graph g, oldest first
+    Rows,        // count i32 [G] and the arrays [G, K, ...] of its columns: the first count[g] rows of graph g, in
+                 // order (the ragged and ring forms: InputArrays)
 };
 
-/// The types of the fields of a sequence's items, with their array forms (G rows, H items each):
-///   I32            i32 [G, H]: one value per item;
-///   SignedMasks    the literals observed at each item, masks over the slots of the row's instance: `<field>.pos` and
-///                  `<field>.neg` u64 [G, H, W] over the fluent slots, `<field>.derived_pos` and `<field>.derived_neg`
-///                  u64 [G, H, D] over the derived slots, each optional (a missing mask has no set bit); the absence
-///                  of a positive bit is no negative observation;
-///   TaggedBinding  the action at each item: `<field>.schema` i32 [G, H], a schema id of the table or -1 for none, and
-///                  `<field>.binding` i32 [G, H, B], its instance-local objects through the schema's arity and -1 past
-///                  it (B at least the table's label width).
-/// A sequence has at most one field of each of the two kinds.
+/// The types of the columns of a rows input, with their array forms (G graphs, K rows each):
+///   I32            i32 [G, K]: one value per row;
+///   SignedMasks    the literals observed at each row, masks over the slots of the graph's instance: `<column>.pos` and
+///                  `<column>.neg` u64 [G, K, W] over the fluent slots, `<column>.derived_pos` and
+///                  `<column>.derived_neg` u64 [G, K, D] over the derived slots, each optional (a missing mask has no
+///                  set bit); the absence of a positive bit is no negative observation;
+///   TaggedBinding  the action of each row: `<column>.schema` i32 [G, K], a schema id of the table or -1 for none, and
+///                  `<column>.binding` i32 [G, K, B], its instance-local objects through the schema's arity and -1 past
+///                  it (B at least the table's label width);
+///   Objects        i32 [G, K, arity]: instance-local objects;
+///   Ref            i32 [G, K]: what a row names, the index of a row of an input, the canonical successor index of an
+///                  action of the call or the literal key of a node (goal_mask_atoms); -1 names nothing, in an optional
+///                  column alone;
+///   States         u64 [G, K, W], the fluent words of a state per row, and `<column>.derived` u64 [G, K, D], optional:
+///                  the encoder evaluates the axioms of a state without them.
+/// An input has at most one column of signed masks and one of tagged bindings.
 enum class FieldType : u8
 {
     I32,
     SignedMasks,
     TaggedBinding,
+    Objects,
+    Ref,
+    States,
+};
+
+/// What the values of a Ref column name.
+enum class RefTarget : u8
+{
+    Rows,     // rows of an input, by their index
+    Actions,  // the actions of the call, by their canonical successor index
+    Nodes,    // the literals or atoms with a node in a set, by their literal key
 };
 
 /// The operators of a normalized definition: how the items of a relation's source are extracted, each with its operands
@@ -96,16 +116,22 @@ enum class SpecOp : u8
     InputFacts,    // the set bits of a state-words input in a fluent predicate's slots; ascending slot order
     Difference,    // a & ~b of two masks over the same predicate and slot universe; the order of a
     Intersection,  // a & b of two such masks; the order of a
-    Rows,          // the first count[g] rows of an object-rows input, in input order, duplicates kept
-    Items,         // the retained items of a sequence: the last min(count, keep_last), oldest first
+    Rows,          // the rows of an input that has the objects `objects` alone, in input order, duplicates kept
+    Items,         // the retained rows of an input: the last min(count, keep_last) without the first `from`, in order
     Pairs,         // the pairs (j + left, j + right) of retained positions for increasing j, both positions retained
-    ItemLiterals,  // the literals of one sign of a predicate in the signed masks of the retained items: item order,
+    ItemLiterals,  // the literals of one sign of a predicate in the signed masks of the retained rows: row order,
                    // then ascending slot; at most used x (slots of the predicate)
-    ItemActions,   // the actions of one normalized action family in the tagged bindings of the retained items: item
-                   // order; at most one per item across the family
+    ItemActions,   // the actions of one normalized action family in the tagged bindings of the retained rows: row
+                   // order; at most one per row across the family
     Expression,    // the atoms of a predicate that are in each mask of a conjunction, or not in it (Operator::terms):
-                   // in the order of their objects, for a term over the signed masks of a sequence item by item
+                   // in the order of their objects, for a term over a column of an input row by row, for one over the
+                   // successor states action by action
     Actions,       // the applicable ground actions of one normalized action family, each once: by their bindings
+    Distinct,      // the distinct pairs of rows that two reference columns name, ascending
+    Siblings,      // the ordered pairs of different children of one parent among the pairs (parent, child) of a
+                   // Distinct
+    Cousins,       // the ordered pairs of different children of two siblings
+    DistinctActions,  // the distinct (value of a reference column, binding) of an ItemActions, ascending
 };
 
 /// The masks that a conjunction is over (SpecOp::Expression).
@@ -115,18 +141,23 @@ enum class TermSource : u8
     Previous,  // the state before it (EncodeInput::previous)
     Words,     // a state-words input
     Goal,      // the literals of the goal (level 0) or of a subgoal level, of the operator's sign
-    Masks,     // the literals of the operator's sign in the signed masks of a sequence's retained items
+    Masks,     // the literals of the operator's sign in the signed masks of an input's retained rows
+    States,    // a column of states: the state of each retained row, or of the row that a reference column names
+    After,     // the state that each action of the call leads to
 };
 
 /// The most masks one conjunction is over.
 inline constexpr u32 k_max_terms = 4;
 
-/// Which item of a source's tuple an entity slot refers to: the item itself (Items) or a side of a pair (Pairs).
+/// Which row the node of a slot is of: the row of the item itself, an end of a pair, or the first or last retained row
+/// of an input.
 enum class Position : u8
 {
     Item,
     Left,
     Right,
+    First,
+    Last,
 };
 
 /// What one slot of a relation's tuples holds.
@@ -142,6 +173,9 @@ enum class ProjectionKind : u8
     BindingSlots,    // the objects of an action, resolved per action family at binding: those of its normalized
                      // binding, or for a family without parameters what the nullary policy gives
     Node,            // the node that the item itself has in a set
+    RowObject,       // object `column` of an objects column of the item's row
+    Ref,             // the node in a set that a reference column of the item's row names
+    RefItem,         // the node that the item, a fact of a row, has in the row that a reference column names
 };
 
 /// The kinds of handles; a handle's symbolic key is unique among the handles of its kind in one definition. A relation
@@ -152,7 +186,7 @@ enum class HandleKind : u8
 {
     Input,
     Field,
-    View,  // a mask, the items of a sequence or object-rows input, or pairs of a sequence's positions
+    View,  // a mask, some rows of an input, the actions of rows or of the call, or pairs of rows
     Collection,  // a node set
     Relation,
     Family,  // the members of a domain family: every domain predicate, every normalized action family
@@ -194,11 +228,14 @@ struct NameToken
     [[nodiscard]] friend bool operator==(const NameToken&, const NameToken&) noexcept = default;
 };
 
-/// The keep_last of a sequence that retains every item.
+/// The keep_last of rows that are all retained.
 inline constexpr u32 k_keep_all = ~u32{0};
+/// The first rows that a view of rows (Rows::from) leaves out at most.
+inline constexpr u32 k_max_view_start = 0xffff;
 
 [[nodiscard]] std::string_view to_string(InputKind kind) noexcept;
 [[nodiscard]] std::string_view to_string(FieldType type) noexcept;
+[[nodiscard]] std::string_view to_string(RefTarget target) noexcept;
 [[nodiscard]] std::string_view to_string(SpecOp op) noexcept;
 [[nodiscard]] std::string_view to_string(Position position) noexcept;
 [[nodiscard]] std::string_view to_string(HandleKind kind) noexcept;
@@ -216,15 +253,26 @@ struct SpecProgram
     {
         std::string name;
         FieldType type = FieldType::I32;
+        u32 arity = 0;                         // Objects: the objects of a row
+        bool optional = false;                 // Ref: -1 names nothing
+        RefTarget target = RefTarget::Rows;    // Ref
+        u32 to = k_none;                       // Ref: the input or the node set whose rows or nodes the values name
+        u32 from = 0;                          // Ref to rows: the first `from` retained rows are none of them
+        std::optional<NodeKind> preset;        // Ref to nodes: a set of the preset instead of a declared one
+
+        [[nodiscard]] friend bool operator==(const Field&, const Field&) = default;
     };
     struct Input
     {
         std::string name;
         InputKind kind = InputKind::StateWords;
-        bool optional = false;   // a missing optional input is empty: no rows, no items, no set bit
-        u32 arity = 0;           // ObjectRows: the objects of a row
-        u32 keep_last = 0;       // Sequence: the newest items retained (k_keep_all: every item)
-        std::vector<Field> fields;  // Sequence: by name
+        bool optional = false;   // a missing optional input is empty: no rows, no set bit
+        u32 keep_last = 0;       // Rows: the newest rows retained (k_keep_all: every row)
+        std::vector<Field> fields;  // Rows: the columns by name
+
+        /// The objects of a row if the input is a plain list of them: every row is retained, and the one column is the
+        /// objects `objects`. Such an input has an execution of its own (SpecOp::Rows); 0 for any other input.
+        [[nodiscard]] u32 list_arity() const noexcept;
     };
     /// A domain family that operators range over (sorted by key).
     struct Family
@@ -237,8 +285,12 @@ struct SpecProgram
     struct Term
     {
         TermSource source = TermSource::State;
-        u32 index = 0;      // Words: the input; Goal: the level; Masks: the field of the operator's input
+        u32 index = 0;      // Words: the input; Goal: the level; Masks: the field of the operator's input; States: the
+                            // field of `input`
         bool holds = true;  // the atoms are in the mask, or they are not
+        u32 input = k_none;  // States: the input of the column
+        u32 ref = k_none;    // States: the reference column of the operator's input whose row has the state, k_none for
+                             // the state of the operator's row
 
         [[nodiscard]] friend auto operator<=>(const Term&, const Term&) noexcept = default;
     };
@@ -248,13 +300,16 @@ struct SpecProgram
         std::string predicate;                // facts and literals: the predicate's name; Actions, ItemActions: the
                                               // action schema's name (empty with a family)
         u32 arity = 0;                        // facts, literals and actions: the declared arity (0 with a family);
-                                              // Rows: the row width
+                                              // Rows: the objects of a row
         std::optional<PredicateKind> kind;    // StateFacts, Expression: the declared kind, if any
-        u32 input = k_none;                   // InputFacts, Rows, Items, Pairs, ItemLiterals, ItemActions, an
-                                              // Expression over signed masks: the input
-        u32 a = k_none, b = k_none;           // Difference, Intersection: the operand operators
-        u32 left = 0, right = 0;              // Pairs: the constant offsets
-        u32 field = k_none;                   // ItemLiterals, ItemActions, an Expression over signed masks: the field
+        u32 input = k_none;                   // InputFacts, an operator over rows, an Expression over a column: the
+                                              // input
+        u32 from = 0;                         // an operator over rows: the first retained rows that are left out
+        u32 a = k_none, b = k_none;           // Difference, Intersection: the operand operators; Siblings, Cousins (a):
+                                              // the Distinct; DistinctActions (a): the ItemActions
+        u32 left = 0, right = 0;              // Pairs: the constant offsets; Distinct: the reference columns
+        u32 field = k_none;                   // ItemLiterals, ItemActions, an Expression over signed masks: the field;
+                                              // DistinctActions: the reference column
         u32 family = k_none;                  // the family the operator ranges over, if any: facts, literals, actions
         i32 sign = 0;                         // ItemLiterals, Expression over literals: +1 or -1; of atoms 0
         std::vector<Term> terms;              // Expression: the conjunction, sorted, each mask once
@@ -288,8 +343,8 @@ struct SpecProgram
     struct Collection
     {
         std::string name;
-        u32 input = k_none;  // the nodes are the retained items of this sequence, oldest first, and of nothing else:
-                             // entity_ref is the item's index in the sequence (before older items are dropped)
+        u32 input = k_none;  // the nodes are the retained rows of this input, in order, and of nothing else (never of a
+                             // plain list of objects): entity_ref is the row's index in the input, older rows included
         std::string role;    // with `input`: the entity role, empty for the set's name
         std::vector<NodeSource> sources;  // without `input`: the disjoint sources, sorted
         std::vector<CollectionField> fields;  // with `input`, by exported name
@@ -302,11 +357,15 @@ struct SpecProgram
     struct Projection
     {
         ProjectionKind kind = ProjectionKind::Object;
-        u32 column = 0;          // Object: the object of the item
-        u32 collection = k_none; // Entity, Node: the node set
+        u32 column = 0;          // Object: the object of the item; RowObject: that of the column
+        u32 collection = k_none; // Entity, Node, Ref, RefItem: the node set
         Position position = Position::Item;
         std::optional<Nullary> nullary;  // Arguments, PredicateSlots, BindingSlots: the policy of these objects alone
-        std::optional<NodeKind> preset;  // Node: a set of the preset (Goal, Subgoal, Action) instead of a declared one
+        std::optional<NodeKind> preset;  // a set of the preset (Goal, Subgoal, Action) instead of a declared one
+        u32 input = k_none;  // RowObject, Ref, RefItem: the input of the column; Entity of a first or last row: its
+                             // input
+        u32 field = k_none;  // RowObject, Ref, RefItem: the column
+        u32 from = 0;        // Entity of a first or last row: the retained rows left out before it
 
         [[nodiscard]] friend bool operator==(const Projection&, const Projection&) noexcept = default;
     };
@@ -330,8 +389,8 @@ struct SpecProgram
                              // event logs with targets have it
     };
 
-    /// The keyword options this definition extends (only their logical fields; the physical ones are at their defaults),
-    /// or none for a definition that starts from an empty catalog.
+    /// The keyword options this definition extends (only their logical fields; the physical ones are at their
+    /// defaults), or none for a definition that starts from an empty catalog.
     std::optional<FlatOptions> preset;
     /// Without a preset: what the objects of a nullary literal or action are.
     Nullary nullary = Nullary::Auxiliary;
@@ -364,11 +423,17 @@ struct SpecProgram
     /// Whether the relations, node sets or targets have a form that the cells of facts, inputs and items do not cover
     /// (conjunctions, the actions of the call, nodes of literals, atoms and actions, targets of node sets).
     [[nodiscard]] bool has_node_cells() const noexcept;
+    /// Whether the definition reads the states that the actions of the call lead to.
+    [[nodiscard]] bool reads_after() const noexcept;
+    /// Whether the definition reads rows in a form beyond lists of objects and sequences: columns of objects,
+    /// references and states, views of the rows, first and last rows, distinct pairs, siblings and cousins, or the
+    /// successor states.
+    [[nodiscard]] bool has_links() const noexcept;
     [[nodiscard]] u32 find_input(std::string_view name) const noexcept;
     [[nodiscard]] u32 find_collection(std::string_view name) const noexcept;
     [[nodiscard]] u32 find_relation(std::string_view name) const noexcept;
     [[nodiscard]] u32 find_operator(std::string_view key) const noexcept;
-    /// The field `name` of sequence input `input`, or k_none.
+    /// The column `name` of rows input `input`, or k_none.
     [[nodiscard]] u32 find_field(u32 input, std::string_view name) const noexcept;
 };
 
@@ -397,15 +462,16 @@ struct PhysicalOptions
 namespace detail
 {
 struct SpecState;
+struct SpecNode;
 }
 
 class EncodingSpec;
 class Slots;
 class Facts;
 class StateWords;
-class ObjectRows;
-class Sequence;
-class Pairs;
+class Rows;
+class Ends;
+class RefColumn;
 class NodeSet;
 class NodeRef;
 class StateSource;
@@ -413,8 +479,7 @@ class LiteralSource;
 class ActionRows;
 class PredicateFamily;
 class ActionFamily;
-class SignedMasks;
-class TaggedBindings;
+class Bindings;
 class BindingItems;
 class NameTemplate;
 class PredicateRef;
@@ -455,17 +520,15 @@ protected:
     friend class Slots;
     friend class Facts;
     friend class StateWords;
-    friend class ObjectRows;
-    friend class Sequence;
-    friend class Pairs;
+    friend class Rows;
+    friend class Ends;
     friend class NodeSet;
     friend class StateSource;
     friend class LiteralSource;
     friend class ActionRows;
     friend class PredicateFamily;
     friend class ActionFamily;
-    friend class SignedMasks;
-    friend class TaggedBindings;
+    friend class Bindings;
     friend class BindingItems;
     friend class NameTemplate;
     friend class PredicateRef;
@@ -475,21 +538,20 @@ protected:
     friend u32 program_index(const SpecHandle& handle);
 };
 
-/// Which row of a source a node of a set over rows refers to: a sequence's item, or a side of a pair.
-class PositionRef : public SpecHandle
+/// A row that a node of a set over rows is of: the row of an item, an end of a pair, or the first or last row.
+class RowRef : public SpecHandle
 {
 public:
     [[nodiscard]] Position position() const noexcept { return m_position; }
 
 private:
-    PositionRef(std::shared_ptr<detail::SpecState> state, u32 node, Position position)
+    RowRef(std::shared_ptr<detail::SpecState> state, u32 node, Position position)
         : SpecHandle(std::move(state), node), m_position(position)
     {
     }
     Position m_position = Position::Item;
-    friend class Sequence;
-    friend class ObjectRows;
-    friend class Pairs;
+    friend class Rows;
+    friend class Ends;
     friend class NodeSet;
     friend class Facts;
     friend class BindingItems;
@@ -505,11 +567,13 @@ public:
     struct Term
     {
         ProjectionKind kind = ProjectionKind::Object;
-        u32 source = 0;      // objects: the view or input whose objects; Entity, Node: the declaration of the item
-        u32 column = 0;      // Object: the object of the item
-        u32 collection = 0;  // Entity, Node: the node set's declaration
+        u32 source = 0;      // objects: the view whose objects; Entity, Node, RefItem: the declaration of the item, or
+                             // of the rows whose first or last one is named; RowObject, Ref: the column's rows
+        u32 column = 0;      // Object, RowObject: the object of the item or the column
+        u32 collection = 0;  // Entity, Node, Ref, RefItem: the node set's declaration
         Position position = Position::Item;
         std::optional<Nullary> nullary;  // objects_as
+        u32 field = SpecProgram::k_none;  // RowObject, Ref, RefItem: the column's declaration
     };
     [[nodiscard]] Slots operator+(const Slots& other) const;
     [[nodiscard]] const std::vector<Term>& terms() const noexcept { return m_terms; }
@@ -525,7 +589,7 @@ protected:
     friend class EncodingSpec;
     friend class Facts;
     friend class BindingItems;
-    friend class ObjectRows;
+    friend class Rows;
     friend class NodeSet;
 };
 
@@ -566,7 +630,6 @@ private:
     friend class StateWords;
     friend class StateSource;
     friend class LiteralSource;
-    friend class SignedMasks;
 };
 
 /// The atoms or literals of a predicate, or of each member of a predicate family: those of a state or the literals of a
@@ -581,9 +644,8 @@ public:
     [[nodiscard]] std::optional<PredicateFamily> family() const;
     /// +1 or -1 for literals, 0 for atoms.
     [[nodiscard]] i32 sign() const;
-    /// The row at which a literal of an input's signed masks is observed, for a node set over the input
-    /// (`step[rows.item()]`).
-    [[nodiscard]] PositionRef item() const;
+    /// The row that the facts of an input's column are of, for a node set over the rows (`step[facts.item()]`).
+    [[nodiscard]] RowRef item() const;
     /// The predicate's arguments of each fact, one slot per argument; for a family's facts the arguments of each
     /// member, resolved when the definition is bound. The objects of a nullary literal follow the definition's nullary
     /// policy, those of a nullary atom are none. Beside a preset with predicate virtual nodes the objects of a literal
@@ -609,12 +671,11 @@ private:
     friend class StateWords;
     friend class StateSource;
     friend class LiteralSource;
-    friend class SignedMasks;
     friend class NodeSet;
 };
 
 /// A state whose atoms facts are taken from: the encoded one (EncodingSpec::state), the one before it
-/// (EncodingSpec::previous) or a state-words input.
+/// (EncodingSpec::previous), a state-words input, one per row (Rows::states) or per action (ActionRows::after).
 class StateSource
 {
 public:
@@ -622,26 +683,35 @@ public:
     /// The facts of a predicate, or of each member of a predicate family; `kind`, if given, must be the predicate's
     /// kind in the domain (a family's members have the kinds its filter selects, and take no `kind`).
     [[nodiscard]] Facts facts(const PredicateRef& predicate, std::optional<PredicateKind> kind = std::nullopt) const;
+    /// For a column of states: the state of the row that `ref` names, one per row of the reference column's input. The
+    /// state of a row that is not there (-1, a row outside the view or the retained ones) has no fluent and no derived
+    /// atom; the static atoms are those of every state.
+    [[nodiscard]] StateSource operator[](const RefColumn& ref) const;
+    /// For a column of states: the states of these rows alone, a view of the column's input.
+    [[nodiscard]] StateSource operator[](const Rows& rows) const;
 
 private:
-    StateSource(std::shared_ptr<detail::SpecState> state, TermSource source, u32 input)
-        : m_state(std::move(state)), m_source(source), m_input(input)
+    StateSource(std::shared_ptr<detail::SpecState> state, TermSource source, u32 of)
+        : m_state(std::move(state)), m_source(source), m_input(of)
     {
     }
     std::shared_ptr<detail::SpecState> m_state;
     TermSource m_source = TermSource::State;
-    u32 m_input = 0;
+    u32 m_input = 0;  // Words: the input; States: the column
+    u32 m_ref = SpecProgram::k_none;  // States: the reference column whose rows have the states
+    u32 m_from = 0;   // the retained rows of the column's or the reference's input that are left out
+    friend class Rows;
+    friend class ActionRows;
     friend class EncodingSpec;
     friend class Facts;
     friend class LiteralSource;
 };
 
-/// The literals of the goal (EncodingSpec::goal), of a subgoal level or of a sequence's signed masks, all of them or
-/// those that hold or do not hold in some states.
+/// The literals of the goal (EncodingSpec::goal), of a subgoal level or of a column of signed masks
+/// (Rows::signed_masks), all of them or those that hold or do not hold in some states.
 class LiteralSource
 {
 public:
-    LiteralSource(const SignedMasks& masks);  // NOLINT(google-explicit-constructor): signed masks are literals
     /// The literals of sign `sign` (+1 or -1) of a predicate, or of each member of a predicate family.
     [[nodiscard]] Facts facts(const PredicateRef& predicate, i32 sign) const;
     /// The literals of both signs of every predicate that has goal relations.
@@ -655,10 +725,12 @@ private:
     LiteralSource(std::shared_ptr<detail::SpecState> state, u32 level) : m_state(std::move(state)), m_level(level) {}
     std::shared_ptr<detail::SpecState> m_state;
     u32 m_level = 0;
-    u32 m_field = SpecProgram::k_none;  // signed masks: the field's declaration
+    u32 m_field = SpecProgram::k_none;  // signed masks: the column's declaration
+    u32 m_from = 0;                     // signed masks: the retained rows left out
     std::vector<std::pair<StateSource, bool>> m_states;
     friend class EncodingSpec;
     friend class NodeSet;
+    friend class Rows;
 };
 
 /// An input of state words: u64 [G, W], fluent words numbered by the row's task.
@@ -674,64 +746,96 @@ private:
     friend class EncodingSpec;
 };
 
-/// An input of bounded object rows: count i32 [G] and objects i32 [G, K, arity] (instance-local object ids).
-class ObjectRows : public SpecHandle
-{
-public:
-    [[nodiscard]] u32 arity() const;
-    /// The objects of each row, one slot per column.
-    [[nodiscard]] Slots objects() const;
-    /// The row itself, for a relation over the rows.
-    [[nodiscard]] PositionRef item() const;
-
-private:
-    using SpecHandle::SpecHandle;
-    friend class EncodingSpec;
-};
-
-/// An int32 field of a sequence's items: i32 [G, H].
+/// An int32 column of an input's rows: i32 [G, K].
 class Field : public SpecHandle
 {
 private:
     using SpecHandle::SpecHandle;
-    friend class Sequence;
+    friend class Rows;
     friend class EncodingSpec;
 };
 
-/// The pairs (j + left, j + right) of a sequence's retained positions.
-class Pairs : public SpecHandle
+/// A column of an input's rows whose values name rows, actions of the call or nodes: i32 [G, K]. `set[ref]` is the node
+/// that a row's value names; a tuple whose value names none (-1, a row outside the view or the retained ones, an atom
+/// that does not hold, a literal without a node in the set) does not exist.
+class RefColumn : public SpecHandle
+{
+private:
+    RefColumn(std::shared_ptr<detail::SpecState> state, u32 node, u32 from)
+        : SpecHandle(std::move(state), node), m_from(from)
+    {
+    }
+    u32 m_from = 0;  // the rows it was taken from leave the first retained ones out
+    friend class Rows;
+    friend class StateSource;
+    friend class NodeSet;
+    friend class BindingItems;
+    friend class EncodingSpec;
+};
+
+/// Pairs of rows of an input: Rows::pairs, Rows::distinct and their kin.
+class Ends : public SpecHandle
 {
 public:
-    [[nodiscard]] PositionRef left() const;
-    [[nodiscard]] PositionRef right() const;
+    [[nodiscard]] RowRef left() const;
+    [[nodiscard]] RowRef right() const;
+    /// Of distinct pairs (parent, child): the ordered pairs of different children of one parent, ascending.
+    [[nodiscard]] Ends siblings() const;
+    /// The ordered pairs of different children of two siblings, ascending.
+    [[nodiscard]] Ends cousins() const;
 
 private:
     using SpecHandle::SpecHandle;
-    friend class Sequence;
+    [[nodiscard]] Ends kin(SpecOp op) const;
+    friend class Rows;
     friend class EncodingSpec;
 };
 
-/// An input sequence: count i32 [G] and one array [G, H] per field; the newest `keep_last` items of a row are retained.
-class Sequence : public SpecHandle
+/// An input of rows with columns: the first count[g] rows of graph g (InputArrays has the ragged and the ring form),
+/// of which the newest `keep_last` are retained; or a view of them without the first `from` retained ones. Declaring a
+/// column again with the same type returns it. A column's name is an identifier other than the names of an input's
+/// other arrays (`count`, `offsets`, `entity`, `head`, `first`); `objects` is an objects column.
+class Rows : public SpecHandle
 {
 public:
     [[nodiscard]] u32 keep_last() const;
-    /// Declares the field `name` of the items (or returns it when it is declared with the same type). A field's name
-    /// is an identifier other than the names of a sequence's arrays (`offsets`, `entity`, `count`, `head`, `objects`).
-    [[nodiscard]] Field field(std::string_view name, FieldType type = FieldType::I32) const;
-    /// Declares the signed atom masks `name` of the items (FieldType::SignedMasks), or returns them when declared.
-    [[nodiscard]] SignedMasks signed_atom_masks(std::string_view name) const;
-    /// Declares the tagged action bindings `name` of the items (FieldType::TaggedBinding), or returns them.
-    [[nodiscard]] TaggedBindings tagged_bindings(std::string_view name) const;
+    /// An int32 column.
+    [[nodiscard]] Field field(std::string_view name) const;
+    /// A column of `arity` objects: its objects as slots of a relation over the rows or over facts or actions of them.
+    [[nodiscard]] Slots objects(std::string_view name, u32 arity = 1) const;
+    /// A column that names rows of `to`, an input or a view of one; a view's value is still the row's index in the
+    /// input. With `optional` the value -1 names nothing.
+    [[nodiscard]] RefColumn ref(std::string_view name, const Rows& to, bool optional = false) const;
+    /// A column that names actions of the call, by their canonical successor index.
+    [[nodiscard]] RefColumn ref(std::string_view name, const ActionRows& to, bool optional = false) const;
+    /// A column that names nodes of `to`, a set of goal or subgoal literals or of atoms of a graph, by their literal
+    /// keys.
+    [[nodiscard]] RefColumn ref(std::string_view name, const NodeSet& to, bool optional = false) const;
+    /// A column of states.
+    [[nodiscard]] StateSource states(std::string_view name) const;
+    /// The column of signed masks: literals observed at each row.
+    [[nodiscard]] LiteralSource signed_masks(std::string_view name) const;
+    /// The column of tagged action bindings.
+    [[nodiscard]] Bindings bindings(std::string_view name) const;
+    /// The rows without the first `first` retained ones.
+    [[nodiscard]] Rows from(u32 first) const;
+    /// The first and the last of these rows; a graph without rows has none.
+    [[nodiscard]] RowRef first() const;
+    [[nodiscard]] RowRef last() const;
     /// The pairs of retained positions (j + left, j + right) for increasing j: exactly max(used - max(left, right), 0)
-    /// of them for `used` retained items (none when keep_last is at most max(left, right)). Equal offsets pair each
-    /// position with itself.
-    [[nodiscard]] Pairs pairs(u32 left, u32 right) const;
-    /// The retained item itself, for a relation over the items.
-    [[nodiscard]] PositionRef item() const;
+    /// of them for `used` retained rows. Equal offsets pair each position with itself.
+    [[nodiscard]] Ends pairs(u32 left, u32 right) const;
+    /// The distinct pairs of rows that two reference columns name, ascending; a row of which one names nothing is left
+    /// out.
+    [[nodiscard]] Ends distinct(const RefColumn& left, const RefColumn& right) const;
+    /// The row itself, for a relation over the rows.
+    [[nodiscard]] RowRef item() const;
 
 private:
     using SpecHandle::SpecHandle;
+    /// The column `field` of these rows, added or found.
+    [[nodiscard]] u32 column(std::string_view name, const detail::SpecNode& field) const;
+    friend class StateSource;
     friend class EncodingSpec;
 };
 
@@ -794,21 +898,25 @@ private:
 };
 
 /// The actions of one normalized action family, or of each family: the applicable ones (EncodingSpec::actions), each
-/// ground action once, or those of the items of a sequence's tagged bindings.
+/// ground action once, or those of the rows of an input's tagged bindings.
 class BindingItems : public SpecHandle
 {
 public:
-    /// The row of an action of a sequence's items, for a node set over the sequence.
-    [[nodiscard]] PositionRef item() const;
+    /// The row of an action of an input's rows, for a node set over the rows.
+    [[nodiscard]] RowRef item() const;
     /// The objects of an action's binding; those of an action without parameters follow the definition's nullary
     /// policy.
     [[nodiscard]] Slots objects() const;
     /// The same with a nullary policy of these slots alone.
     [[nodiscard]] Slots objects_as(Nullary nullary) const;
+    /// Of the actions of an input's rows: the distinct pairs of a value of the reference column `ref` and an action,
+    /// ascending; a row whose reference names nothing is left out. The slots of a relation over them are the action's
+    /// objects and `set[ref]`.
+    [[nodiscard]] BindingItems distinct(const RefColumn& ref) const;
 
 private:
     using SpecHandle::SpecHandle;
-    friend class TaggedBindings;
+    friend class Bindings;
     friend class ActionRows;
     friend class EncodingSpec;
 };
@@ -821,40 +929,34 @@ public:
     [[nodiscard]] BindingItems of(const ActionFamily& actions) const;
     /// The actions of the schemas named `action` with `arity` normalized parameters.
     [[nodiscard]] BindingItems of(std::string_view action, u32 arity) const;
+    /// The state that each action leads to: facts of it are per distinct ground action. A call then passes the
+    /// expansion with its successor states.
+    [[nodiscard]] StateSource after() const;
 
 private:
     explicit ActionRows(std::shared_ptr<detail::SpecState> state) : m_state(std::move(state)) {}
     std::shared_ptr<detail::SpecState> m_state;
+    friend class Rows;
     friend class EncodingSpec;
 };
 
-/// The signed atom masks of a sequence's items (FieldType::SignedMasks).
-class SignedMasks : public SpecHandle
-{
-public:
-    /// The literals of sign `sign` (+1 or -1) of the predicate `predicate` (its fluent or derived slots; a static
-    /// predicate has none), or of each member of a predicate family.
-    [[nodiscard]] Facts facts(const PredicateRef& predicate, i32 sign) const;
-
-private:
-    using SpecHandle::SpecHandle;
-    friend class Sequence;
-    friend class LiteralSource;
-    friend class EncodingSpec;
-};
-
-/// The tagged action bindings of a sequence's items (FieldType::TaggedBinding).
-class TaggedBindings : public SpecHandle
+/// The tagged action bindings of an input's rows (FieldType::TaggedBinding).
+class Bindings : public SpecHandle
 {
 public:
     /// The actions of each member of `actions`.
-    [[nodiscard]] BindingItems bindings(const ActionFamily& actions) const;
+    [[nodiscard]] BindingItems of(const ActionFamily& actions) const;
     /// The actions of the schemas named `action` with `arity` normalized parameters.
-    [[nodiscard]] BindingItems bindings(std::string_view action, u32 arity) const;
+    [[nodiscard]] BindingItems of(std::string_view action, u32 arity) const;
 
 private:
-    using SpecHandle::SpecHandle;
-    friend class Sequence;
+    Bindings(std::shared_ptr<detail::SpecState> state, u32 node, u32 from)
+        : SpecHandle(std::move(state), node), m_from(from)
+    {
+    }
+    [[nodiscard]] BindingItems items(detail::SpecNode node, const std::string& actions) const;
+    u32 m_from = 0;
+    friend class Rows;
     friend class EncodingSpec;
 };
 
@@ -878,12 +980,18 @@ class NodeSet : public SpecHandle
 {
 public:
     /// The node of the item `item` of a relation's source: facts or actions that lie in the set, or the rows the set is
-    /// over, also for facts and actions of those rows.
+    /// over, also for facts and actions of those rows. A set over every action of those rows, or of the call for facts
+    /// of ActionRows::after, names the action of the item's row.
     [[nodiscard]] NodeRef operator[](const SpecHandle& item) const;
+    /// The node that a reference column of the relation's rows names.
+    [[nodiscard]] NodeRef operator[](const RefColumn& ref) const;
+    /// The node that the item `item`, facts per row, has in the row that `ref` names, in a set over facts of those
+    /// rows: `held[parent, stays]` is the same atom at the parent.
+    [[nodiscard]] NodeRef at(const RefColumn& ref, const Facts& item) const;
     /// The nodes of these literals, for a target group.
     [[nodiscard]] NodeRef operator[](const LiteralSource& literals) const;
-    /// The node of the row that `position` of a tuple's item refers to.
-    [[nodiscard]] NodeRef operator[](const PositionRef& position) const;
+    /// The node of the row that `row` refers to.
+    [[nodiscard]] NodeRef operator[](const RowRef& row) const;
 
 private:
     using SpecHandle::SpecHandle;
@@ -902,6 +1010,16 @@ private:
 struct EventNames;
 struct EventRelations;
 
+/// A search tree as inputs of rows (EncodingSpec::tree): `nodes` has a row per node with its state, node 0 the root;
+/// `edges` a row per edge with its ends and its action.
+struct Tree
+{
+    Rows nodes, edges;
+    StateSource state;
+    RefColumn src, dst;
+    Bindings actions;
+};
+
 /// A relation definition under construction, then frozen. Copies share one definition.
 class EncodingSpec
 {
@@ -909,10 +1027,10 @@ public:
     /// A definition that starts from an empty catalog. `nullary` is what the objects of a nullary literal or action
     /// are: the auxiliary entity, nothing (Arity0), or no relation (Omit).
     explicit EncodingSpec(Nullary nullary = Nullary::Auxiliary);
-    /// The definition of the built-in catalog of `options`: binding it unchanged gives the schema EncodingSchema::create
-    /// gives for the options (same relations, ids and fingerprint). Throws std::invalid_argument for invalid options,
-    /// a horizon (a horizon has no definition form), and physical options that differ from their defaults (they are
-    /// the encoder's: see PhysicalOptions).
+    /// The definition of the built-in catalog of `options`: binding it unchanged gives the schema
+    /// EncodingSchema::create gives for the options (same relations, ids and fingerprint). Throws std::invalid_argument
+    /// for invalid options, a horizon (a horizon has no definition form), and physical options that differ from their
+    /// defaults (they are the encoder's: see PhysicalOptions).
     [[nodiscard]] static EncodingSpec preset(const FlatOptions& options);
     /// The definition that `canonical` (SpecProgram::canonical) serializes, frozen. Throws std::invalid_argument for a
     /// malformed text, a format it does not know and a definition that the builder would refuse (including cyclic or
@@ -935,25 +1053,29 @@ public:
     [[nodiscard]] Facts facts(const PredicateRef& predicate, std::optional<PredicateKind> kind = std::nullopt);
 
     // Inputs. Names are identifiers, unique among the inputs, other than "state" and the names of the core operands of
-    // an encode call (encoding::is_core_operand); an optional input may be missing from a call.
+    // an encode call (encoding::is_core_operand); an optional input may be missing from a call. A name can have parts
+    // joined by dots, whose first ones name a group of inputs (`tree.nodes`): no input has the name of a group.
     [[nodiscard]] StateWords state_words(std::string_view name, bool optional = false);
-    [[nodiscard]] ObjectRows object_rows(std::string_view name, u32 arity, bool optional = false);
     /// `keep_last` at least 1.
-    [[nodiscard]] Sequence sequence(std::string_view name, u32 keep_last, bool optional = false);
+    [[nodiscard]] Rows rows(std::string_view name, u32 keep_last = k_keep_all, bool optional = false);
+    /// The rows `<name>.nodes` and `<name>.edges` of a tree. Without `root` the root is no item: `nodes` is the view
+    /// without it, and a reference to it names nothing.
+    [[nodiscard]] Tree tree(std::string_view name = "tree", bool root = true);
 
     /// A node set with one entity per item of `each`: facts and literals (their conjunctions included), actions, or the
-    /// rows of a sequence or object-rows input, each source with the entity role of its nodes. An item has one node:
-    /// the sources of all sets are disjoint. `entity_ref` is the row or, for facts of a graph, the literal key
-    /// (goal_mask_atoms) of the literal or atom and for the actions of the call the canonical successor index. A set
-    /// over one sequence exports the fields `fields` (exported name, field of the sequence) of its rows.
+    /// rows of an input, each source with the entity role of its nodes. An item has one node: the sources of all sets
+    /// are disjoint. `entity_ref` is the row or, for facts of a graph, the literal key (goal_mask_atoms) of the literal
+    /// or atom and for the actions of the call the canonical successor index. A set over the rows of one input exports
+    /// the int32 columns `fields` (exported name, column) of its rows.
     NodeSet entities(std::string_view name, const std::vector<NodeSource>& each,
                      const std::vector<std::pair<std::string, Field>>& fields = {});
     /// A relation with one tuple per item of `each` (facts or literals, the actions of the call or of an input, the
-    /// rows of a sequence or object-rows input, or pairs of a sequence's rows), whose slots are `slots`: objects of the
-    /// items and the nodes the items have in any node sets. Over a family's view (the facts of a predicate family, the
-    /// actions of each family) the name is a template with a token of the family: one relation per member, named by the
-    /// template, which is the relation the member's own view would give. A member that no item can have (an atom of a
-    /// static predicate that holds in one state and not in another) has no relation.
+    /// rows of an input, or pairs of rows), whose slots are `slots`: objects of the items and of their rows, and nodes
+    /// of any node sets: those of the items and those that reference columns of their rows name. Over a family's view
+    /// (the facts of a predicate family, the actions of each family) the name is a template with a token of the family:
+    /// one relation per member, named by the template, which is the relation the member's own view would give. A member
+    /// that no item can have (an atom of a static predicate that holds in one state and not in another) has no
+    /// relation.
     RelationHandle relation(const NameTemplate& name, const SpecHandle& each, const Slots& slots);
     /// Lists every node of `nodes`, or those of the items of `nodes` (`set[items]`), as targets of the group `group`. A
     /// node is listed at most once. The targets of a graph are in the order of its entities.
@@ -967,8 +1089,8 @@ public:
     [[nodiscard]] ActionFamily each_normalized_action_family();
 
     /// The definition of a preset's history relations, frozen, which a binder executes in place of the built-in
-    /// history cells when the preset's history runs as declarations: the sequence `history` (keep_last the
-    /// history_max_steps, or every step) with the fields `dt`, `observed` (SignedMasks) and, with history_actions,
+    /// history cells when the preset's history runs as declarations: the rows `history` (keep_last the
+    /// history_max_steps, or every step) with the columns `dt`, `observed` (SignedMasks) and, with history_actions,
     /// `taken` (TaggedBinding); the node set `history` of its steps (the built-in history steps and arrays); the
     /// relations of event_relations with EventNames::history() (targets if the preset's `targets` name "history"); and
     /// with history_order `_hist_next_` over the pairs (0, 1). Throws std::invalid_argument for options without
@@ -995,9 +1117,9 @@ public:
     [[nodiscard]] SpecHandle input(std::string_view name) const;
     /// The handle of kind `kind` with symbolic key `key` (SpecHandle::key).
     [[nodiscard]] SpecHandle handle(HandleKind kind, std::string_view key) const;
-    /// `handle`, a handle of this definition, as its typed class H: Facts (atoms or literals), StateWords, ObjectRows
-    /// or Sequence (an input of that kind), Field, SignedMasks or TaggedBindings (a field of that type), Pairs,
-    /// BindingItems, PredicateFamily, ActionFamily, NodeSet or RelationHandle. Throws std::invalid_argument for a
+    /// `handle`, a handle of this definition, as its typed class H: Facts (atoms or literals), StateWords or Rows (an
+    /// input of that kind, a view of rows), Field, RefColumn or Bindings (a column of that type), Ends, BindingItems,
+    /// PredicateFamily, ActionFamily, NodeSet or RelationHandle. Throws std::invalid_argument for a
     /// handle of another definition or class.
     template<class H>
     [[nodiscard]] H typed(const SpecHandle& handle) const;
@@ -1014,9 +1136,9 @@ private:
     std::shared_ptr<detail::SpecState> m_state;
     friend class SpecHandle;
     friend class LiteralSource;
-    friend EventRelations event_relations(EncodingSpec& spec, const NodeSet& step, const SignedMasks& observed,
-                                          const std::optional<TaggedBindings>& taken, const EventNames& names,
-                                          bool targets, const PredicateFilter& predicates);
+    friend EventRelations event_relations(EncodingSpec& spec, const NodeSet& step, const LiteralSource& observed,
+                                          const std::optional<Bindings>& taken, const EventNames& names, bool targets,
+                                          const PredicateFilter& predicates, std::string_view event);
 };
 
 /// The names an event log's relations get from event_relations: per sign the name template of a predicate's literals,
@@ -1036,18 +1158,20 @@ struct EventRelations
 {
     RelationHandle positive, negative;    // the literals of each sign, one relation per predicate
     std::optional<RelationHandle> action;  // the actions, one relation per action family (with `taken` only)
+    std::optional<NodeSet> nodes;          // the node set of the literals and actions (with `event` only)
 };
 
 /// The relations of an event log, the one recipe of a rollout's history and of a caller's events: for every predicate
-/// of `predicates` and each sign the literals that `observed` holds at a retained item, `(step, objects...)`; with
-/// `taken` for every normalized action family the action of an item, `(step, objects...)`; `step` the node set over the
-/// sequence of the items. With `targets` each tuple starts with an entity of its own, a target of the group
+/// of `predicates` and each sign the literals that `observed` holds at a retained row, `(step, objects...)`; with
+/// `taken` for every normalized action family the action of a row, `(step, objects...)`; `step` the node set over the
+/// rows. With `targets` each tuple starts with an entity of its own, a target of the group
 /// `names.group`, whose entity_ref is the tuple's graph-major ordinal: the group `history` is the built-in one, another
 /// identifier a group of the definition, whose targets follow the node sets with the role `<group>_target`. The names
-/// come from `names`.
-EventRelations event_relations(EncodingSpec& spec, const NodeSet& step, const SignedMasks& observed,
-                               const std::optional<TaggedBindings>& taken, const EventNames& names, bool targets,
-                               const PredicateFilter& predicates = {});
+/// come from `names`. With `event` the literals and the actions are the items of a node set of that name instead, whose
+/// node comes in front of each tuple.
+EventRelations event_relations(EncodingSpec& spec, const NodeSet& step, const LiteralSource& observed,
+                               const std::optional<Bindings>& taken, const EventNames& names, bool targets,
+                               const PredicateFilter& predicates = {}, std::string_view event = {});
 
 /// The identity of the definition a handle belongs to, once frozen: its fingerprint (0 before freezing). A bound
 /// schema accepts the handles of definitions with its fingerprint.

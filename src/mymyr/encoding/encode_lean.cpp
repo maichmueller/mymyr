@@ -1628,17 +1628,17 @@ void add_event_groups(LeanProgram& lean, const ContextView& view, const CustomVi
 bool FlatPass::lean_custom(const FlatPass& p)
 {
     // a call of one graph of a program that LeanSingle does not take costs the passes more than the shared rules
-    return p.context.lean_program() && (p.context.lean_program()->single || p.graphs > 1) && !p.layered && !p.lanes &&
-           !p.simple && !p.evaluate && !p.starts_stride &&
-           !p.in.actions && !p.in.goal_pos && !p.in.goal_derived_pos && !p.in.slot_map && !p.in.slot_maps;
+    return !p.links && p.context.lean_program() && (p.context.lean_program()->single || p.graphs > 1) && !p.layered &&
+           !p.lanes && !p.simple && !p.evaluate && !p.starts_stride && !p.in.actions && !p.in.goal_pos &&
+           !p.in.goal_derived_pos && !p.in.slot_map && !p.in.slot_maps;
 }
 
 std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& context)
 {
     const EncodingSchema& schema = context.schema();
     // the targets of the definition's own relations are the only ones
-    if (schema.has_goal_complete() || !schema.options().targets.empty() || schema.has_horizon() ||
-        schema.has_history() || schema.reads_actions() || !schema.nodes().empty())
+    if (context.program()->has_links() || schema.has_goal_complete() || !schema.options().targets.empty() ||
+        schema.has_horizon() || schema.has_history() || schema.reads_actions() || !schema.nodes().empty())
         return nullptr;
     for (const SpecProgram::Collection& collection : context.program()->collections)
         if (collection.history)
@@ -1666,7 +1666,7 @@ std::shared_ptr<const LeanProgram> build_lean_program(const EncodingContext& con
         {
             const CustomCell& c = cells.cells[i];
             const CustomCellInfo& info = cell_info(custom, c);
-            const u32 stride = static_cast<CustomOp>(c.op) == CustomOp::Rows ? inputs[c.operand].arity : 0u;
+            const u32 stride = static_cast<CustomOp>(c.op) == CustomOp::Rows ? inputs[c.operand].list_arity() : 0u;
             lean->cell_of[u64{c.relation} * view.num_instances + instance] = static_cast<u32>(lean->cells.size());
             const LeanCell& cell = lean->cells.emplace_back(
                 lean_cell(c, info, custom.slots + c.projection, static_cast<u32>(&c - custom.cells), stride));
@@ -2283,6 +2283,8 @@ bool LeanSingle::applies(const EncodingContext& context, const EncodeInput& in) 
     if (context.history_blocks() || schema.has_horizon() || schema.emits_simple() || !schema.emits_relations())
         return false;
     const SpecProgram& program = *context.program();
+    if (in.inputs && std::ranges::any_of(std::span(in.inputs, in.num_inputs), &InputArrays::linked))
+        return false;
     return program.inputs.size() <= k_inputs && program.collections.size() <= k_collections;
 }
 

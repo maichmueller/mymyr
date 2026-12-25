@@ -76,8 +76,8 @@ class Arena:
         flag = spec.state.facts("flag", arity=0)
         spec.relation("flag", each=flag, slots=flag.objects)
         for name, arity in arities.items():
-            each = spec.input.object_rows(name, arity=arity)
-            spec.relation(name, each=each, slots=each.objects)
+            each = spec.input.rows(name)
+            spec.relation(name, each=each, slots=each.objects("objects", arity))
         return encoding.FlatRelationEncoder(self.table, spec=spec, **options)
 
     def arguments(self, graphs, arities):
@@ -671,7 +671,7 @@ LEVELS = """(define (domain n) (:requirements :strips :numeric-fluents) (:predic
 def field_batch(task):
     """Two objects, and an entity of a collection with a field."""
     spec = encoding.EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=2)
+    trace = spec.input.rows("trace", keep_last=2)
     step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     spec.relation("item", each=trace, slots=step[trace.item])
     inputs = {"trace": {"count": np.array([1], np.int32), "dt": np.array([[-3]], np.int32)}}
@@ -1003,7 +1003,7 @@ def test_ignored_relations_of_a_definition():
     batches = {}
     for order in (True, False):
         spec = encoding.EncodingSpec()
-        trace = spec.input.sequence("trace", keep_last=3)
+        trace = spec.input.rows("trace", keep_last=3)
         step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
         on = spec.state.facts("on", arity=2)
         spec.relation("on", each=on, slots=on.objects)
@@ -1130,8 +1130,8 @@ def test_a_definition_shows_a_constant_by_a_relation():
     spec = encoding.EncodingSpec()
     at = spec.state.facts("at", arity=1)
     spec.relation("at", each=at, slots=at.objects)
-    left = spec.input.object_rows("left", arity=1, optional=True)
-    spec.relation("is_left", each=left, slots=left.objects)
+    left = spec.input.rows("left", optional=True)
+    spec.relation("is_left", each=left, slots=left.objects("objects"))
     encoder = encoding.FlatRelationEncoder(task, spec=spec)
     only = np.full((2, 1, 1), task.objects.index("left"), np.int32)
     for how in every_way((1, 2)):
@@ -1326,7 +1326,7 @@ def test_a_host_batch_of_the_arrays_of_jax(layout):
 def test_a_name_with_two_meanings_says_which():
     task = text_task(BLOCKS)
     spec = encoding.EncodingSpec()
-    on, trace = spec.state.facts("on", arity=2), spec.input.sequence("trace", keep_last=2)
+    on, trace = spec.state.facts("on", arity=2), spec.input.rows("trace", keep_last=2)
     step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     spec.relation("custom", each=on, slots=on.objects)
     spec.relation("step_dt", each=trace, slots=step[trace.item])
@@ -1377,8 +1377,8 @@ def test_a_lane_is_no_name_for_the_relations_of_a_definition():
 def test_a_relation_too_wide_for_the_levels_above_the_first():
     task = text_task(BLOCKS)
     spec = encoding.EncodingSpec()
-    pairs = spec.input.object_rows("pairs", arity=2)
-    spec.relation("wide", each=pairs, slots=(pairs.objects,) * 129)
+    pairs = spec.input.rows("pairs")
+    spec.relation("wide", each=pairs, slots=(pairs.objects("objects", 2),) * 129)
     encoder = encoding.FlatRelationEncoder(task, spec=spec)
     assert encoder.relation_arities == [258]
     one = (np.array([1], np.int32), np.array([[[0, 1]]], np.int32))

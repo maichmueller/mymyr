@@ -76,9 +76,11 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
     for (usize k = 0; k < num_inputs; ++k)
     {
         const SpecProgram::Input& input = program->inputs[k];
-        inputs[k].kind = static_cast<u32>(input.kind);
+        inputs[k].kind = input.kind == InputKind::StateWords ? ed::k_input_words
+                         : input.list_arity() != 0           ? ed::k_input_rows
+                                                              : ed::k_input_sequence;
         inputs[k].keep_last = input.keep_last;
-        inputs[k].arity = input.arity;
+        inputs[k].arity = input.list_arity();
         inputs[k].extent = input.kind == InputKind::StateWords ? 0 : options.input_extents[k];
     }
     const ed::CustomView custom = program ? context.custom_view() : ed::CustomView{};
@@ -214,6 +216,10 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                         n = sat_add(n, ground ? (*ground)[schemas[k]] : k_unbounded);
                     return n;
                 };
+                // the expansion rows whose states the facts after actions are of: every ground action has one
+                u64 expansion = 0;
+                for (u32 s = 0; s < table.num_schemas() && actions; ++s)
+                    expansion = sat_add(expansion, ground ? (*ground)[s] : k_unbounded);
                 const auto cell_bound = [&](const ed::CustomCell& cell)
                 {
                     if (cell.op == static_cast<u32>(ed::CustomOp::Actions))
@@ -222,7 +228,9 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                         return ed::custom_cell_bound(cell, inputs.data());
                     const ed::MaskExpression& e = schema.nodes().expressions[cell.operand];
                     return sat_mul(ed::expression_bound(inst, e, row_goals),
-                                   e.input == ed::k_no_node_input ? 1 : ed::used_items(inputs[e.input]));
+                                   e.input == ed::k_no_node_input  ? 1
+                                   : e.input == ed::k_action_input ? expansion
+                                                                   : ed::used_items(inputs[e.input]));
                 };
                 bool auxiliary = nullary && inst.nullary_auxiliary;
                 for (u32 c = 0; c < cells.count; ++c)
@@ -252,7 +260,8 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                         nodes[k] = ed::used_items(inputs[program->collections[k].input]);
                 for (const ed::NodeCell& cell : schema.nodes().cells)
                 {
-                    const u64 n = ed::node_cell_bound(custom, inst, cell, inputs.data(), row_goals, of_schemas);
+                    const u64 n =
+                        ed::node_cell_bound(custom, inst, cell, inputs.data(), row_goals, of_schemas, expansion);
                     if (cell.block == static_cast<u32>(ed::NodeBlock::Own))
                         nodes[cell.collection] = sat_add(nodes[cell.collection], n);
                     if (cell.targets != 0)

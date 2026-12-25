@@ -2217,13 +2217,13 @@ assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_a
 ## Rollout inputs of relation definitions
 
 A [relation definition](encoding.md#relation-definitions) can read inputs beside the states: state words aligned
-with the row's task, bounded object rows and sequences of steps. In a rollout the environment supplies them through **providers** attached
-once, by input handle, when it is built: `obs_inputs={handle: provider}` of the torch `BatchedEnv` and the JAX `Env`,
-`graph_inputs=` of the Gymnasium environments (with `graph_options={"spec": spec}`), and `rl.HostInputs` over the
-batches of a `CpuEnvPool`. Every required input of the observation encoder's definition needs a provider (the
-environment refuses to start without one), and a handle of another definition is refused. The providers keep their
-state per environment, update it with fixed array operations at every reset and step (no callback per fact or step)
-and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` / `final_inputs` (JAX:
+with the row's task, and rows such as candidates or the steps of a trace. In a rollout the environment supplies them
+through **providers** attached once, by input handle, when it is built: `obs_inputs={handle: provider}` of the torch
+`BatchedEnv` and the JAX `Env`, `graph_inputs=` of the Gymnasium environments (with `graph_options={"spec": spec}`), and
+`rl.HostInputs` over the batches of a `CpuEnvPool`. Every required input of the observation encoder's definition needs a
+provider (the environment refuses to start without one), and a handle of another definition is refused. The providers
+keep their state per environment, update it with fixed array operations at every reset and step (no callback per fact or
+step) and give the encoder ready arrays; `Observation.inputs` and `StepResult.inputs` / `final_inputs` (JAX:
 `info["final_inputs"]`) hold them as `{input name: arrays}`, so a replay buffer can store them and an offline call
 can pass the same arrays explicitly (`encode(states, task_ids, **rl.encode_inputs(encoder, inputs))`: an encode call
 takes them by input name, a recorder's `rl.Trace` as it is, on the host and on a device). A torch `Rollout` stacks every
@@ -2234,18 +2234,18 @@ row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the ti
   task. A step makes the observed state the previous one, moving or not; a reset (partial, autoreset, into another
   instance or domain) sets `previous` to the new state, so that the first observation of an episode has no newly true
   facts. A refresh does the same for rows whose task id the caller changed.
-- **`rl.TransitionRecorder(H, fields=..., words=..., action=...)`** (a `sequence` input): a ring of each
+- **`rl.TransitionRecorder(H, fields=..., words=..., action=...)`** (an input of `rows`): a ring of each
   environment's last `H` executed transitions in the episode, oldest first. A step appends exactly the transitions
   it executes, those whose emitted label `schema` is not -1: a legal action that leaves the state unchanged counts;
   an invalid action, a stuck state and an absorbing goal or dead end leave the ring as it is. For the transition from
   `s_t` to `s_{t+1}` the pre-step state and the chosen action are appended, then `s_{t+1}` is encoded against the
   resulting window: a terminal observation (`final_obs`) sees its terminal transition, and the observation after an
-  autoreset sees an empty ring, also when both come from one step. `fields` maps each field of the sequence to a
+  autoreset sees an empty ring, also when both come from one step. `fields` maps each column of the rows to a
   column of the recorder. An int32 field takes a clock: `"clock"` (the transition's index among the episode's executed
   transitions, the default age clock), `"age"` (executed transitions from it to the observation, 1 for the newest) or
-  `"timestamp"` (the episode's step counter when it was taken, invalid actions included). A field of signed atom masks
-  (`signed_atom_masks`) takes `"effects"`: `pos` the atoms the transition made true and `neg` those it made false, in
-  the state words of the environment's task (no derived masks). A field of tagged bindings (`tagged_bindings`) takes
+  `"timestamp"` (the episode's step counter when it was taken, invalid actions included). A column of literals
+  (`signed_masks`) takes `"effects"`: `pos` the atoms the transition made true and `neg` those it made false, in
+  the state words of the environment's task (no derived masks). A column of actions (`bindings`) takes
   `"action"`: the transition's label. With both, a recorder feeds an event log declared by `event_relations`, under
   names of its own or the history relations' (`EventNames.history()`). `words=True` stores the pre-step state words and
   `action=True` the label (schema id and binding, `-1` past the arity) that the step emitted; the JAX environment then
@@ -2280,7 +2280,7 @@ XLA's command buffers), and returns the final observation's views as further res
 with array operations. A step returns new leaves, so `jit`, `lax.scan`, `vmap`, buffer donation and branching rollouts
 from a saved state treat them like the environment's own state; both backends run the same row update. A jitted step
 that does not donate its state (`donate_argnums`) leaves the old leaves alive, so XLA copies the aliased ones before
-the call; inside `lax.scan` the carry is updated in place. An environment records at most four sequence inputs.
+the call; inside `lax.scan` the carry is updated in place. An environment records at most four inputs of rows.
 
 **Bytes per environment.** A recorder keeps `12 + H * (8 * words [words=True] + 16 * words [an effects field] +
 4 * (1 + label_width) [action=True or an action field] + 4 [a clock or age field] + 4 [a timestamp field])` bytes
@@ -2318,7 +2318,7 @@ data = "tests/data/pddl/rollout"
 walk = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/p01.pddl", f"{data}/p02.pddl"])
 spec = encoding.EncodingSpec()
 previous = spec.input.state_words("previous")
-trace = spec.input.sequence("trace", keep_last=4)
+trace = spec.input.rows("trace", keep_last=4)
 step = spec.entities("step", trace, fields={"age": trace.field("age")})
 spec.freeze()
 providers = {previous: rl.PreviousObservation(),

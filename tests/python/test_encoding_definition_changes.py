@@ -39,9 +39,9 @@ def declare(name="added_on", source="added", gap=1):
     now, before = spec.state.facts("on", arity=2), previous.facts("on", arity=2)
     facts = now - before if source == "added" else before - now
     spec.relation(name, each=facts, slots=facts.objects)
-    candidates = spec.input.object_rows("candidates", arity=2)
-    spec.relation("proposed_support", each=candidates, slots=candidates.objects)
-    trace = spec.input.sequence("trace", keep_last=KEEP)
+    candidates = spec.input.rows("candidates")
+    spec.relation("proposed_support", each=candidates, slots=candidates.objects("objects", 2))
+    trace = spec.input.rows("trace", keep_last=KEEP)
     step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     pair = trace.pairs(0, gap)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))

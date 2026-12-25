@@ -199,8 +199,9 @@ def unregister(encoder: Any) -> None:
 
 
 def _check(reg: _Registration) -> None:
-    """Raises for a registered encoder whose schema the target does not encode, or whose arrays JAX cannot hold."""
-    if reg.info["device_refusal"]:
+    """Raises for a registered encoder whose schema the target does not encode where JAX has a CUDA device (which device
+    a traced call runs on is not known here), or whose arrays JAX cannot hold."""
+    if reg.info["device_refusal"] and _cuda_device() is not None:
         raise ValueError(reg.info["device_refusal"])
     if reg.options["index_dtype"] == "int64" and not jax.config.read("jax_enable_x64"):
         raise _error("index_dtype='int64' needs 64-bit JAX arrays: enable jax_enable_x64")
@@ -1366,9 +1367,9 @@ def encode(
     prefix.
 
     inputs: the inputs of the schema's relation definitions, ``{input handle or name: value}`` as
-    ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, object rows ``(count,
-    objects)``, a sequence ``(count, *fields)``, a dict with an optional ``head`` or a ``SequenceRing``; int32
-    counts, objects and fields), arrays or tracers; a call without rows (N = 0) may leave them out. Such a schema's
+    ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, rows ``(count,
+    *columns)``, a dict with an optional ``head`` and ``first`` or a ``RowRing``; int32 counts, integers, objects and
+    references), arrays or tracers; a call without rows (N = 0) may leave them out. Such a schema's
     capacities name each collection's capacity (``collections``: by name or handle).
 
     previous: the state before each row, in the form of ``states``, for a schema that splits the goals by a previous

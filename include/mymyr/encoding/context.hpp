@@ -32,7 +32,9 @@ struct LeanProgram;
 /// One cell has at most `step_cell` tuples per history step (a history cell, built in or declared), `item_cell[k]` per
 /// retained item of input k of the context's program() (an item cell), and otherwise a bound of the context's own
 /// (the slots of a mask, an int32 count of rows or items). The node sets of a definition add `row_entities` per
-/// expansion row and `item_entities[k]` per item of input k that a graph uses.
+/// expansion row and `item_entities[k]` per item of input k that a graph uses, and a relation over the states after the
+/// actions has at most `row_cell` tuples per expansion row. The pairs of siblings and cousins are counted by the passes
+/// (k_graph_too_many_pairs).
 struct CounterBounds
 {
     u64 entities = 0;
@@ -40,6 +42,7 @@ struct CounterBounds
     u64 step_entities = 0;
     u64 step_cell = 0;
     u64 row_entities = 0;
+    u64 row_cell = 0;
     std::vector<u64> item_cell;
     std::vector<u64> item_entities;
 };
@@ -131,6 +134,10 @@ public:
     {
         return block ? make_custom_view(block) : m_custom_view;
     }
+    /// custom_view() of the host block for the calls that the executor of row links encodes (detail/row_links.hpp): its
+    /// `nodes` also have the named nodes and the columns of the rows inputs, which only a definition with links has in
+    /// its own arrays.
+    [[nodiscard]] const detail::CustomView& link_view() const noexcept { return m_link_view; }
     /// The definition this context executes: a custom schema's, or for a context that declares the history
     /// (declares_history) EncodingSpec::preset_history of its options; null for neither.
     [[nodiscard]] const std::shared_ptr<const SpecProgram>& program() const noexcept { return m_program; }
@@ -212,5 +219,7 @@ private:
     detail::CounterBounds m_counter_bounds;
     detail::ContextView m_view{};      // view() and custom_view() of the host block, made once
     detail::CustomView m_custom_view{};
+    std::vector<u32> m_link_words;     // the tables of link_view(), if they are not those of custom_view()
+    detail::CustomView m_link_view{};
 };
 }

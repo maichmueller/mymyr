@@ -324,14 +324,14 @@ table = rl.TaskTable([task])
 words, ids = np.asarray(task.encode([task.initial_state] * 3)), np.zeros(3, np.int32)
 rows = words.view(np.uint32)
 spec = encoding.EncodingSpec.preset(targets=("action",))
-events = spec.input.sequence("events", keep_last=2)
+events = spec.input.rows("events", keep_last=2)
 spec.entities("moment", events, fields={"dt": events.field("dt")})
 custom = encoding.FlatRelationEncoder(table, spec=spec)
 encoder = encoding.FlatRelationEncoder(table, targets=("action",))
 arrays = np.array([1, 2, 0], np.int32), np.array([1, 0, 0], np.int32), np.arange(6, dtype=np.int32).reshape(3, 2)
-host = {"events": encoding.SequenceRing(arrays[0], arrays[1], dt=arrays[2])}
+host = {"events": encoding.RowRing(arrays[0], arrays[1], dt=arrays[2])}
 far = lambda x: jax.device_put(x, second)
-ring = {"events": encoding.SequenceRing(far(arrays[0]), far(arrays[1]), dt=far(arrays[2]))}
+ring = {"events": encoding.RowRing(far(arrays[0]), far(arrays[1]), dt=far(arrays[2]))}
 caps = dict(graphs=3, entities=400, args=4000, targets=200)
 more = dict(caps, collections={"moment": 9})
 # (JAX's default device, where the arrays of the call are, the call of an array or an input there, both given as NumPy)

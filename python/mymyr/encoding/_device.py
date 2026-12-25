@@ -28,10 +28,10 @@ an encoder with added or kept parts of the goals needs, are state words like the
 derived words.
 
 A schema bound to a relation definition (``spec=``) takes its inputs (``inputs=``) as CUDA arrays of the host forms:
-state words [N, W], object rows ``(count, objects)``, a sequence ``(count, *fields)``, a dict with an optional ring
-``head`` or a ``SequenceRing`` of CUDA arrays. A capacity call names each collection's capacity
-(``capacities['collections']``); the size words then hold one count per collection after the overflow flags, before the
-numeric count. ``DeviceFlatBatch.relation`` and ``nodes`` view the device arrays without a copy.
+state words [N, W], rows ``(count, *columns)``, a dict of them with an optional ring ``head`` or a ``RowRing`` of CUDA
+arrays (columns of integers, literals and actions, or one column of objects). A capacity call names each collection's
+capacity (``capacities['collections']``); the size words then hold one count per collection after the overflow flags,
+before the numeric count. ``DeviceFlatBatch.relation`` and ``nodes`` view the device arrays without a copy.
 """
 
 from __future__ import annotations
@@ -99,17 +99,7 @@ _ROW_HISTORY_ACTIONS = 63
 _ROW_PREVIOUS = 66
 _ROW_FIELDS = 70
 _SIZE_FIELDS = ("entities", "tuples", "args", "targets", "history", "overflow")
-# The operands of every schema's signature before a definition's inputs (no input takes their names).
-_CORE_OPERANDS = frozenset((
-    "states", "task_ids", "derived", "goal_pos", "goal_neg", "goal_derived_pos", "goal_derived_neg", "subgoal_pos",
-    "subgoal_neg", "subgoal_derived_pos", "subgoal_derived_neg", "history_pos", "history_neg", "history_dt",
-    "history_count", "history_derived_pos", "history_derived_neg", "history_action_schema", "history_action_binding",
-    "action_offsets", "action_schema", "action_binding", "action_parent", "action_index", "action_status",
-    "goal_constants", "subgoal_constants",
-))
-# Those of a schema that compares the goals with a previous state (``reads_previous``) alone.
-_PREVIOUS_OPERANDS = frozenset(("previous", "previous_derived"))
-# The items of a sequence without fields, whose count only int32 bounds.
+# The rows of an input without columns, whose count only int32 bounds.
 _FIELDLESS_ITEMS = 0x7FFFFFFF
 _OVERFLOW_CAPACITY, _OVERFLOW_INDEX, _OVERFLOW_INPUT = 1, 2, 4
 _INVALID = "a row is invalid"
@@ -297,34 +287,24 @@ class Collection(NamedTuple):
 
 
 def _definition(encoder: Any) -> tuple[tuple, tuple[Collection, ...]]:
-    """The inputs (name, kind, arity, fields: per field its name and the dtype of its array) and collections of the
-    definition of an encoder's schema, in definition order, from its logical signature: a collection's arrays are the
+    """The inputs and collections of the definition of an encoder's schema, in definition order, from its logical
+    signature. An input is its name, its kind (``"state_words"``, ``"objects"``: rows whose one column is the objects
+    ``objects``, ``"rows"``), the arity of that column, and per column its name and type (``int32``,
+    ``signed_atom_masks``, ``tagged_binding``, ``objects``, ``ref`` or ``states``). A collection's arrays are the
     results at its positions, never found by their names."""
     signature = encoder.signature
-    core = _CORE_OPERANDS | _PREVIOUS_OPERANDS if encoder.reads_previous else _CORE_OPERANDS
-    inputs: dict[str, list] = {}
-    for array in signature["operands"]:
-        name = array["name"]
-        if name in core:
-            continue
-        base, _, part = name.partition(".")
-        entry = inputs.setdefault(base, [base, "state_words", 0, []])
-        if part == "objects":
-            entry[1], entry[2] = "object_rows", int(array["extents"][2])
-        elif part == "head":
-            entry[1] = "sequence"
-        elif part and part != "count":
-            # a field: its one array, or the parts of signed masks or a tagged binding
-            field, _, sub = part.partition(".")
-            dtype = array["dtype"] if not sub else "tagged_binding" if sub in _BINDING_PARTS else "signed_atom_masks"
-            if not entry[3] or entry[3][-1][0] != field:
-                entry[3].append((field, dtype))
+    inputs = []
+    for given in signature["inputs"]:
+        columns = given["columns"]
+        objects = len(columns) == 1 and columns[0][:2] == ("objects", "objects")
+        inputs.append((given["name"], "objects" if objects else given["kind"], columns[0][2] if objects else 0,
+                       () if objects else tuple((name, kind) for name, kind, _ in columns)))
     names = [array["name"] for array in signature["results"]]
     collections = tuple(
         Collection(c["name"], tuple(c["fields"]),
                    tuple(names[c["first_result"]:c["first_result"] + 2 + len(c["fields"])]))
         for c in signature["collections"])
-    return tuple((n, kind, arity, tuple(fields)) for n, kind, arity, fields in inputs.values()), collections
+    return tuple(inputs), collections
 
 
 _layouts: "weakref.WeakKeyDictionary[Any, _Layout]" = weakref.WeakKeyDictionary()
@@ -466,24 +446,24 @@ _BINDING_PARTS = ("schema", "binding")
 
 
 def _field_parts(value: Any, name: str, field: str, keys: tuple, required: int) -> list:
-    """The parts of a field of signed masks or a tagged binding: a dict of them, or a tuple in the order of ``keys``
+    """The parts of a column of signed masks or a tagged binding: a dict of them, or a tuple in the order of ``keys``
     with at least ``required`` of them."""
     out = [None] * len(keys)
     if isinstance(value, dict):
         for key, item in value.items():
             if key not in keys:
-                raise _error(f"the field '{field}' of the input '{name}' has no part {key!r}")
+                raise _error(f"the column '{field}' of the input '{name}' has no part {key!r}")
             out[keys.index(key)] = item
     elif isinstance(value, (tuple, list)) and required <= len(value) <= len(keys):
         out[:len(value)] = value
     for key, item in zip(keys[:required], out):
         if item is None:
-            raise _error(f"the field '{field}' of the input '{name}' is missing its '{key}' array")
+            raise _error(f"the column '{field}' of the input '{name}' is missing its '{key}' array")
     return out
 
 
 def _item_words(torch: Any, x: Any, name: str, graphs: int, items: Optional[int], keep: list) -> Any:
-    """The masks of a sequence's items as contiguous 64-bit words [N, H, W]."""
+    """The masks of the rows of an input as contiguous 64-bit words [N, H, W]."""
     t = _cuda_tensor(torch, x, name, keep)
     if t.dtype == torch.uint64:
         t = t.view(torch.int64)
@@ -500,10 +480,10 @@ def _item_words(torch: Any, x: Any, name: str, graphs: int, items: Optional[int]
 
 def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device: Any, keep: list) -> list:
     """The checked device arrays of a definition's inputs (``inputs``: per input of the definition its value, None when
-    not given), per input None (not given) or a tuple: ("state_words", words [N, W]), ("object_rows", count, objects) or
-    ("sequence", count, head or None, parts), ``parts`` per field of the sequence (in field order) its arrays: (values,)
-    of an int32 field, (pos, neg, derived_pos, derived_neg) of signed masks (derived None when not given) and
-    (schema, binding) of a tagged binding."""
+    not given), per input None (not given) or a tuple: ("state_words", words [N, W]), ("objects", count, objects) or
+    ("rows", count, head or None, parts), ``parts`` per column (in their order) its arrays: (values,) of an int32
+    column, (pos, neg, derived_pos, derived_neg) of signed masks (derived None when not given) and (schema, binding) of
+    a tagged binding."""
     if not layout.inputs:
         return []
     out: list = []
@@ -520,34 +500,39 @@ def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device
                 keep.append(w)
             entry: tuple = ("state_words", w)
             tensors = [w]
-        elif kind == "object_rows":
+        elif kind == "objects":
             if isinstance(value, dict) and set(value) <= {"count", "objects"}:
                 count, objects = value.get("count"), value.get("objects")
             elif isinstance(value, (tuple, list)) and len(value) == 2:
                 count, objects = value
             else:
-                raise _error(f"the input '{name}' is object rows: (count, objects) or {{'count': count, 'objects': "
-                             "objects}}, count int32 [N] and objects int32 [N, K, arity]")
+                raise _error(f"the input '{name}' is rows of objects, on a device (count, objects) or {{'count': "
+                             "count, 'objects': objects}}, count int32 [N] and objects int32 [N, K, arity]")
             c = _ints(torch, count, f"{name}.count", (graphs,), keep)
             o = _ints(torch, objects, f"{name}.objects", (graphs, None, arity), keep)
-            entry = ("object_rows", c, o)
+            entry = ("objects", c, o)
             tensors = [c, o]
         else:
             head = None
             if isinstance(getattr(value, "fields", None), Mapping) and hasattr(value, "count") and hasattr(value, "head"):
-                count, head, named = value.count, value.head, dict(value.fields)  # a SequenceRing or a recorder's Trace
+                count, head, named = value.count, value.head, dict(value.fields)  # a RowRing or a recorder's Trace
+                if getattr(value, "first", None) is not None:
+                    raise _error(f"the input '{name}' has serial numbers (first), which the device does not encode")
             elif isinstance(value, dict):
+                if "offsets" in value or ("first" in value and all(field != "first" for field, _ in fields)):
+                    raise _error(f"the input '{name}' is rows without padding (offsets) or with serial numbers "
+                                 "(first), which the device does not encode: pass padded rows")
                 count, head = value.get("count"), value.get("head")
                 named = {key: item for key, item in value.items() if key not in ("count", "head")}
             elif isinstance(value, (tuple, list)) and len(value) == 1 + len(fields):
                 count, named = value[0], dict(zip((field for field, _ in fields), value[1:], strict=True))
             else:
-                raise _error(f"the input '{name}' is a sequence: (count, *fields) with its fields in name order, "
-                             "{'count': count, '<field>': values, ...} with an optional 'head', or a "
-                             "mymyr.encoding.SequenceRing or a mymyr.rl.Trace; count int32 [N], fields int32 [N, H]")
+                raise _error(f"the input '{name}' is rows, on a device (count, *columns) with its columns in name "
+                             "order, {'count': count, '<column>': values, ...} with an optional 'head', or a "
+                             "mymyr.encoding.RowRing or a mymyr.rl.Trace; count int32 [N], a column int32 [N, K]")
             unknown = set(named) - {field for field, _ in fields}
             if unknown:
-                raise _error(f"the input '{name}' has no field {sorted(unknown, key=str)[0]!r}")
+                raise _error(f"the input '{name}' has no column {sorted(unknown, key=str)[0]!r}")
             c = _ints(torch, count, f"{name}.count", (graphs,), keep)
             h = None if head is None else _ints(torch, head, f"{name}.head", (graphs,), keep)
             tensors = [c, *([] if h is None else [h])]
@@ -555,19 +540,20 @@ def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device
             items = None
             for field, dtype in fields:
                 if field not in named:
-                    raise _error(f"the field '{field}' of the input '{name}' is missing")
+                    raise _error(f"the column '{field}' of the input '{name}' is missing")
                 value = named[field]
                 if dtype == "signed_atom_masks":
                     pos, neg, dpos, dneg = _field_parts(value, name, field, ("pos", "neg", "derived_pos", "derived_neg"), 2)
                     masks = [_item_words(torch, m, f"{name}.{field}.{part}", graphs, items, keep) if m is not None
                              else None for m, part in zip((pos, neg, dpos, dneg), ("pos", "neg", "derived_pos", "derived_neg"))]
                     if (masks[2] is None) != (masks[3] is None):
-                        raise _error(f"the field '{field}' of the input '{name}' needs both derived masks or neither")
+                        raise _error(f"the column '{field}' of the input '{name}' needs both derived masks or neither")
                     for a, b, what in ((masks[0], masks[1], "masks"), (masks[2], masks[3], "derived masks")):
                         if a is not None and a.shape != b.shape:
-                            raise _error(f"the {what} of the field '{field}' of the input '{name}' have different shapes")
+                            raise _error(f"the {what} of the column '{field}' of the input '{name}' have different "
+                                         "shapes")
                     if masks[2] is not None and masks[2].shape[1] != masks[0].shape[1]:
-                        raise _error(f"the field '{field}' of the input '{name}' has derived masks of other items")
+                        raise _error(f"the column '{field}' of the input '{name}' has derived masks of other rows")
                     items = masks[0].shape[1]
                     parts.append(tuple(masks))
                     tensors += [m for m in masks if m is not None]
@@ -583,7 +569,7 @@ def _input_tensors(torch: Any, layout: _Layout, inputs: Any, graphs: int, device
                     items = a.shape[1]
                     parts.append((a,))
                     tensors.append(a)
-            entry = ("sequence", c, h, parts)
+            entry = ("rows", c, h, parts)
         for t in tensors:
             if t.device != device:
                 raise _error(f"the input '{name}' is on {t.device}, the rows on {device}")
@@ -602,7 +588,7 @@ def _input_pointers(layout: _Layout, tensors: list) -> list[list[int]]:
         elif entry[0] == "state_words":
             w = entry[1]
             out.append([w.data_ptr() if w.numel() else 0, w.shape[1], 0, 0, 0, 0, 0])
-        elif entry[0] == "object_rows":
+        elif entry[0] == "objects":
             c, o = entry[1:]
             out.append([0, 0, c.data_ptr(), o.data_ptr(), o.shape[1], 0, 0])
         else:
@@ -630,7 +616,7 @@ def _spec_inputs(torch: Any, layout: _Layout, inputs: Any, graphs: int, device: 
 
 
 def _input_extents(layout: _Layout, shapes: Any, encoder: Any) -> list:
-    """K of each object-rows input and H of each sequence of a definition (``input_shapes``, by handle or name of
+    """The most rows of a graph in each input of rows of a definition (``input_shapes``, by handle or name of
     ``encoder``'s definition), in definition order; None for state words."""
     given = dict(shapes or {})
     out: list = [None] * len(layout.inputs)
@@ -639,16 +625,15 @@ def _input_extents(layout: _Layout, shapes: Any, encoder: Any) -> list:
         name = layout.inputs[k][0]
         if layout.inputs[k][1] == "state_words":
             raise _error(f"input_shapes['{name}']: the input is state words, a row's own width")
-        if isinstance(value, (tuple, list)) and len(value) >= 2:  # the shape of the input's objects or a field
+        if isinstance(value, (tuple, list)) and len(value) >= 2:  # the shape of a column
             value = value[1]
         if isinstance(value, bool) or not hasattr(value, "__index__") or value.__index__() < 0:
-            raise _error(f"input_shapes['{name}'] is K (object rows) or H (a sequence), an int of at least 0, or the "
-                         f"shape of the input's objects or of a field, got {value!r}")
+            raise _error(f"input_shapes['{name}'] is the most rows of a graph, an int of at least 0, or the shape "
+                         f"[N, K, ...] of a column, got {value!r}")
         out[k] = value.__index__()
     for (name, kind, *_), extent in zip(layout.inputs, out, strict=True):
         if kind != "state_words" and extent is None:
-            raise _error(f"a device stream of the definition needs input_shapes['{name}']: "
-                         + ("K, its rows" if kind == "object_rows" else "H, its items"))
+            raise _error(f"a device stream of the definition needs input_shapes['{name}']: the most rows of a graph")
     return out
 
 
@@ -662,14 +647,14 @@ def _input_list(encoder: Any, inputs: Any, required: bool) -> list:
 
 class _InputRing:
     """The inputs of a custom schema's definition for the rows of a device ring: per input the arrays of `capacity` + 1
-    rows (the last one takes the inputs of an append that does not fit), with K object rows or H items as
-    ``input_shapes`` gives them. A ring row holds its state words, its object rows and the items of a sequence in
-    logical order, oldest first, with its count, so that a flush reads them in the plain layout and an item's source
-    index is the one its append gave. An input that an append does not give is stored empty (no word, row or item).
+    rows (the last one takes the inputs of an append that does not fit), with as many rows of an input as
+    ``input_shapes`` gives it. A ring row holds its state words and the rows of its inputs in logical order, oldest
+    first, with their count, so that a flush reads them in the plain layout and a row's index is the one its append
+    gave. An input that an append does not give is stored empty (no word, no row).
 
-    An append is checked against its own arrays, as an encode of them checks them: a count outside its object rows or
-    items, and item masks narrower than the row's instance (with retained items), are stored as the count -1; state
-    words narrower than the row's instance make the row invalid (``append`` returns them)."""
+    An append is checked against its own arrays, as an encode of them checks them: a count outside its rows, and masks
+    narrower than the row's instance (with retained rows), are stored as the count -1; state words narrower than the
+    row's instance make the row invalid (``append`` returns them)."""
 
     def __init__(self, torch: Any, encoder: Any, layout: _Layout, capacity: int, shapes: list, device: Any):
         from mymyr import rl
@@ -693,8 +678,8 @@ class _InputRing:
                                                 device=device)))
                 continue
             count = torch.zeros(rows, dtype=torch.int32, device=device)
-            if kind == "object_rows":
-                self.inputs.append(("object_rows", count,
+            if kind == "objects":
+                self.inputs.append(("objects", count,
                                     torch.zeros((rows, extent, arity), dtype=torch.int32, device=device)))
                 continue
             parts: list = []
@@ -708,7 +693,7 @@ class _InputRing:
                                   torch.full((rows, extent, table.label_width), -1, dtype=torch.int32, device=device)))
                 else:
                     parts.append((torch.zeros((rows, extent), dtype=torch.int32, device=device),))
-            self.inputs.append(("sequence", count, None, parts))
+            self.inputs.append(("rows", count, None, parts))
 
     def _instances(self, torch: Any, ids: Any, n: int, derived: bool) -> Any:
         """The atom words (``derived``: derived words) of the instances of the appended rows' task ids (instance 0
@@ -732,17 +717,17 @@ class _InputRing:
             if kind == "state_words" and entry[1].shape[1] > ring[1].shape[1]:
                 raise _error(f"the input '{name}' has rows of {entry[1].shape[1]} words, the device ring holds "
                              f"{ring[1].shape[1]}")
-            if kind == "object_rows" and entry[2].shape[1] > extent:
-                raise _error(f"the input '{name}' has {entry[2].shape[1]} object rows, the device ring holds {extent} "
+            if kind == "objects" and entry[2].shape[1] > extent:
+                raise _error(f"the input '{name}' has {entry[2].shape[1]} rows, the device ring holds {extent} "
                              "(input_shapes)")
-            if kind == "sequence":
+            if kind == "rows":
                 for target, source in zip(ring[3], entry[3], strict=True):
                     if source[0].shape[1] > extent:
-                        raise _error(f"the input '{name}' has {source[0].shape[1]} items, the device ring holds "
+                        raise _error(f"the input '{name}' has {source[0].shape[1]} rows, the device ring holds "
                                      f"{extent} (input_shapes)")
                     for t, part in zip(target, source):
                         if t is not None and part is not None and part.ndim == 3 and part.shape[2] > t.shape[2]:
-                            raise _error(f"the input '{name}' has items of {part.shape[2]} columns, the device ring "
+                            raise _error(f"the input '{name}' has a column of {part.shape[2]} entries, the device ring "
                                          f"holds {t.shape[2]}")
         capacity = self.capacity
         live = status[1]
@@ -766,23 +751,23 @@ class _InputRing:
                 count.index_fill_(0, slots, 0)
                 continue
             c = entry[1]
-            if kind == "object_rows":
+            if kind == "objects":
                 objects, o = ring[2], entry[2]
                 # a count past the given object rows would read the rows the slot held before: -1, as encode refuses it
                 count[slots] = torch.where((c >= 0) & (c <= o.shape[1]), c, torch.full_like(c, -1))
                 objects[slots, :o.shape[1]] = o
                 continue
             h, parts = entry[2], entry[3]
-            if not parts:  # a sequence without fields: its count alone
+            if not parts:  # rows without columns: their count alone
                 count[slots] = c
                 continue
             items = parts[0][0].shape[1]
-            # the items in logical order (oldest first) and the count, -1 for a count or head the encode refuses
+            # the rows in logical order (oldest first) and the count, -1 for a count or head the encode refuses
             valid = (c >= 0) & (c <= items)
             if h is not None:
                 valid &= (h >= 0) & ((h < items) | (items == 0))
-            # masks narrower than the row's instance, where the row retains an item (every sequence retains its newest
-            # one): -1, as encode refuses them
+            # masks narrower than the row's instance, where the input retains a row (it always retains its
+            # newest one): -1, as encode refuses them
             for (_, dtype), target, source in zip(fields, ring[3], parts, strict=True):
                 if dtype != "signed_atom_masks":
                     continue
@@ -819,10 +804,10 @@ class _InputRing:
         for ring in self.inputs:
             if ring[0] == "state_words":
                 out.append(("state_words", ring[1][:n]))
-            elif ring[0] == "object_rows":
-                out.append(("object_rows", ring[1][:n], ring[2][:n]))
+            elif ring[0] == "objects":
+                out.append(("objects", ring[1][:n], ring[2][:n]))
             else:
-                out.append(("sequence", ring[1][:n], None,
+                out.append(("rows", ring[1][:n], None,
                             [tuple(None if t is None else t[:n] for t in part) for part in ring[3]]))
         return out
 
@@ -1294,6 +1279,8 @@ def encode_arrays(
         from mymyr.encoding._device_horizon import horizon_rows
         rows = horizon_rows(encoder, horizon, derived, goals, subgoals)
     if layout.inputs or inputs:
+        # a definition that the device does not encode is refused before its inputs are read
+        _device_encoder(encoder, rows.device.index)
         keep = [*(keep or [])]
         spec_inputs = _spec_inputs(torch, layout, inputs, rows.graphs, rows.device, keep)
     else:
@@ -1963,12 +1950,12 @@ class DeviceFlatStream:
     each row, and with ``derived`` its derived words too; every append gives them as ``encode`` takes them
     (``previous=``, ``previous_derived=``). Without ``derived`` a flush evaluates the derived words of both.
 
-    With a custom schema whose definition has inputs, each row also holds their values: ``input_shapes`` gives K of
-    each object-rows input and H of each sequence (by handle or name), the most rows or items a row can hold. Appended
-    rows give their inputs as ``encode`` takes them (``inputs=``); the ring keeps each row's state words, object rows
-    and the items of a sequence in logical order (a SequenceRing's too), so that a flush gives the batch that encoding
-    the rows with their inputs gives. An optional input that an append does not give is empty in its rows. A flush
-    takes the capacities of the definition's collections (``capacities['collections']``).
+    With a custom schema whose definition has inputs, each row also holds their values: ``input_shapes`` gives the
+    most rows that a graph has in each input of rows (by handle or name). Appended rows give their inputs as ``encode``
+    takes them (``inputs=``); the ring keeps each row's state words and the rows of its inputs in logical order (a
+    RowRing's too), so that a flush gives the batch that encoding the rows with their inputs gives. An optional input
+    that an append does not give is empty in its rows. A flush takes the capacities of the definition's collections
+    (``capacities['collections']``).
     """
 
     def __init__(self, encoder: Any, capacity: int, *, device: Any = None, goals: bool = False,

@@ -13,7 +13,7 @@ import numpy as np
 
 from mymyr._core import _rl_jax
 from mymyr._waits import host_wait, read_scope
-from mymyr.encoding._spec import SequenceRing
+from mymyr.encoding._spec import RowRing
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
 
@@ -21,7 +21,7 @@ from . import _ffi
 
 __all__ = ["FlatExpansion", "PaddedExpansion", "expand", "expand_flat", "expand_unsupported"]
 
-jax.tree_util.register_pytree_node_class(SequenceRing)
+jax.tree_util.register_pytree_node_class(RowRing)
 
 
 class PaddedExpansion(NamedTuple):

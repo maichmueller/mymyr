@@ -215,17 +215,19 @@ TEST(EncodingRelations, EveryLayoutHoldsTheSameGraphsWithFewOrManyRelations)
         const StateWords previous = spec.state_words("previous");
         const Facts on = spec.facts({"on", 2});
         const Facts new_on = on - previous.facts({"on", 2});
-        const ObjectRows candidates = spec.object_rows("candidates", 2);
-        const Sequence trace = spec.sequence("trace", 4);
+        const Rows candidates = spec.rows("candidates");
+        const Slots candidates_objects = candidates.objects("objects", 2);
+        const Rows trace = spec.rows("trace", 4);
         const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
-        const Pairs pair = trace.pairs(0, 1);
-        const ObjectRows absent = spec.object_rows("zz_absent", 1, true);
+        const Ends pair = trace.pairs(0, 1);
+        const Rows absent = spec.rows("zz_absent", k_keep_all, true);
+        const Slots absent_objects = absent.objects("objects", 1);
         for (u32 k = 0; k < copies; ++k)
         {
             const std::string n = std::to_string(100 + k);
-            spec.relation("r" + n + "_absent", absent, absent.objects());
+            spec.relation("r" + n + "_absent", absent, absent_objects);
             spec.relation("r" + n + "_added_on", new_on, new_on.objects());
-            spec.relation("r" + n + "_proposed", candidates, candidates.objects() + candidates.objects());
+            spec.relation("r" + n + "_proposed", candidates, candidates_objects + candidates_objects);
             spec.relation("r" + n + "_next_step", pair, step[pair.left()] + step[pair.right()]);
             spec.relation("r" + n + "_step", trace, step[trace.item()]);
         }
@@ -262,13 +264,14 @@ TEST(EncodingRelations, CustomCellsInterleaveWithTheNativeOnesAndShiftTheTargetO
         physical.layout = layout;
         // a relation before every native one over an optional input that is missing, one between the native ones,
         // and one after them all over a sequence
-        const ObjectRows extra = spec.object_rows("extra", 1, true);
-        spec.relation("A_first", extra, extra.objects());
+        const Rows extra = spec.rows("extra", k_keep_all, true);
+        const Slots extra_objects = extra.objects("objects", 1);
+        spec.relation("A_first", extra, extra_objects);
         const StateWords previous = spec.state_words("previous");
         const Facts on = spec.facts({"on", 2});
         const Facts new_on = on - previous.facts({"on", 2});
         spec.relation("on_new", new_on, new_on.objects());
-        const Sequence trace = spec.sequence("trace", 3);
+        const Rows trace = spec.rows("trace", 3);
         const NodeSet step = spec.entities("step", {trace});
         spec.relation("zzz_steps", trace, step[trace.item()]);
         const auto custom = FlatEncoder::create(table, spec, physical);
@@ -607,8 +610,9 @@ TEST(EncodingRelations, MalformedInputsAreRefusedNamingTheRowAndTheInput)
     refused([](WorkedRows& w) { w.head[1] = -2; }, "the ring head -2");
     refused([](WorkedRows& w) { w.inputs[1].width = 0; }, "the input 'previous' of row 0 has 0 words");
     refused([](WorkedRows& w) { w.inputs[1].words = nullptr; }, "the input 'previous' is required");
-    refused([](WorkedRows& w) { w.inputs[2].fields = nullptr; }, "the input 'trace' has 6 items but no fields");
-    refused([](WorkedRows& w) { w.inputs[0].head = w.head.data(); }, "is object rows: it takes a count and objects");
+    refused([](WorkedRows& w) { w.inputs[2].fields = nullptr; }, "the input 'trace' has 6 rows but no columns");
+    refused([](WorkedRows& w) { w.inputs[0].head = w.head.data(); },
+            "is a list of objects, whose rows all stay: it has no ring heads");
     // padding is never read: poisoned rows and items past a count change nothing
     WorkedRows w;
     make_worked_rows(*table, w, false);
@@ -653,7 +657,7 @@ TEST(EncodingRelations, ABatchWithoutRowsNeedsNoInputArrays)
     EXPECT_EQ(encoded([](WorkedRows& w) { w.inputs[2].count = nullptr; w.inputs[2].head = nullptr;
                                           w.inputs[2].fields = nullptr; }), whole);
     expect_refused([&] { (void)encoded([](WorkedRows& w) { w.inputs[0].head = w.head.data(); }); },
-                   "is object rows: it takes a count and objects");
+                   "is a list of objects, whose rows all stay: it has no ring heads");
 }
 
 TEST(EncodingRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArrays)
@@ -663,11 +667,11 @@ TEST(EncodingRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArray
     const auto table = eight_blocks();
     EncodingSpec spec;
     const u32 big = 0x7fffffffu;
-    const Sequence left = spec.sequence("left", big);
-    const Sequence right = spec.sequence("right", big);
+    const Rows left = spec.rows("left", big);
+    const Rows right = spec.rows("right", big);
     const NodeSet l = spec.entities("l", {left});
     spec.entities("r", {right});
-    const Pairs pair = left.pairs(0, 1);
+    const Ends pair = left.pairs(0, 1);
     spec.relation("quad", pair, l[pair.left()] + l[pair.right()] + l[pair.left()] + l[pair.right()]);
     PhysicalOptions physical;
     physical.index = IndexType::I64;
@@ -722,8 +726,8 @@ TEST(EncodingRelations, AGraphThatCouldCountPastThirtyTwoBitsInOneCounterIsRefus
     const auto table = eight_blocks();
     // the literals of `on` observed at each retained item: one tuple per slot and item, in one relation
     EncodingSpec spec;
-    const Sequence seen = spec.sequence("seen", 0x7fffffffu);
-    const Facts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
+    const Rows seen = spec.rows("seen", 0x7fffffffu);
+    const Facts on = seen.signed_masks("observed").facts({"on", 2}, +1);
     const NodeSet step = spec.entities("step", {seen});
     spec.relation("seen_on", on, step[on.item()] + on.objects());
     const auto encoder = FlatEncoder::create(table, spec);
@@ -953,7 +957,7 @@ TEST(EncodingRelations, OneScratchServesTheCallsOfEverySchemaKindInAnyOrder)
     const Worked def = worked_definition();
     const auto lean = FlatEncoder::create(table, def.spec);
     EncodingSpec general_spec = EncodingSpec::preset(test::encoder_options());
-    const Sequence trace = general_spec.sequence("trace", 4);
+    const Rows trace = general_spec.rows("trace", 4);
     const NodeSet step = general_spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     general_spec.relation("zz_step", trace, step[trace.item()]);
     const auto general = FlatEncoder::create(table, general_spec);
@@ -1102,13 +1106,14 @@ EncodingSpec reversed_worked_definition()
     const Facts on = spec.facts({"on", 2});
     const Facts new_on = on - previous.facts({"on", 2});
     spec.relation("added_on", new_on, new_on.objects());
-    const ObjectRows candidates = spec.object_rows("candidates", 2);
-    spec.relation("proposed_support", candidates, candidates.objects());
-    const Sequence trace = spec.sequence("trace", 4);
+    const Rows candidates = spec.rows("candidates");
+    const Slots candidates_objects = candidates.objects("objects", 2);
+    spec.relation("proposed_support", candidates, candidates_objects);
+    const Rows trace = spec.rows("trace", 4);
     const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
-    const Pairs pair = trace.pairs(1, 0);
+    const Ends pair = trace.pairs(1, 0);
     spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
-    const Pairs back = trace.pairs(0, 2);
+    const Ends back = trace.pairs(0, 2);
     spec.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
     return spec;
 }
@@ -1151,7 +1156,7 @@ TEST(EncodingRelations, AFillTakesOnlyTheCountOfItsOwnEncoder)
 /// Adds an optional sequence `zz_opt` (the last input) to `spec`, whose collection `zz_c` exports a field.
 void add_optional_sequence(EncodingSpec& spec)
 {
-    const Sequence opt = spec.sequence("zz_opt", 3, true);
+    const Rows opt = spec.rows("zz_opt", 3, true);
     const NodeSet c = spec.entities("zz_c", {opt}, {{"v", opt.field("v")}});
     spec.relation("zz_item", opt, c[opt.item()]);
 }
@@ -1258,38 +1263,39 @@ EncodingSpec shapes_definition(bool events)
     spec.relation("kept", kept, kept.objects() + kept.objects() + kept.objects() + kept.objects());
     for (u32 arity = 1; arity <= 4; ++arity)
     {
-        const ObjectRows rows = spec.object_rows("b_rows" + std::to_string(arity), arity);
-        spec.relation("rows" + std::to_string(arity), rows, rows.objects());
+        const Rows rows = spec.rows("b_rows" + std::to_string(arity));
+        const Slots rows_objects = rows.objects("objects", arity);
+        spec.relation("rows" + std::to_string(arity), rows, rows_objects);
         if (arity == 1)
-            spec.relation("rows1_thrice", rows, rows.objects() + rows.objects() + rows.objects());
+            spec.relation("rows1_thrice", rows, rows_objects + rows_objects + rows_objects);
         if (arity == 2)
-            spec.relation("rows2_twice", rows, rows.objects() + rows.objects());
+            spec.relation("rows2_twice", rows, rows_objects + rows_objects);
     }
-    const Sequence trace = spec.sequence("c_trace", 4);
+    const Rows trace = spec.rows("c_trace", 4);
     const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     spec.relation("step", trace, step[trace.item()]);
-    const Pairs pair = trace.pairs(0, 1);
+    const Ends pair = trace.pairs(0, 1);
     spec.relation("next", pair, step[pair.left()] + step[pair.right()]);
     if (events)
         for (const bool targets : {true, false})
         {
             const std::string tag = targets ? "d" : "e";
-            const Sequence log = spec.sequence(tag + "_log", targets ? 4 : 3);
+            const Rows log = spec.rows(tag + "_log", targets ? 4 : 3);
             const NodeSet moment = spec.entities(tag + "_moment", {log});
             EventNames names;
             names.literal = [targets](const PredicateFamily& p, i32 sign)
             { return (targets ? (sign > 0 ? "d+" : "d-") : (sign > 0 ? "e+" : "e-")) + p.name(); };
             names.action = [targets](const ActionFamily& a) { return (targets ? "d:" : "e:") + a.qualified_name(); };
             names.group = "event";
-            const SignedMasks seen = log.signed_atom_masks("seen");
-            const TaggedBindings did = log.tagged_bindings("did");
+            const LiteralSource seen = log.signed_masks("seen");
+            const Bindings did = log.bindings("did");
             event_relations(spec, moment, seen, did, names, targets);
             if (!targets)
                 continue;
             const Facts on_seen = seen.facts({"on", 2}, 1), empty_seen = seen.facts({"handempty", 0}, -1);
             spec.relation("d0on", on_seen, moment[on_seen.item()] + on_seen.objects());
             spec.relation("d0handempty", empty_seen, moment[empty_seen.item()] + empty_seen.objects());
-            const BindingItems stack = did.bindings("stack", 2);
+            const BindingItems stack = did.of("stack", 2);
             spec.relation("d0stack", stack, moment[stack.item()] + stack.objects());
             spec.relation("d1clear", clear, clear.objects());
         }
@@ -1792,6 +1798,187 @@ TEST(EncodingNodeSets, OneRelationTakesNodesOfSeveralSetsAndObjects)
                         *FlatEncoder::create(table, spec, PhysicalOptions{})->encode(in));
 }
 
+/// Rows of nodes with states and rows of edges between them: graph 0 the node 0 with the children 1 and 2, graph 1 one
+/// node without edges. References hold the place of a node in its graph plus the graph's `first`.
+struct LinkedRows
+{
+    std::vector<i32> node_count{3, 1}, node_offsets{0, 3, 4}, head{2, 1}, first{0, 0};
+    std::vector<i32> edge_count{2, 0}, edge_offsets{0, 2, 2};
+    std::vector<u64> state;
+    std::vector<i32> src, dst;
+    const i32* fields[2] = {nullptr, nullptr};
+    StateColumn column;
+    InputArrays inputs[2];  // edges, nodes: in the order of their names
+};
+enum class Form
+{
+    Padded,
+    Ragged,
+    Ring,
+};
+
+void make_linked_rows(const rl::TaskTable& table, Form form, LinkedRows& w)
+{
+    const Task& task = *table.task(0);
+    const i64 a = object_id(task, "a"), b = object_id(task, "b"), p = object_id(task, "p"), q = object_id(task, "q");
+    const u32 words = table.words();
+    if (form == Form::Ring)
+        w.first = {5, 9};
+    // the capacity of a graph's nodes is 4 and that of its edges 2
+    auto slot = [&](u32 g, u32 row)
+    {
+        if (form == Form::Ragged)
+            return w.node_offsets[g] + row;
+        return g * 4 + (form == Form::Ring ? (w.head[g] + row) % 4 : row);
+    };
+    w.state.assign((form == Form::Ragged ? 4 : 8) * words, 0);
+    auto at = [&](u32 g, u32 row, i64 ball, i64 place)
+    {
+        std::vector<u64> bits(words, 0);
+        test::set_bit(bits, test::atom_slot(task, AtomKind::Fluent, "at", {ball, place}));
+        for (u32 k = 0; k < words; ++k)
+            w.state[slot(g, row) * words + k] |= bits[k];
+    };
+    at(0, 0, a, p);
+    at(0, 1, a, p);
+    at(0, 1, b, q);
+    at(0, 2, b, p);
+    at(1, 0, b, q);
+    w.src = {w.first[0], w.first[0]};
+    w.dst = {w.first[0] + 1, w.first[0] + 2};
+    if (form != Form::Ragged)  // padding is never read
+        for (std::vector<i32>* v : {&w.src, &w.dst})
+            v->resize(4, -77);
+    w.fields[0] = w.dst.data();
+    w.fields[1] = w.src.data();
+    w.column = {.words = w.state.data(), .stride = words, .width = words};
+    InputArrays& edges = w.inputs[0];
+    InputArrays& nodes = w.inputs[1];
+    edges.fields = w.fields;
+    edges.items = 2;
+    nodes.states = &w.column;
+    nodes.items = 4;
+    if (form == Form::Ragged)
+    {
+        edges.offsets = w.edge_offsets.data();
+        nodes.offsets = w.node_offsets.data();
+        return;
+    }
+    edges.count = w.edge_count.data();
+    nodes.count = w.node_count.data();
+    if (form == Form::Ring)
+    {
+        nodes.head = w.head.data();
+        nodes.first = w.first.data();
+    }
+}
+
+TEST(EncodingNodeSets, RowsNameEachOtherAndTheStatesOfTheOthersInEveryForm)
+{
+    const auto table = rl::TaskTable::single(two_balls());
+    const Task& task = *table->task(0);
+    const i64 a = object_id(task, "a"), b = object_id(task, "b"), p = object_id(task, "p"), q = object_id(task, "q");
+    EncodingSpec spec;
+    const encoding::Rows nodes = spec.rows("nodes"), edges = spec.rows("edges");
+    const StateSource state = nodes.states("state");
+    const RefColumn src = edges.ref("src", nodes), dst = edges.ref("dst", nodes);
+    const Ends pairs = edges.distinct(src, dst), siblings = pairs.siblings();
+    const Facts held = state.facts({"at", 2});
+    const Facts added = state[dst].facts({"at", 2}) - state[src].facts({"at", 2});
+    const NodeSet fact = spec.entities("fact", {held}), step = spec.entities("step", {nodes});
+    spec.relation("in", held, fact[held] + step[held] + held.objects());
+    spec.relation("edge", pairs, step[pairs.left()] + step[pairs.right()]);
+    spec.relation("siblings", siblings, step[siblings.left()] + step[siblings.right()]);
+    // the node of an atom in the state of another row, beside the node of the row that lacks it
+    spec.relation("added", added, step[src] + fact.at(dst, added) + added.objects());
+
+    test::Rows rows;
+    rows.words = table->words();
+    rows.data.assign(2 * rows.words, 0);
+    rows.task_ids = {0, 0};
+    // graph 0 has the objects a, b, p, q, the facts of its three rows and the rows, graph 1 one fact and one row
+    using Tuples = std::map<std::string, std::vector<std::vector<i64>>>;
+    const Tuples first{{"added", {{8, 6, b, q}, {8, 7, b, p}}},
+                       {"edge", {{8, 9}, {8, 10}}},
+                       {"in", {{4, 8, a, p}, {5, 9, a, p}, {6, 9, b, q}, {7, 10, b, p}}},
+                       {"siblings", {{9, 10}, {10, 9}}}};
+    const Tuples second{{"added", {}}, {"edge", {}}, {"in", {{4, 5, b, q}}}, {"siblings", {}}};
+    ThreadPool pool(2);
+    for (const Layout layout : {Layout::Graph, Layout::Relation})
+    {
+        const auto encoder = FlatEncoder::create(table, spec, PhysicalOptions{.layout = layout});
+        for (const Form form : {Form::Padded, Form::Ragged, Form::Ring})
+        {
+            SCOPED_TRACE(static_cast<int>(form));
+            LinkedRows w;
+            make_linked_rows(*table, form, w);
+            EncodeInput in;
+            in.states = rows.view();
+            in.task_ids = rows.task_ids.data();
+            in.inputs = w.inputs;
+            in.num_inputs = 2;
+            const auto batch = encoder->encode(in);
+            EXPECT_NO_THROW(validate(*batch, encoder->schema()));
+            const std::vector<Graph> graphs = decode(*batch, encoder->schema());
+            ASSERT_EQ(graphs.size(), 2u);
+            EXPECT_EQ(graphs[0].tuples, first);
+            EXPECT_EQ(graphs[1].tuples, second);
+            FlatStream stream(encoder);
+            stream.append(in);
+            expect_same_batches(*stream.flush(pool), *batch);
+            // a value that names no row is refused, never read
+            w.dst[0] = w.first[0] + 3;
+            expect_refused([&] { (void)encoder->encode(in); }, " is outside the 3 rows of nodes");
+        }
+    }
+}
+
+TEST(EncodingNodeSets, TheStatesAfterTheActionsAreComparedPerAction)
+{
+    const auto table = rl::TaskTable::single(two_balls());
+    const Task& task = *table->task(0);
+    const i64 a = object_id(task, "a"), b = object_id(task, "b"), p = object_id(task, "p"), q = object_id(task, "q");
+    test::Rows rows;
+    rows.words = table->words();
+    rows.data.assign(rows.words, 0);
+    rows.task_ids = {0};
+    for (const auto& [name, objects] : std::vector<std::pair<const char*, std::vector<i64>>>{
+             {"at", {a, p}}, {"at", {b, q}}, {"free", {q, a}}, {"free", {p, b}}})
+        test::set_bit(rows.data, test::atom_slot(task, AtomKind::Fluent, name, objects));
+    std::vector<u64> succ(8 * rows.words);
+    std::vector<i32> parent(8), schema(8), binding(8 * table->label_width()), offsets(2);
+    rl::Expansion x;
+    x.capacity = 8;
+    x.words = rows.words;
+    x.label_width = table->label_width();
+    x.succ = succ.data();
+    x.parent = parent.data();
+    x.schema = schema.data();
+    x.binding = binding.data();
+    x.offsets = offsets.data();
+    rl::expand(*table, rows.view(), rows.task_ids.data(), x, rl::ExpandOptions{});
+    ASSERT_EQ(x.total, 3u);
+    EncodeInput in;
+    in.states = rows.view();
+    in.task_ids = rows.task_ids.data();
+    in.actions = &x;
+
+    EncodingSpec spec;
+    const Facts want = spec.goal().facts({"at", 2}, 1);
+    const Facts gain = want.false_in(spec.state()).true_in(spec.actions().after());
+    const NodeSet goal = spec.entities("goal", {want});
+    const NodeSet move = spec.entities("move", {spec.actions().of(spec.each_normalized_action_family())});
+    spec.relation("gain", gain, move[gain] + goal[gain] + gain.objects());
+    const auto encoder = FlatEncoder::create(table, spec);
+    const std::vector<Graph> graphs = decode(*encoder->encode(in), encoder->schema());
+    ASSERT_EQ(graphs.size(), 1u);
+    // the objects, the two goals over `at`, the moves of a and of b and `press`: moving b reaches a goal
+    EXPECT_EQ(graphs[0].tuples, (std::map<std::string, std::vector<std::vector<i64>>>{{"gain", {{7, 5, b, p}}}}));
+    // the expansion has to hold the successor states
+    x.succ = nullptr;
+    expect_refused([&] { (void)encoder->encode(in); }, "successor states");
+}
+
 TEST(EncodingNodeSets, TheRowsOfAnExpansionCostWhatTheNodesAndRelationsOfTheirActionsTake)
 {
     const auto table = rl::TaskTable::single(two_balls());
@@ -1839,6 +2026,13 @@ TEST(EncodingNodeSets, ADeclarationWithoutOneNodePerItemIsRefusedWithItsConflict
     EXPECT_NO_THROW(spec.relation("c", want & held, goal[want & held]));
     // a literal that holds has a node in `goal` already
     expect_refused([&] { spec.entities("again", {{"x", held}, {"y", held}}); }, "two of the sources");
+    // of the members of a family only the fluent ones have two nodes, as facts and as goal literals
+    const PredicateFamily every = spec.each_domain_predicate();
+    const PredicateFamily fluent = spec.each_domain_predicate({.static_predicates = false, .derived = false});
+    const NodeSet mixed = spec.entities("mixed", {spec.goal().facts(every, -1), spec.state().facts(fluent)});
+    const Facts met = spec.goal().facts(every, -1) & spec.state().facts(every);
+    expect_refused([&] { spec.relation("m_" + every.name(), met, mixed[met]); },
+                   "an item has two nodes in mixed, one as [-]{name}[g] and one as {name}: use two sets");
     // an atom cannot be true and false in one state
     expect_refused([&] { (void)(want.true_in(spec.state()) & want.false_in(spec.state())); }, "at");
 }

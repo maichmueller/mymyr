@@ -16,6 +16,11 @@ static_assert(static_cast<u32>(TermSource::State) == static_cast<u32>(MaskSource
               static_cast<u32>(TermSource::Words) == static_cast<u32>(MaskSource::Words) &&
               static_cast<u32>(TermSource::Goal) == static_cast<u32>(MaskSource::Goal) &&
               static_cast<u32>(TermSource::Masks) == static_cast<u32>(MaskSource::Items) &&
+              static_cast<u32>(TermSource::States) == static_cast<u32>(MaskSource::States) &&
+              static_cast<u32>(TermSource::After) == static_cast<u32>(MaskSource::After) &&
+              static_cast<u32>(FieldType::Objects) == k_column_objects &&
+              static_cast<u32>(FieldType::Ref) == k_column_ref &&
+              static_cast<u32>(RefTarget::Nodes) == k_ref_nodes && static_cast<u32>(RefTarget::Rows) == 0 &&
               k_max_terms == k_max_terms_of_expression);
 
 [[noreturn]] void invalid(const std::string& why) { throw std::invalid_argument("mymyr: encoding: " + why); }
@@ -28,6 +33,27 @@ std::string_view kind_name(PredicateKind kind)
 bool reads_words(const Conjunction& x)
 {
     return std::ranges::any_of(x.terms, [](const MaskTerm& t) { return t.mask.source == TermSource::Words; });
+}
+
+/// The input whose rows facts are of.
+u32 rows_input(const SpecProgram& program, const std::string& rows)
+{
+    return rows.empty() ? k_no_node_input : rows == k_action_rows ? k_action_input : program.find_input(rows);
+}
+
+std::string column_name(const SpecProgram& program, u32 input, u32 field)
+{
+    return program.inputs[input].name + "." + program.inputs[input].fields[field].name;
+}
+
+/// The input and column of the name `<input>.<column>`.
+std::pair<u32, u32> column_named(const SpecProgram& program, std::string_view name)
+{
+    for (u32 k = 0; k < program.inputs.size(); ++k)
+        for (u32 f = 0; f < program.inputs[k].fields.size(); ++f)
+            if (column_name(program, k, f) == name)
+                return {k, f};
+    throw std::logic_error("mymyr: encoding: a mask names no column");
 }
 
 NodeKind kind_of(NodeBlock block)
@@ -84,8 +110,7 @@ Resolver::Resolver(const DomainSignature& domain, const SpecProgram& program)
 void Resolver::terms(u32 index, std::vector<MaskTerm>& out, bool holds) const
 {
     const SpecProgram::Operator& op = m_program.operators[index];
-    const auto field = [&](u32 f)
-    { return m_program.inputs[op.input].name + "." + m_program.inputs[op.input].fields[f].name; };
+    const auto field = [&](u32 f) { return column_name(m_program, op.input, f); };
     switch (op.op)
     {
     case SpecOp::StateFacts: out.push_back({{TermSource::State, 0, {}, 0}, holds}); break;
@@ -106,6 +131,11 @@ void Resolver::terms(u32 index, std::vector<MaskTerm>& out, bool holds) const
                 mask.level = t.index;
             else if (t.source == TermSource::Masks)
                 mask.name = field(t.index);
+            else if (t.source == TermSource::States)
+                mask.name = column_name(m_program, t.input, t.index) +
+                            (t.ref != k_none ? "[" + field(t.ref) + "]" : std::string());
+            else if (t.source == TermSource::After)
+                mask.name = "actions.after";
             if (mask.literal())
                 mask.sign = op.sign;
             out.push_back({std::move(mask), t.holds});
@@ -124,6 +154,9 @@ Conjunction Resolver::facts(u32 index, const FamilyMember& member) const
     x.sign = op.sign;
     if ((op.op == SpecOp::ItemLiterals || op.op == SpecOp::Expression) && op.input != k_none)
         x.rows = m_program.inputs[op.input].name;
+    if (std::ranges::any_of(op.terms, [](const SpecProgram::Term& t) { return t.source == TermSource::After; }))
+        x.rows = k_action_rows;
+    x.from = op.from;
     terms(index, x.terms, true);
     std::ranges::sort(x.terms);
     return x;
@@ -133,7 +166,7 @@ std::vector<FamilyMember> Resolver::members(u32 index) const
 {
     const SpecProgram::Operator& op = m_program.operators[index];
     std::vector<FamilyMember> out;
-    if (op.op == SpecOp::Actions || op.op == SpecOp::ItemActions)
+    if (op.op == SpecOp::Actions || op.op == SpecOp::ItemActions || op.op == SpecOp::DistinctActions)
     {
         if (op.family != k_none)
             return m_families;
@@ -234,7 +267,7 @@ NodeBinder::Cell& NodeBinder::facts_cell(u32 collection, const Home& home, const
     Cell c;
     c.cell.kind = static_cast<u32>(NodeCellKind::Facts);
     c.cell.collection = collection;
-    c.cell.input = home.rows.empty() ? k_none : m_program.find_input(home.rows);
+    c.cell.input = rows_input(m_program, home.rows);
     c.name = name;
     c.input = home.rows;
     c.home = home;
@@ -314,6 +347,7 @@ void NodeBinder::add_collection(u32 index)
             {
                 Conjunction x = m_resolver.facts(source.op, m);
                 Cell& c = facts_cell(index, home_of(x), m);
+                c.cell.from = x.from;
                 for (const Conjunction& part : c.parts)
                     if (overlap(part, x) != Verdict::No)
                         invalid("entities " + collection.name + ": " + c.name + " can be in two of the sources, and an item "
@@ -330,6 +364,7 @@ void NodeBinder::add_collection(u32 index)
             c.cell.block = static_cast<u32>(NodeBlock::Own);
             c.cell.collection = index;
             c.cell.input = op.input;
+            c.cell.from = op.from;
             if (op.input != k_none)
                 c.input = m_program.inputs[op.input].name;
             if (m)
@@ -384,7 +419,7 @@ void NodeBinder::check_disjoint() const
 }
 
 const NodeBinder::Cell* NodeBinder::find_facts(u32 collection, NodeBlock block, const Conjunction& x,
-                                               const std::string& what) const
+                                               const std::string& what, bool of_rows) const
 {
     const Cell* found = nullptr;
     for (const Home& home : homes_of(x))
@@ -392,11 +427,13 @@ const NodeBinder::Cell* NodeBinder::find_facts(u32 collection, NodeBlock block, 
         {
             if (c.cell.kind != static_cast<u32>(NodeCellKind::Facts) || c.cell.collection != collection ||
                 (collection == k_none && c.cell.block != static_cast<u32>(block)) || !(c.home == home) ||
+                (of_rows && home.rows.empty()) ||
                 c.parts.front().predicate != x.predicate || inside(x, home, c.parts) != Verdict::Yes)
                 continue;
             if (found)
-                invalid(what + ": an item has two nodes in " + set_name(c) + ", one as " + found->name + " and one as " +
-                        c.name + ": use two sets");
+                invalid(what + ": an item has two nodes in " + set_name(c) + ", one as " +
+                        home_text(found->home, x.predicate) + " and one as " + home_text(c.home, x.predicate) +
+                        ": use two sets");
             found = &c;
         }
     return found;
@@ -438,6 +475,117 @@ u32 NodeBinder::row_cell(u32 collection, u32 input) const
             m_cells[k].cell.kind == static_cast<u32>(NodeCellKind::Rows))
             return k;
     throw std::logic_error("mymyr: encoding: a node set has no nodes of the rows a slot names");
+}
+
+std::pair<u32, u32> NodeBinder::cells_of(const SpecProgram::Projection& projection) const
+{
+    const u32 block = projection.preset ? static_cast<u32>(block_of(*projection.preset)) : 0u;
+    const auto in_set = [&](const Cell& c)
+    { return projection.preset ? c.cell.collection == k_none && c.cell.block == block
+                               : c.cell.collection == projection.collection; };
+    const auto first = std::ranges::find_if(m_cells, in_set);
+    const auto last = std::ranges::find_if_not(first, m_cells.end(), in_set);
+    return {static_cast<u32>(first - m_cells.begin()), static_cast<u32>(last - m_cells.begin())};
+}
+
+bool NodeBinder::is_named(const SpecProgram::Projection& p, u32 op) const
+{
+    if (p.kind == ProjectionKind::Ref || p.kind == ProjectionKind::RefItem)
+        return true;
+    if (p.kind != ProjectionKind::Entity)
+        return false;
+    const SpecOp of = m_program.operators[op].op;
+    if (p.position == Position::First || p.position == Position::Last || of == SpecOp::Distinct ||
+        of == SpecOp::Siblings || of == SpecOp::Cousins || p.preset)
+        return true;
+    if (m_program.collections[p.collection].input != k_none)
+        return false;
+    const auto [first, last] = cells_of(p);
+    return std::ranges::none_of(m_cells.begin() + first, m_cells.begin() + last, [](const Cell& c)
+                                { return c.cell.kind == static_cast<u32>(NodeCellKind::Rows); });
+}
+
+u32 NodeBinder::name(const SpecProgram::Projection& p, u32 index, const FamilyMember& member, const std::string& what)
+{
+    const SpecProgram::Operator& op = m_program.operators[index];
+    const auto [first, last] = cells_of(p);
+    NodeName out{};
+    out.collection = out.cell = k_no_node_input;
+    out.first_cell = first;
+    out.cells = last - first;
+    out.field = p.field;
+    const auto rows_of_set = [&]
+    {
+        if (!p.preset && m_program.collections[p.collection].input != k_none)
+            out.collection = p.collection;
+        else if (out.input != k_action_input)
+            for (u32 k = first; k < last; ++k)
+                if (m_cells[k].cell.input == out.input && m_cells[k].cell.kind == static_cast<u32>(NodeCellKind::Rows))
+                    out.cell = k;
+    };
+    if (p.kind == ProjectionKind::Entity)
+    {
+        out.what = k_name_row;
+        out.field = k_none;
+        if (p.position == Position::First || p.position == Position::Last)
+        {
+            out.where = p.position == Position::First ? k_at_first : k_at_last;
+            out.input = p.input;
+            out.from = p.from;
+        }
+        else if (p.position == Position::Item)
+        {
+            out.where = k_at_item;
+            out.input = reads_facts(op.op) ? rows_input(m_program, m_resolver.facts(index, member).rows) : op.input;
+        }
+        else
+        {
+            const SpecProgram::Operator& pairs = op.op == SpecOp::Distinct ? op : m_program.operators[op.a];
+            out.where = p.position == Position::Left ? k_at_left : k_at_right;
+            const bool parent = op.op == SpecOp::Distinct && p.position == Position::Left;
+            out.input = m_program.inputs[pairs.input].fields[parent ? pairs.left : pairs.right].to;
+        }
+        rows_of_set();
+    }
+    else
+    {
+        out.where = k_at_ref;
+        const SpecProgram::Field& column = m_program.inputs[p.input].fields[p.field];
+        if (p.kind == ProjectionKind::RefItem)
+        {
+            // the facts of the named row are those with the states that the item reads by the column
+            out.what = k_name_fact;
+            const Conjunction there =
+                in_named_row(m_resolver.facts(index, member), column_name(m_program, p.input, p.field),
+                             m_program.inputs[column.to].name);
+            const Cell* found = find_facts(p.collection, NodeBlock::Own, there, what, true);
+            if (!found)
+                invalid(what + ": not every item is an atom with a node of " +
+                        m_program.collections[p.collection].name + " in the row that " +
+                        column_name(m_program, p.input, p.field) + " names");
+            out.cell = static_cast<u32>(found - m_cells.data());
+            out.input = column.to;
+        }
+        else if (column.target == RefTarget::Nodes)
+            out.what = k_name_key;
+        else
+        {
+            out.what = k_name_row;
+            out.input = column.target == RefTarget::Actions ? k_action_input : column.to;
+            rows_of_set();
+        }
+    }
+    const auto same = [&](const NodeName& o)
+    {
+        return std::tie(o.what, o.where, o.collection, o.cell, o.first_cell, o.cells, o.input, o.field, o.from) ==
+               std::tie(out.what, out.where, out.collection, out.cell, out.first_cell, out.cells, out.input, out.field,
+                        out.from);
+    };
+    const auto found = std::ranges::find_if(m_out.links, same);
+    if (found != m_out.links.end())
+        return static_cast<u32>(found - m_out.links.begin());
+    m_out.links.push_back(out);
+    return static_cast<u32>(m_out.links.size()) - 1u;
 }
 
 void NodeBinder::add_target(const SpecProgram::Target& target)
@@ -485,7 +633,10 @@ void NodeBinder::add_target(const SpecProgram::Target& target)
         const SpecProgram::Operator& op = m_program.operators[source];
         if (op.op == SpecOp::Rows || op.op == SpecOp::Items)
         {
-            list(m_cells[row_cell(collection, op.input)], {});
+            Cell& c = m_cells[row_cell(collection, op.input)];
+            list(c, {});
+            if (op.from > c.cell.from)
+                c.targets_from = op.from;
             continue;
         }
         SpecProgram::Projection projection;
@@ -493,8 +644,12 @@ void NodeBinder::add_target(const SpecProgram::Target& target)
         projection.preset = target.preset;
         for (const FamilyMember& m : m_resolver.members(source))
             if (const std::optional<u32> at = cell(projection, source, m, what))
+            {
                 list(m_cells[*at], reads_facts(op.op) ? std::vector<Conjunction>{m_resolver.facts(source, m)}
                                                       : std::vector<Conjunction>{});
+                if (op.op == SpecOp::ItemActions && op.from > m_cells[*at].cell.from)
+                    m_cells[*at].targets_from = op.from;
+            }
     }
 }
 
@@ -504,13 +659,25 @@ u32 NodeBinder::expression(const Conjunction& x, i32 predicate)
     e.predicate = static_cast<u32>(predicate);
     e.flags = (x.known->kind == PredicateKind::Derived ? k_mask_derived : 0u) |
               (x.known->kind == PredicateKind::Static ? k_mask_static : 0u) |
-              (x.sign < 0 ? k_mask_negative : 0u);
-    e.input = x.rows.empty() ? k_no_node_input : m_program.find_input(x.rows);
+              (x.sign < 0 ? k_mask_negative : 0u) | (x.from << k_mask_from_shift);
+    e.input = rows_input(m_program, x.rows);
+    const auto states = [&](const std::string& mask)
+    {
+        const usize named = mask.find('[');
+        const auto [input, field] = column_named(m_program, std::string_view(mask).substr(0, named));
+        const u32 ref =
+            named == std::string::npos
+                ? 0u
+                : column_named(m_program, std::string_view(mask).substr(named + 1, mask.size() - named - 2)).second +
+                      1u;
+        return input | (field << k_term_column_bits) | (ref << (2u * k_term_column_bits));
+    };
     for (const MaskTerm& t : x.terms)
     {
-        const u32 index = t.mask.source == TermSource::Words  ? m_program.find_input(t.mask.name)
-                          : t.mask.source == TermSource::Goal ? t.mask.level
-                                                              : 0u;
+        const u32 index = t.mask.source == TermSource::Words    ? m_program.find_input(t.mask.name)
+                          : t.mask.source == TermSource::Goal   ? t.mask.level
+                          : t.mask.source == TermSource::States ? states(t.mask.name)
+                                                                : 0u;
         e.terms[e.num_terms++] = static_cast<u32>(t.mask.source) | (t.holds ? k_term_holds : 0u) |
                                  (index << k_term_index_shift);
     }
@@ -562,8 +729,9 @@ void NodeBinder::finish()
         c.cell.first_target = static_cast<u32>(m_out.targets.size());
         c.cell.targets = static_cast<u32>(c.groups.size());
         for (usize k = 0; k < c.groups.size(); ++k)
-            m_out.targets.push_back({c.targets.empty() ? k_none : expression(c.targets[k], id_of(c.targets[k].predicate)),
-                                     c.groups[k]});
+            m_out.targets.push_back(
+                {c.targets.empty() ? c.targets_from : expression(c.targets[k], id_of(c.targets[k].predicate)),
+                 c.groups[k]});
         m_out.cells.push_back(c.cell);
         m_out.names.push_back(c.name);
     }

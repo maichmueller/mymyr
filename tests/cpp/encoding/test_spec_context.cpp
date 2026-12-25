@@ -50,13 +50,14 @@ Example worked_example(EncodingSpec spec)
     const Facts on = spec.facts({"on", 2});
     const Facts new_on = on - previous.facts({"on", 2});
     e.added_on = spec.relation("added_on", new_on, new_on.objects());
-    const ObjectRows candidates = spec.object_rows("candidates", 2);
-    e.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
-    const Sequence trace = spec.sequence("trace", 4);
+    const Rows candidates = spec.rows("candidates");
+    const Slots candidates_objects = candidates.objects("objects", 2);
+    e.proposed_support = spec.relation("proposed_support", candidates, candidates_objects);
+    const Rows trace = spec.rows("trace", 4);
     const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
-    const Pairs pair = trace.pairs(0, 1);
+    const Ends pair = trace.pairs(0, 1);
     e.next_step = spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
-    const Pairs back = trace.pairs(2, 0);
+    const Ends back = trace.pairs(2, 0);
     e.two_steps_back = spec.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
     return e;
 }
@@ -367,13 +368,13 @@ TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelati
     EXPECT_GT(*on.max_tuples, 0u);
 
     const RelationPlan& support = plan(e.proposed_support);
-    EXPECT_EQ(support.op, "object_rows");
+    EXPECT_EQ(support.op, "row_items");
     EXPECT_EQ(support.source, "candidates");
     EXPECT_EQ(support.bound, "min(count[candidates], K[candidates])");
     EXPECT_FALSE(support.max_tuples);
 
     const RelationPlan& next = plan(e.next_step);
-    EXPECT_EQ(next.op, "sequence_pairs");
+    EXPECT_EQ(next.op, "row_pairs");
     EXPECT_EQ(next.kernel, "left_right");
     EXPECT_EQ(next.source, "trace.pairs(0, 1)");
     EXPECT_EQ(next.slots, (std::vector<std::string>{"step[left]", "step[right]"}));
@@ -415,7 +416,7 @@ TEST(EncodingSpecContext, ExplainShowsTheSourceSlotsOperatorAndBoundOfEachRelati
                         "object 1); tuples <= slots(on) <= "),
               std::string::npos)
         << text;
-    EXPECT_NE(text.find("input trace (sequence, required): trace.count int32[G] trace.head int32[G] (optional) "
+    EXPECT_NE(text.find("input trace (rows, required): trace.count int32[G] trace.head int32[G] (optional) "
                         "trace.dt int32[G, H[trace]]"),
               std::string::npos)
         << text;

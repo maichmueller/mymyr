@@ -44,13 +44,14 @@ inline Worked worked_definition()
     const Facts on = spec.facts({"on", 2});
     const Facts new_on = on - previous.facts({"on", 2});
     w.added_on = spec.relation("added_on", new_on, new_on.objects());
-    const ObjectRows candidates = spec.object_rows("candidates", 2);
-    w.proposed_support = spec.relation("proposed_support", candidates, candidates.objects());
-    const Sequence trace = spec.sequence("trace", 4);
+    const encoding::Rows candidates = spec.rows("candidates");
+    const Slots candidates_objects = candidates.objects("objects", 2);
+    w.proposed_support = spec.relation("proposed_support", candidates, candidates_objects);
+    const encoding::Rows trace = spec.rows("trace", 4);
     const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
-    const Pairs pair = trace.pairs(0, 1);
+    const Ends pair = trace.pairs(0, 1);
     w.next_step = spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
-    const Pairs back = trace.pairs(2, 0);
+    const Ends back = trace.pairs(2, 0);
     w.two_steps_back = spec.relation("two_steps_back", back, step[back.left()] + step[back.right()]);
     return w;
 }

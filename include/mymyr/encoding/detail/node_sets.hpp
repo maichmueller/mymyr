@@ -94,6 +94,14 @@ MYMYR_HD bool level_lists_constant(const NodeCall& n, u32 level, u32 predicate, 
     return true;
 }
 
+/// Whether the mask is a state of the call, of a row or after an action, which all have the same static atoms.
+template<u32 Rows>
+MYMYR_HD bool is_state_source(MaskSource source)
+{
+    return source == MaskSource::State || source == MaskSource::Previous ||
+           (has_links(Rows) && (source == MaskSource::States || source == MaskSource::After));
+}
+
 /// Whether the fact of the `arity` objects `objects`, which has no slot, is one of expression `e`. A static predicate's
 /// atoms have the same truth in every state; any other atom without a slot is in no state, and none is in a state-words
 /// input or in the masks of an item.
@@ -108,7 +116,7 @@ MYMYR_HD bool fixed_fact(const NodeCall& n, const MaskExpression& e, const i32* 
         if (source == MaskSource::Goal)
             has = level_lists_constant<Rows>(n, code >> k_term_index_shift, e.predicate, (e.flags & k_mask_negative) != 0,
                                              objects, arity);
-        else if ((source == MaskSource::State || source == MaskSource::Previous) && (e.flags & k_mask_static) != 0)
+        else if (is_state_source<Rows>(source) && (e.flags & k_mask_static) != 0)
         {
             const u32* r = literal_columns(n.v, e.predicate);
             u32 at = 0;
@@ -220,8 +228,12 @@ MYMYR_HD ExpressionMasks expression_masks(const NodeCall& n, const MaskExpressio
             out.words[k] = goal_cell_mask<Rows>(c, n.goal, n.in);
             break;
         }
+        case MaskSource::States:
+        case MaskSource::After: break;  // FactSet::enter
         case MaskSource::Items:
         {
+            if constexpr (has_links(Rows))
+                break;
             const BoundItems& items = bound_items(n.bound, n.call.inputs[e.input], e.input, n.g);
             out.words[k] = items.masks[(negative ? k_item_mask_negative : 0u) | (derived ? k_item_mask_derived : 0u)];
             out.strides[k] = items.strides[derived ? 1 : 0];
@@ -341,6 +353,9 @@ struct FactSet
         }
     }
 
+    /// With links (row_links.hpp): the facts are now those of row `p` of the expressions' input, read as item 0.
+    MYMYR_HD void enter(u32 p);
+
 private:
     MYMYR_HD void bind(u32 k, const MaskExpression& e)
     {
@@ -376,8 +391,7 @@ private:
             {
                 const u32 code = expressions[k]->terms[t];
                 const MaskSource source = static_cast<MaskSource>(code & 7u);
-                states = states && (code & k_term_holds) != 0 &&
-                         (source == MaskSource::State || source == MaskSource::Previous);
+                states = states && (code & k_term_holds) != 0 && is_state_source<Rows>(source);
             }
             if (states)
                 whole = k;

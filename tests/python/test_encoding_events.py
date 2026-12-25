@@ -15,6 +15,7 @@ from mymyr.encoding import EncodingSpec, EventNames, FlatBatch, FlatRelationEnco
 
 import encoding_fixtures as fixtures
 from conftest import ROOT
+from goal_nodes_reference import graphs_of
 from python_children import run_python
 
 OPTIONS = dict(history=True, history_actions=True, history_order=True, targets=("history",))
@@ -28,8 +29,8 @@ def names():
 def declare(spec, keep_last):
     """The events: signed masks `seen`, tagged bindings `did` and a field `at` per item; a collection `moment` of the
     retained items and the event relations over it, each tuple with a target of the group `event`."""
-    events = spec.input.sequence("events", keep_last=keep_last)
-    seen, did = events.signed_atom_masks("seen"), events.tagged_bindings("did")
+    events = spec.input.rows("events", keep_last=keep_last)
+    seen, did = events.signed_masks("seen"), events.bindings("did")
     moment = spec.entities("moment", events, fields={"at": events.field("at")})
     return event_relations(spec, moment, seen, did, names=names(), targets=True)
 
@@ -85,9 +86,9 @@ def test_a_recipe_written_out_takes_its_names_from_event_names():
         recipe, by_hand = EncodingSpec(), EncodingSpec()
         handles = []
         for spec in (recipe, by_hand):
-            events = spec.input.sequence("events", keep_last=3)
+            events = spec.input.rows("events", keep_last=3)
             moment = spec.entities("moment", events)
-            handles.append((events.signed_atom_masks("seen"), events.tagged_bindings("did"), moment))
+            handles.append((events.signed_masks("seen"), events.bindings("did"), moment))
         seen, did, moment = handles[0]
         event_relations(recipe, moment, seen, did, names=event_names)
         seen, did, moment = handles[1]
@@ -96,7 +97,7 @@ def test_a_recipe_written_out_takes_its_names_from_event_names():
             rows = seen.facts(predicates, sign)
             by_hand.relation(event_names.literal(predicates, sign), rows, moment[rows.item] + rows.objects)
         actions = by_hand.each_normalized_action_family()
-        rows = did.bindings(actions)
+        rows = did.of(actions)
         by_hand.relation(event_names.action(actions), rows, moment[rows.item] + rows.objects)
         assert by_hand.canonical == recipe.canonical and by_hand == recipe
         schema = FlatRelationEncoder(source, spec=by_hand).schema
@@ -130,6 +131,43 @@ def test_the_events_are_the_history_under_their_own_names():
                             inputs={"events": events_of(tuple(None if x is None else x[a:b] for x in history))})
              for a, b in ((0, 1), (1, 1), (1, 4))]
     same_arrays(collate(parts), batch)
+
+
+def test_each_event_may_have_a_node_in_front_of_its_tuple():
+    """With ``event`` the literals and actions of the log are the items of a node set, and the tuples of the events are
+    those without it behind the node of their literal or action."""
+    source, rows, history = walked(5, (4, 0, 2, 6))
+    encoders = []
+    for event in (None, "event"):
+        spec = EncodingSpec()
+        events = spec.input.rows("events", keep_last=3)
+        moment = spec.entities("moment", events)
+        relations = event_relations(spec, moment, events.signed_masks("seen"), events.bindings("did"), names=names(),
+                                    event=event)
+        assert (relations.nodes is None) == (event is None)
+        if event:
+            assert relations.nodes == spec.nodes["event"]
+            spec.targets("event", relations.nodes)
+        encoders.append(FlatRelationEncoder(source, spec=spec))
+    given = {name: value for name, value in events_of(history).items() if name != "at"}
+    plain, noded = (graphs_of(encoder.encode(rows, inputs={"events": given})) for encoder in encoders)
+    tuples = 0
+    for a, b in zip(plain, noded):
+        nodes = [e for e, (role, _) in enumerate(b.entities) if role == "event"]
+        assert b.targets == [(e, "event") for e in nodes]
+        assert [entity for entity in b.entities if entity[0] != "event"] == a.entities
+        # the nodes of the events come before those of the moments, by name
+        before = {e: e - len(nodes) if nodes and e > nodes[-1] else e for e in range(len(b.entities))}
+        rest = {name: [tuple(before[e] for e in t[1:]) for t in own] for name, own in b.relations.items()}
+        assert rest == a.relations
+        assert sorted(t[0] for own in b.relations.values() for t in own) == nodes
+        tuples += len(nodes)
+    assert tuples > 10
+    with pytest.raises(ValueError, match="without `targets`"):
+        spec = EncodingSpec()
+        events = spec.input.rows("events")
+        event_relations(spec, spec.entities("moment", events), events.signed_masks("seen"), names=names(),
+                        event="event", targets=True)
 
 
 def test_a_replay_into_the_batch_follows_a_changed_event_stream():

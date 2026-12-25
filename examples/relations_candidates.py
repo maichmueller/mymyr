@@ -12,10 +12,11 @@ DATA = ROOT / "tests/data/pddl/blocks"
 task = mymyr.Task.from_pddl(DATA / "domain.pddl", DATA / "probBLOCKS-8-0.pddl")
 
 spec = encoding.EncodingSpec()
-candidates = spec.input.object_rows("candidates", arity=2)
-spec.relation("proposed", each=candidates, slots=candidates.objects)
+candidates = spec.input.rows("candidates")
+pair = candidates.objects("objects", 2)
+spec.relation("proposed", each=candidates, slots=pair)
 # slots concatenate: each row's objects twice, a relation of arity 4
-spec.relation("proposed_twice", each=candidates, slots=(candidates.objects, candidates.objects))
+spec.relation("proposed_twice", each=candidates, slots=(pair, pair))
 encoder = encoding.FlatRelationEncoder(task, spec=spec)
 
 words = np.asarray(task.encode([task.initial_state, task.initial_state]))

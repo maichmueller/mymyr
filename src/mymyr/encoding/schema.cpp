@@ -1061,7 +1061,8 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
         const SpecProgram::Relation& relation = program.relations[r];
         const SpecProgram::Operator& op = program.operators[relation.producer];
         const std::string what = "relation " + relation.name;
-        const bool actions = op.op == SpecOp::ItemActions || op.op == SpecOp::Actions;
+        const bool actions =
+            op.op == SpecOp::ItemActions || op.op == SpecOp::Actions || op.op == SpecOp::DistinctActions;
         const bool facts = detail::reads_facts(op.op), literals = op.op == SpecOp::ItemLiterals;
         const std::span<const SpecProgram::Projection> slots =
             std::span(program.projections).subspan(relation.first_projection, relation.slots);
@@ -1073,6 +1074,8 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                                           [&](const SpecProgram::Projection& p)
                                           {
                                               return p.kind == ProjectionKind::Node ||
+                                                     p.kind == ProjectionKind::RowObject ||
+                                                     (nodes && nodes->is_named(p, relation.producer)) ||
                                                      (p.kind == ProjectionKind::Entity && !literals) ||
                                                      (p.kind == ProjectionKind::Entity &&
                                                       program.collections[p.collection].input == SpecProgram::k_none) ||
@@ -1120,10 +1123,31 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                 b.custom.slots.push_back({detail::k_slot_target, t.group, t.entity_role, 0});
             }
             u32 arguments = 0;
+            const auto set_role = [&](const SpecProgram::Projection& p)
+            {
+                return !p.preset                        ? static_cast<SlotRole>(collections[p.collection].slot_role)
+                       : *p.preset == NodeKind::Goal    ? SlotRole::GoalTarget
+                       : *p.preset == NodeKind::Subgoal ? SlotRole::SubgoalTarget
+                                                        : SlotRole::Action;
+            };
             for (const SpecProgram::Projection& p : slots)
             {
+                if (nodes && nodes->is_named(p, relation.producer))
+                {
+                    b.roles.push_back(set_role(p));
+                    b.custom.slots.push_back({detail::k_slot_named, nodes->name(p, relation.producer, m, what), 0, 0});
+                    continue;
+                }
                 switch (p.kind)
                 {
+                case ProjectionKind::Ref:
+                case ProjectionKind::RefItem: break;
+                case ProjectionKind::RowObject:
+                    b.roles.push_back(SlotRole::Argument);
+                    b.custom.slots.push_back({detail::k_slot_row_object, p.column, p.field,
+                                              program.inputs[p.input].fields[p.field].arity});
+                    ++arguments;
+                    break;
                 case ProjectionKind::Object:
                     b.roles.push_back(SlotRole::Argument);
                     b.custom.slots.push_back({detail::k_slot_object, p.column, 0, 0});
@@ -1145,10 +1169,7 @@ std::vector<BoundRelation> bind_relations(const DomainSignature& domain, const S
                         omitted = true;
                         break;
                     }
-                    b.roles.push_back(!p.preset                       ? static_cast<SlotRole>(collections[p.collection].slot_role)
-                                      : *p.preset == NodeKind::Goal    ? SlotRole::GoalTarget
-                                      : *p.preset == NodeKind::Subgoal ? SlotRole::SubgoalTarget
-                                                                       : SlotRole::Action);
+                    b.roles.push_back(set_role(p));
                     b.custom.slots.push_back({detail::k_slot_node, *cell, 0, 0});
                     break;
                 }

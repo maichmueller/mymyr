@@ -12,6 +12,7 @@ from mymyr._core._rl import TaskSuite, TaskTable
 from mymyr._suite import _Split, _take
 from mymyr.encoding._flat import bounded_batch, on_cuda, own_states, split_successors
 from mymyr.encoding._literals import _Masks
+from mymyr.encoding._spec import call_inputs
 
 if TYPE_CHECKING:
     from mymyr._typing import SupportsDLPack
@@ -126,7 +127,7 @@ def _take_input(value: Any, idx: np.ndarray, rows: int, name: str) -> Any:
 
 def _take_inputs(inputs: Mapping[Any, Any] | None, idx: np.ndarray, rows: int) -> dict | None:
     """The rows `idx` of a definition's inputs ({input handle or name: arrays}): each array's rows, the parts of a
-    dict or a tuple by part, a SequenceRing a ring of its parts' rows."""
+    dict or a tuple by part, a RowRing a ring of its parts' rows, rows without padding those of the graphs."""
     if inputs is None:
         return None
     if not isinstance(inputs, Mapping):
@@ -136,14 +137,26 @@ def _take_inputs(inputs: Mapping[Any, Any] | None, idx: np.ndarray, rows: int) -
 
 
 def _take_part(value: Any, idx: np.ndarray, rows: int, name: str) -> Any:
-    from mymyr.encoding._spec import SequenceRing
+    from mymyr.encoding._spec import RowRing
 
-    if isinstance(value, SequenceRing):
-        return SequenceRing(_take_part(value.count, idx, rows, f"{name}.count"),
-                            _take_part(value.head, idx, rows, f"{name}.head"),
-                            **{field: _take_part(part, idx, rows, f"{name}.{field}")
-                               for field, part in value.fields.items()})
+    if isinstance(value, RowRing):
+        return RowRing(_take_part(value.count, idx, rows, f"{name}.count"),
+                       _take_part(value.head, idx, rows, f"{name}.head"),
+                       _take_part(value.first, idx, rows, f"{name}.first"),
+                       **{field: _take_part(part, idx, rows, f"{name}.{field}")
+                          for field, part in value.fields.items()})
     if isinstance(value, Mapping):
+        if value.get("offsets") is not None:
+            offsets = np.asarray(value["offsets"]).astype(np.int64)
+            if offsets.shape != (rows + 1,) or (np.diff(offsets) < 0).any():
+                raise ValueError(f"mymyr: encoding: '{name}.offsets' must ascend and have {rows + 1} entries")
+            sizes = np.diff(offsets)[idx]
+            ends = np.cumsum(sizes)
+            at = np.arange(ends[-1] if len(ends) else 0) + np.repeat(offsets[idx] - ends + sizes, sizes)
+            return {"offsets": np.concatenate(([0], ends)).astype(np.int32),
+                    **{key: _take_part(part, idx, rows, f"{name}.{key}") if key == "first" else
+                       _take_part(part, at, int(offsets[-1]), f"{name}.{key}")
+                       for key, part in value.items() if key != "offsets"}}
         return {key: _take_part(part, idx, rows, f"{name}.{key}") for key, part in value.items()}
     return _take_input(value, idx, rows, name)
 
@@ -184,8 +197,8 @@ class SuiteEncoder:
 
     def encode(
         self,
-        states: SupportsDLPack | Sequence[Any],
-        task_ids: SupportsDLPack | Sequence[int],
+        states: SupportsDLPack | Sequence[Any] | None = None,
+        task_ids: SupportsDLPack | Sequence[int] | None = None,
         *,
         derived: SupportsDLPack | None = None,
         goals: Any = None,
@@ -209,13 +222,13 @@ class SuiteEncoder:
         over the rows of the call (an input of one row, ``[1, ...]``, is shared by all rows); each domain's rows get
         their share. ``inputs`` ({input handle or name: arrays}) holds the arrays of the definition's inputs (``spec=``)
         in the forms of ``FlatRelationEncoder.encode``, over the rows of the call as well: each array's leading axis is
-        the rows (the state words, an object rows' count and objects, a sequence's count, ring head and fields), and
-        each domain's encoder reads its rows' share. ``previous`` (rows like ``states``: an array of as many words, or a
-        list of States) holds the state before each row, for encoders that split the goals by a previous state
-        (``reads_previous``), and ``previous_derived`` their derived words. ``actions=True`` expands every domain's rows
-        (``rl.expand`` over the domain's table) and encodes their actions; a mapping from a domain to an
-        ``rl.Expansion`` of that domain's rows (in the order of the call, over the domain's table with the domain's
-        instance numbers) or to its labels (``rl.ActionRows``) is used instead where it names a domain.
+        the rows of the call (or with ``offsets`` the rows of the input), and each domain's encoder reads its rows'
+        share; a tree supplies the states, which the call then leaves out. ``previous`` (rows like ``states``: an array
+        of as many words, or a list of States) holds the state before each row, for encoders that split the goals by a
+        previous state (``reads_previous``), and ``previous_derived`` their derived words. ``actions=True`` expands
+        every domain's rows (``rl.expand`` over the domain's table) and encodes their actions; a mapping from a domain
+        to an ``rl.Expansion`` of that domain's rows (in the order of the call, over the domain's table with the
+        domain's instance numbers) or to its labels (``rl.ActionRows``) is used instead where it names a domain.
         ``drop_noops=True`` (with ``actions=True``) expands with ``rl.expand(..., drop_noops=True)``: the actions whose
         successor equals the state are left out unless every successor of the state is one, and the action entities keep
         their canonical successor index as ``entity_ref``. ``witness_pruning=True`` (with ``actions=True``) expands with
@@ -248,6 +261,13 @@ class SuiteEncoder:
                 raise ValueError("mymyr: encoding: a suite call takes state rows, and "
                                  f"{type(encoder).__name__} encodes a HorizonView: encode a view of domain {d}'s rows "
                                  f"with suite_encoder.encoders[{d}]")
+        if inputs:
+            signatures = [own for encoder in self.encoders if (own := encoder.signature)]
+            names = [given["name"] for own in signatures for given in own["inputs"]]
+            if any(isinstance(key, str) and any(name.startswith(f"{key}.") for name in names) for key in inputs):
+                states, task_ids, inputs = call_inputs(states, task_ids, inputs, names)
+        if task_ids is None:
+            raise ValueError("mymyr: encoding: a suite needs task_ids, one per row")
         if not isinstance(states, (list, tuple)) and not hasattr(states, "shape"):
             raise TypeError(f"mymyr: encoding: a suite call takes state rows, an array [N, W] or a list of States, not "
                             f"{type(states).__name__}")

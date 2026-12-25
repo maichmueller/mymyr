@@ -118,15 +118,13 @@ Operands operands_of(const EncodingSchema& schema, const EncodeInput& in)
             if (a.words)
                 out[input.name] = operand(a.words, {G, a.width});
             break;
-        case InputKind::ObjectRows:
-            if (a.count)
+        case InputKind::Rows:
+            if (a.count && input.list_arity() != 0)
             {
                 out[input.name + ".count"] = operand(a.count, {G});
-                out[input.name + ".objects"] = operand(a.objects, {G, a.rows, input.arity});
+                out[input.name + ".objects"] = operand(a.objects, {G, a.rows, input.list_arity()});
             }
-            break;
-        case InputKind::Sequence:
-            if (a.count)
+            else if (a.count)
             {
                 out[input.name + ".count"] = operand(a.count, {G});
                 if (a.head)
@@ -464,7 +462,7 @@ std::unique_ptr<Eager> eager_of(const EncodingSchema& schema, const LogicalSigna
             }
     }
     for (usize k = 0; k < n; ++k)
-        if (program->inputs[k].kind == InputKind::Sequence && program->inputs[k].fields.empty() && e->inputs[k].count)
+        if (program->inputs[k].kind == InputKind::Rows && program->inputs[k].fields.empty() && e->inputs[k].count)
             e->inputs[k].items = 0x7fffffffu;
     if (n)
     {
@@ -670,16 +668,17 @@ EncodingSpec interleaved_definition(bool actions = false)
         options.targets = {NodeKind::Goal, NodeKind::Action};
     options.include_actions = actions;
     EncodingSpec spec = EncodingSpec::preset(options);
-    const ObjectRows extra = spec.object_rows("extra", 1, true);
-    spec.relation("A_first", extra, extra.objects());
+    const Rows extra = spec.rows("extra", k_keep_all, true);
+    const Slots extra_objects = extra.objects("objects", 1);
+    spec.relation("A_first", extra, extra_objects);
     const StateWords previous = spec.state_words("previous");
     const Facts on = spec.facts({"on", 2});
     const Facts new_on = on - previous.facts({"on", 2});
     spec.relation("on_new", new_on, new_on.objects());
-    const Sequence trace = spec.sequence("trace", 3);
+    const Rows trace = spec.rows("trace", 3);
     const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
     spec.relation("zzz_steps", trace, step[trace.item()]);
-    const Pairs pair = trace.pairs(0, 1);
+    const Ends pair = trace.pairs(0, 1);
     spec.relation("zzz_next", pair, step[pair.left()] + step[pair.right()]);
     return spec;
 }
@@ -1036,12 +1035,12 @@ TEST(DeviceRelations, MalformedInputsSetTheInputStatusAndWriteNothing)
 EncodingSpec two_collections()
 {
     EncodingSpec spec;
-    const Sequence alpha = spec.sequence("alpha", 3);
-    const Sequence beta = spec.sequence("beta", 2);
+    const Rows alpha = spec.rows("alpha", 3);
+    const Rows beta = spec.rows("beta", 2);
     const NodeSet a = spec.entities("a", {alpha}, {{"value", alpha.field("value")}});
     const NodeSet b = spec.entities("b", {beta});
     spec.relation("alpha_items", alpha, a[alpha.item()]);
-    const Pairs pair = beta.pairs(0, 1);
+    const Ends pair = beta.pairs(0, 1);
     spec.relation("beta_next", pair, b[pair.left()] + b[pair.right()]);
     return spec;
 }
@@ -1263,11 +1262,11 @@ TEST(DeviceRelations, SizesPastThirtyTwoBitsAreCountedExactlyWithoutTheirArrays)
     const auto table = eight_blocks();
     EncodingSpec spec;
     const u32 big = 0x7fffffffu;
-    const Sequence left = spec.sequence("left", big);
-    const Sequence right = spec.sequence("right", big);
+    const Rows left = spec.rows("left", big);
+    const Rows right = spec.rows("right", big);
     const NodeSet l = spec.entities("l", {left});
     spec.entities("r", {right});
-    const Pairs pair = left.pairs(0, 1);
+    const Ends pair = left.pairs(0, 1);
     spec.relation("quad", pair, l[pair.left()] + l[pair.right()] + l[pair.left()] + l[pair.right()]);
     for (const IndexType index : {IndexType::I32, IndexType::I64})
     {
@@ -1330,8 +1329,9 @@ TEST(DeviceRelations, TheTotalsAreNarrowExactlyWhereEveryIntermediateFitsAndPrep
     const auto ctx = device_context();
     const auto table = eight_blocks();
     EncodingSpec spec;
-    const ObjectRows wide = spec.object_rows("wide", 3);
-    spec.relation("rows", wide, wide.objects());
+    const Rows wide = spec.rows("wide");
+    const Slots wide_objects = wide.objects("objects", 3);
+    spec.relation("rows", wide, wide_objects);
     const auto encoder = FlatEncoder::create(table, spec);
     cuda::DeviceEncoder device(ctx, encoder);
     const LogicalSignature signature = logical_signature(encoder->schema());
@@ -1372,8 +1372,8 @@ TEST(DeviceRelations, ACallWhoseItemsCouldCountPastThirtyTwoBitsInOneRelationIsR
     // is 32 bits wide
     const auto table = eight_blocks();
     EncodingSpec spec;
-    const Sequence seen = spec.sequence("seen", 0x7fffffffu);
-    const Facts on = seen.signed_atom_masks("observed").facts({"on", 2}, +1);
+    const Rows seen = spec.rows("seen", 0x7fffffffu);
+    const Facts on = seen.signed_masks("observed").facts({"on", 2}, +1);
     const NodeSet step = spec.entities("step", {seen});
     spec.relation("seen_on", on, step[on.item()] + on.objects());
     const auto encoder = FlatEncoder::create(table, spec);
@@ -1468,7 +1468,7 @@ TEST(DeviceRelations, TheConstantLiteralsOfARowKeepEverySegmentOfTheScanWithin32
 EncodingSpec addresses_definition(u32 addresses)
 {
     EncodingSpec spec;
-    const Sequence s = spec.sequence("s", 2);
+    const Rows s = spec.rows("s", 2);
     std::vector<std::pair<std::string, Field>> fields;
     for (u32 f = 0; f < (addresses - 4) / 2; ++f)
     {
@@ -2142,13 +2142,13 @@ cuda::DeviceEncodeInput rows_of(const Eager& e, const SpecProgram& program, u64 
         if (x.count)
             x.count += a;
         if (x.objects)
-            x.objects += a * x.rows * program.inputs[k].arity;
+            x.objects += a * x.rows * program.inputs[k].list_arity();
         if (x.head)
             x.head += a;
         for (const i32*& f : fields[k])
             if (f)
                 f += a * x.items;
-        x.fields = fields[k].data();
+        x.fields = program.inputs[k].list_arity() == 0 ? fields[k].data() : nullptr;
     }
     in.inputs = inputs.data();
     return in;
@@ -2232,7 +2232,7 @@ std::vector<std::optional<Operand>> positional_operands(const EncodingSchema& sc
             break;
         case OperandRole::InputObjects:
             if (x->count)
-                out[i] = operand(x->objects, {G, x->rows, schema.spec()->inputs[a.input].arity});
+                out[i] = operand(x->objects, {G, x->rows, schema.spec()->inputs[a.input].list_arity()});
             break;
         case OperandRole::InputField:
             if (x->count)
@@ -2257,16 +2257,17 @@ TEST(DeviceRelations, InputsNamedLikeCoreOperandsAreBoundByTheirRolesAndAnAbsent
     // by name), and an optional sequence with fields (one named like a derived mask) that a call leaves out or gives
     // without items
     EncodingSpec spec;
-    const ObjectRows candidates = spec.object_rows("action_log", 2);
-    (void)spec.relation("proposed_support", candidates, candidates.objects());
+    const Rows candidates = spec.rows("action_log");
+    const Slots candidates_objects = candidates.objects("objects", 2);
+    (void)spec.relation("proposed_support", candidates, candidates_objects);
     const StateWords previous = spec.state_words("history_previous_pos");
     const Facts new_on = spec.facts({"on", 2}) - previous.facts({"on", 2});
     (void)spec.relation("added_on", new_on, new_on.objects());
-    const Sequence trace = spec.sequence("live", 4);
+    const Rows trace = spec.rows("live", 4);
     const NodeSet step = spec.entities("step", {trace}, {{"dt", trace.field("dt")}});
-    const Pairs pair = trace.pairs(0, 1);
+    const Ends pair = trace.pairs(0, 1);
     (void)spec.relation("next_step", pair, step[pair.left()] + step[pair.right()]);
-    const Sequence extra = spec.sequence("subgoal_log", 2, true);
+    const Rows extra = spec.rows("subgoal_log", 2, true);
     const NodeSet late = spec.entities("late", {extra},
                                           {{"at", extra.field("at")}, {"derived_pos", extra.field("derived_pos")}});
     (void)spec.relation("late_item", extra, late[extra.item()]);

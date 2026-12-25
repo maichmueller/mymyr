@@ -1,8 +1,8 @@
-"""A second implementation of relation definitions over masks, actions and sequences: sources, node sets, `N[x]`, targets.
+"""A second implementation of relation definitions over masks, actions and rows.
 
-It works on one graph at a time and on sets of ground atoms, and decides what a declaration may say by trying every
-assignment of its masks. `random_definition` declares the same definition for an encoder and here; `evaluate` gives
-the entities, tuples and targets of a graph by names."""
+It covers sources, node sets, references and targets, works on one graph at a time and on sets of ground atoms, and
+decides what a declaration may say by trying every assignment of its masks. `random_definition` declares the
+same definition for an encoder and here; `evaluate` gives the entities, tuples and targets of a graph by names."""
 
 from __future__ import annotations
 
@@ -45,7 +45,10 @@ NULLARY = ("auxiliary", "arity0", "omit")
 CHANGING = MEMBERS["changing"]
 MAX_TERMS = 4
 
-Mask = tuple  # ("goal", level, sign), ("items", input, sign), ("state",), ("previous",), ("words", name)
+# ("goal", level, sign), ("items", input, sign), ("state",), ("previous",), ("words", name), ("row", input): the state
+# of a row, ("named", input, reference, input): that of the row which a row names, ("after", "actions"): that after an
+# action
+Mask = tuple
 Atom = tuple[str, tuple[int, ...]]
 
 
@@ -57,6 +60,11 @@ def literal(mask: Mask) -> bool:
     return mask[0] in ("goal", "items")
 
 
+def rows_of(mask: Mask) -> str | None:
+    """The input whose rows have a mask each; "actions" for the actions of the call."""
+    return mask[1] if mask[0] in ("items", "row", "named", "after") else None
+
+
 class Facts(NamedTuple):
     """The atoms that are in some masks and not in others, of one predicate or of each member of a family."""
     predicates: tuple[str, ...]
@@ -64,9 +72,12 @@ class Facts(NamedTuple):
     terms: frozenset[tuple[Mask, bool]]
     sign: int = 0  # of literals
     rows: str | None = None  # the input whose items the facts are of
+    skip: int = 0  # the first retained rows that are left out
 
     def check(self, mask: Mask, holds: bool) -> None:
         """Whether the facts can be (or not be) in one more mask."""
+        if None not in (self.rows, rows_of(mask)) and self.rows != rows_of(mask):
+            raise Refused("facts of the rows of two inputs")
         terms = self.terms | {(mask, holds)}
         if (mask, not holds) in terms:
             raise Refused("no atom can be there")
@@ -80,7 +91,45 @@ class Actions(NamedTuple):
 
 
 class Items(NamedTuple):
+    """The retained rows of an input but the first ``skip``."""
     rows: str
+    skip: int = 0
+
+
+class RowActions(NamedTuple):
+    """The rows of an input whose action is one of the names; with ``ref`` the distinct (row it names, objects)."""
+    names: tuple[str, ...]
+    rows: str
+    ref: Column | None = None
+    family: bool = True
+
+
+class Ends(NamedTuple):
+    """Pairs of rows: (left, right) at two offsets, the distinct ones that two columns name, or the kin of these."""
+    rows: str
+    skip: int
+    kind: str  # "pairs", "distinct", "siblings", "cousins"
+    ends: tuple[Any, Any]
+
+    def rows_of(self, side: str) -> str:
+        """The input whose rows an end is one of."""
+        return self.rows if self.kind == "pairs" else self.ends[0 if side == "left" else 1].to.rows
+
+
+class Pair(NamedTuple):
+    left: int
+    right: int
+
+
+class Named(NamedTuple):
+    row: int
+
+
+class Column(NamedTuple):
+    """A column of references: of an input, to a view of the rows of an input, to "actions" or to a node set."""
+    name: str
+    rows: str
+    to: Any  # Items, "actions" or the name of a set
 
 
 OF_KINDS = {"fluents": ("fluent",), "changing": ("fluent", "derived")}
@@ -140,6 +189,15 @@ def home(x: Facts) -> Home:
     return first[0], x.rows
 
 
+def seen_from(x: Facts, column: Column) -> Facts:
+    """Facts of rows read in the row that a reference names: the states it names there are the states of the rows."""
+    def there(mask: Mask) -> Mask:
+        return ("row", mask[3]) if mask[0] == "named" and mask[2] == column.name else (
+            ("elsewhere", *mask) if rows_of(mask) else mask)
+
+    return x._replace(terms=frozenset((there(mask), positive) for mask, positive in x.terms), rows=column.to.rows)
+
+
 class NodeSet(NamedTuple):
     name: str
     parts: tuple[tuple[str, Any], ...]  # (role, source)
@@ -160,12 +218,33 @@ class NodeSet(NamedTuple):
         """Whether every item of ``x`` has a node in the set; raises for a source whose items have two."""
         if isinstance(x, Actions):
             return any(isinstance(s, Actions) and set(x.names) <= set(s.names) for _, s in self.parts)
-        if isinstance(x, Items) or x.rows is not None and any(isinstance(s, Items) for _, s in self.parts):
-            return any(isinstance(s, Items) for _, s in self.parts)
+        if isinstance(x, Ends) or isinstance(x, RowActions) and x.ref:
+            return False
+        if isinstance(x, (Items, RowActions)) or x.rows is not None and self.by_row(x):
+            return self.by_row(x)
         found = [self.home_of(x, p) for p in x.predicates if possible(x, KIND[p])]
         if not found:
             raise Refused("no item")
         return None not in found
+
+
+    def by_row(self, x: Any) -> bool:
+        """Whether an item of rows has the node of its row, or that of the action of its row."""
+        if x.rows == "actions":
+            return any(isinstance(s, Actions) and set(ACTIONS) <= set(s.names) for _, s in self.parts)
+        return any(isinstance(s, Items) and s.rows == x.rows and s.skip <= getattr(x, "skip", 0)
+                   or isinstance(s, RowActions) and s.rows == x.rows
+                   and set(getattr(x, "names", ACTIONS)) <= set(s.names) for _, s in self.parts)
+
+    def of_rows(self, rows: str | None) -> NodeSet:
+        """The set without the facts that are not of these rows."""
+        return self._replace(parts=tuple(p for p in self.parts if isinstance(p[1], Facts) and p[1].rows == rows))
+
+    def keyed(self) -> str | None:
+        """What the literal keys of a reference to the set stand for: "literals" or "atoms"."""
+        kinds = {"literals" if home(s)[0] else "atoms" for _, s in self.parts if isinstance(s, Facts)}
+        only = all(isinstance(s, Facts) and s.rows is None for _, s in self.parts)
+        return kinds.pop() if only and len(kinds) == 1 else None
 
 
 def overlapping(a: Any, b: Any) -> bool:
@@ -175,7 +254,9 @@ def overlapping(a: Any, b: Any) -> bool:
         return home(a) == home(b) and any(share(a, b, KIND[p]) for p in common)
     if isinstance(a, Actions) and isinstance(b, Actions):
         return bool(set(a.names) & set(b.names))
-    return isinstance(a, Items) and isinstance(b, Items)
+    if isinstance(a, RowActions) and isinstance(b, RowActions):
+        return a.rows == b.rows and bool(set(a.names) & set(b.names))
+    return isinstance(a, Items) and isinstance(b, Items) and a.rows == b.rows
 
 
 class Definition:
@@ -185,7 +266,8 @@ class Definition:
         self.nullary = nullary
         self.sets: dict[str, NodeSet] = {}
         self.relations: dict[str, tuple[Any, list[str]]] = {}  # name template -> source and slots,
-        # ("node", set) and ("objects", nullary policy)
+        # ("node", set), ("objects", nullary policy), ("ref", set, column), ("there", set, column) for the node of the
+        # same atom in the row that is named, ("end", set, side), ("fixed", set, index, skip), ("column", name)
         self.groups: list[tuple[str, str, Any]] = []  # group, set, source or None for the whole set
 
     def check_entities(self, parts: list[tuple[str, Any]]) -> None:
@@ -206,7 +288,7 @@ class Definition:
         if x is not None:
             self.check_node(nodes, x)
             if isinstance(x, Facts) and x.rows is not None and (
-                    any(isinstance(s, Items) for _, s in nodes.parts)
+                    nodes.by_row(x)
                     or any(nodes.home_of(x, p)[1] is None for p in x.predicates if possible(x, KIND[p]))):
                 raise Refused("several items name one target")
         for _, other, source in self.groups:
@@ -231,10 +313,40 @@ class World(NamedTuple):
     item_masks: dict[Mask, list[set[Atom]]]  # by position
     actions: list[tuple[str, tuple[int, ...]]]
     keys: Any  # (atom, level, negative) -> the literal key
+    rows: dict[str, list[dict[str, Any]]]  # by input, the values of each row
+    fixed: set[Atom]  # the static atoms, which hold in every state
+    first: int = 0  # the serial number of the oldest of the rows that others name, in a ring
 
 
 def mask_atoms(world: World, mask: Mask, row: int | None) -> set[Atom]:
+    if mask[0] == "named":
+        named = world.rows[mask[1]][row][mask[2]]
+        return world.fixed if named is None else world.rows[mask[3]][named]["state"]
+    if mask[0] in ("row", "after"):
+        return world.rows[mask[1]][row]["state"]
     return world.item_masks[mask][row] if mask[0] == "items" else world.masks.get(mask, set())
+
+
+def named_row(world: World, column: Column, row: int) -> int | None:
+    """The row that a reference names in the view of its column, None for nothing."""
+    named = world.rows[column.rows][row][column.name]
+    if column.to == "actions" and named is not None:
+        return world.actions.index(world.actions[named])  # the first row of the ground action
+    return named if column.to == "actions" or named in world.items[column.to.rows][column.to.skip:] else None
+
+
+def pairs(world: World, x: Ends) -> list[tuple[int, int]]:
+    rows = world.items[x.rows][x.skip:]
+    if x.kind == "pairs":
+        return [(rows[j + x.ends[0]], rows[j + x.ends[1]]) for j in range(len(rows) - max(x.ends))]
+    found = {(named_row(world, x.ends[0], r), named_row(world, x.ends[1], r)) for r in rows}
+    out = {pair for pair in found if None not in pair}
+    if x.kind != "distinct":
+        up = {(a, b) for a, b in out if a != b}
+        out = siblings = {(a, b) for p, a in up for q, b in up if p == q and a != b}
+        if x.kind == "cousins":
+            out = {(a, b) for p, a in up for q, b in up if (p, q) in siblings and a != b}
+    return sorted(out)
 
 
 def items(world: World, x: Any, member: str) -> list[tuple[int | None, tuple[int, ...]]]:
@@ -242,9 +354,18 @@ def items(world: World, x: Any, member: str) -> list[tuple[int | None, tuple[int
     if isinstance(x, Actions):
         return sorted({(None, objects) for name, objects in world.actions if name == member}, key=lambda i: i[1])
     if isinstance(x, Items):
-        return [(row, ()) for row in world.items[x.rows]]
+        return [(row, ()) for row in world.items[x.rows][x.skip:]]
+    if isinstance(x, Ends):
+        return [(Pair(*pair), ()) for pair in pairs(world, x)]
+    if isinstance(x, RowActions):
+        done = [(row, world.rows[x.rows][row]["action"]) for row in world.items[x.rows]]
+        rows = [(row, did[1]) for row, did in done if did is not None and did[0] == member]
+        if x.ref is None:
+            return rows
+        named = {(named_row(world, x.ref, row), objects) for row, objects in rows}
+        return [(Named(row), objects) for row, objects in sorted(n for n in named if n[0] is not None)]
     out = []
-    for row in [None] if x.rows is None else world.items[x.rows]:
+    for row in [None] if x.rows is None else world.items[x.rows][x.skip:]:
         wanted = [mask_atoms(world, mask, row) for mask, positive in x.terms if positive]
         refused = [mask_atoms(world, mask, row) for mask, positive in x.terms if not positive]
         out += [(row, objects) for predicate, objects in sorted(set.intersection(*wanted).difference(*refused))
@@ -258,9 +379,9 @@ def members_of(x: Any) -> tuple[str, ...]:
 
 def members(x: Any) -> tuple[str, ...]:
     """The members of a source that a relation is declared for."""
-    if isinstance(x, Items):
+    if isinstance(x, (Items, Ends)):
         return ("",)
-    return x.names if isinstance(x, Actions) else tuple(p for p in x.predicates if possible(x, KIND[p]))
+    return x.names if isinstance(x, (Actions, RowActions)) else tuple(p for p in x.predicates if possible(x, KIND[p]))
 
 
 def plain_name(where: Home, predicate: str) -> str:
@@ -278,7 +399,11 @@ def identity(x: Any, member: str, where: Home | None, row: int | None, objects: 
         return "", x.rows, row, ()
     if isinstance(x, Actions):
         return member, "", -1, objects
-    return plain_name(where, member), where[1] or "", -1 if where[1] is None else row, objects
+    if isinstance(x, RowActions):
+        return member, x.rows, row, ()
+    # the rows of the inputs by name, then those of the actions
+    home = "~" if where[1] == "actions" else where[1] or ""
+    return plain_name(where, member), home, -1 if where[1] is None else row, objects
 
 
 class Graph(NamedTuple):
@@ -289,14 +414,15 @@ class Graph(NamedTuple):
 
 def without_objects(definition: Definition, x: Any, member: str, slots: list[Any]) -> str | None:
     """What the objects of a member without any are: 'auxiliary', 'omit' (no relation) or nothing."""
-    policies = [policy or ("arity0" if isinstance(x, Facts) and not x.sign else definition.nullary)
-                for kind, policy in slots if kind == "objects"]
-    if isinstance(x, Items) or not policies or {**ARITY, **ACTIONS}[member]:
+    policies = [what[0] or ("arity0" if isinstance(x, Facts) and not x.sign else definition.nullary)
+                for kind, *what in slots if kind == "objects"]
+    if isinstance(x, (Items, Ends)) or not policies or {**ARITY, **ACTIONS}[member]:
         return None
     return policies[0]
 
 
-def evaluate(definition: Definition, world: World) -> Graph:
+def evaluate(definition: Definition, world: World, auxiliary: bool = False) -> Graph:
+    """The graph of a world. It has the auxiliary entity (`auxiliary`) when a tuple needs it."""
     entities: list[tuple[str, Any]] = [("object", i) for i in range(world.objects)]
     relations = {}
     for template, (x, slots) in definition.relations.items():
@@ -304,7 +430,7 @@ def evaluate(definition: Definition, world: World) -> Graph:
             policy = without_objects(definition, x, member, slots)
             if policy != "omit":
                 relations[template.replace("{name}", member)] = x, member, slots, policy == "auxiliary"
-    if any(uses and items(world, x, member) for x, member, _, uses in relations.values()):
+    if auxiliary:
         entities.append(("auxiliary", -1))
     node: dict[tuple[Any, ...], int] = {}
     for nodes in sorted(definition.sets.values()):
@@ -319,9 +445,59 @@ def evaluate(definition: Definition, world: World) -> Graph:
             node[nodes.name, *key] = len(entities)
             entities.append((role, ref))
 
+    def row_node(nodes: NodeSet, rows: str, row: int | None) -> int | None:
+        """The node of a row, or of the action of a row of "actions"."""
+        if row is None:
+            return None
+        if any(isinstance(s, Items) and s.rows == rows for _, s in nodes.parts):
+            return node.get((nodes.name, *identity(Items(rows), "", None, row, ())))
+        did = world.actions[row] if rows == "actions" else world.rows[rows][row]["action"]
+        if did is None:
+            return None
+        member, objects = did
+        if rows != "actions":
+            return node.get((nodes.name, *identity(RowActions((member,), rows), member, None, row, ())))
+        return node.get((nodes.name, *identity(Actions((member,), False), member, None, None, objects)))
+
+    def named(nodes: NodeSet, column: Column, x: Any, row: Any) -> int | None:
+        """The node that a reference of an item's row names."""
+        if isinstance(column.to, str) and column.to != "actions":
+            value = world.rows[column.rows][row][column.name]
+            if value is None:
+                return None
+            atom, level, negative = value
+            where = (("goal", level, -1 if negative else 1) if nodes.keyed() == "literals" else None), None
+            return node.get((nodes.name, *identity(None, atom[0], where, None, atom[1])))
+        at = row.row if isinstance(row, Named) else named_row(world, column, row)
+        return row_node(nodes, column.to if column.to == "actions" else column.to.rows, at)
+
+    def there(nodes: NodeSet, column: Column, x: Facts, member: str, row: int, objects: tuple[int, ...]) -> int | None:
+        """The node of the same atom in the row that a reference names."""
+        where = nodes.of_rows(column.to.rows).home_of(seen_from(x, column), member)
+        at = world.rows[column.rows][row][column.name]
+        return node.get((nodes.name, *identity(None, member, where, at, objects)))
+
+    def slot(x: Any, member: str, row: Any, objects: tuple[int, ...], kind: str, *what: Any) -> tuple[Any, ...]:
+        if kind == "column":
+            return world.rows[x.rows][row][what[0]]
+        nodes = definition.sets[what[0]]
+        if kind == "ref":
+            return (named(nodes, what[1], x, row),)
+        if kind == "there":
+            return (there(nodes, what[1], x, member, row, objects),)
+        if kind == "end":
+            return (row_node(nodes, x.rows_of(what[1]), getattr(row, what[1])),)
+        if kind == "fixed":
+            rows, index, skip = what[1:]
+            held = world.items[rows][skip:]
+            return (row_node(nodes, rows, held[index]) if held else None,)
+        return (of(nodes, x, member, row, objects),)
+
     def of(nodes: NodeSet, x: Any, member: str, row: int | None, objects: tuple[int, ...]) -> int:
-        if isinstance(x, Facts) and x.rows is not None and any(isinstance(s, Items) for _, s in nodes.parts):
-            return node[nodes.name, *identity(Items(x.rows), "", None, row, ())]
+        if isinstance(x, Facts) and x.rows is not None and nodes.by_row(x):
+            return row_node(nodes, x.rows, row)
+        if isinstance(x, (Items, RowActions)):
+            return row_node(nodes, x.rows, row)
         where = nodes.home_of(x, member) if isinstance(x, Facts) else None
         return node[nodes.name, *identity(x, member, where, row, objects)]
 
@@ -330,13 +506,16 @@ def evaluate(definition: Definition, world: World) -> Graph:
         rows = []
         for row, objects in items(world, x, member):
             values: list[int] = []
-            for kind, name_of_set in slots:
-                if kind == "node":
-                    values.append(of(definition.sets[name_of_set], x, member, row, objects))
-                else:
+            for kind, *what in slots:
+                if kind == "objects":
                     values += [world.objects] if uses else objects
-            rows.append(tuple(values))
+                else:
+                    values += slot(x, member, row, objects, kind, *what)
+            if None not in values:  # a tuple exists when every node it names does
+                rows.append(tuple(values))
         tuples[name] = rows
+    if not auxiliary and any(uses and tuples[name] for name, (_, _, _, uses) in relations.items()):
+        return evaluate(definition, world, True)
     targets: dict[int, str] = {}
     for group, name, x in definition.groups:
         nodes = definition.sets[name]
@@ -371,7 +550,7 @@ class Random:
     `refused` counts what was refused, `skipped` what the builder leaves to the binding of the definition, since it
     does not know the kind of a predicate that a definition names."""
 
-    def __init__(self, rng: Any, *, inputs: bool = True, actions: bool = True):
+    def __init__(self, rng: Any, *, inputs: bool = True, actions: bool = True, links: bool = False):
         self.rng = rng
         self.refused: collections.Counter[str] = collections.Counter()
         self.skipped = 0
@@ -384,9 +563,12 @@ class Random:
         self.keep_last, self.levels, self.log = rng.choice([1, 2, 3]), rng.choice([0, 1, 2]), None
         if inputs:
             self.states["words", "other"] = spec.input.state_words("other")
-            self.log = spec.input.sequence("log", keep_last=self.keep_last)
-            self.seen = self.log.signed_atom_masks("seen")
+            self.log = spec.input.rows("log", keep_last=self.keep_last)
+            self.seen = self.log.signed_masks("seen")
         self.sets: list[tuple[Any, NodeSet]] = []
+        self.links = links
+        if links:
+            self.rows_inputs()
         self.pool = {kind: [self.source(kind) for _ in range(5)] for kind in rng.sample([*FAMILIES, *CHANGING], 3)}
         self.facts = [pair for pairs in self.pool.values() for pair in pairs]
         for k in range(rng.randint(1, 3)):
@@ -399,6 +581,8 @@ class Random:
         for name, (handle, x) in zip(("move", "event"), self.items[len(self.facts):]):
             if rng.random() < 0.7:
                 self.entities(name, handle, [(name, x)])
+        if links:
+            self.references()
         for k, (handle, x) in enumerate(self.items):
             self.relations_of(k, handle, x)
         for _, nodes in self.sets:
@@ -453,8 +637,8 @@ class Random:
         elif choice < 0.75 and self.log is not None and words:
             mask = "items", "log", sign
         handle = literals(mask) if literal(mask) else self.states[mask].facts(what, **arity)
-        x = Facts(predicates, family, frozenset({(mask, True)}), sign if literal(mask) else 0,
-                  "log" if mask[0] == "items" else None)
+        x = Facts(predicates, family, frozenset({(mask, True)}), sign if literal(mask) else 0, rows_of(mask),
+                  self.skip if rows_of(mask) == "spots" else 0)
         for _ in range(rng.randint(0, 3)):
             way = rng.choice(["&", "-", "literal", *(["true_in", "false_in"] if x.sign else [])])
             mask = rng.choice(states)
@@ -475,7 +659,9 @@ class Random:
 
             if self.both(declare, lambda x=x, t=(mask, positive): x.check(*t), []):
                 handle = made[0]
-                x = x._replace(terms=x.terms | {(mask, positive)}, sign=x.sign or (sign if literal(mask) else 0))
+                rows = x.rows or rows_of(mask)
+                x = x._replace(terms=x.terms | {(mask, positive)}, sign=x.sign or (sign if literal(mask) else 0),
+                               rows=rows, skip=self.skip if rows == "spots" else 0)
         return handle, x
 
     def entities(self, name: str, each: Any, parts: list[tuple[str, Any]]) -> None:
@@ -515,10 +701,12 @@ class Random:
         suffix = "{name}" if family else ""
         item = handle.item if isinstance(x, Items) else handle
         slots = []
-        if not isinstance(x, Items):
+        if not isinstance(x, (Items, Ends)):
             policy = self.rng.choice([None, None, *NULLARY])
             slots.append((("objects", policy), handle.objects if policy is None else handle.objects_as(policy)))
-        for handles, nodes in self.sets:
+        if self.links:
+            slots += self.links_of(k, handle, x, token, suffix)
+        for handles, nodes in self.sets if not isinstance(x, Ends) and not getattr(x, "ref", None) else []:
             name = f"one{k}_{nodes.name}_"
             if self.both(lambda: self.spec.relation(name + token, handle, handles[item]),
                          lambda: self.model.check_node(nodes, x), [x, *(s for _, s in nodes.parts)], members_of(x)):
@@ -527,8 +715,113 @@ class Random:
         self.rng.shuffle(slots)
         empty = isinstance(x, Facts) and not x.family and not ARITY[x.predicates[0]]
         if len(slots) > 1 or slots and not empty:  # a relation without slots is one of a state fact
+            slots = slots[:6]
             self.spec.relation(f"all{k}_" + token, handle, [slot for _, slot in slots])
             self.model.relations[f"all{k}_" + suffix] = x, [name for name, _ in slots]
+
+    def rows_inputs(self) -> None:
+        """Rows with states, and rows that name them, actions and nodes."""
+        rng, spec = self.rng, self.spec
+        self.keeps, self.skip = {name: rng.choice([None, 2, 3]) for name in ("spots", "edges")}, rng.choice([0, 0, 1])
+        spots, self.edges = (spec.input.rows(name, keep_last=keep) for name, keep in self.keeps.items())
+        self.spots, state = spots[self.skip:], spots.states("state")
+        self.about = spots.objects("about", 2)
+        self.columns: list[tuple[Any, Column]] = []
+        self.optional: dict[str, bool] = {}
+        whole = Items("spots"), spots
+        source = rng.choice([whole, (Items("spots", self.skip), self.spots)])
+        for name, (to, handle) in (("src", source), ("dst", whole), ("act", ("actions", spec.actions))):
+            self.optional[name] = rng.random() < 0.5
+            self.columns.append((self.edges.ref(name, handle, self.optional[name]), Column(name, "edges", to)))
+        src, dst = self.columns[0][0], self.columns[1][0]
+        self.states["row", "spots"] = state[self.spots] if self.skip else state
+        self.states["named", "edges", "src", "spots"] = state[src]
+        self.states["named", "edges", "dst", "spots"] = state[dst]
+        self.states["after", "actions"] = spec.actions.after
+
+    def references(self) -> None:
+        """Nodes of rows, references to node sets, and the items of rows that are no facts."""
+        rng, names = self.rng, tuple(ACTIONS)
+        did = self.edges.bindings("action").of(self.families["actions"])
+        if rng.random() < 0.8:
+            view = rng.choice([(self.spots, Items("spots", self.skip)), (self.edges, Items("edges"))])
+            for name, (handle, x) in (("spot", (self.spots, Items("spots", self.skip))), ("step", view)):
+                self.entities(name, handle, [(name, x)])
+        if rng.random() < 0.5:
+            self.entities("did", did, [("did", RowActions(names, "edges"))])
+        for handles, nodes in self.sets:
+            name = f"to_{nodes.name}"
+
+            def declare(handles: Any = handles, nodes: NodeSet = nodes, name: str = name) -> None:
+                ref = self.edges.ref(name, handles, self.optional[name])
+                self.columns.append((ref, Column(name, "edges", nodes.name)))
+
+            def check(nodes: NodeSet = nodes) -> None:
+                if nodes.keyed() is None:
+                    raise Refused("neither literals nor atoms")
+
+            self.optional[name] = rng.random() < 0.5
+            self.both(declare, check, [])
+        (src, to_src), (dst, to_dst) = self.columns[:2]
+        self.items += [(self.spots, Items("spots", self.skip)), (self.edges, Items("edges")),
+                       (did, RowActions(names, "edges")), (did.distinct(dst), RowActions(names, "edges", to_dst))]
+        a, b = rng.randint(0, 2), rng.randint(0, 2)
+        pair = self.edges.distinct(src, dst)
+        up = "edges", 0
+        self.items += [(self.spots.pairs(a, b), Ends("spots", self.skip, "pairs", (a, b))),
+                       (pair, Ends(*up, "distinct", (to_src, to_dst))),
+                       (pair.siblings(), Ends(*up, "siblings", (to_src, to_dst))),
+                       (pair.cousins(), Ends(*up, "cousins", (to_src, to_dst)))]
+
+    def links_of(self, k: int, handle: Any, x: Any, token: str, suffix: str) -> list[Any]:
+        """The slots over other rows, actions and nodes that a relation over a source can have, each in a relation of
+        its own, too."""
+        rows, out = getattr(x, "rows", None), []
+
+        def offer(name: str, slot: tuple[Any, ...], handles: Any, key: Any, check: Any, sources: list[Any]) -> None:
+            nodes = self.model.sets[slot[1]]
+            name = f"{name}{k}_{nodes.name}_"
+            if self.both(lambda: self.spec.relation(name + token, handle, handles[key()]), check,
+                         [*sources, *(s for _, s in nodes.parts)], members_of(x)):
+                self.model.relations[name + suffix] = x, [slot]
+                out.append((slot, handles[key()]))
+
+        def needs(holds: bool) -> None:
+            if not holds:
+                raise Refused("no reference to the set")
+
+        for handles, nodes in self.sets:
+            over = any(isinstance(s, Items) and s.rows == "spots" for _, s in nodes.parts)
+            for ref, column in self.columns if rows == "edges" and not isinstance(x, Ends) else []:
+                fits = column.to == nodes.name if isinstance(column.to, str) and column.to != "actions" else (
+                    over if column.to != "actions" else nodes.by_row(Items("actions")))
+                fits = fits and getattr(x, "ref", None) in (None, column)
+                offer(f"ref_{column.name}", ("ref", nodes.name, column), handles, lambda ref=ref: ref,
+                      lambda fits=fits: needs(fits), [])
+                if isinstance(x, Facts) and isinstance(column.to, Items):
+
+                    def check(nodes: NodeSet = nodes, column: Column = column) -> None:
+                        y = seen_from(x, column)
+                        kinds = [p for p in x.predicates if possible(x, KIND[p])]
+                        if not kinds:
+                            raise Refused("no item")
+                        needs(None not in [nodes.of_rows(y.rows).home_of(y, p) for p in kinds])
+
+                    offer(f"there_{column.name}", ("there", nodes.name, column), handles, lambda ref=ref: (ref, handle),
+                          check, [x])
+            if isinstance(x, Ends):
+                over_ends = over if x.kind != "pairs" else any(
+                    isinstance(s, Items) and s.rows == x.rows and s.skip <= x.skip for _, s in nodes.parts)
+                for side in ("left", "right"):
+                    offer(side, ("end", nodes.name, side), handles, lambda side=side: getattr(handle, side),
+                          lambda: needs(over_ends), [])
+            if self.rng.random() < 0.3:
+                index = self.rng.choice([0, -1])
+                offer("fixed", ("fixed", nodes.name, "spots", index, self.skip), handles, lambda: self.spots[index],
+                      lambda: needs(over), [])
+        if rows == "spots" and isinstance(x, (Items, Facts)):
+            out.append((("column", "about"), self.about))
+        return out
 
     def targets(self, group: str, name: str) -> None:
         """Every node of a set, or the nodes of the items of a random source, as a group of targets."""
@@ -577,6 +870,8 @@ class Call(NamedTuple):
     inputs: dict[str, Any]
     actions: bool
     worlds: list[World]
+    # of the rows: "padded", "ragged" or "ring", the room beyond the most rows, and a value of each column
+    forms: dict[str, tuple[str, int, dict[str, Any]]] = {}
 
     def arguments(self, first: int = 0, last: int | None = None) -> dict[str, Any]:
         """The arguments of `encode` for some of the rows."""
@@ -592,6 +887,10 @@ class Call(NamedTuple):
             log = self.inputs["log"]
             out["inputs"] = {"other": self.inputs["other"][rows], "log": {
                 "count": log["count"][rows], "seen": {sign: words[rows] for sign, words in log["seen"].items()}}}
+        for name, form in self.forms.items():
+            out["inputs"][name] = rows_arrays([world.rows[name] for world in self.worlds[rows]], *form)
+            if name == "spots" and form[0] == "ring":
+                out["inputs"][name]["first"] = np.array([world.first for world in self.worlds[rows]], np.int32)
         if self.actions:
             out["actions"] = rl.expand(table(), out["states"], ids)
         return out
@@ -626,6 +925,92 @@ def with_fixed(atoms: set[Atom], task_id: int) -> set[Atom]:
     return atoms | {(p, o) for p, rows in static.items() for o in rows} | {("reach", o) for o in reach} | lit
 
 
+def rows_arrays(graphs: list[list[dict[str, Any]]], form: str, room: int, columns: dict[str, Any]) -> dict[str, Any]:
+    """The arrays of an input of the rows of each graph. What lies past the rows of a graph is no valid value."""
+    count = np.array([len(rows) for rows in graphs], np.int32)
+    most = int(count.max(initial=0)) + room
+    every = [row["arrays"] for rows in graphs for row in rows]
+    first_rows = [(g, k) for g, rows in enumerate(graphs) for k in range(len(rows))]
+    out: dict[str, Any] = {"offsets": np.concatenate([[0], np.cumsum(count)]).astype(np.int32)}
+    head = np.arange(len(graphs), dtype=np.int32) % max(most, 1)
+    if form != "ragged":
+        out = {"count": count} | ({"head": head} if form == "ring" else {})
+
+    def column(values: list[Any], like: np.ndarray) -> np.ndarray:
+        if form == "ragged":
+            return np.array(values, like.dtype).reshape(len(values), *like.shape)
+        padded = np.full((len(graphs), most, *like.shape), -7 if like.dtype == np.int32 else ~np.uint64(0), like.dtype)
+        for (g, k), value in zip(first_rows, values):
+            padded[g, (k + head[g]) % most if form == "ring" else k] = value
+        return padded
+
+    for name, like in columns.items():
+        out[name] = column([values[name] for values in every], like)
+    return out
+
+
+def state_of(words: np.ndarray, task_id: int) -> set[Atom]:
+    """The atoms of a state from its words."""
+    held = {atom for atom, (slot, derived) in instance(task_id)[1].items()
+            if not derived and int(words[slot // 64]) >> slot % 64 & 1}
+    return with_fixed(held, task_id)
+
+
+def random_rows(rng: Any, definition: Random, call: Call, after: list[list[set[Atom]]]) -> None:
+    """Gives the worlds of a call rows of the two inputs of a definition with links, and the states of the actions."""
+    ids, width = call.task_ids.tolist(), table().label_width
+    form = rng.choice(["padded", "ragged", "ring"])
+    zero = np.zeros((), np.int32)
+    refs = {column.name: column for _, column in definition.columns}
+    call.forms["spots"] = form, rng.randint(0, 2), {
+        "state": np.zeros(table().words, np.uint64), "about": np.zeros(2, np.int32)}
+    call.forms["edges"] = rng.choice(["padded", "ragged", "ring"]), rng.randint(0, 2), {
+        **dict.fromkeys(refs, zero), "action.schema": zero, "action.binding": np.zeros(width, np.int32)}
+    for g, i in enumerate(ids):
+        world, (objects, slots, static) = call.worlds[g], instance(i)
+        universe = [a for a in sorted(slots) if KIND[a[0]] == "fluent"]
+        first = rng.choice([0, 3]) if form == "ring" else 0
+        spots = []
+        for _ in range(rng.choice([0, 1, 3, 5])):
+            held = {a for a in universe if rng.random() < 0.3}
+            about = tuple(rng.randrange(objects) for _ in range(2))
+            spots.append({"state": with_fixed(held, i), "about": about,
+                          "arrays": {"state": words_of([held], [i])[0], "about": about}})
+        choices: dict[str, list[Any]] = {}
+        for name, column in refs.items():
+            optional = [(None, -1)] if definition.optional[name] else []
+            if column.to == "actions":
+                choices[name] = [(k, k) for k in range(len(world.actions))]
+            elif isinstance(column.to, Items):
+                choices[name] = [(p, first + p) for p in range(len(spots))]
+                optional += [(None, first - 1)] if first else []
+            else:
+                literals = definition.model.sets[column.to].keyed() == "literals"
+                named = [(a, rng.randint(0, 3) if literals else 0, literals and rng.random() < 0.5)
+                         for a in sorted(slots)]
+                choices[name] = [(value, world.keys(*value)) for value in named]
+            choices[name] += optional
+        edges = []
+        for _ in range(rng.choice([0, 2, 4, 6]) if all(choices.values()) else 0):
+            row: dict[str, Any] = {}
+            arrays = dict.fromkeys(refs)
+            for name, offered in choices.items():
+                row[name], arrays[name] = rng.choice(offered)
+            schema = rng.randrange(-1, len(table().schema_names))
+            arity = int(table().schema_arities[schema]) if schema >= 0 else 0
+            did = tuple(rng.randrange(objects) for _ in range(arity))
+            row["action"] = (table().schema_names[schema], did) if schema >= 0 else None
+            arrays["action.schema"], arrays["action.binding"] = schema, (*did, *(-1,) * (width - arity))
+            edges.append({**row, "arrays": arrays})
+        world.rows.update(spots=spots, edges=edges, actions=[{"state": held} for held in after[g]])
+        for name, keep in definition.keeps.items():
+            count = len(world.rows[name])
+            world.items[name] = list(range(0 if keep is None else max(0, count - keep), count))
+        world.items["actions"] = [k for k, did in enumerate(world.actions) if world.actions.index(did) == k]
+        world.fixed.update((p, o) for p, rows in static.items() for o in rows)
+        call.worlds[g] = world._replace(first=first)
+
+
 def random_call(rng: Any, definition: Random, encoder: Any, graphs: int, *, fixed: bool = True) -> Call:
     """Random graphs for the encoder of a definition: arbitrary states, goals, subgoal layers and item masks. `fixed`:
     the goals and layers have static literals, too."""
@@ -638,7 +1023,8 @@ def random_call(rng: Any, definition: Random, encoder: Any, graphs: int, *, fixe
 
     states = {mask: fluents(rng.choice([0.2, 0.5])) for mask in (("state",), ("previous",), ("words", "other"))}
     words = {mask: words_of(atoms, ids) for mask, atoms in states.items()}
-    worlds = [World(instance(i)[0], {mask: with_fixed(atoms[g], i) for mask, atoms in states.items()}, {}, {}, [], None)
+    worlds = [World(instance(i)[0], {mask: with_fixed(atoms[g], i) for mask, atoms in states.items()}, {}, {}, [], None,
+                    {}, set())
               for g, i in enumerate(ids.tolist())]
 
     # goals and layers with literals of every kind, those of fixed truth included
@@ -654,7 +1040,8 @@ def random_call(rng: Any, definition: Random, encoder: Any, graphs: int, *, fixe
     as_literals = [[[source.tasks[i].literal(text(a) if sign > 0 else f"(not {text(a)})") for sign, atoms in
                      level.items() for a in sorted(atoms)] for level in row] for i, row in zip(ids.tolist(), goals)]
     inputs: dict[str, Any] = {}
-    call = Call(encoder, words["state",], ids, words["previous",], as_literals, inputs, encoder.schema.reads_actions, worlds)
+    call = Call(encoder, words["state",], ids, words["previous",], as_literals, inputs, encoder.schema.reads_actions,
+                worlds, {})
     constants: list[dict[Any, int]] = [{} for _ in worlds]
     arguments = call.arguments()
     for first, given in ((0, arguments["goals"]), (1, arguments.get("subgoals"))):
@@ -697,10 +1084,15 @@ def random_call(rng: Any, definition: Random, encoder: Any, graphs: int, *, fixe
             world.items["log"] = list(range(max(0, count[g] - definition.keep_last), count[g]))
             for sign in (1, -1):
                 world.item_masks["items", "log", sign] = [atoms[g] for atoms in seen[sign]]
+    after: list[list[set[Atom]]] = [[] for _ in worlds]
     if call.actions:
         rows = arguments["actions"]
+        states_after = np.asarray(rows.succ)
         offsets, schema, binding = (np.asarray(x).tolist() for x in (rows.offsets, rows.schema, rows.binding))
         for g, world in enumerate(worlds):
             for r in range(offsets[g], offsets[g + 1]):
                 world.actions.append((source.schema_names[schema[r]], tuple(o for o in binding[r] if o >= 0)))
+                after[g].append(state_of(states_after[r], int(ids[g])))
+    if definition.links:
+        random_rows(rng, definition, call, after)
     return call

@@ -183,7 +183,7 @@ void slice_graphs(const i32* node_offsets, u64 graphs, u32 members, std::vector<
 bool build_kin(const HPass& p, Member& m, u64 slot, HorizonGraph& h)
 {
     KinStore& store = *m.kin;
-    const u64 words = horizon_kin_words(h.count, h.edges);
+    const u64 words = kin_words(h.count, h.edges);
     const u64 at = store.words.size();
     store.at[slot] = at;
     store.words.resize(at + words);
@@ -197,7 +197,7 @@ bool build_kin(const HPass& p, Member& m, u64 slot, HorizonGraph& h)
         store.words.resize(at + words + far);
         h.kin = store.words.data() + at;
         h.far = h.kin + words;
-        horizon_kin_fill_far(h);
+        kin_fill_far(horizon_kin_view(h));
     }
     return true;
 }
@@ -411,7 +411,7 @@ void fill_range(const HPass& p, const FlatBuffers& b, u32 t)
         if (p.kin)
         {
             h.kin = m.kin->words.data() + m.kin->at[g - lo];
-            h.far = p.cousins ? h.kin + horizon_kin_words(h.count, h.edges) : nullptr;
+            h.far = p.cousins ? h.kin + kin_words(h.count, h.edges) : nullptr;
         }
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
         const HorizonEntities entities = horizon_entities(v, h, totals, entity);

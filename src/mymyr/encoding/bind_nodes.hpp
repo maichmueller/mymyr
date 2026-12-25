@@ -75,6 +75,13 @@ public:
                                           const std::string& what) const;
     /// The node cell over the rows of input `input` in declared set `collection`.
     [[nodiscard]] u32 row_cell(u32 collection, u32 input) const;
+    /// The index in BoundNodes::links of what the slot `projection` of a relation over operator `op` names: the node of
+    /// a row or of its action, of the literal that a column names, or of the item, a fact of `member`, in the row that
+    /// a column names.
+    [[nodiscard]] u32 name(const SpecProgram::Projection& projection, u32 op, const FamilyMember& member,
+                           const std::string& what);
+    /// Whether slot `projection` over operator `op` is such a node, and no node that an item's own place gives.
+    [[nodiscard]] bool is_named(const SpecProgram::Projection& projection, u32 op) const;
     [[nodiscard]] BoundNodes take() { return std::move(m_out); }
 
 private:
@@ -89,6 +96,8 @@ private:
         std::vector<u8> roles;
         std::vector<Conjunction> targets;
         std::vector<u8> groups;
+        u32 targets_from = SpecProgram::k_none;  // of rows: the first retained rows that are no targets, if some are
+                                                 // not
     };
 
     void add_preset(NodeKind kind);
@@ -97,9 +106,12 @@ private:
     void check_disjoint() const;
     void finish();
     Cell& facts_cell(u32 collection, const Home& home, const FamilyMember& member);
-    [[nodiscard]] const Cell* find_facts(u32 collection, NodeBlock block, const Conjunction& x,
-                                         const std::string& what) const;
+    /// The cell that has a node for every fact of `x`, null without one. `of_rows`: only one of the rows of an input.
+    [[nodiscard]] const Cell* find_facts(u32 collection, NodeBlock block, const Conjunction& x, const std::string& what,
+                                         bool of_rows = false) const;
     [[nodiscard]] std::string set_name(const Cell& cell) const;
+    /// The node cells [first, second) of the set of `projection`.
+    [[nodiscard]] std::pair<u32, u32> cells_of(const SpecProgram::Projection& projection) const;
     [[nodiscard]] u8 role(std::string_view name) const;
     [[nodiscard]] u8 group(std::string_view name) const;
 

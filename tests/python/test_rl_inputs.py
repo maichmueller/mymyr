@@ -37,14 +37,14 @@ def definition(capacity=3, keep_last=2, words=True, action=True, external=False)
     at = spec.state.facts("at", arity=1)
     moved = at - previous.facts("at", arity=1)
     spec.relation("arrived", each=moved, slots=moved.objects)
-    trace = spec.input.sequence("trace", keep_last=keep_last)
+    trace = spec.input.rows("trace", keep_last=keep_last)
     fields = {name: trace.field(name) for name in ("age", "clock", "stamp")}
     step = spec.entities("step", trace, fields=fields)
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
     if external:
-        candidates = spec.input.object_rows("candidates", arity=1)
-        spec.relation("candidate", each=candidates, slots=candidates.objects)
+        candidates = spec.input.rows("candidates")
+        spec.relation("candidate", each=candidates, slots=candidates.objects("objects"))
     spec.freeze()
     providers = {previous: rl.PreviousObservation(),
                  trace: rl.TransitionRecorder(capacity, fields={"age": "age", "clock": "clock", "stamp": "timestamp"},
@@ -171,11 +171,11 @@ def test_attachment_refusals(table):
     trace = spec.input["trace"]
     with pytest.raises(ValueError, match="required input 'trace'"):
         rl._inputs.attach({previous: rl.PreviousObservation()}, [encoder])
-    with pytest.raises(ValueError, match="provides a sequence input"):
+    with pytest.raises(ValueError, match="provides a rows input"):
         rl._inputs.attach({previous: rl.TransitionRecorder(2), trace: providers[trace]}, [encoder])
     with pytest.raises(ValueError, match="provides a state_words input"):
         rl._inputs.attach({previous: rl.PreviousObservation(), trace: rl.PreviousObservation()}, [encoder])
-    with pytest.raises(ValueError, match="declares"):
+    with pytest.raises(ValueError, match="the rows declare"):
         rl._inputs.attach({previous: rl.PreviousObservation(), trace: rl.TransitionRecorder(2, fields={"age": "age"})},
                           [encoder])
     # an equal definition is the same one (equal fingerprints); another one is refused
@@ -189,7 +189,7 @@ def test_attachment_refusals(table):
         rl._inputs.attach({previous: "previous", trace: providers[trace]}, [encoder])
     with pytest.raises(ValueError, match="capacity of at least 1"):
         rl.TransitionRecorder(0)
-    with pytest.raises(ValueError, match="maps sequence fields"):
+    with pytest.raises(ValueError, match="maps the columns"):
         rl.TransitionRecorder(2, fields={"dt": "steps"})
     # an encoder of keyword options has no inputs: handles of a definition do not belong to it
     with pytest.raises(ValueError, match="another definition"):
@@ -199,7 +199,7 @@ def test_attachment_refusals(table):
 def gripper_trace(fields=("age",), optional=False, keep_last=2):
     """A definition over gripper's robot with a trace of the int32 fields ``fields`` (and nothing else)."""
     spec = encoding.EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=keep_last, optional=optional)
+    trace = spec.input.rows("trace", keep_last=keep_last, optional=optional)
     step = spec.entities("step", trace,
                          fields={name: trace.field(name) for name in fields})
     pair = trace.pairs(0, 1)
@@ -241,17 +241,17 @@ def test_attachments_over_the_definitions_of_several_domains(suite):
     with pytest.raises(ValueError, match="the input 'trace' is declared differently"):
         rl._inputs.attach({b.input["trace"]: rl.TransitionRecorder(3, fields={"age": "age"})}, mixed)
     rows = encoding.EncodingSpec()
-    named = rows.input.object_rows("previous", arity=1)
-    rows.relation("named", each=named, slots=named.objects)
+    named = rows.input.rows("previous")
+    rows.relation("named", each=named, slots=named.objects("objects"))
     rows.freeze()
     mixed = [encoding.FlatRelationEncoder(suite.tables[0], spec=a), encoding.FlatRelationEncoder(suite.tables[1], spec=rows)]
-    with pytest.raises(ValueError, match="'previous' is a state_words in one domain's definition and a object_rows"):
+    with pytest.raises(ValueError, match="'previous' is state_words in one domain's definition and rows"):
         rl._inputs.attach({a.input["previous"]: rl.PreviousObservation()}, mixed)
     pairs = []
     for arity in (1, 2):
         spec = encoding.EncodingSpec()
-        candidates = spec.input.object_rows("candidates", arity=arity)
-        spec.relation("candidate", each=candidates, slots=candidates.objects)
+        candidates = spec.input.rows("candidates")
+        spec.relation("candidate", each=candidates, slots=candidates.objects("objects", arity))
         spec.freeze()
         pairs.append(spec)
     mixed = [encoding.FlatRelationEncoder(t, spec=s) for t, s in zip(suite.tables, pairs)]
@@ -412,7 +412,7 @@ def encode_rollout(table, providers, steps, capacity, seed, observe):
 
 
 def test_host_providers_encode_like_explicit_arrays(table):
-    """An encoder reads the providers' arrays (the previous words, the trace's ring as a SequenceRing) as it reads the
+    """An encoder reads the providers' arrays (the previous words, the trace's ring as a RowRing) as it reads the
     oracle's plain arrays of the same window, oldest first: every observation and every final one, with rings that
     wrap and windows longer than the definition's keep_last."""
     spec, providers = definition(capacity=3)

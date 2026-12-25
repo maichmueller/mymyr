@@ -29,11 +29,11 @@ def worked_example(spec=None):
     new_on = on - previous.facts("on", arity=2)
     added = spec.relation("added_on", each=new_on, slots=new_on.objects)
 
-    candidates = spec.input.object_rows("candidates", arity=2)
-    spec.relation("proposed_support", each=candidates, slots=candidates.objects)
+    candidates = spec.input.rows("candidates")
+    spec.relation("proposed_support", each=candidates, slots=candidates.objects("objects", 2))
 
-    trace = spec.input.sequence("trace", keep_last=4)
-    dt = trace.field("dt", dtype="int32")
+    trace = spec.input.rows("trace", keep_last=4)
+    dt = trace.field("dt")
     step = spec.entities("step", trace, fields={"dt": dt})
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
@@ -93,13 +93,13 @@ def test_a_definition_refuses_constant_labels():
 def test_handles_are_typed_and_belong_to_one_definition():
     spec, added = worked_example()
     assert isinstance(spec.input["previous"], encoding.StateWords)
-    assert isinstance(spec.input["candidates"], encoding.ObjectRows)
-    assert isinstance(spec.input["trace"], encoding.SequenceInput)
+    assert isinstance(spec.input["candidates"], encoding.Rows)
+    assert isinstance(spec.input["trace"], encoding.Rows)
     assert spec.input["trace"].keep_last == 4
     view = spec.handle("view", "(state.facts(on/2) - previous.facts(on/2))")
     assert isinstance(view, encoding.Facts) and view.predicate == "on" and view.arity == 2
-    assert isinstance(spec.handle("view", "trace.pairs(0, 1)"), encoding.Pairs)
-    assert isinstance(spec.handle("field", "trace.dt"), encoding.SequenceField)
+    assert isinstance(spec.handle("view", "trace.pairs(0, 1)"), encoding.Ends)
+    assert isinstance(spec.handle("field", "trace.dt"), encoding.Field)
     assert spec.relation("added_on") == added and hash(spec.relation("added_on")) == hash(added)
     assert added.kind == "relation" and added.key == "added_on" and added.spec == spec
     assert {added: 1}[spec.relation("added_on")] == 1
@@ -149,24 +149,24 @@ def test_the_fingerprint_is_the_logical_identity_of_a_definition():
     # declaration order does not matter, slot order does
     a, _ = worked_example()
     b = EncodingSpec()
-    trace = b.input.sequence("trace", keep_last=4)
+    trace = b.input.rows("trace", keep_last=4)
     step = b.entities("step", trace, fields={"dt": trace.field("dt")})
     back = trace.pairs(2, 0)
     b.relation("two_steps_back", each=back, slots=step[back.left] + step[back.right])
     pair = trace.pairs(0, 1)
     b.relation("next_step", each=pair, slots=[step[pair.left], step[pair.right]])
-    candidates = b.input.object_rows("candidates", arity=2)
-    b.relation("proposed_support", each=candidates, slots=candidates.objects)
+    candidates = b.input.rows("candidates")
+    b.relation("proposed_support", each=candidates, slots=candidates.objects("objects", 2))
     new_on = b.state.facts("on", arity=2) - b.input.state_words("previous").facts("on", arity=2)
     b.relation("added_on", each=new_on, slots=new_on.objects)
     assert a.canonical == b.canonical and a.fingerprint == b.fingerprint
     swapped = EncodingSpec()
-    trace = swapped.input.sequence("trace", keep_last=4)
+    trace = swapped.input.rows("trace", keep_last=4)
     step = swapped.entities("step", trace)
     pair = trace.pairs(0, 1)
     swapped.relation("next_step", each=pair, slots=(step[pair.right], step[pair.left]))
     straight = EncodingSpec()
-    trace = straight.input.sequence("trace", keep_last=4)
+    trace = straight.input.rows("trace", keep_last=4)
     step = straight.entities("step", trace)
     pair = trace.pairs(0, 1)
     straight.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
@@ -198,7 +198,7 @@ def test_equal_definitions_and_their_handles_compare_and_hash_by_value():
     assert other != spec and other.relation("next_step") != spec.relation("next_step")
     assert spec != "spec" and spec.relation("next_step") != "next_step"
     with pytest.raises(ValueError, match="frozen"):
-        twin.input.sequence("late", keep_last=1)
+        twin.input.rows("late", keep_last=1)
 
 
 def test_a_definition_round_trips_through_its_dict_json_and_pickle():
@@ -267,14 +267,14 @@ def test_a_custom_definition_needs_its_inputs(blocks):
     encoder = FlatRelationEncoder(blocks, spec=spec)
     with pytest.raises(ValueError, match="the input 'candidates' is required"):
         encoder.encode([blocks.initial_state])
-    with pytest.raises(ValueError, match=r"input_shapes\['candidates'\]: K, its rows"):
+    with pytest.raises(ValueError, match=r"input_shapes\['candidates'\]: the most rows of a graph"):
         encoder.capacity_bounds(blocks, 4)
     # the device path reads the definition's inputs and collections from the signature
     from mymyr.encoding._device import layout_of
 
     layout = layout_of(encoder)
-    assert layout.inputs == (("candidates", "object_rows", 2, ()), ("previous", "state_words", 0, ()),
-                             ("trace", "sequence", 0, (("dt", "int32"),)))
+    assert layout.inputs == (("candidates", "objects", 2, ()), ("previous", "state_words", 0, ()),
+                             ("trace", "rows", 0, (("dt", "int32"),)))
     assert layout.collections == (("step", ("dt",), ("step_offsets", "step_entity", "step_dt")),)
     assert layout.collections[0].offsets == "step_offsets" and layout.collections[0].values == {"dt": "step_dt"}
 
@@ -294,11 +294,11 @@ def test_explain_shows_the_source_slots_operator_and_bound_of_each_relation(bloc
     assert added.max_tuples == on.max_tuples > 0  # the instance's slots of on
     support = x.relation("proposed_support")
     assert (support.op, support.bound, support.max_tuples) == (
-        "object_rows", "min(count[candidates], K[candidates])", None)
+        "row_items", "min(count[candidates], K[candidates])", None)
     next_step = x.relation("next_step")
     assert next_step.slots == ("step[left]", "step[right]")
     assert (next_step.op, next_step.kernel, next_step.bound, next_step.max_tuples) == (
-        "sequence_pairs", "left_right", "max(min(count[trace], 4) - 1, 0)", 3)
+        "row_pairs", "left_right", "max(min(count[trace], 4) - 1, 0)", 3)
     assert x.relation("two_steps_back").max_tuples == 2
     assert [i.name for i in x.inputs] == ["candidates", "previous", "trace"]
     assert [a["name"] for a in x.inputs[2].arrays] == ["trace.count", "trace.head", "trace.dt"]
@@ -398,7 +398,7 @@ def test_a_reordered_domain_binds_to_the_same_ids_and_fingerprint(tmp_path):
 
 def test_a_suite_binds_one_definition_to_each_domain():
     spec = EncodingSpec.preset(goal_derivations=())
-    trace = spec.input.sequence("trace", keep_last=3)
+    trace = spec.input.rows("trace", keep_last=3)
     step = spec.entities("step", trace)
     pair = trace.pairs(0, 1)
     link = spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
@@ -427,9 +427,9 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
     from mymyr.encoding import NameTemplate
 
     def events(spec):
-        trace = spec.input.sequence("trace", keep_last=2)
+        trace = spec.input.rows("trace", keep_last=2)
         step = spec.entities("step", trace)
-        return trace.signed_atom_masks("seen"), trace.tagged_bindings("did"), step
+        return trace.signed_masks("seen"), trace.bindings("did"), step
 
     spec = EncodingSpec()
     seen, did, step = events(spec)
@@ -441,7 +441,7 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
     rows = seen.facts(fluent, +1)
     spec.relation(name, each=rows, slots=(step[rows.item], rows.objects))
     family = spec.each_normalized_action_family()
-    actions = did.bindings(family)
+    actions = did.of(family)
     spec.relation(family.qualified_name + "!", each=actions, slots=(step[actions.item], actions.objects))
     schema = FlatRelationEncoder(blocks, spec=spec).schema
     assert {"now+on", "now+clear", "now+holding", "now+handempty", "now+ontable", "stack!", "pick-up!"} <= set(
@@ -466,9 +466,9 @@ def test_families_expand_per_domain_member_and_their_names_must_not_collide(bloc
         FlatRelationEncoder(blocks, spec=preset)
 
     roles = EncodingSpec()
-    trace = roles.input.sequence("trace", keep_last=2)
+    trace = roles.input.rows("trace", keep_last=2)
     marked = roles.entities("mark_target", trace)
-    event_relations(roles, marked, trace.signed_atom_masks("seen"), None,
+    event_relations(roles, marked, trace.signed_masks("seen"), None,
                     names=EventNames(literal=lambda p, sign: f"seen{sign}" + p.name,
                                      action=lambda a: a.qualified_name, group="mark"), targets=True)
     with pytest.raises(ValueError, match="the entity role 'mark_target' of the targets"):
@@ -490,7 +490,7 @@ def test_every_array_of_a_collection_has_a_name_no_other_array_has():
     second is declared, naming both; names that merely prefix each other are fine."""
     for field_first in (True, False):
         spec = EncodingSpec()
-        s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
+        s1, s2 = spec.input.rows("s1", keep_last=3), spec.input.rows("s2", keep_last=3)
 
         def a():
             spec.entities("a", s1, fields={"b_offsets": s1.field("x")})
@@ -504,7 +504,7 @@ def test_every_array_of_a_collection_has_a_name_no_other_array_has():
         with pytest.raises(ValueError, match=f"two arrays are named 'a_b_offsets': {owners}; rename one of them"):
             (ab if field_first else a)()
     spec = EncodingSpec()
-    s1, s2 = spec.input.sequence("s1", keep_last=3), spec.input.sequence("s2", keep_last=3)
+    s1, s2 = spec.input.rows("s1", keep_last=3), spec.input.rows("s2", keep_last=3)
     spec.entities("a_b", s2, fields={"y": s2.field("y")})
     with pytest.raises(ValueError, match="two arrays are named 'a_b_entity': the field 'b_entity' of node set 'a' "
                                          "and the entity ids of node set 'a_b'"):
@@ -512,7 +512,7 @@ def test_every_array_of_a_collection_has_a_name_no_other_array_has():
     with pytest.raises(ValueError, match="two arrays are named 'a_b_y'"):
         spec.entities("a", s1, fields={"b_y": s1.field("x")})
     spec.entities("a", s1, fields={"b_x": s1.field("x")})
-    s3 = spec.input.sequence("s3", keep_last=3)
+    s3 = spec.input.rows("s3", keep_last=3)
     with pytest.raises(ValueError, match="the field 'objects' of node set 'num' gives the output num_objects, an "
                                          "array of every batch"):
         spec.entities("num", s3, fields={"objects": s3.field("x")})
@@ -522,7 +522,7 @@ def test_a_collection_array_cannot_take_the_name_of_an_attribute_of_a_batch():
     """No collection array takes the name of an attribute of the host, device or JAX batch (such as device_sizes, the
     size words of a batch encoded with capacities): the attribute would shadow the array or the array the attribute."""
     spec = EncodingSpec()
-    s = spec.input.sequence("s", keep_last=3)
+    s = spec.input.rows("s", keep_last=3)
     with pytest.raises(ValueError, match="two arrays are named 'device_sizes': the field 'sizes' of node set "
                                          "'device' and the batch's own device_sizes; rename the node set or its "
                                          "field"):

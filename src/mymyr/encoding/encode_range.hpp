@@ -48,6 +48,8 @@ struct FlatPass
     // a custom schema: its definition's cells, inputs and collections
     bool custom = context.schema().custom();
     const detail::SpecCall& call = s.call;
+    // the call is encoded by the executor of row links (detail/row_links.hpp)
+    bool links = custom && s.links;
     // the definition has node cells or general cells: the words of their counts of one graph, behind its cells' counts
     bool sets = custom && call.custom.nodes != nullptr;
     u32 set_counts = sets ? 2u * call.custom.num_node_cells : 0u;
@@ -79,6 +81,19 @@ struct FlatPass
                                             in.subgoals.layers != 0 && in.subgoals.derived_pos != nullptr))
             return nullptr;
         return (in.previous_derived ? in.previous_derived : s.previous_derived.get()) + g * s.previous_derived_stride;
+    }
+
+    /// Gives `linked`, a member's copy of the call, room for the tables of graph g (SpecCall::links). False if they
+    /// pass 32 bits.
+    bool bind_link_tables(detail::SpecCall& linked, u64 g, Member& m) const
+    {
+        const u64 words = detail::link_words(call, detail::reference_rows(in.actions, g), g);
+        if (words > std::numeric_limits<u32>::max())
+            return false;
+        if (m.links.size() < words)
+            m.links.resize(words);
+        linked.links = m.links.data();
+        return true;
     }
 
     /// Calls `fn` with what the passes are instantiated for: the RowParts of the call's rows, the lanes beyond the
@@ -149,16 +164,16 @@ struct FlatPass
             const u32 slots = context.table().task(instance_of(g))->atoms().fluent_slots();
             map_fluent_words(map, {row.atoms, in.states.words}, {mapped.data(), v.words}, slots);
             row.atoms = mapped.data();
-            if constexpr (has_previous(Rows))
+            if (has_previous(Rows) && in.previous.data)
             {
                 map_fluent_words(map, {in.previous.row(g), in.previous.words}, {mapped.data() + v.words, v.words},
                                  slots);
                 row.previous = mapped.data() + v.words;
             }
         }
-        else if constexpr (has_previous(Rows))
+        else if (has_previous(Rows) && in.previous.data)
             row.previous = in.previous.row(g);
-        if constexpr (has_previous(Rows))
+        if (has_previous(Rows) && in.previous.data)
             row.previous_derived = previous_derived_of(g, v);
         if constexpr (Lanes)
             if (in.states.numeric_words != 0)
@@ -308,8 +323,10 @@ void count_range(const FlatPass& p, u32 t)
     {
         m.custom_totals.assign(hi - lo, detail::CustomTotals{0, 0, 0, 0, 0});
         m.collection_totals.assign(p.call.num_collections, 0);
-        m.bad_input = k_none;
+        m.bad_input = m.too_many = k_none;
     }
+    [[maybe_unused]] detail::SpecCall linked = p.call;
+    const detail::SpecCall& call = has_links(Rows) ? linked : p.call;
     if (p.starts_stride)
     {
         m.action_starts.resize((hi - lo) * p.starts_stride);
@@ -346,11 +363,19 @@ void count_range(const FlatPass& p, u32 t)
         if (has_layers(Rows) && refuse_layers(p, m, v, g))
             continue;
         if constexpr (Custom)
-            if (refuse_inputs(p.call, v, g))
+        {
+            if (has_links(Rows) ? refuse_links(p.call, v, p.in.actions, g) : refuse_inputs(p.call, v, g))
             {
                 m.bad_input = std::min(m.bad_input, g);
                 continue;
             }
+            if constexpr (has_links(Rows))
+                if (!p.bind_link_tables(linked, g, m))
+                {
+                    m.too_many = std::min(m.too_many, g);
+                    continue;
+                }
+        }
         detail::RowLayers layers;
         const detail::RowInput input = p.row_input<Rows, Lanes>(
             g, v, p.starts_stride ? m.action_starts.data() + (g - lo) * p.starts_stride : nullptr,
@@ -376,6 +401,29 @@ void count_range(const FlatPass& p, u32 t)
                 evaluate(input.previous,
                          p.in.previous.numeric_words != 0 ? p.in.previous.row(g) + p.in.previous.words : nullptr,
                          p.s.previous_derived.get() + g * p.s.previous_derived_stride, p.s.previous_derived_stride);
+        if constexpr (has_links(Rows))
+        {
+            const u64 atoms = bits::words_for(v.derived_slots);
+            for (const auto& [k, f, derived] : p.s.evaluated)
+            {
+                const detail::InputView& rows = p.call.inputs[k];
+                const StateColumn& column = rows.states[f];
+                for (u32 r = 0, count = atoms != 0 ? detail::link_count(rows, g) : 0u; r < count; ++r)
+                {
+                    const u64 at = detail::link_row(rows, g, r);
+                    evaluate(column.words + at * column.stride, nullptr, derived + at * column.derived_stride,
+                             column.derived_stride);
+                }
+            }
+            if (p.s.evaluate_after && atoms != 0)
+                for (i32 r = p.in.actions->offsets[g]; r < p.in.actions->offsets[g + 1]; ++r)
+                {
+                    const u64* state = p.call.succ + static_cast<u64>(r) * p.call.succ_stride;
+                    const u64 stride = p.call.succ_derived_stride;
+                    evaluate(state, p.in.actions->numeric_words != 0 ? state + p.in.actions->words : nullptr,
+                             p.s.after_derived.data() + static_cast<u64>(r) * stride, stride);
+                }
+        }
         if (has_layers(Rows) && input.layers)
             p.bind_levels(v, input, layers, m.effective);
         const detail::CellList cells = detail::cell_list<Rows>(v, input);
@@ -407,8 +455,13 @@ void count_range(const FlatPass& p, u32 t)
                 detail::BoundItems bound;
                 bound.input = detail::k_unbound;
                 m.custom_totals[g - lo] = detail::count_custom_graph<Rows, Sets>(
-                    totals, p.call, instance, v, input, g, counts, m.virtual_scratch.data(), bound);
+                    totals, call, instance, v, input, g, counts, m.virtual_scratch.data(), bound);
             }
+        }
+        if (has_links(Rows) && (totals.flags & detail::k_graph_too_many_pairs) != 0u)
+        {
+            m.too_many = std::min(m.too_many, g);
+            continue;
         }
         if (totals.flags & (detail::k_graph_bad_row | detail::k_graph_bad_goal | detail::k_graph_bad_action_order |
                             detail::k_graph_bad_action_label | detail::k_graph_bad_layers |
@@ -465,8 +518,7 @@ void count_range(const FlatPass& p, u32 t)
                         m.collection_totals[cell.collection] += cell_counts[cells.count + custom.count + 2 * k];
             for (u32 k = 0; k < p.call.num_collections; ++k)
                 if (!Sets || p.call.collections[k].input != detail::k_no_node_input)
-                    m.collection_totals[k] +=
-                        detail::sequence_window(p.call.inputs[p.call.collections[k].input], g).used;
+                    m.collection_totals[k] += detail::collection_rows<Rows>(p.call, k, g);
             if (p.relation_major)
                 for (u32 i = 0; i < custom.count; ++i)
                     m.tally[custom.cells[i].relation] += cell_counts[cells.count + i];

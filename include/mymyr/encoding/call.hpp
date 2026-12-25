@@ -6,7 +6,7 @@
 // the schema's logical signature (logical_signature), a presence bitmap and the form of the framework's arrays:
 //
 //   operands  the present operands of the logical signature, in its order (the core arrays, then the definition's
-//             inputs by name: a sequence's count, ring head and fields by name), then with CallForm::live the live
+//             inputs by name: of rows the count, ring head and columns by name), then with CallForm::live the live
 //             rows. An absent operand is not passed; a present one may have extent 0 along any axis (an empty array).
 //             Each presence bitmap is its own variant.
 //   words     the u64 words of the word operands (states, derived words, the goal, subgoal and history masks and the

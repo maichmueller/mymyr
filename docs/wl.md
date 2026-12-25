@@ -101,9 +101,9 @@ house = mymyr.Task(mymyr.Domain.from_string("""
     """).instantiate_string("""
     (define (problem p) (:domain house) (:objects back) (:init (open left)) (:goal (open right)))"""))
 marked = encoding.EncodingSpec()
-is_open, left = marked.state.facts("open", arity=1), marked.input.object_rows("left", arity=1, optional=True)
+is_open, left = marked.state.facts("open", arity=1), marked.input.rows("left", optional=True)
 marked.relation("open", each=is_open, slots=is_open.objects)
-marked.relation("left", each=left, slots=left.objects)
+marked.relation("left", each=left, slots=left.objects("objects"))
 marks = encoding.FlatRelationEncoder(house, spec=marked)
 
 doors = [house.initial_state, *house.successor_states(house.initial_state)]  # left is open, right is open
@@ -122,7 +122,7 @@ one are two graphs. Leave values out with `ignore` where your network does not r
 
 ```python
 trace_spec = encoding.EncodingSpec()
-trace = trace_spec.input.sequence("trace", keep_last=2)
+trace = trace_spec.input.rows("trace", keep_last=2)
 trace_spec.entities("step", trace, fields={"dt": trace.field("dt")})
 times = {"count": np.array([2, 2], np.int32), "dt": np.array([[-2, -1], [-7, -1]], np.int32)}
 timed = encoding.FlatRelationEncoder(task, spec=trace_spec).encode(states[[0, 0]], inputs={trace: times})

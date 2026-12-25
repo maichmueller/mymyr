@@ -101,9 +101,9 @@ def test_inputs_per_row_are_split_by_domain(sets):  # noqa: F811
 def suite_definition():
     """A definition that binds to every domain: candidate objects and a trace of steps linked to their successors."""
     spec = encoding.EncodingSpec.preset(**OPTIONS)
-    candidates = spec.input.object_rows("candidates", arity=1)
-    spec.relation("candidate", each=candidates, slots=candidates.objects)
-    trace = spec.input.sequence("trace", keep_last=3)
+    candidates = spec.input.rows("candidates")
+    spec.relation("candidate", each=candidates, slots=candidates.objects("objects"))
+    trace = spec.input.rows("trace", keep_last=3)
     step = spec.entities("step", trace, fields={"dt": trace.field("dt")})
     pair = trace.pairs(0, 1)
     spec.relation("next_step", each=pair, slots=(step[pair.left], step[pair.right]))
@@ -119,16 +119,16 @@ def definition_inputs(n, ring, seed=0):
     steps = rng.integers(0, 5, n).astype(np.int32)
     dt = rng.integers(0, 50, (n, 4)).astype(np.int32)
     head = rng.integers(0, 4, n).astype(np.int32)
-    trace = encoding.SequenceRing(steps, head, dt=dt) if ring else {"count": steps, "dt": dt}
+    trace = encoding.RowRing(steps, head, dt=dt) if ring else {"count": steps, "dt": dt}
     return {"candidates": (count, objects), "trace": trace}
 
 
 def rows_of(inputs, rows):
     out = {}
     for name, value in inputs.items():
-        if isinstance(value, encoding.SequenceRing):
-            out[name] = encoding.SequenceRing(value.count[rows], value.head[rows],
-                                              **{k: v[rows] for k, v in value.fields.items()})
+        if isinstance(value, encoding.RowRing):
+            out[name] = encoding.RowRing(value.count[rows], value.head[rows],
+                                         **{k: v[rows] for k, v in value.fields.items()})
         elif isinstance(value, dict):
             out[name] = {k: v[rows] for k, v in value.items()}
         else:

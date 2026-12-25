@@ -1093,6 +1093,105 @@ PredicateKind custom_kind(const detail::MaskExpression& e)
                                                      : PredicateKind::Fluent;
 }
 
+/// The kind of an input as the executors tell them apart (detail::k_input_*).
+u32 input_kind(const SpecProgram::Input& input)
+{
+    return input.kind == InputKind::StateWords ? detail::k_input_words
+           : input.list_arity() != 0           ? detail::k_input_rows
+                                               : detail::k_input_sequence;
+}
+
+/// The columns of the inputs of `program` for the executors (detail::LinkColumn), input after input; `nodes`: its
+/// cells.
+std::vector<detail::LinkColumn> link_columns(const SpecProgram& program, const BoundNodes& nodes)
+{
+    static_assert(static_cast<u32>(FieldType::Objects) == detail::k_column_objects &&
+                  static_cast<u32>(FieldType::Ref) == detail::k_column_ref &&
+                  static_cast<u32>(RefTarget::Nodes) == detail::k_ref_nodes);
+    std::vector<detail::LinkColumn> out;
+    for (const SpecProgram::Input& input : program.inputs)
+        for (const SpecProgram::Field& field : input.fields)
+        {
+            detail::LinkColumn column{static_cast<u32>(field.type), 0u, 0u, 0u, 0u, field.arity};
+            if (field.type == FieldType::Ref)
+            {
+                column.flags = static_cast<u32>(field.target) | (field.optional ? detail::k_ref_optional : 0u);
+                column.to = field.to;
+                column.of = field.from;
+            }
+            if (field.type == FieldType::Ref && field.target == RefTarget::Nodes)
+            {
+                column.of = 0;
+                for (u32 k = 0; k < nodes.cells.size(); ++k)
+                {
+                    const detail::NodeCell& cell = nodes.cells[k];
+                    const auto block = static_cast<detail::NodeBlock>(cell.block);
+                    if (field.preset ? cell.collection != detail::k_no_node_input ||
+                                           block != (*field.preset == NodeKind::Goal ? detail::NodeBlock::Goal
+                                                                                     : detail::NodeBlock::Subgoal)
+                                     : cell.collection != field.to)
+                        continue;
+                    if (column.of++ == 0)
+                        column.to = k;
+                    if (cell.kind == static_cast<u32>(detail::NodeCellKind::Facts) &&
+                        detail::literal_level(nodes.expressions[nodes.parts[cell.first_part].expression]) >= 0)
+                        column.literals = 1;
+                }
+                // the nodes of a goal are those of literals also in a domain where none has one
+                if (field.preset)
+                    column.literals = 1;
+            }
+            out.push_back(column);
+        }
+    return out;
+}
+
+/// The tables of the expressions and node cells of `nodes` (detail::node_tables). `links`: with what the executor of
+/// row links reads, the families of the action schemas `schemas`, the named nodes and the columns of the inputs.
+std::vector<u32> node_words(const SpecProgram& program, const BoundNodes& nodes, const rl::TaskTable& table, bool links)
+{
+    std::vector<u32> words(detail::k_node_header, 0);
+    const auto append = [&words]<class T>(const std::vector<T>& rows)
+    {
+        const u32 at = static_cast<u32>(words.size());
+        words.resize(at + rows.size() * (sizeof(T) / sizeof(u32)));
+        if (!rows.empty())
+            std::memcpy(words.data() + at, rows.data(), rows.size() * sizeof(T));
+        return at;
+    };
+    append(nodes.expressions);
+    const u32 at[] = {append(nodes.cells), append(nodes.parts), append(nodes.targets), append(nodes.schemas)};
+    words[detail::k_node_num_expressions] = static_cast<u32>(nodes.expressions.size());
+    words[detail::k_node_num_cells] = static_cast<u32>(nodes.cells.size());
+    words[detail::k_node_cells_at] = at[0];
+    words[detail::k_node_parts_at] = at[1];
+    words[detail::k_node_targets_at] = at[2];
+    words[detail::k_node_schemas_at] = at[3];
+    if (!links)
+        return words;
+    std::vector<u32> families(table.num_schemas());
+    for (u32 s = 0; s < families.size(); ++s)
+    {
+        families[s] = s;
+        for (u32 t = 0; t < s && families[s] == s; ++t)
+            if (table.schema_arities()[t] == table.schema_arities()[s] &&
+                table.schema_names()[t] == table.schema_names()[s])
+                families[s] = t;
+    }
+    words[detail::k_node_families_at] = append(families);
+    // where the names and each input's columns are, relative to the table
+    const u32 start = append(std::vector<u32>(program.inputs.size() + 1, 0));
+    words[detail::k_node_links_at] = start;
+    words[start] = append(nodes.links) - start;
+    u32 next = append(link_columns(program, nodes)) - start;
+    for (usize k = 0; k < program.inputs.size(); ++k)
+    {
+        words[start + 1 + k] = next;
+        next += static_cast<u32>(program.inputs[k].fields.size() * (sizeof(detail::LinkColumn) / sizeof(u32)));
+    }
+    return words;
+}
+
 /// The word source of a facts operator in instance-independent form (detail::k_words_*).
 u32 word_source(const SpecProgram::Operator& op, const ResolvedFacts& resolved)
 {
@@ -1182,9 +1281,34 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
         case SpecOp::ItemActions:
             cell.op = static_cast<u32>(CustomOp::ItemActions);
             cell.operand = op.input;
+            cell.operand2 = op.from;
             cell.a = executed.schemas_of[id];
             cell.b = cell.a + static_cast<u32>(custom->schemas.size());
             break;
+        case SpecOp::DistinctActions:
+        {
+            const SpecProgram::Operator& of = program.operators[op.a];
+            cell.op = static_cast<u32>(CustomOp::DistinctActions);
+            cell.operand = of.input;
+            cell.operand2 = of.from | op.field << detail::k_view_start_bits;
+            cell.a = executed.schemas_of[id];
+            cell.b = cell.a + static_cast<u32>(custom->schemas.size());
+            break;
+        }
+        case SpecOp::Distinct:
+        case SpecOp::Siblings:
+        case SpecOp::Cousins:
+        {
+            const SpecProgram::Operator& of = op.op == SpecOp::Distinct ? op : program.operators[op.a];
+            cell.op = static_cast<u32>(op.op == SpecOp::Distinct   ? CustomOp::Distinct
+                                       : op.op == SpecOp::Siblings ? CustomOp::Siblings
+                                                                   : CustomOp::Cousins);
+            cell.operand = of.input;
+            cell.operand2 = of.from;
+            cell.a = of.left;
+            cell.b = of.right;
+            break;
+        }
         case SpecOp::StateFacts:
         case SpecOp::InputFacts:
         case SpecOp::Difference:
@@ -1222,10 +1346,12 @@ CustomRows build_custom(const Executed& executed, const InstanceRows& rows,
         case SpecOp::Items:
             cell.op = static_cast<u32>(CustomOp::Items);
             cell.operand = op.input;
+            cell.operand2 = op.from;
             break;
         case SpecOp::Pairs:
             cell.op = static_cast<u32>(CustomOp::Pairs);
             cell.operand = op.input;
+            cell.operand2 = op.from;
             cell.a = op.left;
             cell.b = op.right;
             break;
@@ -1799,7 +1925,7 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
                     masks = static_cast<u32>(f);
                 else if (input.fields[f].type == FieldType::TaggedBinding)
                     binding = static_cast<u32>(f);
-            input_table.insert(input_table.end(), {static_cast<u32>(input.kind), input.arity, input.keep_last,
+            input_table.insert(input_table.end(), {input_kind(input), input.list_arity(), input.keep_last,
                                                    static_cast<u32>(input.fields.size()), masks, binding});
         }
         for (usize k = 0; k < program.collections.size(); ++k)
@@ -1831,7 +1957,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
         }
         // a relation of actions is a general cell, also in a definition without expressions and node sets
         const BoundNodes* nodes =
-            bound && (!bound->nodes().empty() || program.reads_actions()) ? &bound->nodes() : nullptr;
+            bound && (!bound->nodes().empty() || program.reads_actions() || program.has_links()) ? &bound->nodes()
+                                                                                                 : nullptr;
         context->m_input_driven = !nodes && std::ranges::all_of(program.relations, [&program](const SpecProgram::Relation& r)
         {
             const SpecOp op = program.operators[r.producer].op;
@@ -1842,26 +1969,12 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
         builder.add("custom_cell_info", rl::DType::U32, {static_cast<i64>(cell_info.size() / 4), 4}, cell_info);
         if (nodes)
         {
-            // the header with the place of each table, then the tables (detail::node_tables)
-            std::vector<u32> words(detail::k_node_header, 0);
-            const auto append = [&words]<class T>(const std::vector<T>& rows)
-            {
-                const u32 at = static_cast<u32>(words.size());
-                words.resize(at + rows.size() * (sizeof(T) / sizeof(u32)));
-                if (!rows.empty())
-                    std::memcpy(words.data() + at, rows.data(), rows.size() * sizeof(T));
-                return at;
-            };
-            append(nodes->expressions);
-            const u32 at[] = {append(nodes->cells), append(nodes->parts), append(nodes->targets), append(nodes->schemas)};
-            words[detail::k_node_num_expressions] = static_cast<u32>(nodes->expressions.size());
-            words[detail::k_node_num_cells] = static_cast<u32>(nodes->cells.size());
-            words[detail::k_node_cells_at] = at[0];
-            words[detail::k_node_parts_at] = at[1];
-            words[detail::k_node_targets_at] = at[2];
-            words[detail::k_node_schemas_at] = at[3];
+            const std::vector<u32> words = node_words(program, *nodes, *table, program.has_links());
             builder.add("custom_nodes", rl::DType::U32, {static_cast<i64>(words.size())}, words);
         }
+        if (bound && !program.has_links() &&
+            std::ranges::any_of(program.inputs, [](const SpecProgram::Input& x) { return x.kind == InputKind::Rows; }))
+            context->m_link_words = node_words(program, bound->nodes(), *table, true);
     }
     context->m_num_virtual = static_cast<u32>(virtual_relation.size());
     context->m_arrays = builder.build();
@@ -1869,6 +1982,12 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
     context->m_schema = std::move(schema);
     context->m_view = context->make_view(context->m_arrays.block());
     context->m_custom_view = context->make_custom_view(context->m_arrays.block());
+    context->m_link_view = context->m_custom_view;
+    if (!context->m_link_words.empty())
+    {
+        context->m_link_view.nodes = context->m_link_words.data();
+        context->m_link_view.num_node_cells = context->m_link_words[detail::k_node_num_cells];
+    }
     if (context->m_program)
         context->m_lean = detail::build_lean_program(*context);
     context->m_counter_bounds = counter_bounds_of(*context);
@@ -1894,7 +2013,7 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
     const ed::CustomView custom = context.custom_view();
     const std::span<const ed::NodeCell> node_cells = schema.nodes().cells;
     out.item_entities.assign(custom.num_inputs, 0);
-    u64 own_constants = 0;
+    u64 own_constants = 0, action_facts = 0;
     {
         // a constant literal has at most one node in each set, and so has an expansion row
         std::map<std::tuple<i32, u32, u32>, u64> literals;
@@ -1919,6 +2038,7 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
         // the nodes of the definition's sets: those of a graph, and those of an item of an input
         u64 own_entities = 0;
         std::vector<u64> per_item(custom.num_inputs, 0);
+        u64 per_action = 0;  // those of the facts of an expansion row
         std::vector<ed::InputView> one(custom.num_inputs, ed::InputView{});
         for (ed::InputView& input : one)
             input.extent = input.keep_last = 1;
@@ -1927,9 +2047,12 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
             if (cell.block != static_cast<u32>(ed::NodeBlock::Own))
                 continue;
             const u64 n = ed::node_cell_bound(custom, inst, cell, one.data(), false, [](const u32*, u32) { return 0u; });
-            u64& total = cell.input == ed::k_no_node_input ? own_entities : per_item[cell.input];
+            u64& total = cell.input == ed::k_no_node_input  ? own_entities
+                         : cell.input == ed::k_action_input ? per_action
+                                                            : per_item[cell.input];
             total = saturated_add(total, n);
         }
+        action_facts = std::max(action_facts, per_action);
         for (usize k = 0; k < per_item.size(); ++k)
             out.item_entities[k] = std::max(out.item_entities[k], per_item[k]);
         // every list a graph of the instance may use: with the instance's goal or its row's, with or without constant
@@ -1994,6 +2117,7 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
             }
     }
     out.constant_entities += own_constants;
+    out.row_entities = saturated_add(out.row_entities, action_facts);
     // the item cells of a definition: the slots of a cell of literals, one action of an ItemActions cell, per item
     out.item_cell.assign(custom.num_inputs, 0);
     for (u32 i = 0; context.program() && i < context.table().size(); ++i)
@@ -2006,7 +2130,9 @@ detail::CounterBounds EncodingContext::counter_bounds_of(const EncodingContext& 
                 out.item_cell[cell.operand] = std::max<u64>(out.item_cell[cell.operand], cell.b - cell.a);
             else if (cell.op == static_cast<u32>(ed::CustomOp::Expression))
             {
-                if (const u32 input = schema.nodes().expressions[cell.operand].input; input != ed::k_no_node_input)
+                if (const u32 input = schema.nodes().expressions[cell.operand].input; input == ed::k_action_input)
+                    out.row_cell = std::max<u64>(out.row_cell, cell.b - cell.a);
+                else if (input != ed::k_no_node_input)
                     out.item_cell[input] = std::max<u64>(out.item_cell[input], cell.b - cell.a);
             }
             else if (cell.op == static_cast<u32>(ed::CustomOp::ItemActions))
@@ -2034,6 +2160,10 @@ void EncodingContext::check_counters(u64 steps, u64 literals, u64 actions, std::
                                         "keep_last");
     // the expansion rows of a graph: its offsets are int32
     const u64 rows = std::min<u64>(actions, std::numeric_limits<i32>::max());
+    if (saturated_mul(rows, b.row_cell) > limit)
+        throw std::invalid_argument("mymyr: encoding: " + std::to_string(rows) + " expansion rows of up to " +
+                                    std::to_string(b.row_cell) + " facts of the state after each give a graph more "
+                                    "tuples of one relation" + bits() + ": give fewer rows");
     const u64 row_nodes = 1u + b.row_entities;
     u64 item_nodes = 0;
     for (usize k = 0; k < items.size() && k < b.item_entities.size(); ++k)

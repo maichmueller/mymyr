@@ -9,7 +9,7 @@ from typing import Any, Optional
 import torch
 from torch import Tensor
 
-from mymyr.encoding import SequenceRing
+from mymyr.encoding import RowRing
 from mymyr.rl._inputs import (
     Attachment,
     ExternalInput,
@@ -102,7 +102,7 @@ class TorchInputs:
         self.label_width = label_width
         recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
         if len(recorders) > _MAX_RINGS:
-            raise ValueError(f"mymyr: an environment records at most {_MAX_RINGS} sequence inputs")
+            raise ValueError(f"mymyr: an environment records at most {_MAX_RINGS} inputs of rows")
         has_previous = any(isinstance(a.provider, PreviousObservation) for a in attachments)
         i64 = dict(dtype=torch.int64, device=device)
         self.task = torch.full((n,), -1, dtype=torch.int32, device=device)
@@ -201,14 +201,15 @@ class TorchInputs:
 
 def map_arrays(fn: Callable[..., Any], value: Any, *others: Any) -> Any:
     """``value`` with ``fn(tensor, *tensors)`` in place of every tensor, in the containers an input takes: tuples (named
-    ones, a Trace among them), lists, mappings and a SequenceRing. ``others`` have the same structure: ``fn`` gets their
+    ones, a Trace among them), lists, mappings and a RowRing. ``others`` have the same structure: ``fn`` gets their
     tensors at the same place."""
     if isinstance(value, Tensor):
         return fn(value, *others)
-    if isinstance(value, SequenceRing):
-        return SequenceRing(map_arrays(fn, value.count, *(o.count for o in others)),
-                            map_arrays(fn, value.head, *(o.head for o in others)),
-                            **map_arrays(fn, value.fields, *(o.fields for o in others)))
+    if isinstance(value, RowRing):
+        return RowRing(map_arrays(fn, value.count, *(o.count for o in others)),
+                       map_arrays(fn, value.head, *(o.head for o in others)),
+                       map_arrays(fn, value.first, *(o.first for o in others)),
+                       **map_arrays(fn, value.fields, *(o.fields for o in others)))
     if isinstance(value, Mapping):
         return {k: map_arrays(fn, v, *(o[k] for o in others)) for k, v in value.items()}
     if isinstance(value, (tuple, list)):

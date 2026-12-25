@@ -38,19 +38,19 @@ inline constexpr std::array<std::pair<u32, Variant>, wl::k_steps> k_all_steps = 
      {3, Variant::Folklore}}};
 
 /// The rows of a call: per round the colours of the graphs, entities and tuples.
-struct Rows
+struct RoundRows
 {
     std::vector<Words> graph, entity, tuple;
 };
 
-inline Rows refine(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds,
+inline RoundRows refine(const wl::Rule& rule, const wl::BatchArrays& batch, ThreadPool& pool, u32 k, u32 rounds,
             const wl::Limits& limits = {}, Variant variant = Variant::Folklore)
 {
     // what the call leaves unwritten would stay 7
     Words graph((rounds + 1) * batch.graph_extent, 7), entity((rounds + 1) * batch.entities, 7),
         tuple((rounds + 1) * batch.tuples, 7);
     EXPECT_EQ(wl::refine(rule, batch, pool, k, variant, rounds, limits, graph.data(), entity.data(), tuple.data()), 0u);
-    Rows out;
+    RoundRows out;
     const auto cut = [&](const Words& all, u64 extent)
     {
         std::vector<Words> rows;

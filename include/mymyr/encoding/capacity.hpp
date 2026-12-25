@@ -53,8 +53,8 @@ struct CapacityBoundsOptions
     bool actions = true;
     /// With history: the most steps one row has (0: history_max_steps, which a schema that encodes every step must set).
     u64 history_steps = 0;
-    /// A custom schema: per input of its definition (SpecProgram::inputs order), the extent a call declares: K rows of
-    /// object rows, H items of a sequence (an entry for state words is ignored). Required when the definition has
+    /// A custom schema: per input of its definition (SpecProgram::inputs order), the extent a call declares: the
+    /// most rows that a graph has (an entry for state words is ignored). Required when the definition has
     /// inputs; empty otherwise.
     std::vector<u64> input_extents{};
 };

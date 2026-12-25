@@ -17,7 +17,7 @@ import pytest
 
 import mymyr
 from mymyr._core import _encoding
-from mymyr.encoding import EncodingSpec, FlatRelationEncoder, SequenceRing, _call
+from mymyr.encoding import EncodingSpec, FlatRelationEncoder, RowRing, _call
 
 from conftest import cuda_graph
 from test_encoding_relations import (  # noqa: F401 (table is a fixture)
@@ -129,7 +129,7 @@ def test_the_operands_of_a_template_refuse_an_unknown_input_as_those_of_the_enco
     encoder = FlatRelationEncoder(table, spec=spec)
     _, rows, ids, states, inputs = make_batch(table, 3, graphs=2)
     template = _call.template(encoder)
-    other = EncodingSpec().input.sequence("trace", keep_last=2)
+    other = EncodingSpec().input.rows("trace", keep_last=2)
     for key, message in (("nope", "the definition has no input 'nope'"), (other, "belongs to another definition")):
         errors = []
         for owner in (encoder, None):
@@ -140,14 +140,14 @@ def test_the_operands_of_a_template_refuse_an_unknown_input_as_those_of_the_enco
 
 
 @pytest.mark.parametrize("importer", ["host", "call", "device"])
-def test_a_sequence_that_is_none_of_its_forms_is_refused_with_every_form(table, importer):
-    """The host import, the device import and the call's placement name the same forms of a sequence input, the ring
-    layout as a SequenceRing or a recorder's mymyr.rl.Trace among them."""
+def test_rows_that_are_none_of_their_forms_are_refused_with_every_form(table, importer):
+    """The host import, the device import and the call's placement name the same forms of a rows input, the ring
+    layout as a RowRing or a recorder's mymyr.rl.Trace among them."""
     spec, _ = definition()
     encoder = FlatRelationEncoder(table, spec=spec)
     _, rows, ids, states, inputs = make_batch(table, 3, graphs=2)
     given = {**int32_inputs(inputs), "trace": 5}
-    with pytest.raises((TypeError, ValueError), match="the input 'trace' is a sequence") as error:
+    with pytest.raises((TypeError, ValueError), match="the input 'trace' is rows") as error:
         if importer == "host":
             encoder.encode(states, ids, inputs=given)
         elif importer == "call":
@@ -163,14 +163,14 @@ def test_a_sequence_that_is_none_of_its_forms_is_refused_with_every_form(table, 
                     return type(a)(on_device(x) for x in a)
                 if isinstance(a, dict):
                     return {k: on_device(v) for k, v in a.items()}
-                if isinstance(a, SequenceRing):
-                    return SequenceRing(on_device(a.count), on_device(a.head), **on_device(a.fields))
+                if isinstance(a, RowRing):
+                    return RowRing(on_device(a.count), on_device(a.head), **on_device(a.fields))
                 if not isinstance(a, np.ndarray):
                     return a
                 return torch.from_numpy(a.view(np.int64) if a.dtype == np.uint64 else a).to(device)
 
             encoder.encode(on_device(states), on_device(ids), inputs={k: on_device(v) for k, v in given.items()})
-    assert "mymyr.encoding.SequenceRing or a mymyr.rl.Trace" in str(error.value)
+    assert "mymyr.encoding.RowRing or a mymyr.rl.Trace" in str(error.value)
 
 
 @pytest.mark.parametrize("physical", [{}, {"layout": "relation", "index_dtype": "int64"}], ids=["graph", "relation"])
@@ -322,9 +322,9 @@ def without_rows(table, form):
         return (FlatRelationEncoder(table, spec=spec), states, ids, named(call_inputs(h, [], 4, 2, True, table.words)),
                 CAPS)
     spec = EncodingSpec()
-    events = spec.input.sequence("events", keep_last=2)
-    events.signed_atom_masks("seen")
-    events.tagged_bindings("did")
+    events = spec.input.rows("events", keep_last=2)
+    events.signed_masks("seen")
+    events.bindings("did")
     spec.entities("moment", events)
     encoder = FlatRelationEncoder(table, spec=spec)
     masks, bindings = np.zeros((0, 3, table.words), np.uint64), np.zeros((0, 3, 2), np.int32)
@@ -498,7 +498,7 @@ def test_concurrent_streams_with_their_own_arrays(table):
 def address_definition(fields, extra_input):
     """A definition whose inputs and collections pass 4 + 2 fields arrays (one more with ``extra_input``)."""
     spec = EncodingSpec()
-    seq = spec.input.sequence("seq", keep_last=2)
+    seq = spec.input.rows("seq", keep_last=2)
     named = {f"f{k:02d}": seq.field(f"f{k:02d}") for k in range(fields)}
     item = spec.entities("item", seq, fields=named)
     spec.relation("item_of", each=seq, slots=item[seq.item])
@@ -602,10 +602,10 @@ def jax_or_skip(platform):
 
 
 def jax_inputs(inputs):
-    """The inputs as plain arrays a JAX function takes (a dict per input: no SequenceRing, no handles)."""
+    """The inputs as plain arrays a JAX function takes (a dict per input: no RowRing, no handles)."""
     out = {}
     for key, value in int32_inputs(inputs).items():
-        if isinstance(value, SequenceRing):
+        if isinstance(value, RowRing):
             value = {"count": value.count, "head": value.head, **value.fields}
         elif isinstance(value, np.ndarray) and value.dtype == np.uint64:
             value = value.view(np.uint32)
@@ -662,14 +662,14 @@ def test_a_sequence_ring_is_a_jax_pytree(table, platform):
     leaves, structure = jax.tree_util.tree_flatten(batches[0][4]["trace"])
     assert len(leaves) == 4
     again = jax.tree_util.tree_unflatten(structure, leaves)
-    assert isinstance(again, SequenceRing) and list(again.fields) == ["act", "dt"]
+    assert isinstance(again, RowRing) and list(again.fields) == ["act", "dt"]
 
     def arguments(batch):
         _, _, ids, states, inputs = batch
         return states.view(np.uint32), ids, {**jax_inputs(inputs), "trace": inputs["trace"]}
 
     def encode(s, i, x):
-        assert isinstance(x["trace"], SequenceRing)
+        assert isinstance(x["trace"], RowRing)
         return ej.encode(encoder, s, i, inputs=x, capacities=caps)
 
     with jax.default_device(jax.devices(platform if platform == "cpu" else "gpu")[0]):
@@ -762,7 +762,7 @@ def test_jax_live_rows_of_a_definition_without_relations(table, platform):
     from mymyr.encoding import jax as ej
 
     spec = EncodingSpec()
-    trace = spec.input.sequence("trace", keep_last=KEEP)
+    trace = spec.input.rows("trace", keep_last=KEEP)
     spec.entities("step", trace, fields={"dt": trace.field("dt")})
     encoder = FlatRelationEncoder(table, spec=spec)
     rows = random_rows(table, random.Random("live-alone"), 7, 5, 1, picks=False)
@@ -866,7 +866,7 @@ def test_jax_collections_whose_names_prefix_each_other_and_handles_of_another_de
     encoder, rows, ids, states, inputs, expected = prefixed_call(table)
     device = jax.devices(platform if platform == "cpu" else "gpu")[0]
     other = EncodingSpec()
-    s1 = other.input.sequence("s1", keep_last=3)
+    s1 = other.input.rows("s1", keep_last=3)
     collection = other.entities("a", s1)
     relation = other.relation("r1", each=s1, slots=collection[s1.item])
     with jax.default_device(device):
