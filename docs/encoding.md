@@ -2092,7 +2092,8 @@ node that the atom of `x` has in the row that `ref` names.
 
 **Pairs by reference.** `rows.distinct(a, b)` are the distinct pairs of rows that two columns name, ascending; with a
 column of parents and one of children `.siblings()` are the pairs of different children of one parent and `.cousins()`
-those whose parents are siblings, as in the [rooted horizons](#rooted-horizons). `actions.distinct(ref)`, for the
+those whose parents are siblings, as in the [rooted horizons](#rooted-horizons) (a row that names itself is not its own
+parent; on a device the rows named need a column, whose extent bounds how many there are). `actions.distinct(ref)`, for the
 actions of rows, has one item per distinct (row named by `ref`, objects), whose node is `N[ref]`.
 
 ### Trees

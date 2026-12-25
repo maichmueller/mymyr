@@ -376,6 +376,37 @@ def test_device_streams_equal_one_encode(made, seed):
             same_batch(call.encode(), ring.flush(capacities=capacities))
 
 
+@pytest.mark.parametrize("column", [False, True])
+def test_kin_among_rows_need_a_bound_of_their_number(column):
+    """Rows without any column have no extent, so that no scratch holds their siblings: the calls and the streams of a
+    device say so, and take the rows with a column."""
+    dev = gpu()
+    spec = encoding.EncodingSpec()
+    rows, edges = spec.input.rows("rows"), spec.input.rows("edges")
+    node = spec.entities("row", rows, **({"fields": {"at": rows.field("at")}} if column else {}))
+    pair = edges.distinct(edges.ref("src", rows), edges.ref("dst", rows)).siblings()
+    spec.relation("sibling", pair, node[pair.left] + node[pair.right])
+    task = two_rooms()
+    encoder = FlatRelationEncoder(task, spec=spec)
+    states = np.asarray(task.encode([task.initial_state] * 2))
+    given = {"rows": {"count": np.array([3, 1], np.int32), **({"at": np.zeros((2, 3), np.int32)} if column else {})},
+             "edges": {"count": np.array([2, 0], np.int32), "src": np.zeros((2, 2), np.int32),
+                       "dst": np.array([[1, 2], [0, 0]], np.int32)}}
+    host = encoder.encode(states, inputs=given)
+    assert host.relation("sibling").counts().tolist() == [2, 0]
+    for capacities in (None, needed(host)):
+        call = to_device(states, dev), moved(given, lambda x: to_device(x, dev))
+        ring = encoder.device_stream(2, input_shapes={"rows": 3, "edges": 2})
+        ring.append(call[0], inputs=call[1])
+        for encode in (lambda: encoder.encode(call[0], inputs=call[1], capacities=capacities),  # noqa: B023
+                       lambda: ring.flush(capacities=needed(host))):  # noqa: B023
+            if column:
+                same_batch(host, encode())
+                continue
+            with pytest.raises(ValueError, match="mymyr: encoding: siblings or cousins are found among .* 'rows'"):
+                encode()
+
+
 def test_a_stream_takes_states_without_an_applicable_action():
     """An append whose expansion has no row, for an encoder that reads the states after the actions."""
     dev = gpu()

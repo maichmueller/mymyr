@@ -454,9 +454,6 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
             const bool first = encoding::has_first_operand(*program, static_cast<u32>(k));
             if (present(i))
                 arrays.items = input.fields.empty() ? k_fieldless_items : extent(i + (first ? 3 : 2), 1);
-            if (input.fields.empty() && ((facts.kin_nodes >> k) & 1u))
-                invalid("siblings or cousins are found among the rows of the input '" + input.name +
-                        "', which has no column whose extent bounds their number: give it one");
             extents[k] = arrays.items;
             bind(detail::Binding::InputCount, 0);
             bind(detail::Binding::InputHead, 0);

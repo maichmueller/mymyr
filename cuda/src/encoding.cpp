@@ -1018,6 +1018,10 @@ LinkScratch link_scratch(const encoding::SpecProgram& program, const EncodingFac
         encoding::InputArrays a = in.inputs[k];
         if (program.inputs[k].list_arity() != 0)
             a.items = a.rows;
+        if (program.inputs[k].fields.empty() && ((facts.kin_nodes >> k) & 1u) && (a.count || a.offsets))
+            throw std::invalid_argument("mymyr: encoding: siblings or cousins are found among the rows of the input '" +
+                                        program.inputs[k].name +
+                                        "', which has no column whose extent bounds their number: give it one");
         if (facts.link_row_words[k] != 0)
             out.words = add(out.words, mul(rows(a, in.graphs), facts.link_row_words[k]));
     }
