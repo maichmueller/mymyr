@@ -2,6 +2,7 @@
 // What the tests of the Weisfeiler-Leman refinement share: the host's calls with their results as rows, graphs with any
 // tuples as a batch, and the lanes of a device as threads.
 
+#include "lane_barrier.hpp"
 #include "matrix.hpp"
 
 #include "mymyr/encoding/detail/lanes.hpp"
@@ -15,7 +16,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -99,15 +99,10 @@ struct Crew
 {
     /// `on_sync` runs when all lanes have come to a sync().
     explicit Crew(u32 lanes, std::function<void()> on_sync = [] {})
-        : barrier(lanes, {std::move(on_sync)}), calls(lanes, 0), halves(4 * usize{lanes})
+        : barrier(lanes, std::move(on_sync)), calls(lanes, 0), halves(4 * usize{lanes})
     {
     }
-    struct Completion
-    {
-        std::function<void()> on_sync;
-        void operator()() noexcept { on_sync(); }
-    };
-    std::barrier<Completion> barrier;
+    LaneBarrier barrier;
     std::vector<u32> calls;                // of each lane, its sums and scans
     std::vector<std::atomic<u64>> halves;  // what each lane puts in: 32 bits of it below the call that they are for
 };

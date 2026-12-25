@@ -1,8 +1,8 @@
+#include "lane_barrier.hpp"
 #include "matrix.hpp"
 
 #include <algorithm>
 #include <array>
-#include <barrier>
 #include <map>
 #include <string>
 #include <thread>
@@ -71,7 +71,7 @@ public:
     static constexpr u32 k_lanes = 32;
     struct Shared
     {
-        std::barrier<> barrier;
+        mymyr::test::LaneBarrier barrier;
         std::array<u64, k_lanes> slots{};
         explicit Shared(u32 lanes) : barrier(lanes) {}
     };
