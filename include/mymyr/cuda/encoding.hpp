@@ -233,6 +233,9 @@ struct OutputLayout
 /// (the position among the state's rows). An append whose expansion rows do not fit, or whose expansion reports that it
 /// overflowed (status bit 0), sets status[2] without writing. The rows of an expansion that reports an invalid row, or
 /// whose offsets are not ranges of its rows, are copied with task id -1, which the encode reports as an invalid row.
+/// With `ring.after` (a schema that reads the states after the actions: rows for `actions.capacity` of them) the ring
+/// holds the states that its expansion rows lead to, which every append then gives, with their derived words if it
+/// holds those.
 void append_rows(const DeviceEncodeInput& input, const DeviceEncodeInput& ring, u64* status, cudaStream_t stream);
 /// Advances the head by the live rows modulo capacity, empties the ring, and clears the overflow flag.
 void clear_rows(u64* status, u64 capacity, cudaStream_t stream);
@@ -390,7 +393,9 @@ public:
     /// parameter budget, so it needs no device-side table of them. A state-words input has one array, a list of objects
     /// two (count, objects), other rows two plus those of their columns (count, ring head, columns), a collection two
     /// plus its exported fields (offsets, entity ids, fields). A definition with more is refused before any device
-    /// work.
+    /// work. A definition whose rows refer to each other, and any over ragged rows, passes the extents of its arrays
+    /// with them and has a limit of its own, above 190 words: a column takes one (states five, signed masks seven,
+    /// a tagged binding three), rows six more, state words three.
     [[nodiscard]] static u32 address_limit() noexcept;
 
     /// Each stream has its own scratch.
@@ -419,14 +424,23 @@ public:
     /// DerivedWords::Supplied, the scratch of encodes that pass their derived words (and those of their previous
     /// states, if the schema compares with them): smaller where a graph reads derived atoms (no room for their
     /// evaluation), equal otherwise.
-    [[nodiscard]] u64 scratch_bytes(const BatchShape& shape, DerivedWords derived = DerivedWords::Evaluated) const;
+    /// `links`: of a call of a definition whose rows refer to each other, or over ragged rows (link_scratch).
+    [[nodiscard]] u64 scratch_bytes(const BatchShape& shape, DerivedWords derived = DerivedWords::Evaluated,
+                                    const LinkScratch& links = {}) const;
+    /// What the call `in` needs of the scratch beside its batch shape, from the extents of its inputs and expansion
+    /// rows and from which of their derived words it gives (no array is read): zero but for a definition whose rows refer to
+    /// each other and for ragged rows.
+    [[nodiscard]] LinkScratch link_scratch(const DeviceEncodeInput& in) const;
+    [[nodiscard]] static LinkScratch link_scratch(const encoding::FlatEncoder& encoder, const DeviceEncodeInput& in);
     /// Sizes scratch without uploading a context or exporting a task. Uses the current CUDA device for the scan storage
     /// query.
     [[nodiscard]] static u64 scratch_bytes(const encoding::FlatEncoder& encoder, const BatchShape& shape,
-                                           DerivedWords derived = DerivedWords::Evaluated);
+                                           DerivedWords derived = DerivedWords::Evaluated,
+                                           const LinkScratch& links = {});
     /// The exact byte count for a held generation, including one held across refresh().
     [[nodiscard]] u64 scratch_bytes(const EncodingAcquisition& context, const BatchShape& shape,
-                                    DerivedWords derived = DerivedWords::Evaluated) const;
+                                    DerivedWords derived = DerivedWords::Evaluated,
+                                    const LinkScratch& links = {}) const;
     /// Whether the rows of some instance of `encoder` need their derived words supplied (DeviceEncodeInput::derived):
     /// their graphs read derived atoms (for rows without goal masks, with goal masks over the fluent slots, or with
     /// derived goal masks too; and with subgoal layers that have derived masks, or without) and the device cannot
@@ -439,8 +453,8 @@ public:
     /// Allocates only this stream's scratch, on the compute stream, and makes the stream wait for allocation.
     /// Smaller reservations retain the allocation. Refresh resizes existing workspaces when their cell bounds grow.
     /// A failed first reservation leaves the stream unreserved. The batch shape's graphs size the scratch; the other
-    /// fields size the output block of output_layout().
-    void reserve(const BatchShape& shape, cudaStream_t stream = nullptr);
+    /// fields size the output block of output_layout(). `links`: what the stream's calls need beside it (link_scratch).
+    void reserve(const BatchShape& shape, cudaStream_t stream = nullptr, const LinkScratch& links = {});
     void reserve(u64 max_graphs, cudaStream_t stream = nullptr);
     [[nodiscard]] BatchShape reserved(cudaStream_t stream = nullptr) const;
     /// Scratch bytes owned on this stream (outputs are owned by the caller).
@@ -525,8 +539,8 @@ private:
              const DeviceOutput& out, const LaunchConfig& launch) const;
     struct Workspace;
     [[nodiscard]] std::shared_ptr<Workspace> workspace(cudaStream_t stream) const;
-    void reserve_workspace(Workspace& workspace, const BatchShape& shape);
-    void reserve_locked(const BatchShape& shape, cudaStream_t stream);
+    void reserve_workspace(Workspace& workspace, const BatchShape& shape, const LinkScratch& links);
+    void reserve_locked(const BatchShape& shape, cudaStream_t stream, const LinkScratch& links);
 
     ContextPtr m_ctx;
     std::shared_ptr<const encoding::FlatEncoder> m_encoder;
@@ -571,7 +585,9 @@ struct RingSubgoals
 /// (DeviceEncodeInput::actions), with the overflow and invalid rows of append_rows. With a schema that compares the
 /// goals with a previous state (EncodingSchema::reads_previous) the ring holds it for each row and every append gives
 /// DeviceEncodeInput::previous, and with `derived` also `previous_derived`; without, a flush evaluates the derived
-/// words. Construct outside capture and keep the ring, encoder and stream alive through the final replay. All
+/// words. With a schema that reads the states after the actions (EncodingSchema::reads_after) the ring holds those of
+/// its expansion rows, and every append gives DeviceEncodeInput::after, and with `derived` also its derived words.
+/// Construct outside capture and keep the ring, encoder and stream alive through the final replay. All
 /// operations on one ring are ordered on its stream; independent rings may run concurrently. The mutable stream is
 /// host-only.
 class DeviceRowStream
@@ -581,7 +597,9 @@ public:
     /// rows of the input that the ring holds per row (state words: 0, the ring holds the table's words). The ring keeps
     /// each row's inputs: an append gives them in DeviceEncodeInput::inputs (at most as many rows, the table's words, a
     /// missing optional input empty), the rows of a ring in logical order, and a count or ring head the encode refuses
-    /// is kept as such a count.
+    /// is kept as such a count. Rows given by their offsets are stored padded, more of them in a graph than the ring
+    /// holds as a refused count. The serial numbers of rows that others refer to are kept (`first`, 0 where an append
+    /// gives none), and with `derived` the derived words of columns of states, which every append then gives.
     DeviceRowStream(ContextPtr context, std::shared_ptr<const encoding::FlatEncoder> encoder, u64 capacity,
                     cudaStream_t stream = nullptr, bool goals = false, bool derived = false, bool derived_goals = false,
                     u32 constant_literals = 0, const RingHistory& history = {},

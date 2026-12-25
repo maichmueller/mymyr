@@ -8,6 +8,7 @@
 #include "encoding_rows.hpp"
 #include "encoding_scratch.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -118,7 +119,8 @@ struct PreparedState
     DeviceEncodeInput in;  // the extents and strides of a call, its addresses null
     DeviceOutput out;      // the capacities of a call, its addresses null
     std::vector<encoding::InputArrays> inputs;
-    std::vector<u32> input_fields;       // the first field address of each input
+    std::vector<u32> input_fields;       // the first column of each input among those of all inputs
+    std::vector<encoding::StateColumn> states;  // [columns] the widths of the columns of states, their addresses null
     std::vector<u32> collection_fields;  // the first field address of each collection
     std::vector<u64> collection_capacities;
     std::vector<Binding> operands, results;
@@ -380,6 +382,11 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                 in.history.action_width = narrow(extent(i, 2), name);
                 break;
             case detail::Binding::ActionSchema: in.actions.capacity = extent(i, 0); break;
+            case detail::Binding::ActionSucc:
+                in.after.words = narrow(extent(i, 1), name);
+                in.after.stride = extent(i, 1);
+                break;
+            case detail::Binding::ActionSuccDerived: in.after.derived_stride = extent(i, 1); break;
             case detail::Binding::ActionBinding:
                 in.actions.capacity = extent(i, 0);
                 in.actions.label_width = narrow(extent(i, 1), name);
@@ -435,26 +442,55 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         }
         else if (input.list_arity() != 0)
         {
-            if (present(i + 1))
-                arrays.rows = extent(i + 1, 1);
+            const bool first = encoding::has_first_operand(*program, static_cast<u32>(k));
+            if (const usize objects = i + (first ? 2 : 1); present(objects))
+                arrays.rows = extent(objects, 1);
             extents[k] = arrays.rows;
             bind(detail::Binding::InputCount, 0);
+            if (first)
+                bind(detail::Binding::InputFirst, 0);
             bind(detail::Binding::InputObjects, 0);
         }
         else
         {
+            const bool first = encoding::has_first_operand(*program, static_cast<u32>(k));
             if (present(i))
-                arrays.items = input.fields.empty() ? k_fieldless_items : extent(i + 2, 1);
+                arrays.items = input.fields.empty() ? k_fieldless_items : extent(i + (first ? 3 : 2), 1);
+            if (input.fields.empty() && ((facts.kin_nodes >> k) & 1u))
+                invalid("siblings or cousins are found among the rows of the input '" + input.name +
+                        "', which has no column whose extent bounds their number: give it one");
             extents[k] = arrays.items;
             bind(detail::Binding::InputCount, 0);
             bind(detail::Binding::InputHead, 0);
+            if (first)
+                bind(detail::Binding::InputFirst, 0);
+            state->states.resize(input_fields + input.fields.size());
             for (usize f = 0; f < input.fields.size(); ++f)
             {
                 const u32 field = static_cast<u32>(f);
                 encoding::LayerInput& masks = arrays.masks;
                 switch (input.fields[f].type)
                 {
-                case encoding::FieldType::I32: bind(detail::Binding::InputField, field); break;
+                case encoding::FieldType::I32:
+                case encoding::FieldType::Ref:
+                case encoding::FieldType::Objects: bind(detail::Binding::InputField, field); break;
+                case encoding::FieldType::States:
+                {
+                    encoding::StateColumn& s = state->states[input_fields + f];
+                    if (present(i))
+                    {
+                        s.width = narrow(extent(i, 2), operands[i].name);
+                        s.stride = extent(i, 2);
+                    }
+                    bind(detail::Binding::InputStates, field);
+                    if (present(i))
+                    {
+                        s.derived_width = narrow(extent(i, 2), operands[i].name);
+                        s.derived_stride = extent(i, 2);
+                    }
+                    bind(detail::Binding::InputStatesDerived, field);
+                    break;
+                }
                 case encoding::FieldType::SignedMasks:
                     if (present(i))
                     {
@@ -478,12 +514,12 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                         arrays.binding_width = narrow(extent(i, 2), operands[i].name);
                     bind(detail::Binding::InputBinding, field);
                     break;
-                default: break;  // DeviceEncoder::check_schema refuses every other column
                 }
             }
-            input_fields += static_cast<u32>(input.fields.size());
         }
+        input_fields += static_cast<u32>(input.fields.size());
     }
+    state->states.resize(input_fields);
 
     // the results: the core arrays, each collection's, the static blocks' sizes, then the size words (logical_signature
     // order)
@@ -571,10 +607,43 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     // the scratch, laid out for the inputs' extents
     state->scratch_shape.graphs = G;
     std::optional<detail::CustomGraphBound> bound;
-    if (program)
+    const bool linked = program && program->has_links();
+    LinkScratch links;
+    if (linked)
+    {
+        // which of the arrays a call gives is known by their operands: any address stands for them
+        static constexpr u64 given = 0;
+        static constexpr i32 rows_given = 0;
+        std::vector<encoding::InputArrays> arrays = state->inputs;
+        std::vector<encoding::StateColumn> states = state->states;
+        for (usize i = core; i < operands.size(); ++i)
+        {
+            const detail::Binding& b = state->operands[i];
+            if (!present(i))
+                continue;
+            if (b.role == detail::Binding::InputCount)
+                arrays[b.index].count = &rows_given;
+            else if (b.role == detail::Binding::InputStates)
+                states[state->input_fields[b.index] + b.field].words = &given;
+            else if (b.role == detail::Binding::InputStatesDerived)
+                states[state->input_fields[b.index] + b.field].derived = &given;
+        }
+        for (usize k = 0; k < num_inputs; ++k)
+            if (std::ranges::any_of(program->inputs[k].fields, [](const encoding::SpecProgram::Field& f)
+                                    { return f.type == encoding::FieldType::States; }))
+                arrays[k].states = states.data() + state->input_fields[k];
+        counted.inputs = arrays.data();
+        counted.num_inputs = static_cast<u32>(num_inputs);
+        if (const usize offsets = at(encoding::OperandRole::ActionOffsets); offsets < core && present(offsets))
+            counted.actions.offsets = &rows_given;
+        if (const usize derived = at(encoding::OperandRole::ActionSuccDerived); derived < core && present(derived))
+            counted.after.derived = &given;
+        links = detail::link_scratch(*program, facts, counted);
+    }
+    else if (program)
         bound = detail::custom_graph_bound(facts, extents.data());
     state->layout = detail::encoding_scratch_layout(state->scratch_shape, facts, opts.layout, schema.num_relations(),
-                                                    bound ? &*bound : nullptr);
+                                                    bound ? &*bound : nullptr, links);
     if (const u64 literals = u64{in.goal_constants.capacity} + in.subgoal_constants.capacity;
         literals && !detail::constants_fit(facts.bounds, state->layout, G, literals))
         invalid("the constant literals of the rows could take the sizes past the 32-bit totals of the scratch: "
@@ -584,8 +653,8 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                                                opts.index == encoding::IndexType::I64,
                                                detail::custom_shared_bytes(static_cast<u32>(num_inputs), input_fields,
                                                                            static_cast<u32>(num_collections),
-                                                                           collection_fields),
-                                               detail::kernel_family(m_context->m_view, &facts.custom)))
+                                                                           collection_fields, linked),
+                                               detail::kernel_family(m_context->m_view, &facts.custom, linked)))
         invalid("the definition's inputs and collections, relations and predicate virtual nodes need more shared "
                 "memory than a block has");
     PreparedEncode prepared;
@@ -595,7 +664,9 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
     prepared.m_generation = m_context->generation();
     prepared.m_scratch_bytes = detail::required_bytes(
         state->layout, in.derived_stride == 0 || (schema.reads_previous() && in.previous_derived_stride == 0));
-    prepared.m_addresses = program ? detail::custom_addresses(*program) : 0;
+    prepared.m_addresses = linked    ? detail::link_block_words(*program)
+                           : program ? detail::custom_addresses(*program)
+                                     : 0;
     prepared.m_state = std::move(state);
     return prepared;
 }
@@ -618,16 +689,22 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
     DeviceEncodeInput in = s.in;
     DeviceOutput out = s.out;
     std::array<encoding::InputArrays, detail::k_custom_inputs> inputs{};
-    std::array<const i32*, detail::k_custom_addresses> input_fields{};
+    std::array<const i32*, detail::LinkBlock::k_words> input_fields{};
+    std::vector<encoding::StateColumn> states = s.states;
     std::array<encoding::CollectionBuffers, detail::k_custom_collections> collections{};
-    std::array<i32*, detail::k_custom_addresses> collection_fields{};
+    std::array<i32*, detail::LinkBlock::k_words> collection_fields{};
     for (usize k = 0; k < s.inputs.size(); ++k)
     {
         inputs[k] = s.inputs[k];
         // the columns of rows; a list of objects has its one in `objects`
         const encoding::SpecProgram::Input& input = m_encoder->schema().spec()->inputs[k];
         if (!input.fields.empty() && input.list_arity() == 0)
+        {
             inputs[k].fields = input_fields.data() + s.input_fields[k];
+            if (std::ranges::any_of(input.fields, [](const encoding::SpecProgram::Field& f)
+                                    { return f.type == encoding::FieldType::States; }))
+                inputs[k].states = states.data() + s.input_fields[k];
+        }
     }
     for (usize k = 0; k < s.collection_capacities.size(); ++k)
         collections[k].fields = collection_fields.data() + s.collection_fields[k];
@@ -692,10 +769,15 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
         case detail::Binding::ActionParent: in.actions.parent = ints; break;
         case detail::Binding::ActionIndex: in.actions.index = ints; break;
         case detail::Binding::ActionStatus: in.actions.status = static_cast<const u32*>(a); break;
+        case detail::Binding::ActionSucc: in.after.succ = words; break;
+        case detail::Binding::ActionSuccDerived: in.after.derived = words; break;
         case detail::Binding::InputWords: inputs[b.index].words = words; break;
         case detail::Binding::InputCount: inputs[b.index].count = ints; break;
         case detail::Binding::InputObjects: inputs[b.index].objects = ints; break;
         case detail::Binding::InputHead: inputs[b.index].head = ints; break;
+        case detail::Binding::InputFirst: inputs[b.index].first = ints; break;
+        case detail::Binding::InputStates: states[s.input_fields[b.index] + b.field].words = words; break;
+        case detail::Binding::InputStatesDerived: states[s.input_fields[b.index] + b.field].derived = words; break;
         case detail::Binding::InputField: input_fields[s.input_fields[b.index] + b.field] = ints; break;
         case detail::Binding::InputMaskPos: inputs[b.index].masks.pos = words; break;
         case detail::Binding::InputMaskNeg: inputs[b.index].masks.neg = words; break;

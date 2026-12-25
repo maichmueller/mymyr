@@ -125,9 +125,9 @@ __global__ void __launch_bounds__(k_block) sizes_kernel(const EncodeParams p)
 }
 
 /// The sizes of a counted custom launch (launch_count_sizes): its FlatSizes and the entities of its collections.
-template<bool RelationMajor>
+template<bool RelationMajor, class Block>
 __global__ void __launch_bounds__(k_block) custom_sizes_kernel(const EncodeParams params,
-                                                               const __grid_constant__ CustomBlock c)
+                                                               const __grid_constant__ Block c)
 {
     extern __shared__ __align__(8) unsigned char shared_bytes[];
     const EncodeParams p = live_params(params);
@@ -199,12 +199,13 @@ u64 count_shared_bytes(u32 virtual_nodes, u32 lanes)
     return u64{k_block / lanes} * virtual_nodes * sizeof(u32);
 }
 
-u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields)
+u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields, bool links)
 {
     static_assert(sizeof(ed::InputView) % 8 == 0 && sizeof(ed::CollectionView) % 8 == 0 &&
                   sizeof(ed::CollectionOut<i32>) == sizeof(ed::CollectionOut<i64>));
     return u64{inputs} * sizeof(ed::InputView) +
            u64{collections} * (sizeof(ed::CollectionView) + sizeof(ed::CollectionOut<i64>)) +
+           (links ? u64{input_fields} * sizeof(enc::StateColumn) : 0) +
            (u64{input_fields} + collection_fields) * sizeof(void*);
 }
 
@@ -224,6 +225,7 @@ auto with_kernels(KernelFamily family, Call&& call)
     {
     case KernelFamily::Sets: return call(EncodeKernels<KernelFamily::Sets>{});
     case KernelFamily::PreviousSets: return call(EncodeKernels<KernelFamily::PreviousSets>{});
+    case KernelFamily::Links: return call(EncodeKernels<KernelFamily::Links>{});
     case KernelFamily::Nodes: return call(EncodeKernels<KernelFamily::Nodes>{});
     case KernelFamily::Previous: return call(EncodeKernels<KernelFamily::Previous>{});
     default: return call(EncodeKernels<KernelFamily::Cells>{});
@@ -240,9 +242,9 @@ auto with_plain_kernels(KernelFamily family, Call&& call)
     default: return call(EncodeKernels<KernelFamily::Cells>{});
     }
 }
-KernelFamily launch_family(const EncodeParams& p, const CustomBlock* custom)
+KernelFamily launch_family(const EncodeParams& p, const Definition& custom)
 {
-    return kernel_family(p.context, custom ? &custom->fixed.custom : nullptr);
+    return kernel_family(p.context, custom.custom(), custom.links != nullptr);
 }
 }  // namespace
 
@@ -290,7 +292,7 @@ namespace
 {
 /// The clear, the count kernel and the scan, by the kernels of the context.
 cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                          const CustomBlock* custom)
+                          const Definition& custom)
 {
     return with_kernels(launch_family(p, custom),
                         [&](auto kernels) { return kernels.counts(p, shape, stream, custom); });
@@ -298,7 +300,7 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
 }  // namespace
 
 cudaError_t launch_encode(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                          const CustomBlock* custom)
+                          const Definition& custom)
 {
     const cudaError_t error = launch_counts(p, shape, stream, custom);
     if (error != cudaSuccess)
@@ -312,7 +314,7 @@ cudaError_t launch_encode(const EncodeParams& p, const LaunchShape& shape, cudaS
 }
 
 cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                               const CustomBlock* custom)
+                               const Definition& custom)
 {
     const cudaError_t error = launch_counts(p, shape, stream, custom);
     if (error != cudaSuccess)
@@ -323,9 +325,16 @@ cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, 
         if (const auto e = cudaPeekAtLastError(); e != cudaSuccess) return e;
     }
     const u64 shared = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
-    if (custom)
-        p.relation_major ? custom_sizes_kernel<true><<<1, k_block, shared, stream>>>(p, *custom)
-                         : custom_sizes_kernel<false><<<1, k_block, shared, stream>>>(p, *custom);
+    const auto custom_sizes = [&](const auto& block)
+    {
+        using Block = std::remove_cvref_t<decltype(block)>;
+        p.relation_major ? custom_sizes_kernel<true, Block><<<1, k_block, shared, stream>>>(p, block)
+                         : custom_sizes_kernel<false, Block><<<1, k_block, shared, stream>>>(p, block);
+    };
+    if (custom.links)
+        custom_sizes(*custom.links);
+    else if (custom)
+        custom_sizes(*custom.plain);
     else if (shape.live)
         p.relation_major ? sizes_kernel<true, true><<<1, k_block, shared, stream>>>(p)
                          : sizes_kernel<false, true><<<1, k_block, shared, stream>>>(p);
@@ -335,7 +344,7 @@ cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, 
     return cudaPeekAtLastError();
 }
 
-cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream, const CustomBlock* custom)
+cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream, const Definition& custom)
 {
     const cudaError_t error = with_kernels(launch_family(p, custom), [&](auto kernels)
                                            { return kernels.fills(p, shape, stream, custom); });

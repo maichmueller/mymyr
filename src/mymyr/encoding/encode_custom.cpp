@@ -53,7 +53,7 @@ void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::ve
             invalid(name() + " has a count and offsets: give the count of padded rows or the offsets of ragged ones");
         if (a.offsets && a.head)
             invalid(name() + " has offsets and ring heads: only padded rows can be a ring");
-        if (!present && (a.objects || a.head || a.first || a.fields || a.states))
+        if (!present && rows && (a.objects || a.head || a.first || a.fields || a.states))
             invalid(name() + " has " + (a.objects ? "objects" : a.fields || a.states ? "columns" : "ring heads") +
                     " but no count");
         v.kind = list != 0 ? detail::k_input_rows : detail::k_input_sequence;

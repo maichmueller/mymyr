@@ -171,6 +171,33 @@ struct DeviceSpaceHorizonBuild
     u8* truncated = nullptr;
 };
 
+/// The states that the expansion rows of a call lead to (DeviceExpansion::succ), in device memory. Without `derived`
+/// the encoder evaluates the axioms of the states itself, where the definition reads derived atoms of them.
+struct DeviceAfterInput
+{
+    const u64* succ = nullptr;     // [capacity, stride] the fluent words of each state
+    u64 stride = 0;                // words from one state to the next
+    u32 words = 0;                 // of a state, at least those of every instance with expansion rows
+    const u64* derived = nullptr;  // optional [capacity, derived_stride]
+    u64 derived_stride = 0;
+};
+
+/// What a call of a definition whose rows refer to each other, or of any definition over ragged rows, needs of the
+/// scratch beside its batch shape: it follows from the extents of the call's inputs and expansion rows
+/// (DeviceEncoder::link_scratch), and is zero for any other call. Scratch for the maximum of several (max) holds each.
+struct LinkScratch
+{
+    u64 words = 0;    // u32 words of the tables of its graphs
+    u64 rows = 0;     // the most rows whose derived words one evaluation takes
+    u64 derived = 0;  // u64 words of derived words of rows and of states after actions
+    [[nodiscard]] friend bool operator==(const LinkScratch&, const LinkScratch&) noexcept = default;
+    [[nodiscard]] static constexpr LinkScratch max(const LinkScratch& a, const LinkScratch& b) noexcept
+    {
+        return {a.words > b.words ? a.words : b.words, a.rows > b.rows ? a.rows : b.rows,
+                a.derived > b.derived ? a.derived : b.derived};
+    }
+};
+
 /// The rows of a batch, in device memory, as encoding::EncodeInput gives them to the host encoder.
 struct DeviceEncodeInput
 {
@@ -212,6 +239,7 @@ struct DeviceEncodeInput
     encoding::ConstantInput subgoal_constants{};
     encoding::HistoryInput history{};
     DeviceActionInput actions{};
+    DeviceAfterInput after{};  // for a definition that reads the states after the actions
     DeviceHorizonInput horizon{};
     /// Optional device count of the live rows, clamped to [0, graphs] (encoding::live_graphs: a negative count gives
     /// none). A circular row view starts at *row_start modulo row_capacity.

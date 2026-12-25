@@ -863,7 +863,7 @@ def test_bounded_actions_outputs_match_their_fakes(drop):
         for successors in (None, 8, 16, 64):  # 16 rows: the action rows of 16 entities
             args = (handle, states, None, 16, successors, drop)
             torch.library.opcheck(torch.ops.mymyr.bounded_actions.default, args)
-            labels, binding, offsets, succ_hash, noop, status = torch.ops.mymyr.bounded_actions(*args)
+            labels, binding, offsets, _, _, status, _ = torch.ops.mymyr.bounded_actions(*args)
             assert labels.shape == (3 if drop else 2, 16) and labels.is_contiguous()
             given = dict(action_schema=labels[1], action_binding=binding, action_offsets=offsets,
                          action_parent=labels[0], action_index=labels[2] if drop else None, action_status=status)

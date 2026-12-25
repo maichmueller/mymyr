@@ -86,7 +86,8 @@ def moved(value, move):
                            value.unsatisfiable, constants=moved(value.constants, move))
     if hasattr(value, "binding"):  # expansion rows
         return types.SimpleNamespace(**{name: moved(getattr(value, name), move)
-                                        for name in ("offsets", "schema", "binding", "parent")})
+                                        for name in ("offsets", "schema", "binding", "parent", "succ")
+                                        if getattr(value, name, None) is not None})
     return move(np.ascontiguousarray(value))
 
 
@@ -100,9 +101,10 @@ def padded(masks, room):
 
 def padded_rows(actions, size):
     """Expansion rows with room for `size` of them."""
-    rows = {name: np.asarray(getattr(actions, name)) for name in ("schema", "binding", "parent")}
+    rows = {name: np.asarray(getattr(actions, name)) for name in ("schema", "binding", "parent", "succ")}
     return types.SimpleNamespace(offsets=np.asarray(actions.offsets), index=None, status=None, **{
-        name: np.concatenate([x, np.full((size - len(x), *x.shape[1:]), -1, np.int32)]) for name, x in rows.items()})
+        name: np.concatenate([x, np.full((size - len(x), *x.shape[1:]), -1).astype(x.dtype)])
+        for name, x in rows.items()})
 
 
 def same_room(given):

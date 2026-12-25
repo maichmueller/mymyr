@@ -314,7 +314,8 @@ def test_the_torch_call_of_a_definition_takes_expansion_rows_on_the_cpu(name, dr
     states = torch.from_numpy(rows.view(np.int64).copy())
     try:
         out = torch.ops.mymyr.bounded_actions(handle, states, None, caps["entities"], total, drop)
-        labels, binding, offsets, _, _, status = out
+        labels, binding, offsets, _, _, status, succ = out
+        assert succ.shape == (0, encoder.table.words)  # no relation reads the states after the actions
         actions = rl.ActionRows(labels[0], labels[1], binding, offsets, None, None, labels[2] if drop else None, status)
         slots = tensors_of(torch, _call.operands(encoder, rows, None, actions=actions, inputs={"previous": previous}))
         batch = encoding.DeviceFlatBatch.from_call(encoder, rt.encode_flat_v2(handle, slots, size), size[0])
@@ -354,7 +355,7 @@ def test_bounded_actions_of_no_rows_need_no_task_ids(dev, custom):
     try:
         for ids in (None, torch.zeros(0, dtype=torch.int32, device=device)):
             out = torch.ops.mymyr.bounded_actions(handle, none, ids, 40, None, False)
-            assert out[0].shape == (2, 40) and out[2].tolist() == [0] and out[-1].tolist() == [0]
+            assert out[0].shape == (2, 40) and out[2].tolist() == [0] and out[5].tolist() == [0]
             assert not any(x.any() for x in out)
             mode = FakeTensorMode()
             with mode:
@@ -384,7 +385,7 @@ def test_bounded_actions_on_cpu_tensors_equal_the_expansion(name, drop):
     try:
         for entities, successors, complete in ((total, generated, True), (total + 9, generated, True),
                                                (total - 1, generated, False), (total + 9, generated - 1, False)):
-            labels, binding, offsets, succ_hash, noop, status = torch.ops.mymyr.bounded_actions(
+            labels, binding, offsets, succ_hash, noop, status, _ = torch.ops.mymyr.bounded_actions(
                 handle, states, None, entities, successors, drop)
             assert status.tolist() == [0 if complete else 1]
             assert labels.shape == (3 if drop else 2, entities) and offsets.shape == (len(rows) + 1,)
@@ -399,7 +400,7 @@ def test_bounded_actions_on_cpu_tensors_equal_the_expansion(name, drop):
         invalid[1, -1] |= torch.iinfo(torch.int64).min  # an atom past the instance's own
         if task.num_atoms % 64:
             out = torch.ops.mymyr.bounded_actions(handle, invalid, None, total, None, drop)
-            assert out[-1].tolist() == [2] and not out[0].any()
+            assert out[5].tolist() == [2] and not out[0].any()
     finally:
         rt.unregister(handle)
 

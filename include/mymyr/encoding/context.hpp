@@ -138,6 +138,9 @@ public:
     /// `nodes` also have the named nodes and the columns of the rows inputs, which only a definition with links has in
     /// its own arrays.
     [[nodiscard]] const detail::CustomView& link_view() const noexcept { return m_link_view; }
+    /// The words that CustomView::nodes of link_view() reads, where they are not those of custom_view(): beside the
+    /// arrays of the block, for a device that encodes ragged rows of the definition.
+    [[nodiscard]] std::span<const u32> link_words() const noexcept { return m_link_words; }
     /// The definition this context executes: a custom schema's, or for a context that declares the history
     /// (declares_history) EncodingSpec::preset_history of its options; null for neither.
     [[nodiscard]] const std::shared_ptr<const SpecProgram>& program() const noexcept { return m_program; }

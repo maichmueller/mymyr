@@ -5,9 +5,9 @@
 namespace mymyr::cuda::detail
 {
 template cudaError_t EncodeKernels<KernelFamily::PreviousSets>::counts(const EncodeParams&, const LaunchShape&,
-                                                                       cudaStream_t, const CustomBlock*);
+                                                                       cudaStream_t, const Definition&);
 template cudaError_t EncodeKernels<KernelFamily::PreviousSets>::fills(const EncodeParams&, const LaunchShape&,
-                                                                      cudaStream_t, const CustomBlock*);
+                                                                      cudaStream_t, const Definition&);
 template u64 EncodeKernels<KernelFamily::PreviousSets>::custom_count_static();
 template u64 EncodeKernels<KernelFamily::PreviousSets>::custom_fill_static(bool);
 }  // namespace mymyr::cuda::detail

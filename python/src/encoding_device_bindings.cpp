@@ -87,13 +87,16 @@ struct Rows
     u64 previous_stride = 0;
     std::uintptr_t previous_derived = 0;
     u64 previous_derived_stride = 0;
+    // the states that the expansion rows lead to: words, stride, width, derived words, their stride
+    // (mymyr.encoding._device._ROW_AFTER)
+    std::array<std::uintptr_t, 5> after{};
     // the rows the scratch covers: the graphs, or every node of a horizon view
     [[nodiscard]] u64 input_rows() const noexcept
     {
         return horizon[0] ? std::max<u64>(graphs, horizon[k_horizon_nodes]) : graphs;
     }
 };
-constexpr usize k_row_fields = 70;
+constexpr usize k_row_fields = 75;
 
 Rows rows_of(const std::vector<std::uintptr_t>& v)
 {
@@ -135,6 +138,8 @@ Rows rows_of(const std::vector<std::uintptr_t>& v)
     r.previous_stride = v[i++];
     r.previous_derived = v[i++];
     r.previous_derived_stride = v[i++];
+    for (auto& field : r.after)
+        field = v[i++];
     return r;
 }
 
@@ -200,6 +205,8 @@ cuda::DeviceEncodeInput input_of(const Rows& r, u32 numeric_words = 0)
     const auto& a = r.actions;
     in.actions = {ptr<const i32>(a[0]), ptr<const i32>(a[1]), ptr<const i32>(a[2]), ptr<const i32>(a[3]),
                   a[4], static_cast<u32>(a[5]), ptr<const u32>(a[6]), ptr<const i32>(a[7])};
+    const auto& after = r.after;
+    in.after = {ptr<const u64>(after[0]), after[1], static_cast<u32>(after[2]), ptr<const u64>(after[3]), after[4]};
     const auto& h = r.horizon;
     in.horizon = {ptr<const i32>(h[0]), ptr<const i32>(h[1]), ptr<const i32>(h[2]), ptr<const i32>(h[3]),
                   ptr<const i32>(h[4]), ptr<const i32>(h[5]), h[6], h[7], static_cast<u32>(h[8]),
@@ -217,25 +224,30 @@ cuda::DeviceEncodeInput input_of(const Rows& r, u32 numeric_words = 0)
 constexpr usize k_output_fields = 33;
 
 /// The inputs of a custom schema's definition (`program`) from the device arrays of a call, one list per input: its
-/// words, width, count, objects, rows, head and items, then per column of rows its parts: an int32 column's
-/// array, signed masks as their positive, negative, derived positive and derived negative masks (0: none) and the words
-/// of an item's masks and derived masks, a tagged binding as its schemas, bindings and binding width. An input that is
-/// not given has its seven entries alone.
+/// words, width, count, objects, rows, head, items, offsets and first, then per column of rows its parts: the array of
+/// a column of int32 values, references or objects, signed masks as their positive, negative, derived positive and
+/// derived negative masks (0: none) and the words of an item's masks and derived masks, a tagged binding as its
+/// schemas, bindings and binding width, states as their words, derived words (0: none) and the widths of both. An input that is
+/// not given and a plain list of objects have their nine entries alone. Rows given by their offsets (int32 [N + 1])
+/// have the rows of all graphs as `rows` or `items`.
+constexpr usize k_input_fields = 9;
 struct SpecInputs
 {
     std::vector<encoding::InputArrays> inputs;
     std::vector<std::vector<const i32*>> fields;
+    std::vector<std::vector<encoding::StateColumn>> states;
 };
 SpecInputs spec_inputs_of(const encoding::SpecProgram* program, const std::vector<std::vector<std::uintptr_t>>& v)
 {
     SpecInputs out;
     out.inputs.resize(v.size());
     out.fields.resize(v.size());
+    out.states.resize(v.size());
     for (usize k = 0; k < v.size(); ++k)
     {
         const std::vector<std::uintptr_t>& f = v[k];
-        if (f.size() < 7)
-            refuse("expected seven fields per input of the definition");
+        if (f.size() < k_input_fields)
+            refuse("expected " + std::to_string(k_input_fields) + " fields per input of the definition");
         encoding::InputArrays& a = out.inputs[k];
         a.words = ptr<const u64>(f[0]);
         a.width = static_cast<u32>(f[1]);
@@ -245,11 +257,13 @@ SpecInputs spec_inputs_of(const encoding::SpecProgram* program, const std::vecto
         a.rows = f[4];
         a.head = ptr<const i32>(f[5]);
         a.items = f[6];
-        if (f.size() == 7)
+        a.offsets = ptr<const i32>(f[7]);
+        a.first = ptr<const i32>(f[8]);
+        if (f.size() == k_input_fields)
             continue;
         if (!program || k >= program->inputs.size())
             refuse("expected the columns of rows of the definition");
-        usize at = 7;
+        usize at = k_input_fields;
         const auto next = [&]
         {
             if (at >= f.size())
@@ -259,7 +273,22 @@ SpecInputs spec_inputs_of(const encoding::SpecProgram* program, const std::vecto
         for (const encoding::SpecProgram::Field& field : program->inputs[k].fields)
             switch (field.type)
             {
-            case encoding::FieldType::I32: out.fields[k].push_back(ptr<const i32>(next())); break;
+            case encoding::FieldType::I32:
+            case encoding::FieldType::Ref:
+            case encoding::FieldType::Objects: out.fields[k].push_back(ptr<const i32>(next())); break;
+            case encoding::FieldType::States:
+            {
+                out.fields[k].push_back(nullptr);
+                out.states[k].resize(program->inputs[k].fields.size());
+                encoding::StateColumn& c = out.states[k][out.fields[k].size() - 1];
+                c.words = ptr<const u64>(next());
+                c.derived = ptr<const u64>(next());
+                c.width = static_cast<u32>(next());
+                c.stride = c.width;
+                c.derived_width = static_cast<u32>(next());
+                c.derived_stride = c.derived_width;
+                break;
+            }
             case encoding::FieldType::SignedMasks:
                 out.fields[k].push_back(nullptr);
                 a.masks.pos = ptr<const u64>(next());
@@ -278,12 +307,13 @@ SpecInputs spec_inputs_of(const encoding::SpecProgram* program, const std::vecto
                 a.binding = ptr<const i32>(next());
                 a.binding_width = static_cast<u32>(next());
                 break;
-            default: refuse("the device does not encode a column of this type");
             }
         if (at != f.size())
             refuse("expected the parts of every column of rows of the definition");
         if (!out.fields[k].empty())
             a.fields = out.fields[k].data();
+        if (!out.states[k].empty())
+            a.states = out.states[k].data();
     }
     return out;
 }
@@ -433,6 +463,7 @@ struct StreamSlot
     std::optional<cuda::EncodingWorkspace> held;
     std::shared_ptr<cuda::DeviceBuffer> sizes;  // the FlatSizes of a count
     cuda::PinnedLease staging;                  // its host copy
+    cuda::LinkScratch links;                    // what `held` has beside its shape
     u64 reservations = 0;
     u64 syncs = 0;
 };
@@ -551,7 +582,7 @@ public:
         nb::gil_scoped_release release;
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
-        ensure(*slot, cuda_stream(stream), graphs);
+        ensure(*slot, cuda_stream(stream), graphs, {});
     }
 
     /// Frees the exact workspace and acquisition of `stream`, or of every stream when absent.
@@ -577,6 +608,7 @@ public:
         {
             std::lock_guard lock(slot->mutex);
             slot->held.reset();
+            slot->links = {};
             m_device_encoder->release(s);
         }
     }
@@ -630,15 +662,25 @@ public:
         cuda::literal_masks(*slot->context, in, placement, out);
     }
 
-    /// Scratch bytes for these rows and this stream's acquired generation. No workspace reservation.
-    u64 scratch_bytes(std::intptr_t stream, u64 graphs, bool derived)
+    /// Scratch bytes for these rows and this stream's acquired generation. No workspace reservation. `row_fields` and
+    /// `inputs`: the call (or the ring) that the scratch is for, of a schema whose definition has inputs or reads the
+    /// states after the actions (empty: another).
+    u64 scratch_bytes(std::intptr_t stream, u64 graphs, bool derived, const std::vector<std::uintptr_t>& row_fields,
+                      const std::vector<std::vector<std::uintptr_t>>& inputs)
     {
+        cuda::LinkScratch links;
+        if (!row_fields.empty())
+        {
+            const SpecInputs spec_inputs = spec_inputs_of(m_encoder->schema().spec().get(), inputs);
+            links = links_of(rows_of(row_fields), spec_inputs);
+        }
         nb::gil_scoped_release release;
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure_context(*slot, cuda_stream(stream));
         return m_device_encoder->scratch_bytes(*slot->context, cuda::BatchShape{graphs, 0, 0, 0, 0},
-                                               derived ? cuda::DerivedWords::Supplied : cuda::DerivedWords::Evaluated);
+                                               derived ? cuda::DerivedWords::Supplied : cuda::DerivedWords::Evaluated,
+                                               links);
     }
 
     /// Encodes with caller-owned scratch. Its owner keeps it alive until the stream or captured graph is done.
@@ -693,7 +735,7 @@ public:
             const cuda::WaitScope scope("encode without capacities", "the batch's sizes");
             const auto slot = slot_of(stream);
             std::lock_guard lock(slot->mutex);
-            ensure(*slot, s, rows.input_rows());
+            ensure(*slot, s, rows.input_rows(), links_of(rows, spec_inputs));
             if (!slot->sizes)
             {
                 slot->sizes = std::make_shared<cuda::DeviceBuffer>(m_device_encoder->context().context(),
@@ -776,17 +818,33 @@ private:
         slot.context.emplace(m_device_encoder->context().acquire(stream));
     }
 
-    /// The reusable exact workspace holds at least `graphs` rows; exact calls cannot be captured.
-    void ensure(StreamSlot& slot, cudaStream_t stream, u64 graphs)
+    /// What a call needs of the scratch beside its rows (DeviceEncoder::link_scratch).
+    [[nodiscard]] cuda::LinkScratch links_of(const Rows& rows, const SpecInputs& inputs) const
     {
-        if (slot.held && slot.held->shape().graphs >= graphs)
+        if (!m_encoder->schema().custom())
+            return {};
+        cuda::DeviceEncodeInput in = input_of(rows, m_encoder->table().numeric_words());
+        in.inputs = inputs.inputs.data();
+        in.num_inputs = static_cast<u32>(inputs.inputs.size());
+        return m_device_encoder->link_scratch(in);
+    }
+
+    /// The reusable exact workspace holds at least `graphs` rows and `links`; exact calls cannot be captured.
+    void ensure(StreamSlot& slot, cudaStream_t stream, u64 graphs, const cuda::LinkScratch& links)
+    {
+        if (slot.held && slot.held->shape().graphs >= graphs &&
+            cuda::LinkScratch::max(slot.links, links) == slot.links)
             return;
         if (capturing(m_device, stream))
             refuse("cannot reserve an exact workspace during CUDA graph capture");
         // sized to a power of two so that batches that grow a little reserve again rarely
         const u64 want = std::bit_ceil(std::max<u64>(graphs, 1024));
+        const auto room = [](u64 n) { return n ? std::bit_ceil(n) : 0; };
+        const cuda::LinkScratch want_links =
+            cuda::LinkScratch::max(slot.links, {room(links.words), room(links.rows), room(links.derived)});
         cuda::DeviceGuard guard(m_device);
-        m_device_encoder->reserve(cuda::BatchShape{want, 0, 0, 0, 0}, stream);
+        m_device_encoder->reserve(cuda::BatchShape{want, 0, 0, 0, 0}, stream, want_links);
+        slot.links = want_links;
         slot.held.reset();
         slot.held.emplace(m_device_encoder->acquire(stream));
         ++slot.reservations;
@@ -1041,8 +1099,10 @@ void bind_encoding_device(nb::module_& parent)
         .def("state", &DeviceEncoderHandle::state, "stream"_a,
              "[graphs reserved, scratch bytes, reservations made, host waits made] of a stream.")
         .def("scratch_bytes", &DeviceEncoderHandle::scratch_bytes, "stream"_a, "graphs"_a, "derived"_a = false,
+             "rows"_a = std::vector<std::uintptr_t>{}, "inputs"_a = std::vector<std::vector<std::uintptr_t>>{},
              "Scratch bytes for this stream's acquired context and graph count; `derived`: for rows whose derived "
-             "words are given.")
+             "words are given; `rows` and `inputs`: the arrays of the encode or the ring that the scratch is for, "
+             "which a schema whose definition has inputs or reads the states after the actions needs.")
         .def_static("check_stream_schema",
                     [](Arg<ann::Any> encoder) { cuda::check_stream_schema(flat_encoder_of(encoder)->schema()); }, "encoder"_a,
                     "Raises ValueError for an encoder whose schema a device stream cannot carry (subgoal layers, "
@@ -1050,13 +1110,13 @@ void bind_encoding_device(nb::module_& parent)
         .def("encode", &DeviceEncoderHandle::encode, "stream"_a, "rows"_a, "outputs"_a, "capacities"_a,
              "scratch"_a, "bytes"_a, "graph_count"_a = 0, "inputs"_a = std::vector<std::vector<std::uintptr_t>>{},
              "collections"_a = std::vector<std::vector<std::uintptr_t>>{},
-             "Encodes the rows (54 integers: the graphs, then the pointers and strides of the arrays) into the 29 output "
-             "arrays and their private storage, with the capacities (graphs, entities, args, targets, history, numeric, "
-             "static_instances, static_args, then one per collection of the definition), on `stream`. `inputs`: per "
-             "input of a custom schema's definition its words, width, count, objects, rows, head, items and field "
-             "pointers; `collections`: per collection its offsets, entity and field pointers (the size words then hold "
-             "one word per collection before the numeric size). Optional graph_count is the pointer to an int64 device "
-             "scalar counting the live prefix, clamped to [0, rows] (a negative count encodes no rows); the clamped "
+             "Encodes the rows (75 integers: the graphs, then the pointers and strides of the arrays) into the 33 "
+             "output arrays and their private storage, with the capacities (graphs, entities, args, targets, history, "
+             "numeric, static_instances, static_args, then one per collection of the definition), on `stream`. `inputs`: per "
+             "input of a custom schema's definition its words, width, count, objects, rows, head, items, offsets, "
+             "first and field pointers; `collections`: per collection its offsets, entity and field pointers (the size "
+             "words then hold one word per collection before the numeric size). Optional graph_count is the pointer to an "
+             "int64 device scalar counting the live prefix, clamped to [0, rows] (a negative count encodes no rows); the clamped "
              "count is written back to that scalar. Per-graph tails are zeroed. No host wait.")
         .def(
             "prepare_call",

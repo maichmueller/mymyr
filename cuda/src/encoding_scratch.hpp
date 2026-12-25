@@ -5,6 +5,8 @@
 
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace mymyr::cuda::detail
 {
@@ -29,6 +31,9 @@ struct ScratchLayout
     u64 scan_temp_bytes = 0, bytes = 0;
     u64 derived = 0, axiom_views = 0;
     u64 previous_derived = 0;  // the derived rows of the previous states (0: no graph reads them)
+    // a call with links (LinkScratch): the tables of its graphs, and for the derived words of its rows that the encoder
+    // evaluates the instance of each row, the words and the views of the evaluation
+    u64 links = 0, link_ids = 0, link_derived = 0, link_views = 0;
     u64 action_storage = 0, action_stride = 0;
     u64 relations = 0;
     u64 collections = 0;  // the collection rows of a custom schema's definition
@@ -85,7 +90,9 @@ struct ScratchView
 
 /// The evaluation modes of the derived atoms of a batch: its goal mode (0: the instance's goal, 1: row goals over the
 /// fluent slots, 2: also over the derived slots), plus 3 when its subgoal layers have derived masks.
-inline constexpr u32 k_evaluation_modes = 6;
+inline constexpr u32 k_evaluation_modes = 7;
+/// And one of the states of rows and after actions whose derived atoms a definition reads.
+inline constexpr u32 k_link_evaluation_mode = 6;
 
 /// What the device needs to know about a context: the bounds and widths of its graphs, whether they read derived atoms
 /// under each goal mode and through subgoal layers over derived slots, and the axiom evaluation of the instances that
@@ -132,7 +139,28 @@ struct EncodingFacts
     std::vector<u64> item_nodes, item_node_targets;  // the same for the nodes of an item's facts and their targets
     std::vector<encoding::detail::InputView> inputs;
     std::vector<u32> collection_inputs;
+    /// The definition with the tables of its links (EncodingContext::link_view), which a call with links reads: every
+    /// call of one whose rows refer to each other, and of any definition over ragged rows. The words of a graph's
+    /// tables are at most `link_graph_words`, `link_action_words` for each expansion row and link_row_words[k] for each row of
+    /// input k. `kin_nodes`: bit k, the rows of input k are nodes that siblings or cousins are found among.
+    encoding::detail::CustomView linked{};
+    u32 link_graph_words = 0, link_action_words = 0;
+    std::vector<u32> link_row_words;
+    u64 kin_nodes = 0;
+    /// The columns of states (input, column) whose derived atoms the definition reads, and whether it reads those of
+    /// the states after the actions.
+    std::vector<std::pair<u32, u32>> state_columns;
+    bool after_derived = false;
 };
+
+/// Whether a call of `program` is one with links: the definition's rows refer to each other, or the call's are ragged
+/// or have serial numbers.
+[[nodiscard]] bool linked_call(const encoding::SpecProgram& program, const DeviceEncodeInput& in);
+/// What a call needs of the scratch beside its batch shape (zero for a call without links).
+[[nodiscard]] LinkScratch link_scratch(const encoding::SpecProgram& program, const EncodingFacts& facts,
+                                       const DeviceEncodeInput& in);
+/// The entries of LinkBlock::word that the launches of a definition with links take.
+[[nodiscard]] u32 link_block_words(const encoding::SpecProgram& program);
 
 /// The bound of one graph's custom part for a call whose inputs have the extents `extents` (one per input of the
 /// definition: the words W, rows K or items H), in checked 64-bit arithmetic (std::overflow_error past u64).
@@ -161,10 +189,11 @@ void check_counters(const encoding::EncodingContext& host, const EncodingFacts& 
 /// The scratch of a batch: scratch_layout(shape, facts.bounds, ...), followed, when an instance's graphs read derived
 /// atoms, by the derived rows and views of an evaluation of its axioms (ScratchLayout::derived, ::axiom_views) and the
 /// derived rows of the previous states, whose evaluation follows in the same views. An encode that passes its derived
-/// words needs only the part before ScratchLayout::derived.
+/// words needs only the part before ScratchLayout::derived. `links`: what a call with links adds to it.
 [[nodiscard]] ScratchLayout encoding_scratch_layout(const BatchShape& shape, const EncodingFacts& facts,
                                                     encoding::Layout layout, u64 relations,
-                                                    const CustomGraphBound* custom = nullptr);
+                                                    const CustomGraphBound* custom = nullptr,
+                                                    const LinkScratch& links = {});
 /// The bytes an encode needs: the whole layout, or with supplied derived words only the part before the derived rows.
 [[nodiscard]] u64 required_bytes(const ScratchLayout& layout, bool evaluate) noexcept;
 

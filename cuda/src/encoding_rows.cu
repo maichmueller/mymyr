@@ -198,6 +198,16 @@ __global__ void __launch_bounds__(k_append_threads) append_copy_kernel(DeviceEnc
     }
 }
 
+/// Copies `rows` rows of `width` words, row `from` on, to the rows from `to` on (one lane's words).
+__device__ void copy_successors(const u64* src, u64 src_stride, const u64* dst, u64 dst_stride, u32 width, u32 rows,
+                                u64 from, u64 to, u32 lane)
+{
+    const u64 entries = u64{rows} * width;
+    for (u64 i = lane; i < entries; i += 32)
+        const_cast<u64*>(dst)[(to + i / width) * dst_stride + i % width] =
+            src[(from + i / width) * src_stride + i % width];
+}
+
 /// The expansion rows of an append that fits, after its copy: a warp per state, its lanes over the state's rows, which
 /// go behind those of the ring's live rows with their position in the state's full successor order. The rows of an
 /// invalid expansion, and a state whose offsets are not a range of the expansion's rows, get task id -1, which the
@@ -244,6 +254,12 @@ __global__ void __launch_bounds__(k_append_threads) append_actions_kernel(Device
         const u64 entries = u64{rows} * width;
         for (u64 i = lane; i < entries; i += 32)
             const_cast<i32*>(r.binding)[to * width + i] = x.binding[from * width + i];
+        const DeviceAfterInput &s = in.after, &d = ring.after;
+        if (d.succ)
+            copy_successors(s.succ, s.stride, d.succ, d.stride, d.words, rows, from, to, lane);
+        if (d.derived)
+            copy_successors(s.derived, s.derived_stride, d.derived, d.derived_stride,
+                            static_cast<u32>(d.derived_stride), rows, from, to, lane);
     }
 }
 
@@ -251,12 +267,22 @@ __global__ void __launch_bounds__(k_append_threads) append_actions_kernel(Device
 /// a column whose ring holds no items or rows (dst_items 0: a sequence without fields) a count of at least 0.
 __device__ bool taken(const RingColumn& c, u64 row)
 {
+    if (c.offsets)
+    {
+        const i32 first = c.offsets[row], last = c.offsets[row + 1];
+        return first >= 0 && first <= last && static_cast<u32>(last) <= c.src_items &&
+               static_cast<u32>(last - first) <= c.dst_items;
+    }
     const i32 n = c.count[row];
     if (c.src_items == 0)
         return c.dst_items == 0 ? n >= 0 : n == 0;
     const i32 h = c.head ? c.head[row] : 0;
     return n >= 0 && static_cast<u32>(n) <= c.src_items && h >= 0 && static_cast<u32>(h) < c.src_items;
 }
+
+/// The items of an appended row that are taken.
+__device__ u32 taken_items(const RingColumn& c, u64 row)
+{ return static_cast<u32>(c.offsets ? c.offsets[row + 1] - c.offsets[row] : c.count[row]); }
 
 /// The copy of the input columns of an append that fits: a warp per row, its lanes over the row's units.
 __global__ void __launch_bounds__(k_append_threads) append_inputs_kernel(RingColumns columns, u64 rows, u64 capacity,
@@ -286,7 +312,7 @@ __global__ void __launch_bounds__(k_append_threads) append_inputs_kernel(RingCol
                 break;
             case RingColumnKind::Count:
                 if (lane == 0)
-                    dst[0] = !c.count ? 0u : taken(c, row) ? static_cast<u32>(c.count[row]) : ~0u;
+                    dst[0] = !c.count && !c.offsets ? 0u : taken(c, row) ? taken_items(c, row) : ~0u;
                 break;
             case RingColumnKind::Head:
                 if (lane == 0)
@@ -294,9 +320,12 @@ __global__ void __launch_bounds__(k_append_threads) append_inputs_kernel(RingCol
                 break;
             case RingColumnKind::Items:
             {
-                const bool valid = c.src && c.count && taken(c, row);
-                const u32 n = valid ? static_cast<u32>(c.count[row]) : 0u;
-                const u32 h = valid && c.head ? static_cast<u32>(c.head[row]) : 0u;
+                const bool valid = c.src && (c.count || c.offsets) && taken(c, row);
+                const u32 n = valid ? taken_items(c, row) : 0u;
+                const u32 h = !valid ? 0u : c.offsets ? static_cast<u32>(c.offsets[row])
+                                          : c.head    ? static_cast<u32>(c.head[row])
+                                                      : 0u;
+                const u64 base = c.offsets ? 0 : row * c.src_row;
                 const u64 units = u64{c.dst_items} * c.units;
                 for (u64 i = lane; i < units; i += 32)
                 {
@@ -304,7 +333,7 @@ __global__ void __launch_bounds__(k_append_threads) append_inputs_kernel(RingCol
                     u32 item = h + p;
                     if (item >= c.src_items)
                         item -= c.src_items;
-                    dst[i] = p < n ? c.src[row * c.src_row + item * c.src_item + u] : 0u;
+                    dst[i] = p < n ? c.src[base + item * c.src_item + u] : 0u;
                 }
                 break;
             }

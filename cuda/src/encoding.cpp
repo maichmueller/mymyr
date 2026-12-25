@@ -106,6 +106,87 @@ void check_extension(const encoding::EncodingContext& current, const encoding::E
     }
 }
 
+/// The facts of a context that its calls with links need (EncodingFacts::linked), and for a definition whose every call
+/// is one, those of its inputs and collections. Adds the evaluation mode of the states it reads derived atoms of to the
+/// `modes` of the instances.
+void link_facts(const encoding::EncodingContext& host, detail::EncodingFacts& facts, std::vector<u32>& modes)
+{
+    namespace ed = encoding::detail;
+    const encoding::SpecProgram& program = *host.program();
+    const ed::CustomView view = host.link_view();
+    facts.link_row_words.assign(view.num_inputs, 0);
+    if (!program.has_links() && host.link_words().empty())
+        return;
+    GraphBounds& bounds = facts.bounds;
+    const ed::NodeTables tables = ed::node_tables(view);
+    // LinkLayout, and at most link_words() of the parts of a graph
+    facts.link_graph_words = tables.num_cells + view.num_inputs + 3u + 3u;
+    facts.link_action_words = 3u;
+    for (u32 k = 0; k < tables.num_cells; ++k)
+    {
+        const ed::NodeCell& cell = tables.cells[k];
+        if (cell.kind != static_cast<u32>(ed::NodeCellKind::Facts) || cell.input == ed::k_no_node_input)
+            continue;
+        ++facts.link_graph_words;
+        ++(cell.input == ed::k_action_input ? facts.link_action_words : facts.link_row_words[cell.input]);
+    }
+    for (u32 k = 0; k < view.num_inputs; ++k)
+        if (std::ranges::any_of(program.inputs[k].fields, [](const encoding::SpecProgram::Field& f)
+                                { return f.type == encoding::FieldType::TaggedBinding; }))
+            facts.link_row_words[k] += 2u;
+    // the distinct rows of an input, and the kin arrays over them and over the rows they name
+    u64 sorted = 0;
+    const ed::CustomCells cells = ed::custom_cells(view, 0);
+    for (u32 c = 0; c < cells.count; ++c)
+    {
+        const ed::CustomCell& cell = cells.cells[c];
+        const auto op = static_cast<ed::CustomOp>(cell.op);
+        const bool kin = op == ed::CustomOp::Siblings || op == ed::CustomOp::Cousins;
+        if (kin || op == ed::CustomOp::Distinct || op == ed::CustomOp::DistinctActions)
+            sorted |= u64{1} << cell.operand;
+        if (kin)
+            facts.kin_nodes |= u64{1} << tables.columns(cell.operand)[cell.a].to;
+    }
+    for (u32 k = 0; k < view.num_inputs; ++k)
+        facts.link_row_words[k] += ((sorted >> k) & 1u ? 3u : 0u) + ((facts.kin_nodes >> k) & 1u ? 5u : 0u);
+    for (const ed::MaskExpression& e : host.schema().nodes().expressions)
+        for (u32 t = 0; t < e.num_terms && (e.flags & ed::k_mask_derived) != 0; ++t)
+        {
+            const auto source = static_cast<ed::MaskSource>(e.terms[t] & 7u);
+            const u32 index = e.terms[t] >> ed::k_term_index_shift, low = (1u << ed::k_term_column_bits) - 1u;
+            if (source == ed::MaskSource::States)
+                facts.state_columns.emplace_back(index & low, (index >> ed::k_term_column_bits) & low);
+            facts.after_derived = facts.after_derived || source == ed::MaskSource::After;
+        }
+    std::ranges::sort(facts.state_columns);
+    facts.state_columns.erase(std::ranges::unique(facts.state_columns).begin(), facts.state_columns.end());
+    if (!facts.state_columns.empty() || facts.after_derived)
+        for (u32 i = 0; i < modes.size(); ++i)
+            if (const u32 words = ed::instance_view(host.view(), i).derived_words)
+            {
+                // the context has their width only when the encoded states need theirs
+                facts.derived_words = std::max(facts.derived_words, words);
+                modes[i] |= 1u << detail::k_link_evaluation_mode;
+            }
+    if (!program.has_links())
+        return;
+    bounds.custom = bounds.custom_inputs = true;
+    bounds.collections = view.num_collections;
+    bounds.node_cells = view.num_node_cells;
+    for (u32 i = 0; i < modes.size(); ++i)
+        bounds.custom_cells = std::max<u64>(bounds.custom_cells, ed::custom_cells(view, i).count);
+    for (u32 k = 0; k < view.num_inputs; ++k)
+    {
+        const u32* row = view.inputs + u64{k} * ed::k_input_columns;
+        ed::InputView in{};
+        in.kind = row[ed::k_input_kind];
+        in.arity = row[ed::k_input_arity];
+        in.keep_last = row[ed::k_input_keep_last];
+        in.num_fields = row[ed::k_input_fields];
+        facts.inputs.push_back(in);
+    }
+}
+
 /// The facts of a context (detail::EncodingFacts). With `ctx`, the axioms of the instances whose graphs read derived
 /// atoms are exported and uploaded, those of `previous` (the facts of a context this one extends) reused; without it
 /// only their sizes are computed, which needs no export.
@@ -253,7 +334,9 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
     }
     // a custom schema's definition, or a preset's history run as declarations: its cells over the facts of an instance
     // are bounded by the instance's slot ranges and static rows, its cells over inputs and its collections by a call's
-    // inputs; check_schema refuses a definition with links, whose facts serve needs_derived alone
+    // inputs. The totals of a call with links are 64-bit: its cells have no bounds here
+    if (host.program())
+        link_facts(host, facts, modes);
     if (host.program() && !host.program()->has_links())
     {
         const ed::CustomView custom = host.custom_view();
@@ -574,7 +657,9 @@ void DeviceEncodingContext::copy(const std::shared_ptr<const encoding::EncodingC
     const u64 records_at = round_up(context_bytes);
     const u64 axiom_bytes = facts && !facts->axioms.empty() ? round_up(axiom_records(*facts, nullptr, nullptr)) : 0;
     const u64 relation_bytes = facts ? mul(host->schema().schema_relations().size(), sizeof(i32)) : 0;
-    const u64 record_bytes = add(axiom_bytes, relation_bytes);
+    const u64 links_at = round_up(add(axiom_bytes, relation_bytes));
+    const u64 link_bytes = facts ? host->link_words().size_bytes() : 0;
+    const u64 record_bytes = link_bytes ? add(links_at, link_bytes) : add(axiom_bytes, relation_bytes);
     auto staging = m_ctx->lease_pinned(1, record_bytes ? add(records_at, record_bytes) : context_bytes);
     std::memcpy(staging.data(0), host->arrays().block(), context_bytes);
     auto block = std::make_shared<DeviceBuffer>(m_ctx, context_bytes);
@@ -591,6 +676,9 @@ void DeviceEncodingContext::copy(const std::shared_ptr<const encoding::EncodingC
             facts->schema_relations = reinterpret_cast<const i32*>(
                 static_cast<const std::byte*>(facts->axiom_block->data()) + axiom_bytes);
         }
+        if (link_bytes)
+            std::memcpy(static_cast<std::byte*>(staging.data(0)) + records_at + links_at, host->link_words().data(),
+                        link_bytes);
     }
     Event allocated;
     allocated.record(m_ctx->stream());
@@ -616,7 +704,16 @@ void DeviceEncodingContext::copy(const std::shared_ptr<const encoding::EncodingC
     }
     m_view = host->view(static_cast<const std::byte*>(block->data()));
     if (facts)
+    {
         facts->custom = host->custom_view(static_cast<const std::byte*>(block->data()));
+        facts->linked = facts->custom;
+        if (link_bytes)
+        {
+            facts->linked.nodes =
+                reinterpret_cast<const u32*>(static_cast<const std::byte*>(facts->axiom_block->data()) + links_at);
+            facts->linked.num_node_cells = host->link_view().num_node_cells;
+        }
+    }
     m_block = std::move(block);
     if (m_generation)
         m_retired.push_back(std::move(m_staging));
@@ -897,6 +994,63 @@ u32 item_inputs(const encoding::SpecProgram& program)
     return n;
 }
 
+bool linked_call(const encoding::SpecProgram& program, const DeviceEncodeInput& in)
+{
+    return program.has_links() ||
+           (in.inputs && std::any_of(in.inputs, in.inputs + in.num_inputs, [](const encoding::InputArrays& a)
+                                     { return a.linked(); }));
+}
+
+LinkScratch link_scratch(const encoding::SpecProgram& program, const EncodingFacts& facts, const DeviceEncodeInput& in)
+{
+    LinkScratch out;
+    if (!linked_call(program, in) || in.num_inputs != program.inputs.size())
+        return out;
+    // the inputs of a circular view have the rows of its ring
+    const u64 rows_of_arrays = in.row_start ? in.row_capacity : in.graphs;
+    const auto rows = [&](const encoding::InputArrays& a, u64 graphs)
+    { return a.offsets ? a.items : a.count ? mul(graphs, a.items) : 0; };
+    out.words = mul(in.graphs, facts.link_graph_words);
+    if (in.actions.offsets)
+        out.words = add(out.words, mul(in.actions.capacity, facts.link_action_words));
+    for (u32 k = 0; k < in.num_inputs; ++k)
+    {
+        encoding::InputArrays a = in.inputs[k];
+        if (program.inputs[k].list_arity() != 0)
+            a.items = a.rows;
+        if (facts.link_row_words[k] != 0)
+            out.words = add(out.words, mul(rows(a, in.graphs), facts.link_row_words[k]));
+    }
+    const auto evaluate = [&](u64 count)
+    {
+        out.rows = std::max(out.rows, count);
+        out.derived = add(out.derived, mul(count, facts.derived_words));
+    };
+    if (facts.derived_words != 0)
+    {
+        for (const auto& [k, f] : facts.state_columns)
+            if (const encoding::InputArrays& a = in.inputs[k]; a.states && !a.states[f].derived)
+                evaluate(rows(a, rows_of_arrays));
+        if (facts.after_derived && in.actions.offsets && !in.after.derived)
+            evaluate(in.actions.capacity);
+    }
+    return out;
+}
+
+u32 link_block_words(const encoding::SpecProgram& program)
+{
+    u32 n = 0;
+    for (const encoding::SpecProgram::Input& input : program.inputs)
+    {
+        n += input.kind == encoding::InputKind::StateWords ? k_link_words_input : k_link_rows;
+        for (const encoding::SpecProgram::Field& field : input.fields)
+            n += link_column_words(static_cast<u32>(field.type));
+    }
+    for (const encoding::SpecProgram::Collection& collection : program.collections)
+        n += 2u + static_cast<u32>(collection.fields.size());
+    return n;
+}
+
 void check_counters(const encoding::EncodingContext& host, const EncodingFacts& facts,
                     const encoding::FlatOptions& options, const DeviceEncodeInput& in, std::span<const u64> extents)
 {
@@ -1015,9 +1169,17 @@ CustomGraphBound custom_graph_bound(const EncodingFacts& facts, const u64* exten
 }
 
 ScratchLayout encoding_scratch_layout(const BatchShape& shape, const EncodingFacts& facts, encoding::Layout layout,
-                                      u64 relations, const CustomGraphBound* custom)
+                                      u64 relations, const CustomGraphBound* custom, const LinkScratch& links)
 {
     auto out = scratch_layout(shape, facts.bounds, layout, relations, custom);
+    if (links != LinkScratch{})
+    {
+        out.links = out.bytes;
+        out.link_ids = add(out.links, round_up(mul(links.words, sizeof(u32))));
+        out.link_derived = add(out.link_ids, round_up(mul(links.rows, sizeof(i32))));
+        out.link_views = add(out.link_derived, round_up(mul(links.derived, sizeof(u64))));
+        out.bytes = add(out.link_views, round_up(mul(mul(links.rows, facts.axiom_view_words), sizeof(u64))));
+    }
     if (!facts.axioms.empty())
     {
         out.derived = out.bytes;
@@ -1067,6 +1229,7 @@ u64 EncodingWorkspace::scratch_bytes() const noexcept { return m_state->layout.b
 struct DeviceEncoder::Workspace
 {
     BatchShape shape;
+    LinkScratch links;
     detail::ScratchLayout layout;
     std::shared_ptr<DeviceBuffer> scratch;
     std::shared_ptr<LastUse> last;
@@ -1084,9 +1247,19 @@ void DeviceEncoder::check_schema(const encoding::EncodingSchema& schema)
     if (schema.custom())
     {
         if (schema.spec()->has_links())
-            refuse("this definition: it has columns of references, of states or of objects beside others, pairs or "
-                   "nodes of the rows that references name, some of the rows of an input, or the states that actions "
-                   "lead to. Encode it on the CPU");
+        {
+            const encoding::SpecProgram& program = *schema.spec();
+            if (const u32 n = detail::link_block_words(program); n > detail::LinkBlock::k_words)
+                throw std::invalid_argument(
+                    "mymyr: encoding: the inputs and collections of the definition take " + std::to_string(n) +
+                    " words of a launch, whose rows refer to each other, more than the " +
+                    std::to_string(detail::LinkBlock::k_words) + " that one passes");
+            if (program.inputs.size() > detail::k_custom_inputs ||
+                program.collections.size() > detail::k_custom_collections)
+                refuse("a definition of more than " + std::to_string(detail::k_custom_inputs) + " inputs or " +
+                       std::to_string(detail::k_custom_collections) + " collections");
+            return;
+        }
         if (const u32 n = detail::custom_addresses(*schema.spec()); n > detail::k_custom_addresses)
             throw std::invalid_argument("mymyr: encoding: the inputs and collections of the definition have " +
                                         std::to_string(n) + " arrays, more than the " +
@@ -1138,28 +1311,44 @@ OutputLayout DeviceEncoder::output_layout(const BatchShape& shape) const
     }
     return cuda::output_layout(shape, options().index, schema().num_relations(), output_arrays(schema()), statics);
 }
-u64 DeviceEncoder::scratch_bytes(const BatchShape& shape, DerivedWords derived) const
+LinkScratch DeviceEncoder::link_scratch(const DeviceEncodeInput& in) const
+{
+    std::shared_lock lock(m_state_mutex);
+    return schema().custom() ? detail::link_scratch(*schema().spec(), *m_context->m_facts, in) : LinkScratch{};
+}
+LinkScratch DeviceEncoder::link_scratch(const encoding::FlatEncoder& encoder, const DeviceEncodeInput& in)
+{
+    if (!encoder.schema().custom())
+        return {};
+    const auto facts = context_facts(*encoding::EncodingContext::for_device(encoder.context_ptr()));
+    return detail::link_scratch(*encoder.schema().spec(), *facts, in);
+}
+u64 DeviceEncoder::scratch_bytes(const BatchShape& shape, DerivedWords derived, const LinkScratch& links) const
 {
     std::shared_lock lock(m_state_mutex);
     DeviceGuard guard(m_ctx->device());
     return detail::required_bytes(
-        detail::encoding_scratch_layout(shape, *m_context->m_facts, options().layout, schema().num_relations()),
+        detail::encoding_scratch_layout(shape, *m_context->m_facts, options().layout, schema().num_relations(), nullptr,
+                                        links),
         derived == DerivedWords::Evaluated);
 }
-u64 DeviceEncoder::scratch_bytes(const encoding::FlatEncoder& encoder, const BatchShape& shape, DerivedWords derived)
+u64 DeviceEncoder::scratch_bytes(const encoding::FlatEncoder& encoder, const BatchShape& shape, DerivedWords derived,
+                                 const LinkScratch& links)
 {
     const auto facts = context_facts(*encoding::EncodingContext::for_device(encoder.context_ptr()));
     return detail::required_bytes(detail::encoding_scratch_layout(shape, *facts, encoder.schema().options().layout,
-                                                                  encoder.schema().num_relations()),
+                                                                  encoder.schema().num_relations(), nullptr, links),
                                   derived == DerivedWords::Evaluated);
 }
-u64 DeviceEncoder::scratch_bytes(const EncodingAcquisition& context, const BatchShape& shape, DerivedWords derived) const
+u64 DeviceEncoder::scratch_bytes(const EncodingAcquisition& context, const BatchShape& shape, DerivedWords derived,
+                                 const LinkScratch& links) const
 {
     if (context.m_owner != m_context.get() || !context.m_facts)
         throw std::invalid_argument("mymyr: encoding: acquire the context from this device encoder");
     DeviceGuard guard(m_ctx->device());
     return detail::required_bytes(
-        detail::encoding_scratch_layout(shape, *context.m_facts, options().layout, schema().num_relations()),
+        detail::encoding_scratch_layout(shape, *context.m_facts, options().layout, schema().num_relations(), nullptr,
+                                        links),
         derived == DerivedWords::Evaluated);
 }
 bool DeviceEncoder::needs_derived(const encoding::FlatEncoder& encoder, bool goal_masks, bool derived_goal_masks,
@@ -1195,14 +1384,16 @@ std::shared_ptr<DeviceEncoder::Workspace> DeviceEncoder::workspace(cudaStream_t 
     const auto it = m_workspaces.find(stream);
     return it == m_workspaces.end() ? nullptr : it->second;
 }
-void DeviceEncoder::reserve_workspace(Workspace& work, const BatchShape& shape)
+void DeviceEncoder::reserve_workspace(Workspace& work, const BatchShape& shape, const LinkScratch& links)
 {
     std::lock_guard lock(work.mutex);
     const BatchShape want{std::max(shape.graphs, work.shape.graphs), std::max(shape.entities, work.shape.entities),
                           std::max(shape.args, work.shape.args), std::max(shape.targets, work.shape.targets),
                           std::max(shape.history, work.shape.history), std::max(shape.numeric, work.shape.numeric)};
+    const LinkScratch want_links = LinkScratch::max(links, work.links);
     (void)output_layout(want);
-    const auto layout = detail::encoding_scratch_layout(want, *m_context->m_facts, options().layout, schema().num_relations());
+    const auto layout = detail::encoding_scratch_layout(want, *m_context->m_facts, options().layout,
+                                                        schema().num_relations(), nullptr, want_links);
     if (!work.scratch || layout != work.layout)
     {
         auto scratch = std::make_shared<DeviceBuffer>(m_ctx, layout.bytes);
@@ -1213,9 +1404,10 @@ void DeviceEncoder::reserve_workspace(Workspace& work, const BatchShape& shape)
         work.last = std::move(last);
     }
     work.shape = want;
+    work.links = want_links;
     work.layout = layout;
 }
-void DeviceEncoder::reserve_locked(const BatchShape& shape, cudaStream_t stream)
+void DeviceEncoder::reserve_locked(const BatchShape& shape, cudaStream_t stream, const LinkScratch& links)
 {
     if (!stream)
         stream = m_ctx->stream();
@@ -1226,28 +1418,28 @@ void DeviceEncoder::reserve_locked(const BatchShape& shape, cudaStream_t stream)
     {
         // The stream gains an entry only once its first reservation succeeded.
         auto fresh = std::make_shared<Workspace>();
-        reserve_workspace(*fresh, shape);
+        reserve_workspace(*fresh, shape, links);
         std::lock_guard map_lock(m_workspace_mutex);
         work = m_workspaces.try_emplace(stream, fresh).first->second;
         if (work != fresh)
-            reserve_workspace(*work, shape);
+            reserve_workspace(*work, shape, links);
     }
     else
-        reserve_workspace(*work, shape);
+        reserve_workspace(*work, shape, links);
     std::lock_guard work_lock(work->mutex);
     work->ready.wait_on(stream);
 }
-void DeviceEncoder::reserve(const BatchShape& shape, cudaStream_t stream)
+void DeviceEncoder::reserve(const BatchShape& shape, cudaStream_t stream, const LinkScratch& links)
 {
     std::shared_lock lock(m_state_mutex);
     DeviceGuard guard(m_ctx->device());
-    reserve_locked(shape, stream);
+    reserve_locked(shape, stream, links);
 }
 void DeviceEncoder::reserve(u64 graphs, cudaStream_t stream)
 {
     std::shared_lock lock(m_state_mutex);
     DeviceGuard guard(m_ctx->device());
-    reserve_locked(worst_shape(graphs, m_bounds, history_steps_of(schema(), 0, false)), stream);
+    reserve_locked(worst_shape(graphs, m_bounds, history_steps_of(schema(), 0, false)), stream, {});
 }
 BatchShape DeviceEncoder::reserved(cudaStream_t stream) const
 {
@@ -1277,7 +1469,8 @@ EncodingWorkspace DeviceEncoder::acquire(cudaStream_t stream) const
     if (!work)
         throw std::invalid_argument("mymyr: encoding: reserve scratch on this stream before acquire");
     std::lock_guard work_lock(work->mutex);
-    const auto needed = detail::encoding_scratch_layout(work->shape, *m_context->m_facts, options().layout, schema().num_relations());
+    const auto needed = detail::encoding_scratch_layout(work->shape, *m_context->m_facts, options().layout,
+                                                        schema().num_relations(), nullptr, work->links);
     if (!work->scratch || needed != work->layout)
         throw std::invalid_argument("mymyr: encoding: reserve scratch again after a failed refresh");
     work->ready.wait_on(stream);
@@ -1321,7 +1514,7 @@ bool DeviceEncoder::refresh(std::shared_ptr<const encoding::FlatEncoder> grown, 
     }
     DeviceGuard guard(m_ctx->device());
     for (const auto& work : workspaces)
-        reserve_workspace(*work, {});
+        reserve_workspace(*work, {}, {});
     return copied;
 }
 
@@ -1385,7 +1578,9 @@ std::vector<u64> input_extents(const encoding::SpecProgram& program, const Devic
     {
         const encoding::InputArrays& a = in.inputs[k];
         const encoding::SpecProgram::Input& input = program.inputs[k];
+        // the rows of a graph of ragged ones are not known here: the count checks its 32-bit counters itself
         extents[k] = input.kind == encoding::InputKind::StateWords ? a.width
+                     : a.offsets                                   ? 0
                      : input.list_arity() != 0                     ? a.rows
                                                                    : a.items;
     }
@@ -1488,9 +1683,6 @@ detail::CustomBlock custom_block(const encoding::SpecProgram& program, const det
         // an empty batch reads no input, whose arrays may then have no data
         if (!present && !input.optional && rows)
             invalid(name + " is required: the call does not give it");
-        if (a.linked() || a.states)
-            invalid(name + " is given without padding (offsets), with serial numbers (first) or with states, which the "
-                           "device does not encode");
         if (input.kind == encoding::InputKind::StateWords)
         {
             if (a.count || a.objects || a.head || a.fields)
@@ -1612,6 +1804,144 @@ detail::CustomBlock custom_block(const encoding::SpecProgram& program, const det
 }
 }  // namespace
 
+namespace
+{
+/// The launch parameters of the inputs and collections of a call with links, checked like custom_block's. The caller
+/// sets the scratch, and the derived words that it evaluates: `state_words` gets the entry of LinkBlock::word that each
+/// column of states of each input begins at.
+detail::LinkBlock link_block(const encoding::SpecProgram& program, const detail::EncodingFacts& facts,
+                             const DeviceEncodeInput& in, const DeviceOutput& out, bool count_only, bool reads_after,
+                             std::vector<std::vector<u32>>& state_words)
+{
+    if (!facts.linked.nodes)
+        invalid("the device context has no tables for ragged rows of this definition");
+    if (const u32 n = detail::link_block_words(program); n > detail::LinkBlock::k_words)
+        invalid("the inputs and collections of the definition take " + std::to_string(n) +
+                " words of a launch over ragged rows, more than the " + std::to_string(detail::LinkBlock::k_words) +
+                " that one passes");
+    encoding::EncodeInput call;
+    call.states.rows = in.graphs;
+    call.inputs = in.inputs;
+    call.num_inputs = in.num_inputs;
+    std::vector<encoding::detail::InputView> views;
+    encoding::detail::bind_input_views(program, call, views);
+    detail::LinkBlock block;
+    detail::LinkFixed& f = block.fixed;
+    f.custom = facts.linked;
+    f.custom_counts = static_cast<u32>(facts.bounds.cells);
+    f.graph_words = facts.link_graph_words;
+    f.action_words = facts.link_action_words;
+    u32 at = 0, input_fields = 0, collection_fields = 0;
+    const auto put = [&](u64 word) { block.word[at++] = word; };
+    const auto address = [&](const void* array) { put(reinterpret_cast<std::uintptr_t>(array)); };
+    const auto pair = [&](u32 low, u32 high) { put(u64{low} | (u64{high} << 32)); };
+    state_words.assign(views.size(), {});
+    for (usize k = 0; k < views.size(); ++k)
+    {
+        const encoding::SpecProgram::Input& input = program.inputs[k];
+        const encoding::detail::InputView& v = views[k];
+        if (input.kind == encoding::InputKind::StateWords)
+        {
+            address(v.words);
+            put(v.extent);
+            put(v.stride);
+            continue;
+        }
+        if (in.row_start && v.offsets)
+            invalid("the input '" + input.name + "' has offsets: the rows of a circular view are padded");
+        address(v.count);
+        address(v.head);
+        address(v.first);
+        address(v.offsets);
+        put(v.extent);
+        put(facts.link_row_words[k]);
+        state_words[k].assign(input.fields.size(), 0);
+        for (usize j = 0; j < input.fields.size(); ++j)
+            switch (input.fields[j].type)
+            {
+            case encoding::FieldType::SignedMasks:
+                address(v.masks.pos);
+                address(v.masks.neg);
+                address(v.masks.derived_pos);
+                address(v.masks.derived_neg);
+                put(v.masks.stride);
+                put(v.masks.derived_stride);
+                pair(v.masks.words, v.masks.derived_words);
+                break;
+            case encoding::FieldType::TaggedBinding:
+                address(v.schema);
+                address(v.binding);
+                put(v.binding_width);
+                break;
+            case encoding::FieldType::States:
+            {
+                state_words[k][j] = at;
+                const encoding::StateColumn s = v.states ? v.states[j] : encoding::StateColumn{};
+                address(s.words);
+                address(s.derived);
+                put(s.stride);
+                put(s.derived_stride);
+                pair(s.width, s.derived_width);
+                break;
+            }
+            default: address(v.objects ? v.objects : v.fields ? v.fields[j] : nullptr); break;
+            }
+        input_fields += static_cast<u32>(input.fields.size());
+    }
+    const u32 C = static_cast<u32>(program.collections.size());
+    if (C && !count_only && (!out.arrays.collections || !out.collection_capacities))
+        invalid("the output needs the arrays and capacities of the definition's " + std::to_string(C) + " collections");
+    if (!C && (out.arrays.collections || out.collection_capacities))
+        invalid("the definition has no collection: the output takes no collection arrays");
+    for (u32 k = 0; k < C; ++k)
+    {
+        const encoding::SpecProgram::Collection& collection = program.collections[k];
+        const u32 fields = static_cast<u32>(collection.fields.size());
+        collection_fields += fields;
+        if (count_only)
+        {
+            f.capacity[k] = std::numeric_limits<u64>::max();
+            at += 2 + fields;
+            continue;
+        }
+        const encoding::CollectionBuffers& c = out.arrays.collections[k];
+        const u64 capacity = out.collection_capacities[k];
+        if (!c.offsets || (capacity && (!c.entity || (fields && !c.fields))))
+            invalid("the arrays of the collection '" + collection.name + "' are null");
+        f.capacity[k] = capacity;
+        address(c.offsets);
+        address(c.entity);
+        for (u32 j = 0; j < fields; ++j)
+        {
+            if (capacity && !c.fields[j])
+                invalid("the field '" + collection.fields[j].name + "' of the collection '" + collection.name +
+                        "' is null");
+            address(c.fields ? c.fields[j] : nullptr);
+        }
+    }
+    f.shared_bytes =
+        detail::custom_shared_bytes(static_cast<u32>(views.size()), input_fields, C, collection_fields, true);
+    if (reads_after && in.actions.offsets)
+    {
+        const DeviceAfterInput& after = in.after;
+        if (!after.succ && in.actions.capacity)
+            invalid("the definition reads the states that the actions lead to: the expansion rows need their successor "
+                    "states (succ)");
+        if (after.succ && after.stride < after.words)
+            invalid("the row stride of the states after the actions is smaller than their width");
+        if (after.derived && after.derived_stride < facts.derived_words)
+            invalid("the derived row stride of the states after the actions is smaller than the derived words of an "
+                    "instance");
+        f.succ = after.succ;
+        f.succ_stride = after.stride;
+        f.succ_words = after.words;
+        f.succ_derived = after.derived;
+        f.succ_derived_stride = after.derived_stride;
+    }
+    return block;
+}
+}  // namespace
+
 u32 DeviceEncoder::address_limit() noexcept { return detail::k_custom_addresses; }
 
 void DeviceEncoder::check_encoder(const encoding::FlatEncoder& encoder)
@@ -1640,6 +1970,9 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     // a custom schema's inputs and collections, and its scratch laid out for the extents of the call's inputs (the
     // bytes of a layout without them, whose totals are 64-bit, hold it)
     std::optional<detail::CustomBlock> custom;
+    std::optional<detail::LinkBlock> links;  // of a call with links
+    std::vector<std::vector<u32>> state_words;
+    detail::Definition definition;
     std::optional<detail::ScratchLayout> call_layout;
     // a preset's history runs as declarations when the call gives a history (without one, the declarations of the
     // history have no tuples and a graph has the native cells only)
@@ -1650,11 +1983,20 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
                                                            : nullptr;
     if (program)
     {
-        custom = custom_block(*program, facts, in, out, phase == Phase::Count, declared);
+        if (!declared && detail::linked_call(*program, in))
+        {
+            links = link_block(*program, facts, in, out, phase == Phase::Count, schema.reads_after(), state_words);
+            definition.links = &*links;
+        }
+        else
+        {
+            custom = custom_block(*program, facts, in, out, phase == Phase::Count, declared);
+            definition.plain = &*custom;
+        }
         if (!detail::custom_launch_fits(context.view.num_virtual, static_cast<u32>(schema.num_relations()),
                                         opts.layout == encoding::Layout::Relation,
-                                        opts.index == encoding::IndexType::I64, custom->fixed.shared_bytes,
-                                        detail::kernel_family(context.view, &custom->fixed.custom)))
+                                        opts.index == encoding::IndexType::I64, definition.shared_bytes(),
+                                        detail::kernel_family(context.view, definition.custom(), links.has_value())))
             invalid("the definition's " + std::to_string(program->inputs.size()) + " inputs and " +
                     std::to_string(program->collections.size()) + " collections, " +
                     std::to_string(schema.num_relations()) + " relations and " +
@@ -1666,7 +2008,10 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             const std::vector<u64> extents =
                 declared ? std::vector<u64>{in.history.masks.layers} : input_extents(*program, in);
             detail::check_counters(*m_context->host(), facts, opts, in, extents);
-            if (facts.bounds.custom_inputs)
+            if (links)
+                call_layout = detail::encoding_scratch_layout(scratch_shape, facts, opts.layout, schema.num_relations(),
+                                                              nullptr, detail::link_scratch(*program, facts, in));
+            else if (facts.bounds.custom_inputs)
             {
                 const detail::CustomGraphBound bound = detail::custom_graph_bound(facts, extents.data());
                 call_layout = detail::encoding_scratch_layout(scratch_shape, facts, opts.layout,
@@ -2007,6 +2352,11 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     p.fill_floor = fill_floor;
     if (custom)
         custom->fixed.node_first = scratch.node_first;
+    if (links)
+    {
+        links->fixed.node_first = scratch.node_first;
+        links->fixed.links = reinterpret_cast<u32*>(static_cast<std::byte*>(block) + layout.links);
+    }
     p.level_storage = scratch.level_storage;
     p.level_stride = scratch.level_stride;
     p.order = launch.order;
@@ -2066,6 +2416,82 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
         p.scan_state = scratch.scan_temp;
         p.scan_tiles = detail::live_scan_tiles(shape.scan_length);
     }
+    if (links && phase != Phase::Fill)
+    {
+        // the tables of the graphs are placed by the offsets of their rows, which are checked before any is written
+        if (!shape.cleared)
+            check(detail::launch_clear(shape, stream), "encoding kernels (clear)");
+        shape.cleared = true;
+        if (graphs)
+            check(detail::launch_check_offsets(p, *links, stream), "encoding kernels (offsets)");
+    }
+    if (links && layout.link_derived != layout.link_views)
+    {
+        // evaluates the derived words of rows, or of the states after the actions, that the call does not give: at
+        // `at` in their part of the scratch, by the instance of the graph that each row belongs to
+        auto* base = static_cast<std::byte*>(block);
+        auto* ids = reinterpret_cast<i32*>(base + layout.link_ids);
+        auto* derived_words = reinterpret_cast<u64*>(base + layout.link_derived);
+        const auto evaluate_rows = [&](const detail::RowInstances& rows, u64 total, const u64* states, u64 stride,
+                                       u32 words) -> const u64*
+        {
+            const u64* out_words = derived_words;
+            const std::vector<u32>& classes = facts.class_ow[detail::k_link_evaluation_mode];
+            if (total != 0 && phase != Phase::Fill && !classes.empty())
+            {
+                check(detail::launch_row_instances(p, rows, total, ids, stream), "encoding kernels (row instances)");
+                lifted::EncodingAxioms ax;
+                ax.instances = static_cast<const lifted::EncodingAxiomInstance*>(facts.axiom_block->data());
+                ax.count = static_cast<u32>(facts.axioms.size());
+                ax.states = states;
+                ax.stride = stride;
+                ax.words = words;
+                ax.rows = total;
+                ax.task_ids = ids;
+                ax.mode = detail::k_link_evaluation_mode;
+                ax.views = reinterpret_cast<u64*>(base + layout.link_views);
+                ax.view_words = facts.axiom_view_words;
+                ax.derived = derived_words;
+                ax.derived_words = facts.derived_words;
+                ax.invalid = scratch.flags;
+                ax.class_ow = classes.data();
+                ax.class_fc = facts.class_fc[detail::k_link_evaluation_mode].data();
+                ax.launches = static_cast<u32>(classes.size());
+                check(lifted::launch_encoding_axioms(ax, stream), "encoding axiom kernels");
+            }
+            derived_words += total * facts.derived_words;
+            return out_words;
+        };
+        const auto refuse_numeric = [&](const std::string& what)
+        {
+            if (facts.numeric_table)
+                invalid(what + " have no numeric values, which derived atoms may depend on: give their derived words");
+        };
+        const u64 array_rows = in.row_start ? in.row_capacity : graphs;
+        for (const auto& [k, f] : facts.state_columns)
+        {
+            const encoding::InputArrays& a = in.inputs[k];
+            if (!a.states || a.states[f].derived)
+                continue;
+            refuse_numeric("the states of the column '" + program->inputs[k].fields[f].name + "' of the input '" +
+                           program->inputs[k].name + "'");
+            const u64 total = a.offsets ? a.items : a.count ? array_rows * a.items : 0;
+            const u64* derived = evaluate_rows({a.count, a.head, a.offsets, a.items, false}, total, a.states[f].words,
+                                               a.states[f].stride, a.states[f].width);
+            u64* word = links->word + state_words[k][f];
+            word[1] = reinterpret_cast<std::uintptr_t>(derived);
+            word[3] = facts.derived_words;
+            word[4] = u64{a.states[f].width} | (u64{encoding::detail::k_evaluated_width} << 32);
+        }
+        if (links->fixed.succ && facts.after_derived && !in.after.derived)
+        {
+            refuse_numeric("the states after the actions");
+            links->fixed.succ_derived = evaluate_rows({nullptr, nullptr, nullptr, in.actions.capacity, true},
+                                                      in.actions.capacity, in.after.succ, in.after.stride,
+                                                      in.after.words);
+            links->fixed.succ_derived_stride = facts.derived_words;
+        }
+    }
     if (evaluate || evaluate_previous)
     {
         auto* base = static_cast<std::byte*>(block);
@@ -2124,7 +2550,6 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             evaluate_rows(in.previous, in.previous_stride, layout.previous_derived);
         }
     }
-    const detail::CustomBlock* definition = custom ? &*custom : nullptr;
     switch (phase)
     {
     case Phase::Whole: check(detail::launch_encode(p, shape, stream, definition), "encoding kernels"); break;

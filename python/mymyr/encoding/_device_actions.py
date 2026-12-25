@@ -89,7 +89,8 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     before ``drop_noops`` drops the no-op rows (default: the rows of the arrays), so that the arrays bound the kept rows
     only. Status bit 0 reports more successors than ``successors`` or more kept rows than the arrays have, bit 1 an
     invalid row. ``hashes``, ``noops`` and ``drop_noops`` add ``succ_hash``, ``noop`` and ``index`` (None when absent),
-    digested while each successor is built, without storing successor rows. Every array is zero past the kept rows
+    digested while each successor is built. ``succ`` holds the successor rows if the encoder's definition reads the
+    states that the actions lead to (else None). Every array is zero past the kept rows
     (``offsets[N]``; with ``live``, the rows of the first ``live`` states). ``labels`` is the block that ``parent``,
     ``schema`` and ``index`` are rows of (without ``live``). ``witness_pruning`` is ``rl.expand``'s; the order is always
     canonical, as an encoding needs it.
@@ -103,21 +104,23 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     states = action_states(encoder, states, ids)
     rows = action_capacity(encoder, capacity)
     work = expansion_rows(encoder, capacity, successors, drop_noops)
+    after = d.layout_of(encoder).reads_after
     if device.type == "cpu":
-        return _bounded_on_host(table, states, ids, rows, work, live, hashes=hashes, noops=noops, drop_noops=drop_noops,
-                                witness_pruning=witness_pruning)
+        return _bounded_on_host(table, states, ids, rows, work, live, after=after, hashes=hashes, noops=noops,
+                                drop_noops=drop_noops, witness_pruning=witness_pruning)
     width = max(rows, work)
     opts = dict(dtype=torch.int32, device=device)
     # parent, schema and index in one block, so that one operation zeroes the padding the drop's compaction writes
     # past the kept rows (-1; their kept values are not negative)
     labels = torch.zeros((3 if drop_noops else 2, width), **opts)
-    x = SimpleNamespace(succ=None, parent=labels[0], schema=labels[1], labels=labels,
+    x = SimpleNamespace(succ=torch.zeros((width, table.words), dtype=torch.int64, device=device) if after else None,
+                        parent=labels[0], schema=labels[1], labels=labels,
                         binding=torch.zeros((width, table.label_width), **opts),
                         offsets=torch.zeros(states.shape[0] + 1, **opts), status=torch.zeros(1, **opts),
                         succ_hash=torch.zeros(width, dtype=torch.int64, device=device) if hashes else None,
                         noop=torch.zeros(width, dtype=torch.bool, device=device) if noops or drop_noops else None,
                         index=labels[2] if drop_noops else None)
-    names = ("schema", "binding", "parent", "succ_hash", "noop", "index")
+    names = ("succ", "schema", "binding", "parent", "succ_hash", "noop", "index")
     if len(table):
         from mymyr._core import _cuda
 
@@ -143,7 +146,10 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
             # the expansion writes the rows below its total only; the compaction pads the rows past the kept ones
             # (labels -1, digests and flags 0)
             labels.clamp_(min=0)
-            x.binding = torch.where((torch.arange(rows, device=device) < total)[:, None], x.binding[:rows], 0)
+            used = (torch.arange(rows, device=device) < total)[:, None]
+            x.binding = torch.where(used, x.binding[:rows], 0)
+            if after:
+                x.succ = torch.where(used, x.succ[:rows], 0)
     if width > rows:
         # a contiguous block of the rows, as wide as the arrays (the working rows past them are scratch)
         labels = labels[:, :rows].contiguous()
@@ -157,8 +163,8 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     return x
 
 
-def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, live: Any, *, noops: bool,
-                     drop_noops: bool, **options: Any) -> Any:
+def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, live: Any, *, after: bool,
+                     noops: bool, drop_noops: bool, **options: Any) -> Any:
     """:func:`bounded_actions` of rows in host memory: an exact expansion in arrays of ``rows`` rows."""
     from types import SimpleNamespace
 
@@ -175,7 +181,8 @@ def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, li
     n = states.shape[0]
     present = n if live is None else min(max(int(live), 0), n)
     labels = torch.zeros((3 if drop_noops else 2, rows), dtype=torch.int32)
-    x = SimpleNamespace(succ=None, parent=labels[0], schema=labels[1], labels=labels,
+    x = SimpleNamespace(succ=torch.zeros((rows, table.words), dtype=torch.int64) if after else None,
+                        parent=labels[0], schema=labels[1], labels=labels,
                         binding=torch.zeros((rows, table.label_width), dtype=torch.int32),
                         offsets=torch.zeros(n + 1, dtype=torch.int32), status=torch.zeros(1, dtype=torch.int32),
                         succ_hash=torch.zeros(rows, dtype=torch.int64) if options["hashes"] else None,
@@ -195,7 +202,7 @@ def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, li
     x.offsets[:present + 1] = _tensor(exact.offsets, states.device)
     x.offsets[present + 1:] = total
     kept = min(total, rows)
-    for name in ("parent", "schema", "binding", "succ_hash", "noop", "index"):
+    for name in ("succ", "parent", "schema", "binding", "succ_hash", "noop", "index"):
         if getattr(x, name) is not None:
             getattr(x, name)[:kept] = _tensor(getattr(exact, name), states.device)[:kept]
     return x

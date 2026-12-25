@@ -70,11 +70,14 @@ from mymyr._waits import to_numpy
 from mymyr.encoding import _device
 from mymyr.encoding._device_actions import actions_bound
 from mymyr.encoding._literals import GoalMasks, LayerMasks, LiteralKind
+from mymyr.encoding._spec import call_inputs
 from mymyr.encoding._suite import SuiteEncoder
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
 from mymyr.rl.jax import _ffi
-from mymyr.rl.jax._expand import ROWS, bounded_rows, exact_rows, live_count, where_its_arrays_are
+from mymyr.rl.jax._expand import (
+    ROWS, ReachedRows, bounded_rows, exact_rows, live_count, where_its_arrays_are,
+)
 from mymyr.rl.jax._expand import rounded as _rounded
 
 __all__ = ["ActionRows", "JaxFlatBatch", "encode", "register", "registered", "unregister"]
@@ -1059,6 +1062,10 @@ def _encode_call(handle: int, reg: _Registration, states: Any, task_ids: Any, de
     encoder = reg.encoder()
     if encoder is None:
         raise _error(f"the encoder of handle {handle} was collected")
+    if inputs and any(isinstance(key, str) and key in reg.template.groups for key in inputs):
+        states, task_ids, inputs = call_inputs(states, task_ids, inputs, tuple(reg.template.input_index))
+    if states is None:
+        raise TypeError("mymyr: encoding: the call needs the states of its rows (only a tree supplies its own)")
     rows = _halves(states, "states", True)
     graphs = int(rows.shape[0])
     if task_ids is None and reg.info["instances"] > 1 and graphs:
@@ -1168,8 +1175,11 @@ def _split(capacities: dict, actions: Any) -> tuple[dict, Optional[int]]:
     return out, successors  # type: ignore[return-value]
 
 
-def _given_rows(actions: Any, graphs: int, label_width: int) -> ActionRows:
-    """The rows of an expansion that the caller made, as int32 arrays checked against the call's rows."""
+def _given_rows(actions: Any, graphs: int, label_width: int, after: bool = False) -> Any:
+    """The rows of an expansion that the caller made, as int32 arrays checked against the call's rows; ``after``: with
+    the states they lead to (ReachedRows)."""
+    succ = getattr(actions, "succ", None)
+    derived = getattr(actions, "derived", None)
     if any(not hasattr(actions, name) for name in ROWS[:3]):
         if not isinstance(actions, (tuple, list)) or len(actions) != 3:
             raise _error("actions must be True or the rows of an expansion (mymyr.rl.jax.expand_flat, ActionRows, "
@@ -1199,12 +1209,25 @@ def _given_rows(actions: Any, graphs: int, label_width: int) -> ActionRows:
         if arrays["status"].size != 1:
             raise _error(f"'actions.status' is one word, not {list(arrays['status'].shape)}")
         arrays["status"] = arrays["status"].reshape(1)
-    return ActionRows(**{name: arrays.get(name) for name in ActionRows._fields})
+    given = ActionRows(**{name: arrays.get(name) for name in ActionRows._fields})
+    if not after:
+        return given
+    if succ is None:
+        raise _error("the definition reads the states that the actions lead to: pass the expansion with its successor "
+                     "states (mymyr.rl.jax.expand_flat), not its labels alone")
+    states = {}
+    for name, value in (("succ", succ), ("derived", derived)):
+        if value is not None:
+            words = states[name] = _call_words(value, f"actions.{name}")
+            if words.ndim != 2 or words.shape[0] != rows:
+                raise _error(f"'actions.{name}' must be [{rows}, words], one row per expansion row, not "
+                             f"{list(words.shape)}")
+    return ReachedRows(*given, **states)
 
 
 def _action_operands(encoder: Any, reg: _Registration, actions: Any, rows: Any, ids: Any, live: Any,
                      bound: Optional[int], successors: Optional[int],
-                     expansion: dict) -> tuple[ActionRows, Optional[ActionRows]]:
+                     expansion: dict) -> tuple[Any, Optional[ActionRows]]:
     """The expansion rows that a call encodes and those its batch keeps (of ``actions=True``). ``bound`` is the most
     encoded actions of its capacities (``actions_bound``), None for an exact batch of concrete rows; ``expansion`` the
     options of the expansion."""
@@ -1217,30 +1240,33 @@ def _action_operands(encoder: Any, reg: _Registration, actions: Any, rows: Any, 
         raise _error("expansion rows do not encode numeric state rows")
     graphs = int(rows.shape[0])
     if actions is not True:
-        return _given_rows(actions, graphs, table.label_width), None
+        return _given_rows(actions, graphs, table.label_width, reg.layout.reads_after), None
     return _expanded(encoder, reg, table, rows, ids, live, bound, successors, expansion)
 
 
 def _expanded(encoder: Any, reg: _Registration, table: Any, rows: Any, ids: Any, live: Any, bound: Optional[int],
-              successors: Optional[int], expansion: dict) -> tuple[ActionRows, ActionRows]:
+              successors: Optional[int], expansion: dict) -> tuple[Any, ActionRows]:
     """The rows of the expansion of the states, over ``table`` (the encoder's instances), as a call takes them and as
     its batch keeps them. They differ without capacities (``bound`` None): the call takes arrays with some room, so that
-    batches of similar sizes share its compiled form, and the batch keeps exactly the rows."""
+    batches of similar sizes share its compiled form, and the batch keeps exactly the rows. The call's also have the
+    states they lead to where the encoder reads those."""
+    after = reg.layout.reads_after
     if ids is not None and ids.shape[0] != rows.shape[0]:
         ids = None  # a table of one instance
     if bound is not None:
-        given = bounded_rows(encoder, table, rows, ids, bound, successors=successors, live=live, **expansion)
-        return given, given
+        given = bounded_rows(encoder, table, rows, ids, bound, successors=successors, live=live, succ=after,
+                             **expansion)
+        return given, ActionRows(*given[:len(ActionRows._fields)])
     if _traced(rows, *(() if ids is None else (ids,))):
         raise _need_capacities(reg)
     key = ("actions", int(rows.shape[0]))
     with _lock:
         (held,) = reg.held.get(key, (0,))
-    given, total, room = exact_rows(table, rows, ids, held, **expansion)
+    given, total, room = exact_rows(table, rows, ids, held, succ=after, **expansion)
     with _lock:
         reg.held[key] = (max(room, *reg.held.get(key, (0,))),)
     return given, ActionRows(*(a if a is None or name in ("offsets", "status") else a[:total]
-                               for name, a in zip(ActionRows._fields, given, strict=True)))
+                               for name, a in zip(ActionRows._fields, given)))
 
 
 def observed_actions(encoder: Any, table: Any, states: Any, ids: Any, capacities: Optional[dict],
@@ -1294,7 +1320,7 @@ def _previous(reg: _Registration, previous: Any, derived: Any, rows: Any) -> tup
 @where_its_arrays_are
 def encode(
     encoder: Any,
-    states: Any,
+    states: Any = None,
     task_ids: Any = None,
     *,
     derived: Any = None,
@@ -1369,8 +1395,9 @@ def encode(
     inputs: the inputs of the schema's relation definitions, ``{input handle or name: value}`` as
     ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, rows ``(count,
     *columns)``, a dict with an optional ``head`` and ``first`` or a ``RowRing``; int32 counts, integers, objects and
-    references), arrays or tracers; a call without rows (N = 0) may leave them out. Such a schema's
-    capacities name each collection's capacity (``collections``: by name or handle).
+    references), arrays or tracers; a call without rows (N = 0) may leave them out. Rows have a count here, not offsets.
+    A tree given as ``{"tree": {"nodes": ..., "edges": ...}}`` supplies the states of the call: leave them out. Such a
+    schema's capacities name each collection's capacity (``collections``: by name or handle).
 
     previous: the state before each row, in the form of ``states``, for a schema that splits the goals by a previous
     state (``encoder.reads_previous``: 'goal_added_satisfied' and the other added and kept parts), at the first state of
@@ -1392,6 +1419,8 @@ def encode(
                             threads, live, actions, expansion, previous, previous_derived)
     if inputs:
         raise _error("inputs are given, but the encoder's schema binds no relation definition with inputs")
+    if states is None:
+        raise TypeError("mymyr: encoding: the call needs the states of its rows")
     rows = _halves(states, "states", True)
     graphs = int(rows.shape[0])
     ids = _task_ids(task_ids, graphs, info["instances"])

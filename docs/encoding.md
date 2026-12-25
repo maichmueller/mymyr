@@ -1912,7 +1912,8 @@ exceptions). A definition is logical only: it names sources, relations and
 entities and nothing about how a batch is laid out, so the physical options (`layout`, `index_dtype`, `emit_counts`,
 ...) stay the encoder's. The scripts `examples/relations_state.py`, `examples/relations_candidates.py` and
 `examples/relations_rows.py` show one source type each, `examples/relations_nodes.py` nodes of facts, goals and actions
-in one definition, and `examples/relations_tree.py` a search tree.
+in one definition, `examples/relations_tree.py` a search tree, and `examples/relations_effects.py` the effects of the
+actions, a tree below each state and rows that join the two.
 
 ```python
 blocks = mymyr.Task.from_text("tests/data/tasks/blocks__probBLOCKS-8-0.txt")
@@ -2020,8 +2021,9 @@ The arrays come in one of three forms, and equal rows give equal batches in all 
   slot. A list of objects alone without `keep_last` takes no ring.
 - **Ragged:** `{"offsets": offsets, "<column>": array, ...}`, `offsets` int32 `[G + 1]` from 0: the arrays have no
   padding, graph `g` has the rows `[offsets[g], offsets[g + 1])`. One graph of a million rows beside many empty ones
-  costs its rows alone. The host encoder and its streams take this form; device calls and the calls of the frameworks
-  take padded rows.
+  costs its rows alone. `encode`, the streams and the device rings take this form, of host and of device arrays. The
+  calls inside compiled functions ([the torch op](#the-call-of-a-relation-definition), JAX) and the inputs of
+  environments have a row per graph and take the other two.
 
 An input can have one column of signed masks and one of bindings, and any number of the others.
 
@@ -2062,7 +2064,8 @@ assert noted.relation("note").counts().tolist() == [2]       # the third row nam
   a view leaves out, and for an action that the expansion left out (`drop_noops`).
 - **A value out of range is an error:** a place outside the rows of the call, an index outside the actions, a key that
   is no literal of the instance (of a set of atoms: no atom), or -1 without `optional`. The host raises `ValueError`
-  naming the input, the row, the column and the value.
+  naming the input, the row, the column and the value. On a device an exact call raises `ValueError`, and one with
+  capacities waits for nothing and sets `invalid_input`; nothing is read at such a value.
 - **In a ring**, places would change with every row that is overwritten. A ring whose rows are referred to has
   `first` int32 `[G]`, the serial number of its oldest row, and the references hold serial numbers: a number below
   `first[g]` is a row that the ring has dropped, and names nothing.
@@ -2076,7 +2079,8 @@ item per row and fact, `S.facts(p) - definition.state.facts(p)` the facts that a
 `goal.true_in(S)` the goal literals that hold in it. `S[ref]` is the state of the row that a reference names, read in
 the rows of the reference, so `S[dst].facts(p) - S[src].facts(p)` are the facts that an edge adds. (A reference that
 names no row gives a state of the static atoms alone; a row outside the reference's view still gives its state.)
-Without `<name>.derived` the host encoder evaluates the axioms of each state.
+Without `<name>.derived` the encoder evaluates the axioms of each state, on a device with the
+[evaluator of its other states](#what-the-device-encodes).
 
 **Nodes of rows.** A node set over rows has a node per row, and `N[x]` is the node of the row of a fact or an action `x`
 of these rows. A set over the facts of rows has a node per row and fact: with `F` over `S.facts(p)`, `F[ref, x]` is the
@@ -2122,14 +2126,20 @@ assert len(grown.target_entity) == len(below.nodes) - 1
 ```
 
 Every relation of a [horizon encoder](#horizons-and-transitions) can be written this way, for each mode and root policy.
-The horizon encoders are the fast path of those forms and run on devices too.
+The horizon encoders are the fast path of those forms.
+
+**On devices** a view [built on the device](#horizons-on-the-device) is taken as it is, exact and with capacities. The
+JAX function takes the tree as padded rows or rings, `encode(encoder, inputs={"tree": {"nodes": ..., "edges": ...}})`,
+and so does the torch op. A tree without a node has no root: the host raises `ValueError`, and a call of device arrays
+reports the row as invalid.
 
 ### The states after the actions
 
 `definition.actions.after` is a state per action of the call: the one it leads to, from the `succ` of the expansion.
 Facts over it have an item per action and fact, and a set of all actions names the action of each: what an action adds
 and which goals it reaches are relations of its node. A call with actions then passes the expansion with its successor
-states; rows of labels alone (`rl.ActionRows`, and the action rows of the JAX functions) are refused.
+states, or `actions=True`, by which every call expands the rows itself, in JAX too; rows of labels alone
+(`rl.ActionRows`) are refused. Observations with `obs_actions=True` hold these states as well.
 
 ```python
 effects = encoding.EncodingSpec()
@@ -2284,7 +2294,7 @@ print(nodes.source, nodes.max_nodes)                        # the goal literals 
 | Outputs | the relation arrays and the node sets, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph with its `constant_labels` and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
 | Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
-| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and node set arrays, and one with [references, states of rows, views](#rows-that-refer-to-each-other) or [states after actions](#the-states-after-the-actions) (the CPU encoder, the torch op on CPU tensors and JAX without a CUDA device encode these) |
+| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and node set arrays |
 
 A definition may extend a preset that [compares the goals with the previous
 state](#goals-newly-reached-and-undone): its calls take `previous=`, and it can have no input named `previous` or
@@ -2681,7 +2691,7 @@ registered encoder's task into arrays of fixed shape, without a host wait and wi
 ```text
 torch.ops.mymyr.bounded_actions(encoder, states, task_ids, actions, successors=None, drop_noops=False,
                                 witness_pruning=False)
-    -> (labels, binding, offsets, succ_hash, noop, status)
+    -> (labels, binding, offsets, succ_hash, noop, status, succ)
 ```
 
 With `M` the rows that `actions` encoded actions can stand for (their number times the largest number of schemas that
@@ -2690,7 +2700,9 @@ schema; `[3, M]` with the canonical index as its third row with `drop_noops`), `
 `offsets` int32 `[N + 1]`, `succ_hash` int64 `[M]`, `noop` bool `[M]` and `status` int32 `[1]` (bit 0: more kept rows
 than `M` or more successors before the drop than `successors`, which defaults to `M`; bit 1: an invalid row). Every
 output is contiguous and zero past `offsets[N]`. Pass the rows to `encode_flat` as `action_parent`, `action_schema`,
-`action_binding`, `action_offsets`, `action_index` and `action_status`.
+`action_binding`, `action_offsets`, `action_index` and `action_status`. `succ` has the states that the actions lead to,
+int64 `[M, W]`, if the encoder's [definition reads them](#the-states-after-the-actions) (its op takes them as the operand
+`action_succ`), and no rows otherwise.
 
 #### The call of a relation definition
 
@@ -2792,9 +2804,13 @@ state before each row, and with `derived=True` its derived words: every append g
 
 With a custom schema (`spec=`) whose definition has inputs, `input_shapes` gives the most rows of a graph in each input
 of rows (by handle or name, as for `capacity_bounds`), and an append gives the inputs of its rows as `encode`
-takes them (`inputs=`). The ring keeps each row's state words and its rows, oldest first (those of a `RowRing` too), so
-that a flush gives the batch of its live rows with their inputs; an optional input that an
-append does not give is empty in its rows. A flush then also takes `capacities['collections']`.
+takes them (`inputs=`), padded, as rings or ragged. The ring keeps each row's state words and its rows, oldest first
+(those of a `RowRing` too, whose serial numbers `first` stay with them), so that a flush gives the batch of its live rows
+with their inputs; an optional input that an append does not give is empty in its rows, and one with more rows than the
+ring holds is an invalid row of the flush. A flush then also takes `capacities['collections']`. A definition that reads
+[states of rows](#rows-that-refer-to-each-other) or [after the actions](#the-states-after-the-actions) has them in the
+ring as well; with `derived=True` it holds their derived words, which every append then gives, and without it a flush
+evaluates them.
 
 ```python needs-torch skip-if-no-cuda
 ring = encoder.device_stream(16, device=0)

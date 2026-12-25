@@ -55,7 +55,8 @@ an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters,
 - ``mymyr::bounded_actions(encoder, states, task_ids, actions, successors=None, drop_noops=False)``: the label-only
   expansion of a ``register``-ed encoder's task whose rows at most ``actions`` encoded actions stand for (the entity
   capacity of the encoding, for actions with nodes), with successor digests and no-op flags: (labels, binding, offsets,
-  succ_hash, noop, status), the rows of ``labels`` parent, schema and, with ``drop_noops``, index. Static shapes, zero
+  succ_hash, noop, status, succ), the rows of ``labels`` parent, schema and, with ``drop_noops``, index; ``succ`` has
+  the successor rows if the encoder's definition reads the states after the actions, else none. Static shapes, zero
   past the kept rows; ``successors`` bounds the successors before ``drop_noops`` drops the no-op rows. It waits for
   nothing, so it captures (no ``cudagraph_unsafe`` tag).
 - ``mymyr::encode_flat(encoder, states, task_ids, derived, goal_pos, goal_neg, goal_derived_pos, goal_derived_neg,
@@ -1152,11 +1153,12 @@ def _(table, states, task_ids, k, witness_pruning=False, derived=False, rows=Tru
 def bounded_actions(
     encoder: int, states: Tensor, task_ids: Optional[Tensor], actions: int, successors: Optional[int] = None,
     drop_noops: bool = False, witness_pruning: bool = False,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """The expansion rows that the actions of an encoding of ``states`` [N, W] (CPU or CUDA rows) by the
     :func:`register`-ed ``FlatRelationEncoder`` ``encoder`` stand for, labels only: ``labels`` int32 [2, M] (parent
     and schema; [3, M] with index as the third row with ``drop_noops``), binding [M, label_width], offsets [N + 1],
-    succ_hash (int64 [M]), noop (bool [M]) and the int32 status [1].
+    succ_hash (int64 [M]), noop (bool [M]), the int32 status [1], and for an encoder whose definition reads the states
+    that the actions lead to those states, succ int64 [M, words] (else [0, words]).
 
     The row arrays have the rows that ``actions`` encoded actions can stand for (their number times the largest number
     of schemas that share an action relation; an action with a node is an entity, so the entity capacity bounds them,
@@ -1164,7 +1166,7 @@ def bounded_actions(
     ``expand_flat``'s padding, so that the rows past them index nothing out of range). ``successors`` bounds
     the successors before ``drop_noops`` drops the no-op rows (default: the rows of the arrays). Status bit 0 reports
     more successors than that or more kept rows than the arrays have, bit 1 an invalid row; pass the arrays and the
-    status to ``encode_flat`` (``action_*``), whose batch then reports the overflow. ``witness_pruning`` is
+    status (and succ) to ``encode_flat`` (``action_*``), whose batch then reports the overflow. ``witness_pruning`` is
     ``rl.expand``'s: an environment's own makes the rows its actions. Nothing waits for the device and
     the op allocates only its outputs and scratch that a captured call keeps, so it captures into CUDA graphs (warm it
     on the capture stream first)."""
@@ -1172,7 +1174,14 @@ def bounded_actions(
 
     x = bounded(lookup(encoder), states, task_ids, actions, successors=successors, hashes=True, noops=True,
                 drop_noops=drop_noops, witness_pruning=witness_pruning)
-    return x.labels, x.binding, x.offsets, x.succ_hash, x.noop, x.status
+    succ = states.new_empty((0, _table_words(lookup(encoder)))) if x.succ is None else x.succ
+    return x.labels, x.binding, x.offsets, x.succ_hash, x.noop, x.status, succ
+
+
+def _table_words(encoder: Any) -> int:
+    from mymyr.encoding._device_actions import table_of
+
+    return int(table_of(encoder).words)
 
 
 @bounded_actions.register_fake
@@ -1185,7 +1194,8 @@ def _(encoder, states, task_ids, actions, successors=None, drop_noops=False, wit
     return (states.new_empty((3 if drop_noops else 2, rows), **i32),
             states.new_empty((rows, table_of(enc).label_width), **i32), states.new_empty(states.shape[0] + 1, **i32),
             states.new_empty(rows, dtype=torch.int64), states.new_empty(rows, dtype=torch.bool),
-            states.new_empty(1, **i32))
+            states.new_empty(1, **i32),
+            states.new_empty((rows if _device.layout_of(enc).reads_after else 0, _table_words(enc))))
 
 
 def _encode_flat_outputs(

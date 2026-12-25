@@ -91,6 +91,25 @@ void check_ring_actions(const DeviceActionInput& in, const DeviceActionInput& ri
         refuse("the expansion rows of a device ring are counted in int32: at most 2**31 - 1");
 }
 
+/// The states that the expansion rows lead to against those of a ring (none: ring.succ null).
+void check_ring_after(const DeviceAfterInput& in, const DeviceAfterInput& ring)
+{
+    if (!in.succ && !in.derived && !ring.succ)
+        return;
+    if (!ring.succ)
+        refuse("the device ring holds no states after the actions: its schema reads none");
+    if (!in.succ)
+        refuse("the device ring holds the states that the expansion rows lead to: every append gives them");
+    if (in.words != ring.words || in.stride < in.words || ring.stride < ring.words)
+        refuse("the states after the appended actions have " + std::to_string(in.words) + " words, the device ring's " +
+               std::to_string(ring.words) + " (the table's words)");
+    if (bool(in.derived) != bool(ring.derived) || (in.derived && in.derived_stride < ring.derived_stride))
+        refuse(ring.derived ? "the device ring holds the derived words of the states after the actions: every append "
+                              "gives them, as wide as the table's"
+                            : "the device ring holds no derived words of the states after the actions: construct it "
+                              "with derived words");
+}
+
 /// The history of appended rows against the history columns of a ring (none: ring.masks.layers 0).
 void check_ring_history(const encoding::HistoryInput& in, const encoding::HistoryInput& ring)
 {
@@ -135,6 +154,7 @@ void append_rows(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, u64
     check_ring_history(in.history, ring.history);
     check_ring_subgoals(in, ring);
     check_ring_actions(in.actions, ring.actions);
+    check_ring_after(in.after, ring.after);
     check_ring_previous(in, ring);
     if (!status || !ring.graphs || !ring.states || !ring.task_ids || in.graphs_device || in.row_start || in.dropped ||
         !in.states || in.state_words != ring.state_words || in.numeric_words != ring.numeric_words ||
@@ -224,6 +244,19 @@ struct DeviceRowStream::Impl
         if (label_width)
             a.binding = static_cast<i32*>(allocate(rows, label_width * sizeof(i32)));
     }
+    /// The columns of the states that the expansion rows lead to, with their derived words if the ring holds those.
+    template<class Table, class Allocate>
+    void allocate_after(u64 rows, const Table& table, Allocate& allocate)
+    {
+        DeviceAfterInput& s = ring.after;
+        s.words = table.words();
+        s.stride = s.words;
+        s.succ = static_cast<u64*>(allocate(rows, s.stride * sizeof(u64)));
+        if (!ring.derived)
+            return;
+        s.derived_stride = table.derived_words();
+        s.derived = static_cast<u64*>(allocate(rows, s.derived_stride * sizeof(u64)));
+    }
 
     /// The history columns of the ring: masks and dt zero, counts zero, actions -1 (no row has a step).
     template<class Table, class Allocate>
@@ -289,6 +322,7 @@ struct DeviceRowStream::Impl
                                         "words), not " + std::to_string(extents.size()));
         inputs.assign(n, encoding::InputArrays{});
         input_fields.assign(n, {});
+        input_states.assign(n, {});
         const u32 W = table.words(), D = table.derived_words(), B = table.label_width();
         const auto ints = [&](u64 width)
         {
@@ -316,17 +350,40 @@ struct DeviceRowStream::Impl
                 a.count = ints(1);
                 a.rows = extent;
                 a.objects = ints(std::max<u64>(1, extent * arity));
+                if (encoding::has_first_operand(program, static_cast<u32>(k)))
+                    a.first = ints(1);
             }
             else
             {
                 a.count = ints(1);
                 a.head = ints(1);
+                if (encoding::has_first_operand(program, static_cast<u32>(k)))
+                    a.first = ints(1);
                 a.items = input.fields.empty() ? k_fieldless_items : extent;
                 input_fields[k].assign(input.fields.size(), nullptr);
                 for (usize j = 0; j < input.fields.size(); ++j)
                     switch (input.fields[j].type)
                     {
-                    case encoding::FieldType::I32: input_fields[k][j] = ints(std::max<u64>(1, extent)); break;
+                    case encoding::FieldType::I32:
+                    case encoding::FieldType::Ref: input_fields[k][j] = ints(std::max<u64>(1, extent)); break;
+                    case encoding::FieldType::Objects:
+                        input_fields[k][j] = ints(std::max<u64>(1, extent * input.fields[j].arity));
+                        break;
+                    case encoding::FieldType::States:
+                    {
+                        input_states[k].resize(input.fields.size());
+                        encoding::StateColumn& c = input_states[k][j];
+                        c.words = words(std::max<u64>(1, extent * W));
+                        c.width = W;
+                        c.stride = W;
+                        if (ring.derived)
+                        {
+                            c.derived = words(std::max<u64>(1, extent * D));
+                            c.derived_width = D;
+                            c.derived_stride = D;
+                        }
+                        break;
+                    }
                     case encoding::FieldType::SignedMasks:
                         a.masks.pos = words(std::max<u64>(1, extent * W));
                         a.masks.neg = words(std::max<u64>(1, extent * W));
@@ -345,9 +402,10 @@ struct DeviceRowStream::Impl
                         a.binding = B ? ints(extent * B) : nullptr;
                         a.binding_width = B;
                         break;
-                    default: break;  // DeviceEncoder::check_schema refuses every other column
                     }
                 a.fields = input_fields[k].data();
+                if (!input_states[k].empty())
+                    a.states = input_states[k].data();
             }
         }
         ring.inputs = inputs.data();
@@ -373,38 +431,54 @@ struct DeviceRowStream::Impl
             const encoding::InputArrays& a = given[k];
             const encoding::InputArrays& r = inputs[k];
             const std::string name = "mymyr: encoding: the input '" + input.name + "'";
-            const bool present = input.kind == encoding::InputKind::StateWords ? a.words != nullptr : a.count != nullptr;
+            const bool present =
+                input.kind == encoding::InputKind::StateWords ? a.words != nullptr : a.count || a.offsets;
             if (!present && !input.optional && rows)
                 throw std::invalid_argument(name + " is required: the append does not give it");
-            if (a.linked() || a.states)
-                throw std::invalid_argument(name +
-                                            " is given without padding (offsets), with serial numbers (first) or "
-                                            "with states, which the device does not encode");
+            if (a.offsets && (a.count || a.head))
+                throw std::invalid_argument(name + " is given by offsets and by counts or ring heads: give one form");
+            // rows by their offsets: as many as all appended rows have, a row's own bounded where they are copied
+            const bool ragged = present && a.offsets;
+            const u64 total = input.list_arity() != 0 ? a.rows : a.items;
+            if (ragged && total > std::numeric_limits<i32>::max())
+                throw std::invalid_argument(name + " has " + std::to_string(total) + " rows, past its int32 offsets");
+            // references hold the serial numbers of a call that gives them, else the places of the rows
+            const auto first_column = [&]
+            {
+                if (r.first)
+                    out.push_back({present ? units(a.first) : nullptr, ring_units(r.first), 1, 0, 1, nullptr, nullptr,
+                                   nullptr, 1, 0, 0, RingColumnKind::Row});
+            };
             if (input.kind == encoding::InputKind::StateWords)
             {
                 if (present && (a.width != r.width || a.stride < a.width))
                     throw std::invalid_argument(name + " has " + std::to_string(a.width) +
                                                 " words, the device ring holds " + std::to_string(r.width));
                 out.push_back({present ? units(a.words) : nullptr, ring_units(r.words), a.stride * 2, 0, u64{r.width} * 2,
-                               nullptr, nullptr, r.width * 2u, 0, 0, RingColumnKind::Row});
+                               nullptr, nullptr, nullptr, r.width * 2u, 0, 0, RingColumnKind::Row});
             }
             else if (const u32 arity = input.list_arity(); arity != 0)
             {
-                if (present && a.rows > r.rows)
+                if (present && !ragged && a.rows > r.rows)
                     throw std::invalid_argument(name + " has " + std::to_string(a.rows) +
                                                 " rows, the device ring holds " + std::to_string(r.rows) +
                                                 " (input_extents)");
                 const u32 given_rows = present ? static_cast<u32>(a.rows) : 0u;
-                out.push_back({nullptr, ring_units(r.count), 0, 0, 1, present ? a.count : nullptr, nullptr, 1,
-                               given_rows, static_cast<u32>(r.rows), RingColumnKind::Count});
-                if (given_rows)
+                const u32 held = static_cast<u32>(r.rows);
+                out.push_back({nullptr, ring_units(r.count), 0, 0, 1, present ? a.count : nullptr, nullptr,
+                               present ? a.offsets : nullptr, 1, given_rows, held, RingColumnKind::Count});
+                first_column();
+                if (ragged)
+                    out.push_back({units(a.objects), ring_units(r.objects), 0, arity, r.rows * arity, nullptr, nullptr,
+                                   a.offsets, arity, given_rows, held, RingColumnKind::Items});
+                else if (given_rows)
                     out.push_back({units(a.objects), ring_units(r.objects), u64{given_rows} * arity, 0, r.rows * arity,
-                                   nullptr, nullptr, given_rows * arity, 0, 0, RingColumnKind::Row});
+                                   nullptr, nullptr, nullptr, given_rows * arity, 0, 0, RingColumnKind::Row});
             }
             else
             {
                 const bool fieldless = input.fields.empty();
-                if (present && !fieldless && a.items > r.items)
+                if (present && !fieldless && !ragged && a.items > r.items)
                     throw std::invalid_argument(name + " has " + std::to_string(a.items) +
                                                 " rows, the device ring holds " + std::to_string(r.items) +
                                                 " (input_extents)");
@@ -412,13 +486,19 @@ struct DeviceRowStream::Impl
                 const u32 H = fieldless ? 0u : static_cast<u32>(r.items);
                 const i32* count = present ? a.count : nullptr;
                 const i32* head = present ? a.head : nullptr;
-                out.push_back({nullptr, ring_units(r.count), 0, 0, 1, count, head, 1, items, H, RingColumnKind::Count});
-                out.push_back({nullptr, ring_units(r.head), 0, 0, 1, nullptr, nullptr, 1, 0, 0, RingColumnKind::Head});
+                const i32* offsets = ragged ? a.offsets : nullptr;
+                const u32 bounded = static_cast<u32>(k_fieldless_items);
+                out.push_back({nullptr, ring_units(r.count), 0, 0, 1, count, head, offsets, 1,
+                               ragged && fieldless ? bounded : items, ragged && fieldless ? bounded : H,
+                               RingColumnKind::Count});
+                out.push_back({nullptr, ring_units(r.head), 0, 0, 1, nullptr, nullptr, nullptr, 1, 0, 0,
+                               RingColumnKind::Head});
+                first_column();
                 const auto item_column = [&](const void* src, const void* dst, u64 src_row, u64 src_item, u32 per_item)
                 {
                     out.push_back({present ? units(static_cast<const u32*>(src)) : nullptr,
                                    ring_units(static_cast<const u32*>(dst)), src_row, src_item, u64{H} * per_item,
-                                   count, head, per_item, items, H, RingColumnKind::Items});
+                                   count, head, offsets, per_item, items, H, RingColumnKind::Items});
                 };
                 for (usize j = 0; j < input.fields.size(); ++j)
                 {
@@ -426,10 +506,39 @@ struct DeviceRowStream::Impl
                     switch (input.fields[j].type)
                     {
                     case encoding::FieldType::I32:
+                    case encoding::FieldType::Ref:
+                    case encoding::FieldType::Objects:
+                    {
                         if (present && items && (!a.fields || !a.fields[j]))
                             throw std::invalid_argument(field + " is null");
-                        item_column(present && a.fields ? a.fields[j] : nullptr, r.fields[j], a.items, 1, 1);
+                        const u32 width =
+                            input.fields[j].type == encoding::FieldType::Objects ? input.fields[j].arity : 1u;
+                        item_column(present && a.fields ? a.fields[j] : nullptr, r.fields[j], a.items * width, width,
+                                    width);
                         break;
+                    }
+                    case encoding::FieldType::States:
+                    {
+                        const encoding::StateColumn from = present && a.states ? a.states[j] : encoding::StateColumn{};
+                        const encoding::StateColumn& to = r.states[j];
+                        if (present && items && (!from.words || from.width != to.width || from.stride < from.width))
+                            throw std::invalid_argument(field + " needs states of the table's words");
+                        item_column(from.words, to.words, a.items * from.stride * 2, from.stride * 2, to.width * 2u);
+                        if (present && items && bool(from.derived) != bool(to.derived))
+                            throw std::invalid_argument(
+                                field + (to.derived
+                                             ? " needs the derived words of its states: the device ring holds them"
+                                             : " has derived words: construct the device ring with derived words"));
+                        if (to.derived)
+                        {
+                            if (from.derived &&
+                                (from.derived_width != to.derived_width || from.derived_stride < from.derived_width))
+                                throw std::invalid_argument(field + " needs derived words as wide as the table's");
+                            item_column(from.derived, to.derived, a.items * from.derived_stride * 2,
+                                        from.derived_stride * 2, to.derived_width * 2u);
+                        }
+                        break;
+                    }
                     case encoding::FieldType::SignedMasks:
                     {
                         const encoding::LayerInput& m = a.masks;
@@ -459,7 +568,6 @@ struct DeviceRowStream::Impl
                             item_column(a.binding, r.binding, a.items * r.binding_width, r.binding_width,
                                         r.binding_width);
                         break;
-                    default: break;
                     }
                 }
             }
@@ -476,6 +584,7 @@ struct DeviceRowStream::Impl
     const encoding::SpecProgram* program = nullptr;  // the definition of a custom schema with inputs
     std::vector<encoding::InputArrays> inputs;
     std::vector<std::vector<const i32*>> input_fields;
+    std::vector<std::vector<encoding::StateColumn>> input_states;
 
     Impl(ContextPtr ctx, std::shared_ptr<const encoding::FlatEncoder> host, u64 capacity, cudaStream_t s,
          bool goals, bool derived, bool derived_goals, u32 constant_literals, const RingHistory& history,
@@ -518,7 +627,10 @@ struct DeviceRowStream::Impl
             program = schema.spec().get();
         else if (!input_extents.empty())
             throw std::invalid_argument("mymyr: encoding: input_extents are for a definition with inputs");
-        columns.reserve(30 + (program ? 8 * program->inputs.size() : 0));
+        usize arrays = 32;
+        for (usize k = 0; program && k < program->inputs.size(); ++k)
+            arrays += 4 + 4 * std::max<usize>(1, program->inputs[k].fields.size());
+        columns.reserve(arrays);
         auto allocate = [&](u64 count, u64 width) -> void*
         {
             if (width && count > std::numeric_limits<u64>::max() / width)
@@ -566,12 +678,16 @@ struct DeviceRowStream::Impl
         if (subgoals.layers)
             allocate_subgoals(capacity, subgoals, width, host->table(), allocate);
         if (action_rows)
+        {
             allocate_actions(capacity, action_rows, host->table().label_width(), allocate);
+            if (schema.reads_after())
+                allocate_after(action_rows, host->table(), allocate);
+        }
         if (history.steps)
             allocate_history(capacity, history, options.history_actions, host->table(), allocate);
         if (program)
             allocate_inputs(*program, input_extents, capacity, host->table(), allocate);
-        encoder.reserve(BatchShape{capacity, 0, 0, 0}, stream);
+        encoder.reserve(BatchShape{capacity, 0, 0, 0}, stream, encoder.link_scratch(ring));
         workspace.emplace(encoder.acquire(stream));
     }
 };

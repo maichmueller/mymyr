@@ -41,10 +41,12 @@ template<bool Nodes>
 constexpr u32 k_resident_blocks = Nodes ? 3 : 4;
 /// The rows of a launch by the kernels of `Family`: `layered`, those of a batch that may have subgoal layers or history
 /// steps. The kernels of previous states have one form for rows with and without layers, but for live launches, whose
-/// rows have none.
+/// rows have none; those of links have one form for all rows, whose previous states are null if they have none.
 template<KernelFamily Family>
 __host__ __device__ constexpr u32 launch_rows(bool layered, bool live = false)
 {
+    if (Family == KernelFamily::Links)
+        return ed::k_row_previous | ed::k_row_layers | ed::k_row_links;
     if (Family == KernelFamily::Previous || Family == KernelFamily::PreviousSets)
         return ed::k_row_previous | (live ? 0u : ed::k_row_layers);
     return layered ? ed::k_row_layers : 0u;
@@ -165,7 +167,8 @@ __device__ bool row_of(const EncodeParams& p, u64 g, RowView& r)
         r.in.derived = p.derived + (Live && p.derived_logical ? g : source) * p.derived_stride;
     if constexpr (ed::has_previous(Rows))
     {
-        r.in.previous = p.previous + source * p.previous_stride;
+        if (!ed::has_links(Rows) || p.previous)
+            r.in.previous = p.previous + source * p.previous_stride;
         if (p.previous_derived &&
             ed::reads_previous_derived(r.v, p.goal_pos != nullptr, p.goal_derived_pos != nullptr, layer_derived))
             r.in.previous_derived =
@@ -1120,16 +1123,19 @@ template<class I, bool Relation, KernelFamily Family> u64 fill_static_of(u32 lan
 }
 template<class I, KernelFamily Family> u64 custom_fill_static_of()
 {
-    return std::max({static_shared(custom_fill_kernel<I, 1, Family>),
-                     static_shared(custom_fill_kernel<I, k_custom_lanes, Family>),
-                     static_shared(custom_fill_kernel<I, k_warp, Family>)});
+    if constexpr (Family == KernelFamily::Links)
+        return static_shared(custom_fill_kernel<I, 1, Family>);
+    else
+        return std::max({static_shared(custom_fill_kernel<I, 1, Family>),
+                         static_shared(custom_fill_kernel<I, k_custom_lanes, Family>),
+                         static_shared(custom_fill_kernel<I, k_warp, Family>)});
 }
 
 /// Whether a launch runs the structured kernels: a custom launch, expansion rows, a horizon, or a live launch with
 /// subgoal layers or history.
-bool runs_structured(const EncodeParams& p, bool live, const CustomBlock* custom)
+bool runs_structured(const EncodeParams& p, bool live, const Definition& custom)
 {
-    return custom || p.actions.offsets || p.horizon_mode || (live && (p.layered || p.history_at));
+    return bool(custom) || p.actions.offsets || p.horizon_mode || (live && (p.layered || p.history_at));
 }
 
 /// The scan of the whole totals.
@@ -1142,11 +1148,21 @@ cudaError_t scan_totals(const EncodeParams& p, const LaunchShape& shape, cudaStr
                                                   scan_size(shape.scan_length), stream);
 }
 
+/// The block of the definition `custom` that the kernels of `Family` read.
+template<KernelFamily Family>
+const BlockOf<Family>& block_of(const Definition& custom)
+{
+    if constexpr (Family == KernelFamily::Links)
+        return *custom.links;
+    else
+        return *custom.plain;
+}
+
 /// The structured count kernels (`custom` non-null: their blocks build the views of the definition's inputs first) and
 /// the scan, after the clear.
 template<KernelFamily Family, bool Live>
 cudaError_t launch_structured_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                                     const CustomBlock* custom)
+                                     const Definition& custom)
 {
     if constexpr (Live)
     {
@@ -1156,12 +1172,12 @@ cudaError_t launch_structured_counts(const EncodeParams& p, const LaunchShape& s
             return error;
     }
     EncodeParams q = p;
-    const u64 views = custom ? custom->fixed.shared_bytes : 0;
+    const u64 views = custom.shared_bytes();
     q.structured_lanes = structured_lanes_for(p, views);
     const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
     const u64 shared = views + count_shared_bytes(p.context.num_virtual, q.structured_lanes);
     if (custom)
-        custom_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q, *custom);
+        custom_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q, block_of<Family>(custom));
     else if constexpr (writes_node_sets(Family))
         return cudaErrorInvalidValue;
     else
@@ -1173,7 +1189,7 @@ cudaError_t launch_structured_counts(const EncodeParams& p, const LaunchShape& s
 /// The clear, the count kernel and the scan: what both the whole encoding and the counting alone start with.
 template<KernelFamily Family, bool Live>
 cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                          const CustomBlock* custom)
+                          const Definition& custom)
 {
     cudaError_t error = shape.cleared ? cudaSuccess : launch_clear(shape, stream);
     if (error != cudaSuccess)
@@ -1220,13 +1236,13 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
 /// The structured fill kernels, a custom launch's (`custom` non-null) or the others'.
 template<KernelFamily Family>
 cudaError_t launch_structured_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                                    const CustomBlock* custom)
+                                    const Definition& custom)
 {
     if (writes_node_sets(Family) && !custom)
         return cudaErrorInvalidValue;
     EncodeParams q = p;
     const u64 table = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
-    const u64 views = custom ? custom->fixed.shared_bytes : 0;
+    const u64 views = custom.shared_bytes();
     u64 fixed = 0;
     if (custom)
         fixed = EncodeKernels<Family>::custom_fill_static(p.index64);
@@ -1235,22 +1251,27 @@ cudaError_t launch_structured_fills(const EncodeParams& p, const LaunchShape& sh
                           : static_shared(structured_fill_kernel<i32, Family>);
     q.structured_lanes = structured_lanes_for(p, views + table + fixed);
     // a custom graph is written by its first lane (the others space the graphs for their scratch), or by a group
-    // of its lanes, at least k_custom_lanes of them; a graph with expansion rows by one lane
-    const bool group = custom && shape.custom_lanes > 1 && !p.actions.offsets;
+    // of its lanes, at least k_custom_lanes of them; a graph with expansion rows, or with links, by one lane
+    const bool group = Family != KernelFamily::Links && custom && shape.custom_lanes > 1 && !p.actions.offsets;
     if (group)
         q.structured_lanes = q.structured_lanes > k_custom_lanes ? k_warp : k_custom_lanes;
     const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
     const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
                                                  q.structured_lanes, p.relation_major);
-    if (custom && !group)
-        p.index64 ? custom_fill_kernel<i64, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
-                  : custom_fill_kernel<i32, 1, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
-    else if (custom && q.structured_lanes == k_custom_lanes)
-        p.index64 ? custom_fill_kernel<i64, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
-                  : custom_fill_kernel<i32, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
-    else if (custom)
-        p.index64 ? custom_fill_kernel<i64, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom)
-                  : custom_fill_kernel<i32, k_warp, Family><<<blocks, k_block, shared, stream>>>(q, *custom);
+    if (custom)
+    {
+        const auto& block = block_of<Family>(custom);
+        const auto launch = [&]<u32 Lanes>()
+        {
+            p.index64 ? custom_fill_kernel<i64, Lanes, Family><<<blocks, k_block, shared, stream>>>(q, block)
+                      : custom_fill_kernel<i32, Lanes, Family><<<blocks, k_block, shared, stream>>>(q, block);
+        };
+        if (!group)
+            launch.template operator()<1>();
+        else if constexpr (Family != KernelFamily::Links)
+            q.structured_lanes == k_custom_lanes ? launch.template operator()<k_custom_lanes>()
+                                                 : launch.template operator()<k_warp>();
+    }
     else if constexpr (!writes_node_sets(Family))
         p.index64 ? structured_fill_kernel<i64, Family><<<blocks, k_block, shared, stream>>>(q)
                   : structured_fill_kernel<i32, Family><<<blocks, k_block, shared, stream>>>(q);
@@ -1259,7 +1280,7 @@ cudaError_t launch_structured_fills(const EncodeParams& p, const LaunchShape& sh
 
 template<KernelFamily Family, bool Live>
 cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                         const CustomBlock* custom)
+                         const Definition& custom)
 {
     if (writes_node_sets(Family) || runs_structured(p, Live, custom))
         return launch_structured_fills<Family>(p, shape, stream, custom);
@@ -1289,7 +1310,7 @@ cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaSt
 
 template<KernelFamily Family>
 cudaError_t EncodeKernels<Family>::counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                                         const CustomBlock* custom)
+                                         const Definition& custom)
 {
     return shape.live ? launch_counts<Family, true>(p, shape, stream, custom)
                       : launch_counts<Family, false>(p, shape, stream, custom);
@@ -1297,7 +1318,7 @@ cudaError_t EncodeKernels<Family>::counts(const EncodeParams& p, const LaunchSha
 
 template<KernelFamily Family>
 cudaError_t EncodeKernels<Family>::fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
-                                        const CustomBlock* custom)
+                                        const Definition& custom)
 {
     return shape.live ? launch_fills<Family, true>(p, shape, stream, custom)
                       : launch_fills<Family, false>(p, shape, stream, custom);

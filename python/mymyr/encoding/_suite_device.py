@@ -59,17 +59,73 @@ def _input(value: Any, idx: Any, count: int, keep: list) -> Any:
     return value[idx]
 
 
-def _inputs(inputs: Any, idx: Any, count: int, keep: list) -> Any:
-    """The rows `idx` of a definition's inputs ({input handle or name: arrays}), part by part."""
+def _inputs(encoder: Any, inputs: Any, idx: Any, count: int, keep: list, live: Any = None) -> Any:
+    """The rows `idx` of the inputs of the encoder's definition ({input handle or name: arrays}), part by part;
+    ``live``: the first rows of `idx` that count (rows without padding of the others would not fit their arrays)."""
     if inputs is None:
         return None
     if not isinstance(inputs, Mapping):
         raise d._error(f"inputs must be a dict {{input handle or name: arrays}}, not {type(inputs).__name__}")
-    for key, value in inputs.items():
-        if isinstance(value, Mapping) and "offsets" in value:
-            raise d._error(f"the input '{getattr(key, 'key', key)}' is rows without padding (offsets), which the "
-                           "device does not encode: pass padded rows")
-    return {key: _input_part(value, idx, count, keep) for key, value in inputs.items()}
+    return {key: _ragged_part(encoder, key, value, idx, count, keep, live)
+            if isinstance(value, Mapping) and value.get("offsets") is not None
+            else _input_part(value, idx, count, keep) for key, value in inputs.items()}
+
+
+def _ragged_part(encoder: Any, key: Any, value: Mapping, idx: Any, count: int, keep: list, live: Any) -> dict:
+    """The rows `idx` of an input of rows without padding, in arrays of as many rows (those past the new offsets
+    are not read). A graph whose offsets are no range of the rows gets offsets that the encode refuses."""
+    from mymyr._core import _encoding
+
+    torch = d._torch()
+    columns = {field for field, _ in d.layout_of(encoder).inputs[_encoding.definition_index(encoder, key, False)][3]}
+    offsets = d._ints(torch, value["offsets"], "offsets", (count + 1,), keep)
+    first, last = offsets[:-1][idx].to(torch.int64), offsets[1:][idx].to(torch.int64)
+    out: dict = {}
+    rows = None
+
+    def take(x: Any) -> Any:
+        nonlocal rows
+        if isinstance(x, Mapping):
+            return {name: take(part) for name, part in x.items()}
+        if isinstance(x, (tuple, list)):
+            return tuple(take(part) for part in x)
+        if x is None:
+            return None
+        x = d._cuda_tensor(torch, x, "per-row input", keep)
+        if rows is None:
+            rows = _taken_rows(torch, first, last, x.shape[0], live)
+        return x[rows[0]] if x.shape[0] else x
+
+    for name, part in value.items():
+        if name == "offsets":
+            continue
+        out[name] = _input(part, idx, count, keep) if name in {"count", "head", "first"} - columns else take(part)
+    if rows is None:  # no column: any number of rows
+        rows = _taken_rows(torch, first, last, None, live)
+    out["offsets"] = rows[1]
+    return out
+
+
+def _taken_rows(torch: Any, first: Any, last: Any, total: int | None, live: Any) -> tuple:
+    """The rows [first, last) of each graph one after the other as indices into `total` rows, and their offsets."""
+    size = last - first
+    bad = (first < 0) | (size < 0)
+    if total is not None:
+        bad |= last > total
+    if live is not None:
+        taken = torch.arange(first.shape[0], device=first.device) < live
+        bad &= taken
+        size = torch.where(taken, size, 0)
+    ends = torch.where(bad, 0, size).cumsum(0)
+    offsets = torch.cat((ends.new_zeros(1), ends))
+    index = None
+    if total:
+        at = torch.arange(total, device=first.device)
+        graph = torch.searchsorted(ends, at, right=True).clamp(max=max(first.shape[0] - 1, 0))
+        index = (first[graph] + at - offsets[graph]).clamp(0, total - 1) if first.shape[0] else at
+    # an offset past the rows or below the one before it: no range
+    refused = torch.cat((bad.new_zeros(1), bad))
+    return index, torch.where(refused, -1, offsets).clamp(max=0x7fffffff).to(torch.int32)
 
 
 def _input_part(value: Any, idx: Any, count: int, keep: list) -> Any:
@@ -230,7 +286,7 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
         if exp is not None:
             expansions[k] = exp
         per_row = [_input(v, idx, n, keep) for v in (derived, goals, subgoals, history, previous_derived)]
-        taken = _inputs(inputs, idx, n, keep)
+        taken = _inputs(part_encoder, inputs, idx, n, keep, live)
         if live is None:
             kwargs = dict(derived=per_row[0], goals=per_row[1], actions=exp, subgoals=per_row[2], history=per_row[3],
                           inputs=taken, framework=framework, previous=before, previous_derived=per_row[4])

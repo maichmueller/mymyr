@@ -333,7 +333,8 @@ MYMYR_HD void FactSet<Rows, N>::enter(u32 p)
             else if (source == MaskSource::After)
             {
                 const u64* words = derived ? n.call.succ_derived : n.call.succ;
-                const u64 row = static_cast<u64>(n.call.action_offsets ? n.call.action_offsets[n.g] : 0) + p;
+                const i32* offsets = n.call.action_offsets;
+                const u64 row = static_cast<u64>(offsets ? offsets[n.in.actions.state] : 0) + p;
                 masks[k].words[t] =
                     words ? words + row * (derived ? n.call.succ_derived_stride : n.call.succ_stride) : nullptr;
             }

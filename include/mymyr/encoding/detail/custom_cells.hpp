@@ -264,8 +264,11 @@ struct LinkColumn
     u32 arity;    // Objects
 };
 static_assert(sizeof(LinkColumn) == 24);
-inline constexpr u32 k_column_objects = 3;  // encoding::FieldType::Objects and Ref
+inline constexpr u32 k_column_masks = 1;  // encoding::FieldType: SignedMasks, TaggedBinding, Objects, Ref and States
+inline constexpr u32 k_column_binding = 2;
+inline constexpr u32 k_column_objects = 3;
 inline constexpr u32 k_column_ref = 4;
+inline constexpr u32 k_column_states = 5;
 inline constexpr u32 k_ref_target_mask = 3;  // encoding::RefTarget: 0 rows, 1 actions, 2 nodes
 inline constexpr u32 k_ref_nodes = 2;
 inline constexpr u32 k_ref_optional = 4;

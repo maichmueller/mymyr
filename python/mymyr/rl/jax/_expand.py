@@ -317,9 +317,25 @@ def _own_words(table: Any, states: Any, ids: Any) -> Any:
     return jnp.where(jnp.arange(states.shape[1]) < width[:, None], states, 0)
 
 
-def _labels(flat: FlatExpansion, rows: int) -> ActionRows:
-    """The labels and digests of an expansion in arrays of ``rows`` rows, zero past its total and all zero unless it is
-    complete and fits."""
+class ReachedRows(NamedTuple):
+    """The rows of an expansion with the states they lead to, for the call of an encoder that reads those: the arrays
+    of :class:`ActionRows`, then ``succ`` (uint32 [M, 2 row_words]) and optionally their ``derived`` words."""
+
+    parent: Any
+    schema: Any
+    binding: Any
+    offsets: Any
+    succ_hash: Any
+    noop: Any
+    index: Any
+    status: Any
+    succ: Any
+    derived: Any = None
+
+
+def _labels(flat: FlatExpansion, rows: int) -> Any:
+    """The labels and digests of an expansion (with its successor rows, if it has them: :class:`ReachedRows`) in arrays
+    of ``rows`` rows, zero past its total and all zero unless it is complete and fits."""
     total = flat.offsets[-1]
     status = flat.status | (total > rows).astype(jnp.int32)
     used = jnp.arange(rows) < jnp.where(status[0] != 0, 0, total)
@@ -331,34 +347,36 @@ def _labels(flat: FlatExpansion, rows: int) -> ActionRows:
             x = jnp.concatenate((x, jnp.zeros((rows - x.shape[0], *x.shape[1:]), x.dtype)))
         return _padded(x[:rows], used, 0)
 
-    return ActionRows(take(flat.parent), take(flat.schema), take(flat.binding), flat.offsets, take(flat.succ_hash),
-                      take(flat.noop), take(flat.index), status)
+    labels = ActionRows(take(flat.parent), take(flat.schema), take(flat.binding), flat.offsets, take(flat.succ_hash),
+                        take(flat.noop), take(flat.index), status)
+    return labels if flat.succ is None else ReachedRows(*labels, take(flat.succ))
 
 
 def bounded_rows(encoder: Any, table: Any, states: Any, ids: Any, actions: int, *, successors: Optional[int] = None,
                  live: Any = None, hashes: bool = False, noops: bool = False, drop_noops: bool = False,
-                 witness_pruning: bool = False, device: Any = None) -> ActionRows:
+                 witness_pruning: bool = False, device: Any = None, succ: bool = False) -> Any:
     """The rows of the expansion that an encoding of at most ``actions`` actions (``actions_bound`` of its capacities)
     encodes, in arrays of ``action_capacity(encoder, actions)`` rows. ``successors`` bounds the successors before
     ``drop_noops`` drops any (default: the rows of the arrays). ``table`` holds the encoder's instances; the order is
-    canonical, as an encoding needs it."""
+    canonical, as an encoding needs it. ``succ``: with the successor rows (:class:`ReachedRows`)."""
     from mymyr.encoding._device_actions import action_capacity, expansion_rows
 
     flat = expand_flat(table, _own_words(table, states, ids), ids,
-                       capacity=expansion_rows(encoder, actions, successors, drop_noops), live=live, rows=False,
+                       capacity=expansion_rows(encoder, actions, successors, drop_noops), live=live, rows=succ,
                        hashes=hashes, noops=noops, drop_noops=drop_noops, witness_pruning=witness_pruning,
                        device=device)
     return _labels(flat, action_capacity(encoder, actions))
 
 
-def exact_rows(table: Any, states: Any, ids: Any, held: int, **options: Any) -> tuple[ActionRows, int, int]:
+def exact_rows(table: Any, states: Any, ids: Any, held: int, *, succ: bool = False,
+               **options: Any) -> tuple[Any, int, int]:
     """The rows of the expansion of concrete states in arrays with some room (so that batches of similar sizes share a
     compiled call), how many there are, and the room that held them: ``held``, or more if they did not fit it. Waits for
-    the number of successors."""
+    the number of successors. ``succ``: with the successor rows (:class:`ReachedRows`)."""
     states = _own_words(table, states, ids)
     room = held
     while True:
-        flat = expand_flat(table, states, ids, capacity=room, rows=False, **options)
+        flat = expand_flat(table, states, ids, capacity=room, rows=succ, **options)
         host_wait("encode without capacities", "the number of successors", flat.status)
         status, generated, total = int(flat.status[0]), int(flat.generated), int(flat.offsets[-1])
         if status & 2:

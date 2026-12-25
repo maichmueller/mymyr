@@ -1357,8 +1357,8 @@ MYMYR_HD CustomTotals count_custom_graph(GraphTotals& t, const SpecCall& call, u
 /// What count_custom_graph gives graph g of `instance` from its custom cells' counts `counts`, without counting them
 /// again: the history steps, history targets and auxiliary flag it adds to the native totals `t` (of totals_from_counts,
 /// whose entities and virtuals stay unset), and the graph's custom part. `g` is the graph's row of the call's inputs,
-/// `Sets` as in count_custom_graph.
-template<bool Sets = false>
+/// `Rows` and `Sets` as in count_custom_graph.
+template<u32 Rows, bool Sets = false>
 MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& call, u32 instance, u64 g,
                                                 const u32* counts)
 {
@@ -1395,7 +1395,7 @@ MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& 
     {
         if (Sets && call.collections[k].input == k_no_node_input)
             continue;
-        const u32 used = sequence_window(call.inputs[call.collections[k].input], g).used;
+        const u32 used = collection_rows<Rows>(call, k, g);
         if (call.collections[k].history)
             t.history_steps += used;
         else
@@ -1407,7 +1407,7 @@ MYMYR_HD CustomTotals custom_totals_from_counts(GraphTotals& t, const SpecCall& 
 /// Calls sink(k, n) for each collection k of a call with the entities n that graph g has in it, from the counts of the
 /// graph's custom cells and node cells `counts` (count_custom_graph with `Sets`); `g` is the graph's row of the call's
 /// inputs.
-template<class Sink>
+template<u32 Rows, class Sink>
 MYMYR_HD void for_each_collection_size(const SpecCall& call, u32 instance, u64 g, const u32* counts, const Sink& sink)
 {
     const NodeTables tables = node_tables(call.custom);
@@ -1418,7 +1418,7 @@ MYMYR_HD void for_each_collection_size(const SpecCall& call, u32 instance, u64 g
     for (u32 k = 0; k < call.num_collections; ++k)
     {
         const u32 input = call.collections[k].input;
-        u32 n = input != k_no_node_input ? sequence_window(call.inputs[input], g).used : 0u;
+        u32 n = input != k_no_node_input ? collection_rows<Rows>(call, k, g) : 0u;
         for (; cell < tables.num_cells && tables.cells[cell].collection == k; ++cell)
             n += tables.cells[cell].block == static_cast<u32>(NodeBlock::Own) ? nodes[2u * cell] : 0u;
         sink(k, n);

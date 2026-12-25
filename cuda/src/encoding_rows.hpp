@@ -19,7 +19,9 @@ enum class RingColumnKind : u32
 /// `src_row` units; a sequence's items `src_item` units apart, `src_items` of them, with the source's `count` and ring
 /// `head`, null: in order) goes to ring row `at` of `dst` (row stride `dst_row` units; a sequence's ring holds
 /// `dst_items` items). A count is refused (-1) when it is outside [0, src_items] or its head outside [0, src_items) (a
-/// sequence without fields, dst_items 0: below 0).
+/// sequence without fields, dst_items 0: below 0). With `offsets` in place of `count`, appended row `row` has the items
+/// [offsets[row], offsets[row + 1]) of the `src_items` that `src` has, without a row stride; their number is refused
+/// when they are no range of them or more than `dst_items`.
 struct RingColumn
 {
     const u32* src = nullptr;
@@ -29,6 +31,7 @@ struct RingColumn
     u64 dst_row = 0;
     const i32* count = nullptr;
     const i32* head = nullptr;
+    const i32* offsets = nullptr;
     u32 units = 0;
     u32 src_items = 0;
     u32 dst_items = 0;

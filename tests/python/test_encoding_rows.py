@@ -3,6 +3,7 @@ after the actions of a call."""
 
 import collections
 import json
+import os
 import pickle
 import random
 import types
@@ -293,36 +294,176 @@ def test_the_torch_operator_encodes_definitions_over_rows_on_the_cpu(live):
         check_torch_operator(*framework_call(seed), live)
 
 
-def test_jax_encodes_definitions_over_rows_on_the_cpu():
+def jax_devices():
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "") not in ("", "-1")
+    return ["cpu", "cuda"] if visible else ["cpu"]
+
+
+@pytest.mark.parametrize("dev", jax_devices())
+def test_jax_encodes_definitions_over_rows(dev):
+    """Eager, jitted and mapped over calls: the batches of the host. The states that actions lead to come with the
+    expansion of the call (``actions=True``); given labels do not have them."""
     jax = pytest.importorskip("jax")
     ej = pytest.importorskip("mymyr.encoding.jax")
     from test_encoding_jax import halves, put, same_batch, x64
 
-    equal = refused = 0
-    for seed in range(500, 600):
-        if equal == 8 and refused:
-            break
+    refused = 0
+    for seed in range(500, 512):
         encoder, call = framework_call(seed)
-        given = moved(call.arguments(), lambda x: put(halves(x) if x.dtype == np.uint64 else x, "cpu"))
+        host_given = call.arguments()
+        given = moved(host_given, lambda x: put(halves(x) if x.dtype == np.uint64 else x, dev))
         after = "action_succ" in (operand["name"] for operand in encoder.signature["operands"])
-        if after and refused:
-            continue
-        if "actions" in given:
-            given["actions"] = ej.ActionRows(**{name: getattr(given["actions"], name)
-                                                for name in ("parent", "schema", "binding", "offsets")})
         with x64(encoder.options["index_dtype"] == "int64"):
-            if after:  # rows of actions are labels: they do not have the states that the actions lead to
-                with pytest.raises(ValueError, match="mymyr: .*successor states"):
-                    ej.encode(encoder, **given)
-                refused += 1
-                continue
+            if "actions" in given:
+                rows = ej.ActionRows(**{name: getattr(given["actions"], name)
+                                        for name in ("parent", "schema", "binding", "offsets")})
+                if after:
+                    with pytest.raises(ValueError, match="mymyr: .*successor states"):
+                        ej.encode(encoder, **{**given, "actions": rows})
+                    refused += 1
+                given["actions"] = True if after else rows
             host = call.encode()
             same_batch(host, ej.encode(encoder, **given))
             capacities = {**needed(host), "graphs": 4}
-            encode = jax.jit(lambda x, encoder=encoder, room=capacities: ej.encode(encoder, capacities=room, **x))
-            same_batch(call.encode(capacities=capacities), encode(given))
-        equal += 1
-    assert equal == 8 and refused == 1
+            if after:  # room for the expansion of the rows
+                capacities["successors"] = len(host_given["actions"].schema)
+            arrays = {name: x for name, x in given.items() if name != "actions" or not after}
+            fixed = {"actions": True} if after else {}
+
+            def encode(x, encoder=encoder, room=capacities, fixed=fixed):
+                return ej.encode(encoder, capacities=room, **fixed, **x)
+
+            room = {name: size for name, size in capacities.items() if name != "successors"}
+            want = call.encode(capacities=room)
+            same_batch(want, jax.jit(encode)(arrays))
+            twice = jax.jit(jax.vmap(encode))(jax.tree.map(lambda x: jax.numpy.stack([x, x]), arrays))
+            for k in range(2):
+                same_batch(want, jax.tree.map(lambda x, k=k: x[k], twice))
+    assert refused > 2
+
+
+@pytest.mark.parametrize("dev", jax_devices())
+def test_jax_encodes_trees_of_padded_rows(dev):
+    """A tree supplies the states of its call; one without a node sets the input flag."""
+    jax = pytest.importorskip("jax")
+    ej = pytest.importorskip("mymyr.encoding.jax")
+    from test_encoding_jax import halves, put, same_batch
+
+    encoder, tree = padded_trees()
+    host = encoder.encode(inputs={"tree": tree})
+    given = moved(tree, lambda x: put(halves(x) if x.dtype == np.uint64 else x, dev))
+    same_batch(host, ej.encode(encoder, inputs={"tree": given}))
+    capacities = {**needed(host), "graphs": 3}
+    encode = jax.jit(lambda tree: ej.encode(encoder, inputs={"tree": tree}, capacities=capacities))
+    same_batch(encoder.encode(inputs={"tree": tree}, capacities=capacities), encode(given))
+    given["nodes"]["count"] = given["nodes"]["count"].at[1].set(0)
+    given["edges"]["count"] = given["edges"]["count"].at[1].set(0)
+    assert encode(given).sizes["overflow"]
+    with pytest.raises(TypeError, match="needs the states of its rows"):
+        ej.encode(encoder, inputs={"tree.nodes": given["nodes"], "tree.edges": given["edges"]})
+
+
+def padded_trees():
+    """The encoder of the changes of a tree and the padded rows of three trees."""
+    task = two_rooms()
+    words = np.asarray(task.encode([task.initial_state, *task.successor_states(task.initial_state)[:2]]))
+    view = encoding.horizon(task, words, 1, merge=False)
+
+    def padded(offsets, columns):
+        count = np.diff(offsets)
+        out = {"count": count.astype(np.int32)}
+        for name, column in columns.items():
+            out[name] = np.zeros((len(count), count.max() + 1, *column.shape[1:]), column.dtype)
+            for g, (a, b) in enumerate(zip(offsets, offsets[1:])):
+                out[name][g, :b - a] = column[a:b]
+        return out
+
+    nodes = padded(np.asarray(view.node_offsets), {"state": np.asarray(view.nodes)})
+    columns = {"src": view.edge_src, "dst": view.edge_dst, "schema": view.edge_schema, "binding": view.edge_binding}
+    edges = padded(np.asarray(view.edge_offsets), {name: np.asarray(x) for name, x in columns.items()})
+    edges["actions"] = {name: edges.pop(name) for name in ("schema", "binding")}
+    return FlatRelationEncoder(task, spec=changes_of_a_tree()), {"nodes": nodes, "edges": edges}
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_the_torch_operator_encodes_trees_on_the_cpu(live):
+    torch = pytest.importorskip("torch")
+    encoder, tree = padded_trees()
+    rows = 2 if live else 3
+    given = moved(tree, lambda x: torch.from_numpy(x.view(np.int64) if x.dtype == np.uint64 else x))
+    slots = _call.operands(encoder, None, inputs={"tree": given},
+                           live=torch.tensor([rows]) if live else None)
+    want = encoder.encode(inputs={"tree": moved(tree, lambda x: x[:rows])})
+    capacities = {**needed(encoder.encode(inputs={"tree": tree})), "graphs": 3}
+    rt = pytest.importorskip("mymyr.rl.torch")
+    handle = rt.register(encoder)
+    try:
+        out = rt.encode_flat_v2(handle, slots, list(_call.capacities_of(encoder, capacities)))
+    finally:
+        rt.unregister(handle)
+    assert graphs_of(encoding.DeviceFlatBatch.from_call(encoder, out, 3), rows) == graphs_of(want)
+
+
+def notes_on_choices():
+    """The encoder of rows that note an action and the goal it was chosen for, both of them targets."""
+    spec = EncodingSpec()
+    goal = spec.entities("goal", spec.goal)
+    move = spec.entities("move", spec.actions.of(spec.each_normalized_action_family()))
+    p, after = spec.each_domain_predicate(static=False), spec.actions.after
+    notes = spec.input.rows("notes", optional=True)
+    spec.relation("chosen", notes, move[notes.ref("act", spec.actions)] + goal[notes.ref("aim", goal)])
+    reached = spec.goal.facts(p, 1).true_in(after)
+    spec.relation("reached_" + p.name, reached, move[reached] + goal[reached])
+    spec.targets("move", move)
+    spec.targets("goal", goal)
+    return FlatRelationEncoder(two_rooms(), spec=spec)
+
+
+@pytest.mark.parametrize("framework", ["numpy", "torch-cpu", "torch-cuda", *(f"jax-{dev}" for dev in jax_devices())])
+def test_the_choices_of_a_model_come_back_as_references(framework):
+    """The action of a chosen target and the key of a chosen goal are what the columns of the next call hold: no
+    lookup on the host lies between them, and the tuple names the nodes that were chosen."""
+    encoder = notes_on_choices()
+    task = two_rooms()
+    states = np.asarray(task.encode([task.initial_state, *task.successor_states(task.initial_state)[:2]]))
+    host = encoder.encode(states, actions=True)
+    put, capacities, on_host = (lambda x: x), {**needed(host), "graphs": 3}, np.asarray
+    encode = encoder.encode
+    if framework.startswith("torch"):
+        torch = pytest.importorskip("torch")
+        dev = framework.removeprefix("torch-")
+        if dev == "cuda":
+            from test_encoding_cuda import gpu
+
+            dev = gpu()
+        put = lambda x: torch.from_numpy(x.view(np.int64) if x.dtype == np.uint64 else x).to(dev)  # noqa: E731
+        on_host = lambda x: x.numpy(force=True)  # noqa: E731
+    elif framework.startswith("jax"):
+        jax = pytest.importorskip("jax")
+        from mymyr.encoding import jax as encoding_jax
+
+        dev = jax.devices(framework.removeprefix("jax-").replace("cuda", "gpu"))[0]
+        put = lambda x: jax.device_put(x.view(np.uint32) if x.dtype == np.uint64 else x, dev)  # noqa: E731
+        encode = lambda *args, **options: encoding_jax.encode(encoder, *args, **options)  # noqa: E731
+    capacities["args"] += 2 * 3
+    batch = encode(put(states), actions=True, capacities=capacities)
+    # each graph lists its goals, then its actions: the last of either is chosen
+    is_goal = on_host(encoding.target_mask(batch, "goal"))
+    offsets = on_host(batch.target_offsets)
+    goals = np.array([is_goal[a:b].sum() for a, b in zip(offsets, offsets[1:])])
+    slots = np.diff(offsets) - 1, goals - 1
+    acts = encoding.action_of_target(batch, put(slots[0].astype(np.int32)))
+    aims = encoding.goal_of_target(batch, put(slots[1].astype(np.int32)))
+    notes = {"count": np.ones(3, np.int32), "act": on_host(acts).astype(np.int32)[:, None],
+             "aim": on_host(aims).astype(np.int32)[:, None]}
+    again = encode(put(states), actions=True, capacities=capacities,
+                   inputs={"notes": {name: put(column) for name, column in notes.items()}})
+    arrays = again.as_dict("numpy")
+    assert not again.sizes["overflow"]
+    assert graphs_of(again) == graphs_of(encoder.encode(states, actions=True, inputs={"notes": notes}))
+    want = [arrays["target_entity"][offsets[g] + slots[k][g]] for g in range(3) for k in (0, 1)]
+    chosen = encoder.encode(states, actions=True, inputs={"notes": notes}).relation("chosen").decode()
+    assert np.concatenate(chosen).ravel().tolist() == want
 
 
 def test_a_reference_to_a_row_that_a_ring_has_dropped_names_nothing():
@@ -626,9 +767,9 @@ def test_an_encoder_explains_the_rows_of_its_definition():
     assert link[:3] == ("ball1", "ball2", "spot#0")
 
 
-@pytest.mark.parametrize("form", ["ragged", "padded"])
-def test_a_suite_splits_the_rows_of_its_graphs(form):
-    """Each domain encodes the trees of its graphs, in either form, and the trees supply the states of the call."""
+def suite_of_trees(form):
+    """The encoder of a suite, the task ids of some graphs, their trees as rows of one form and, for each domain, its
+    task ids with the view of each tree."""
     suite = rl.TaskSuite.group([two_rooms(), text_task("blocks__probBLOCKS-8-0"), text_task("gripper__prob05")])
     encoder = encoding.SuiteEncoder(suite, spec=changes_of_a_tree())
     ids, trees, alone = [1, 0, 2, 1, 0], [], {}
@@ -662,6 +803,13 @@ def test_a_suite_splits_the_rows_of_its_graphs(form):
                 tree[name][column] = np.zeros((len(rows), max(rows), *like.shape[1:]), like.dtype)
                 for g, value in enumerate(values):
                     tree[name][column][g, :len(value)] = value
+    return encoder, ids, tree, alone
+
+
+@pytest.mark.parametrize("form", ["ragged", "padded"])
+def test_a_suite_splits_the_rows_of_its_graphs(form):
+    """Each domain encodes the trees of its graphs, in either form, and the trees supply the states of the call."""
+    encoder, ids, tree, alone = suite_of_trees(form)
     batches = encoder.encode(task_ids=ids, inputs={"tree": tree})
     assert set(batches) == set(alone)
     for domain, own in alone.items():

@@ -445,5 +445,10 @@ namespace detail
 {
 /// Throws std::overflow_error unless `value` fits the index type; `what` names the counted thing.
 void check_index_range(u64 value, IndexType index, const char* what);
+struct InputView;
+/// The views of the inputs `in` gives a custom schema's definition `program` (`views`, one per SpecProgram::inputs
+/// entry). Throws std::invalid_argument for an input list that is not the definition's, a missing required input and
+/// arrays that do not fit their input's kind. Reads no array.
+void bind_input_views(const SpecProgram& program, const EncodeInput& in, std::vector<InputView>& views);
 }
 }

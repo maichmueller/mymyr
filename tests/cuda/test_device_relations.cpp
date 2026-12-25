@@ -2,9 +2,10 @@
 // batches of mixed instances with native and custom relations interleaved, in both layouts and index types, eager and
 // prepared; captured encodes replayed after in-place changes of their inputs; the capacity, index and input statuses;
 // collections of live row counts; the address limit of a launch; refreshes across the 32-bit totals; definitions over
-// derived atoms; prepared encodes of expansion rows and shared static blocks, with and without a definition; and nodes
-// of facts, goal literals and actions in one definition. Every
-// device array has slack after it, so a read past an input stays inside its buffer.
+// derived atoms; prepared encodes of expansion rows and shared static blocks, with and without a definition; nodes of
+// facts, goal literals and actions in one definition; and rows that name each other, with their states and those after
+// the actions, prepared, captured and around a ring. Every device array has slack after it, so a read past an input
+// stays inside its buffer.
 
 #include "../cpp/encoding/matrix.hpp"
 #include "../cpp/encoding/relations_support.hpp"
@@ -104,6 +105,8 @@ Operands operands_of(const EncodingSchema& schema, const EncodeInput& in)
             out["action_parent"] = operand(x->parent, {x->capacity});
         if (x->index)
             out["action_index"] = operand(x->index, {x->capacity});
+        if (x->succ && schema.reads_after())
+            out["action_succ"] = operand(x->succ, {x->capacity, x->words});
     }
     if (!schema.spec())
         return out;
@@ -129,8 +132,14 @@ Operands operands_of(const EncodingSchema& schema, const EncodeInput& in)
                 out[input.name + ".count"] = operand(a.count, {G});
                 if (a.head)
                     out[input.name + ".head"] = operand(a.head, {G});
+                if (a.first)
+                    out[input.name + ".first"] = operand(a.first, {G});
                 for (usize f = 0; f < input.fields.size(); ++f)
-                    out[input.name + "." + input.fields[f].name] = operand(a.fields[f], {G, a.items});
+                    if (a.states && a.states[f].words)
+                        out[input.name + "." + input.fields[f].name] =
+                            operand(a.states[f].words, {G, a.items, a.states[f].width});
+                    else
+                        out[input.name + "." + input.fields[f].name] = operand(a.fields[f], {G, a.items});
             }
             break;
         }
@@ -360,6 +369,7 @@ struct Eager
     cuda::DeviceOutput out;
     std::vector<InputArrays> inputs;
     std::vector<std::vector<const i32*>> input_fields;
+    std::vector<std::vector<StateColumn>> input_states;
     std::vector<CollectionBuffers> collections;
     std::vector<std::vector<i32*>> collection_fields;
     std::vector<u64> capacities;
@@ -374,8 +384,12 @@ std::unique_ptr<Eager> eager_of(const EncodingSchema& schema, const LogicalSigna
     const usize n = program ? program->inputs.size() : 0, C = program ? program->collections.size() : 0;
     e->inputs.resize(n);
     e->input_fields.resize(n);
+    e->input_states.resize(n);
     for (usize k = 0; k < n; ++k)
+    {
         e->input_fields[k].resize(program->inputs[k].fields.size());
+        e->input_states[k].resize(program->inputs[k].fields.size());
+    }
     e->collections.resize(C);
     e->collection_fields.resize(C);
     for (usize k = 0; k < C; ++k)
@@ -429,6 +443,12 @@ std::unique_ptr<Eager> eager_of(const EncodingSchema& schema, const LogicalSigna
             in.actions.parent = ints;
         else if (name == "action_index")
             in.actions.index = ints;
+        else if (name == "action_succ")
+        {
+            in.after.succ = words;
+            in.after.stride = x[1];
+            in.after.words = static_cast<u32>(x[1]);
+        }
         else if (name == "action_status")
             in.actions.status = static_cast<const u32*>(p);
         else
@@ -451,9 +471,18 @@ std::unique_ptr<Eager> eager_of(const EncodingSchema& schema, const LogicalSigna
                 }
                 else if (name == input.name + ".head")
                     a.head = ints;
+                else if (name == input.name + ".first")
+                    a.first = ints;
                 else
                     for (usize f = 0; f < input.fields.size(); ++f)
-                        if (name == input.name + "." + input.fields[f].name)
+                        if (name == input.name + "." + input.fields[f].name &&
+                            input.fields[f].type == FieldType::States)
+                        {
+                            e->input_states[k][f] = {.words = words, .stride = x[2], .width = static_cast<u32>(x[2])};
+                            a.states = e->input_states[k].data();
+                            a.items = x[1];
+                        }
+                        else if (name == input.name + "." + input.fields[f].name)
                         {
                             e->input_fields[k][f] = ints;
                             a.fields = e->input_fields[k].data();
@@ -2358,3 +2387,276 @@ TEST(DeviceRelations, InputsNamedLikeCoreOperandsAreBoundByTheirRolesAndAnAbsent
     }
 }
 }  // namespace
+
+/// Rows of states and rows that name two of them, in rings that start anywhere, with the actions of the states and the
+/// states they lead to.
+struct Linked
+{
+    static constexpr u64 k_nodes = 4, k_edges = 3;  // the capacities of a row
+    std::vector<i32> node_count, node_head, node_first, edge_count, edge_head, src, dst;
+    std::vector<u64> state, succ;
+    std::unique_ptr<Labels> labels;
+    StateColumn column;
+    const i32* fields[2] = {nullptr, nullptr};
+    InputArrays inputs[2];  // edges, nodes: in the order of their names
+    EncodeInput in;
+};
+
+EncodingSpec linked_definition()
+{
+    EncodingSpec spec;
+    const encoding::Rows nodes = spec.rows("nodes"), edges = spec.rows("edges");
+    const StateSource state = nodes.states("state");
+    const RefColumn src = edges.ref("src", nodes), dst = edges.ref("dst", nodes);
+    const Ends pairs = edges.distinct(src, dst), siblings = pairs.siblings(), cousins = pairs.cousins();
+    const Facts held = state.facts({"on", 2});
+    const Facts added = state[dst].facts({"on", 2}) - state[src].facts({"on", 2});
+    const NodeSet fact = spec.entities("fact", {held}), step = spec.entities("step", {nodes});
+    spec.relation("in", held, fact[held] + step[held] + held.objects());
+    spec.relation("edge", pairs, step[pairs.left()] + step[pairs.right()]);
+    spec.relation("siblings", siblings, step[siblings.left()] + step[siblings.right()]);
+    spec.relation("cousins", cousins, step[cousins.left()] + step[cousins.right()]);
+    spec.relation("added", added, step[src] + fact.at(dst, added) + added.objects());
+    const Facts gain = spec.goal().facts({"on", 2}, 1).false_in(spec.state()).true_in(spec.actions().after());
+    const NodeSet move = spec.entities("move", {spec.actions().of(spec.each_normalized_action_family())});
+    spec.relation("gain", gain, move[gain] + gain.objects());
+    return spec;
+}
+
+std::unique_ptr<Linked> linked_rows(const rl::TaskTable& table, const test::Rows& rows, u64 seed)
+{
+    auto w = std::make_unique<Linked>();
+    std::mt19937_64 rng(seed);
+    const u64 G = rows.task_ids.size(), R = Linked::k_nodes, E = Linked::k_edges;
+    const u32 words = table.words();
+    const test::Rows states = test::random_walk(table, 0, G * R, seed + 1);
+    w->state = states.data;
+    w->src.assign(G * E, -77);  // padding is never read
+    w->dst.assign(G * E, -77);
+    for (u64 g = 0; g < G; ++g)
+    {
+        const u64 n = rng() % (R + 1), m = n == 0 ? 0 : rng() % (E + 1);
+        w->node_count.push_back(static_cast<i32>(n));
+        w->node_head.push_back(static_cast<i32>(rng() % R));
+        w->node_first.push_back(static_cast<i32>(rng() % 1000));
+        w->edge_count.push_back(static_cast<i32>(m));
+        w->edge_head.push_back(static_cast<i32>(rng() % E));
+        for (u64 r = 0; r < m; ++r)
+            for (std::vector<i32>* ends : {&w->src, &w->dst})
+                (*ends)[g * E + (static_cast<u64>(w->edge_head[g]) + r) % E] =
+                    w->node_first[g] + static_cast<i32>(rng() % n);
+    }
+    w->fields[0] = w->dst.data();
+    w->fields[1] = w->src.data();
+    w->column = {.words = w->state.data(), .stride = words, .width = words};
+    InputArrays& edges = w->inputs[0];
+    InputArrays& nodes = w->inputs[1];
+    edges.count = w->edge_count.data();
+    edges.head = w->edge_head.data();
+    edges.fields = w->fields;
+    edges.items = E;
+    nodes.count = w->node_count.data();
+    nodes.head = w->node_head.data();
+    nodes.first = w->node_first.data();
+    nodes.states = &w->column;
+    nodes.items = R;
+    w->in.states = rows.view();
+    w->in.task_ids = rows.task_ids.data();
+    w->in.inputs = w->inputs;
+    w->in.num_inputs = 2;
+    const u64 capacity = G * 40;
+    w->succ.assign(capacity * words, ~u64{0});
+    w->labels = labels_of(table, w->in, capacity, true, false);
+    w->labels->x.succ = w->succ.data();
+    rl::expand(table, w->in.states, w->in.task_ids, w->labels->x, {});
+    w->in.actions = &w->labels->x;
+    return w;
+}
+
+TEST(DeviceRelations, RowsThatNameEachOtherAndTheStatesAfterTheActionsEqualTheHostEagerAndPrepared)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    u64 seed = 5;
+    for (const auto& [layout, index] : physical_modes())
+        for (const u64 G : {1u, 33u})
+        {
+            SCOPED_TRACE(std::string(layout == Layout::Graph ? "graph-major " : "relation-major ") +
+                         (index == IndexType::I32 ? "int32 " : "int64 ") + std::to_string(G) + " rows");
+            const auto encoder = FlatEncoder::create(table, linked_definition(), physical_of(layout, index));
+            const EncodingSchema& schema = encoder->schema();
+            const LogicalSignature signature = logical_signature(schema);
+            const cuda::DeviceEncoder device(ctx, encoder);
+            const test::Rows rows = test::random_walk(*table, 0, G, ++seed);
+            const auto w = linked_rows(*table, rows, seed);
+            const auto host = encoder->encode(w->in);
+            const Operands operands = operands_of(schema, w->in);
+            expect_device_equals_host(ctx, stream, device, *host, operands);
+            expect_device_equals_host(ctx, stream, device, *host, operands, capacities_of(*host, 3));
+            if (::testing::Test::HasFailure())
+                return;
+        }
+}
+
+TEST(DeviceRelations, ACapturedEncodeOfRowsThatNameEachOtherReplaysNewRowsAndCounts)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    const auto encoder = FlatEncoder::create(table, linked_definition());
+    const EncodingSchema& schema = encoder->schema();
+    const LogicalSignature signature = logical_signature(schema);
+    const cuda::DeviceEncoder device(ctx, encoder);
+    const u64 G = 24;
+    const test::Rows rows = test::random_walk(*table, 0, G, 3);
+    auto w = linked_rows(*table, rows, 11);
+    const auto other = linked_rows(*table, rows, 12);
+    const Operands operands = operands_of(schema, w->in);
+    const Capacities caps = capacities_of(*encoder->encode(w->in), 4096);
+    const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+    const cuda::PreparedEncode prepared = device.prepare(prepared_shape(signature, operands, G, caps));
+    cuda::DeviceBuffer scratch(ctx, prepared.scratch_bytes(), stream), live(ctx, sizeof(u64), stream);
+    const cuda::EncodingAcquisition context = device.context().acquire(stream);
+    const auto graph = capture(stream, [&]
+                               { prepared.encode(context, stream, scratch.data(), scratch.size(), call.in, call.out,
+                                                 static_cast<const i64*>(live.data())); });
+    EXPECT_EQ(graph->nodes.copies, 0u);
+    const auto replay = [&](u64 n)
+    {
+        cuda::check(cudaMemcpyAsync(live.data(), &n, sizeof n, cudaMemcpyHostToDevice, stream), "the live rows");
+        cuda::check(cudaGraphLaunch(graph->exec, stream), "replay");
+        return download(call, signature, stream);
+    };
+    const auto expect_replay = [&](u64 n)
+    {
+        SCOPED_TRACE(std::to_string(n) + " live rows");
+        const Results got = replay(n);
+        EncodeInput first = w->in;
+        first.states.rows = n;
+        rl::Expansion x = *w->in.actions;
+        x.total = static_cast<u64>(x.offsets[n]);
+        first.actions = &x;
+        const auto host = encoder->encode(first);
+        for (const char* name : {"sizes", "entity_offsets", "entity_ref", "relation_args", "fact_entity", "step_entity",
+                                 "move_entity"})
+        {
+            const rl::ArrayInfo& info = *host->find(name);
+            const u64 bytes = info.elements() * rl::dtype_bytes(info.dtype);
+            ASSERT_LE(bytes, got.at(name).size());
+            EXPECT_TRUE(bytes == 0 || std::memcmp(got.at(name).data(), host->data(info), bytes) == 0) << name;
+        }
+    };
+    expect_replay(G);
+    expect_replay(0);
+    expect_replay(G / 3);
+    // new rows in place: other counts, ring heads, serial numbers, references and states
+    std::swap(w->node_count, other->node_count);
+    std::swap(w->node_head, other->node_head);
+    std::swap(w->node_first, other->node_first);
+    std::swap(w->edge_count, other->edge_count);
+    std::swap(w->edge_head, other->edge_head);
+    std::swap(w->src, other->src);
+    std::swap(w->dst, other->dst);
+    std::swap(w->state, other->state);
+    w->fields[0] = w->dst.data();
+    w->fields[1] = w->src.data();
+    w->column.words = w->state.data();
+    w->inputs[0].count = w->edge_count.data();
+    w->inputs[0].head = w->edge_head.data();
+    w->inputs[1].count = w->node_count.data();
+    w->inputs[1].head = w->node_head.data();
+    w->inputs[1].first = w->node_first.data();
+    const Operands swapped = operands_of(schema, w->in);
+    for (const char* name : {"nodes.count", "nodes.head", "nodes.first", "nodes.state", "edges.count", "edges.head",
+                             "edges.src", "edges.dst"})
+        rewrite(call, signature, stream, name, swapped.at(name));
+    expect_replay(G);
+    // a reference to a row past those of its graph sets the input status, and nothing is written
+    const auto g = static_cast<u64>(std::ranges::find_if(w->edge_count, [](i32 n) { return n != 0; }) -
+                                    w->edge_count.begin());
+    ASSERT_LT(g, G);
+    i32& src = w->src[g * Linked::k_edges + static_cast<u64>(w->edge_head[g])];
+    for (const i32 wrong : {w->node_first[g] + w->node_count[g], w->node_first[g] - 1, -1,
+                            std::numeric_limits<i32>::max(), std::numeric_limits<i32>::min()})
+    {
+        SCOPED_TRACE(wrong);
+        const i32 kept = std::exchange(src, wrong);
+        rewrite(call, signature, stream, "edges.src", operands_of(schema, w->in).at("edges.src"));
+        const Results got = replay(G);
+        EXPECT_NE(size_words(got)[5] & k_overflow_input, 0u);
+        EXPECT_TRUE(std::ranges::all_of(got.at("relation_offsets"), [](std::byte b) { return b == std::byte{0}; }));
+        src = kept;
+    }
+}
+
+TEST(DeviceRowStream, RowsThatNameEachOtherKeepTheirNamesAroundTheRingAndEqualTheHost)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = device_context();
+    cuda::Stream stream;
+    const auto table = eight_blocks();
+    for (const auto& [layout, index] : physical_modes())
+    {
+        const auto encoder = FlatEncoder::create(table, linked_definition(), physical_of(layout, index));
+        const EncodingSchema& schema = encoder->schema();
+        const LogicalSignature signature = logical_signature(schema);
+        const u64 G = 9;
+        const test::Rows rows = test::random_walk(*table, 0, G, 21);
+        const auto w = linked_rows(*table, rows, 22);
+        const auto host = encoder->encode(w->in);
+        const Operands operands = operands_of(schema, w->in);
+        const Capacities caps = capacities_of(*host);
+        const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+        const auto eager = eager_of(schema, signature, operands, call, caps, G);
+        // rows [a, b) with their inputs and expansion rows
+        std::vector<cuda::DeviceBuffer> offsets;
+        std::vector<InputArrays> inputs;
+        std::vector<std::vector<const i32*>> fields;
+        std::vector<std::vector<StateColumn>> states;
+        const auto part = [&](u64 a, u64 b)
+        {
+            cuda::DeviceEncodeInput in = rows_of(*eager, *schema.spec(), a, b, inputs, fields);
+            states = eager->input_states;
+            for (usize k = 0; k < inputs.size(); ++k)
+            {
+                InputArrays& y = inputs[k];
+                if (y.first)
+                    y.first += a;
+                for (StateColumn& column : states[k])
+                    if (column.words)
+                        column.words += a * y.items * column.stride;
+                y.states = y.states ? states[k].data() : nullptr;
+                if (y.states)
+                    y.fields = nullptr;
+            }
+            // the expansion rows of these rows alone: their offsets start at 0, and they name no parents
+            const rl::Expansion& x = w->labels->x;
+            const i32 base = x.offsets[a];
+            std::vector<i32> own(x.offsets + a, x.offsets + b + 1);
+            for (i32& end : own)
+                end -= base;
+            Operand moved = operand(own.data(), {own.size()});
+            offsets.push_back(upload(ctx, stream, moved.bytes));
+            in.actions.offsets = static_cast<const i32*>(offsets.back().data());
+            in.actions.schema += base;
+            in.actions.binding += static_cast<u64>(base) * in.actions.label_width;
+            in.actions.parent = nullptr;
+            in.actions.capacity = static_cast<u64>(own.back());
+            in.after.succ += static_cast<u64>(base) * in.after.stride;
+            return in;
+        };
+        cuda::DeviceRowStream ring(ctx, encoder, G, stream, false, false, false, 0, {},
+                                   {Linked::k_edges, Linked::k_nodes}, {}, w->labels->x.capacity);
+        ring.append(part(0, 5));
+        ring.clear();
+        ring.append(part(0, 4));
+        ring.append(part(4, G));
+        ring.flush(eager->out);
+        expect_host_bytes(*host, download(call, signature, stream));
+        if (::testing::Test::HasFailure())
+            return;
+    }
+}

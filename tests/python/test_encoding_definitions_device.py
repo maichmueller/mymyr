@@ -1,12 +1,14 @@
-"""Definitions with node sets on the device and in the framework targets: random ones, with conjunctions of masks,
-several nodes per relation, targets, row goals with literals of fixed truth, item masks and actions, equal the host bit
-for bit: exact, with capacities, through mymyr::encode_flat_v2 (eager, on fake tensors, compiled and replayed from a
-CUDA graph), from device streams, collations and suites, and through the JAX target. test_encoding_definitions.py compares
-the host with a second implementation.
+"""Definitions with node sets, and with rows that name rows, nodes and actions, on the device and in the framework
+targets: random ones, with conjunctions of masks, several nodes per relation, targets, row goals with literals of fixed
+truth, item masks and actions, equal the host bit for bit: exact, with capacities, through mymyr::encode_flat_v2 (eager,
+on fake tensors, compiled and replayed from a CUDA graph), from device streams, collations and suites, and through the
+JAX target. test_encoding_definitions.py compares the host with a second implementation.
 
     env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
         .venv-rl/bin/python -m pytest tests/python/test_encoding_definitions_device.py
 """
+
+import random
 
 import numpy as np
 import pytest
@@ -16,12 +18,18 @@ from mymyr.encoding import FlatRelationEncoder, _call
 
 from conftest import cuda_graph, no_host_waits, text_task
 import definition_reference as reference
+from goal_nodes_reference import graphs_of
 from test_encoding_cuda import device_masks, gpu, same_batch, to_device
+from test_encoding_rows import (derivations_of, horizon_as_rows, keys_of, linked_definition, padded_trees, random_roots,
+                                rows_of_links, suite_of_trees)
 from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, rows_of_open_goals, same_room,
                                        several_nodes, short_of, tuples_of_actions, two_rooms)
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
+
+
+MADE = pytest.mark.parametrize("made", [definition_of, linked_definition])  # definitions without and with links
 
 
 def on(call, dev, first=0, last=None):
@@ -37,12 +45,13 @@ def on(call, dev, first=0, last=None):
 # ------------------------------------------------------------------------------------------------ CPU == GPU
 
 
+@MADE
 @pytest.mark.parametrize("seed", range(6))
-def test_random_definitions_equal_the_host(seed):
+def test_random_definitions_equal_the_host(made, seed):
     """The exact batch, and the batch at its exact, larger and too small capacities; those of no rows, too."""
     dev = gpu()
     for k in range(6):
-        rng, _, encoder = definition_of(20000 + 100 * seed + k)
+        rng, _, encoder = made(20000 + 100 * seed + k)
         for graphs in (5, 0):
             call = reference.random_call(rng, _, encoder, graphs)
             given, device_given = call.arguments(), on(call, dev)
@@ -60,11 +69,12 @@ def test_random_definitions_equal_the_host(seed):
                 assert host.sizes["overflow"] or capacities not in short
 
 
-def test_many_rows_equal_the_host():
+@MADE
+def test_many_rows_equal_the_host(made):
     """More rows than one launch gives lanes of one block, with one and with many rows alive."""
     dev = gpu()
     for seed in (20900, 20901, 20902, 20903):
-        rng, definition, encoder = definition_of(seed)
+        rng, definition, encoder = made(seed)
         call = reference.random_call(rng, definition, encoder, 400)
         same_batch(call.encode(), encoder.encode(**on(call, dev)))
 
@@ -97,51 +107,103 @@ def test_a_definition_that_reads_only_actions_beside_its_preset_equals_the_host(
     same_batch(host, encoder.encode(actions=True, capacities=needed(host), **device_given))
 
 
-def test_rows_that_the_device_does_not_encode_are_refused():
-    """Definitions whose rows refer to each other, and the forms of rows that the host alone takes."""
+@pytest.mark.parametrize("exact", [True, False])
+def test_a_value_of_a_column_that_names_nothing_is_flagged(exact):
+    """What the host refuses with the place of the value makes the batch on the device invalid, and nothing is read
+    there: one past each range and the ends of the type, in every column that names something."""
     dev = gpu()
+    encoder, words, rows = rows_of_links()
     task = two_rooms()
-    words = to_device(np.asarray(task.encode([task.initial_state])), dev)
-    count, place = (torch.tensor(x, dtype=torch.int32, device=dev) for x in ([1], [[0]]))
+    host = encoder.encode(words, actions=True, inputs=rows)
+    capacities = larger(needed(host))
+    words, rows = to_device(words, dev), moved(rows, lambda x: to_device(x, dev))
+    room = {} if exact else {"capacities": capacities}
+    same_batch(host, encoder.encode(words, actions=True, inputs=rows))
+    negative = int(keys_of(task, [("at", (4, 1), False)])[0])
+    ends = (np.iinfo(np.int32).min, np.iinfo(np.int32).max)
+    for column, values in {"src": (1, -1, *ends), "act": (4, -2, *ends), "want": (1 << 20, -2, *ends),
+                           "seen": (-1, negative, *ends), "about": (6, -1, *ends), "count": (2, -1, *ends)}.items():
+        for value in values:
+            links = {**rows["links"], column: torch.full_like(rows["links"][column], value)}
+            given = {"inputs": {**rows, "links": links}, "actions": True, **room}
+            if exact:
+                with pytest.raises(ValueError, match="mymyr"):
+                    encoder.encode(words, **given)
+                continue
+            sizes = encoder.encode(words, **given).sizes
+            assert sizes["overflow"], (column, value)
+    foreign = rows["spots"]["state"] | -(1 << 63)
+    for spots in ({**rows["spots"], "state": foreign},
+                  {"offsets": torch.tensor([0, 2], dtype=torch.int32, device=dev), "state": rows["spots"]["state"][0]}):
+        given = {"inputs": {**rows, "spots": spots}, "actions": True, **room}
+        if exact:
+            with pytest.raises(ValueError, match="mymyr"):
+                encoder.encode(words, **given)
+        else:
+            assert encoder.encode(words, **given).sizes["overflow"]
 
-    def linked(declare):
-        spec = encoding.EncodingSpec()
-        declare(spec, spec.input.rows("log"))
-        return FlatRelationEncoder(task, spec=spec)
 
-    def named(spec, log):
-        entry = spec.entities("entry", log)
-        spec.relation("before", log, entry[log.item] + entry[log.ref("before", log)])
+@pytest.mark.parametrize("nullary", reference.NULLARY)
+@pytest.mark.parametrize("root_policy", ["include", "encode_only", "exclude"])
+@pytest.mark.parametrize("mode", ["full", "delta", "action"])
+def test_trees_of_a_view_on_the_device_equal_the_host(mode, root_policy, nullary):
+    """A view built on the device is a tree without a copy: its batches are the host's, exact and with capacities, and
+    their graphs those of the horizon encoder."""
+    dev = gpu()
+    rng = random.Random(f"{mode}{root_policy}{nullary}")
+    table = reference.table()
+    encoder = encoding.FlatHorizonEncoder(
+        table, horizon_mode=mode, root_policy=root_policy, nullary=nullary, goal_derivations=derivations_of(mode),
+        max_goal_level=1, repeated_literals="every", parent_relation=True, sibling_relation=True, cousin_relation=True)
+    written = FlatRelationEncoder(table, spec=horizon_as_rows(mode, root_policy, nullary))
+    for depth in (2, 0, 1):
+        roots, ids, goals = random_roots(rng, encoder, 6)
+        view = encoding.horizon(table, roots, depth, task_ids=ids, merge=depth == 2)
+        host = written.encode(inputs={"tree": view}, **goals)
+        on_device = encoding.horizon(table, to_device(roots, dev), depth, task_ids=to_device(ids, dev),
+                                     merge=depth == 2)
+        given = moved(goals, lambda x: to_device(x, dev))
+        same_batch(host, written.encode(inputs={"tree": on_device}, **given))
+        for capacities in (needed(host), larger(needed(host))):
+            want = written.encode(inputs={"tree": view}, capacities=capacities, **goals)
+            with no_host_waits(first=True):
+                batch = written.encode(inputs={"tree": on_device}, capacities=capacities, **given)
+            same_batch(want, batch)
+        assert graphs_of(encoder.encode(on_device, **given)) == graphs_of(host)
 
-    def held(spec, log):
-        now = log.states("state").facts("free", arity=1)
-        spec.relation("free", now, now.objects)
 
-    def left(spec, log):
-        gone = spec.state.facts("free", arity=1).false_in(spec.actions.after)
-        spec.relation("taken", gone, gone.objects)
+def test_a_tree_without_a_node_is_flagged_on_the_device():
+    dev = gpu()
+    encoder, tree = padded_trees()
+    capacities = larger(needed(encoder.encode(inputs={"tree": tree})))
+    given = moved(tree, lambda x: to_device(x, dev))
+    assert not encoder.encode(inputs={"tree": given}, capacities=capacities).sizes["overflow"]
+    given["nodes"]["count"][1] = given["edges"]["count"][1] = 0
+    assert encoder.encode(inputs={"tree": given}, capacities=capacities).sizes["overflow"]
+    view = encoding.horizon(two_rooms(), given["nodes"]["state"][:, 0], 0)
+    for offsets in ([0, 1, 1, 1], [0, 0, 1, 1], [0, 1, 2, 9]):
+        view.node_offsets.copy_(torch.tensor(offsets, dtype=torch.int32))
+        assert encoder.encode(inputs={"tree": view}, capacities=capacities).sizes["overflow"]
 
-    for declare, inputs in ((named, {"log": {"count": count, "before": place}}),
-                            (held, {"log": {"count": count, "state": words[:, None]}}), (left, {})):
-        encoder = linked(declare)
-        capacities = {"graphs": 1, "entities": 64, "args": 64}
-        if encoder.schema.spec.nodes:
-            capacities["collections"] = dict.fromkeys(encoder.schema.spec.nodes, 4)
-        for room in ({}, {"capacities": capacities}):
-            with pytest.raises(ValueError, match="mymyr: .* the device does not encode this definition"):
-                encoder.encode(words, inputs=inputs, actions=encoder.reads_actions or None, **room)
-        with pytest.raises(ValueError, match="mymyr: .* the device does not encode this definition"):
-            encoder.device_stream(2, **({"input_shapes": {"log": 1}} if inputs else {"actions": 8}))
 
-    def plain(spec, log):
-        spec.entities("entry", log, fields={"at": log.field("at")})
-
-    encoder = linked(plain)
-    ring = encoding.RowRing(count, count - 1, count, at=place)
-    ragged = {"offsets": torch.tensor([0, 1], dtype=torch.int32, device=dev), "at": place[0]}
-    for value in (ring, ragged):
-        with pytest.raises(ValueError, match="mymyr: .* the input 'log' .* the device does not encode"):
-            encoder.encode(words, inputs={"log": value})
+@pytest.mark.parametrize("form", ["ragged", "padded"])
+def test_a_suite_splits_the_rows_of_its_graphs_on_the_device(form):
+    dev = gpu()
+    encoder, ids, tree, _ = suite_of_trees(form)
+    host = encoder.encode(task_ids=ids, inputs={"tree": tree})
+    given = moved(tree, lambda x: to_device(x, dev))
+    ids = to_device(np.array(ids, np.int32), dev)
+    batches = encoder.encode(task_ids=ids, inputs={"tree": given})
+    assert set(batches) == set(host)
+    capacities = {}
+    for domain in host:
+        same_batch(host[domain], batches[domain])
+        capacities[domain] = {**larger(needed(host[domain])), "graphs": len(ids)}
+    batches = encoder.encode(task_ids=ids, inputs={"tree": given}, capacities=capacities)
+    for domain in host:
+        rows = host[domain].num_graphs
+        assert not batches[domain].sizes["overflow"]
+        assert graphs_of(batches[domain], rows) == graphs_of(host[domain])
 
 
 # ------------------------------------------------------------------------------------------------ the operator
@@ -149,16 +211,21 @@ def test_rows_that_the_device_does_not_encode_are_refused():
 
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
+@MADE
 @pytest.mark.parametrize("seed", range(6))
 @pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
-def test_the_operator_equals_the_host_on_fakes_compiled_and_captured(seed):
+def test_the_operator_equals_the_host_on_fakes_compiled_and_captured(made, seed):
     """The operands of `encode` in the order of the signature, the constant literals of goals and layers among them, and
     a prefix of live rows. A replay reads other rows, goals and items: the nodes and their counts change with them."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     dev = gpu()
-    rng, definition, encoder = definition_of(21000 + seed)
+    rng, definition, encoder = made(21000 + seed)
     calls = [reference.random_call(rng, definition, encoder, 6) for _ in range(2)]
+    for call in calls:  # padded rows and rings, of one shape in both calls
+        for name, (_, _, likes) in call.forms.items():
+            held = max(len(world.rows[name]) for world in call.worlds)
+            call.forms[name] = "ring" if name == "spots" else "padded", 6 - held, likes
     given = same_room([call.arguments() for call in calls])
     device_given = moved(given[0], lambda x: to_device(x, dev))
     capacities = larger(larger_of(*(needed(call.encode()) for call in calls)), 3)
@@ -269,11 +336,12 @@ def test_one_graph_and_one_compiled_function_hold_every_number_of_open_goals():
 # ------------------------------------------------------------------------------------------------ rows in parts
 
 
+@MADE
 @pytest.mark.parametrize("seed", range(3))
-def test_collations_and_slices_equal_one_encode(seed):
+def test_collations_and_slices_equal_one_encode(made, seed):
     dev = gpu()
     for k in range(4):
-        rng, definition, encoder = definition_of(22000 + 100 * seed + k)
+        rng, definition, encoder = made(22000 + 100 * seed + k)
         call = reference.random_call(rng, definition, encoder, 7)
         want = call.encode()
         parts = [encoder.encode(**on(call, dev, a, b)) for a, b in ((0, 2), (2, 2), (2, 3), (3, 7))]
@@ -282,11 +350,12 @@ def test_collations_and_slices_equal_one_encode(seed):
         same_batch(call.encode(capacities=capacities), encoding.DeviceCollator(parts).encode(capacities=capacities))
 
 
+@MADE
 @pytest.mark.parametrize("seed", range(4))
-def test_device_streams_equal_one_encode(seed):
+def test_device_streams_equal_one_encode(made, seed):
     dev = gpu()
     for k in range(4):
-        rng, definition, encoder = definition_of(23000 + 100 * seed + k)
+        rng, definition, encoder = made(23000 + 100 * seed + k)
         call = reference.random_call(rng, definition, encoder, 6)
         given = call.arguments()
         options = {name: True for name in ("goals", "subgoals") if name in given}
@@ -294,7 +363,8 @@ def test_device_streams_equal_one_encode(seed):
         options.update(derived_goals=True, derived_subgoals="subgoals" in given,
                        constant_literals=max((c.shape[1] for c in constants), default=0))
         if definition.log is not None:
-            options["input_shapes"] = {"log": 4}
+            rows = {name: max(len(world.rows[name]) for world in call.worlds) + 2 for name in call.forms}
+            options["input_shapes"] = {"log": 4, **rows}
         if call.actions:
             options["actions"] = len(given["actions"].schema) + 3
         ring = encoder.device_stream(8, **options)

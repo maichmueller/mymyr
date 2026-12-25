@@ -234,8 +234,9 @@ def _tree_rows(view: Any) -> dict[str, Any]:
     }
 
 
-def _roots(name: str, nodes: Any) -> Any:
-    """The states of the roots of a tree: of the first row of each graph's nodes."""
+def _roots(name: str, nodes: Any, task_ids: Any) -> tuple[Any, Any]:
+    """The states of the roots of a tree, of the first row of each graph's nodes, and the task ids of the graphs. A tree
+    without a node is an error on the host; on a device its task id becomes -1, which marks the batch invalid."""
     states = nodes.get("state") if isinstance(nodes, Mapping) else None
     if states is None or nodes.get("head") is not None:
         raise ValueError(f"mymyr: encoding: the nodes of the tree '{name}' are {{'count': count, 'state': states}} or "
@@ -251,7 +252,26 @@ def _roots(name: str, nodes: Any) -> Any:
         if offsets is not None and np.asarray(bounds)[-1] > states.shape[0]:
             raise ValueError(f"mymyr: encoding: the offsets of the tree '{name}' end at {int(np.asarray(bounds)[-1])}, "
                              f"it has {states.shape[0]} nodes")
-    return states[:, 0] if offsets is None else states[offsets[:-1]]
+        return (states[:, 0] if offsets is None else states[offsets[:-1]]), task_ids
+    held = states.shape[1 if offsets is None else 0]
+    if held == 0 and bounds.shape[0] > (offsets is not None):
+        raise ValueError(f"mymyr: encoding: the tree '{name}' has no nodes: a tree has at least its root, node 0")
+    if hasattr(bounds, "clamp") and not hasattr(bounds, "at"):  # torch
+        import torch
+
+        where, zeros = torch.where, lambda like: torch.zeros_like(like, dtype=torch.int32)
+        task_ids = None if task_ids is None else torch.as_tensor(task_ids, device=bounds.device)
+        place = None if offsets is None else offsets[:-1].clamp(0, max(held - 1, 0)).long()
+    else:
+        import jax.numpy as jnp
+
+        where, zeros = jnp.where, lambda like: jnp.zeros_like(like, dtype=jnp.int32)
+        place = None if offsets is None else jnp.clip(offsets[:-1], 0, max(held - 1, 0))
+    if offsets is None:
+        roots, valid = states[:, 0], count >= 1
+    else:
+        roots, valid = states[place], (offsets[1:] > offsets[:-1]) & (offsets[:-1] >= 0) & (offsets[:-1] < held)
+    return roots, where(valid, zeros(valid) if task_ids is None else task_ids, -1)
 
 
 def call_inputs(states: Any, task_ids: Any, inputs: Mapping[Any, Any],
@@ -295,7 +315,7 @@ def call_inputs(states: Any, task_ids: Any, inputs: Mapping[Any, Any],
             raise ValueError(f"mymyr: encoding: the trees '{trees[0][0]}' and '{trees[1][0]}' would both supply the "
                              f"states: pass states, and the rows of each tree as '{trees[0][0]}.nodes' and "
                              f"'{trees[0][0]}.edges'")
-        states = _roots(*trees[0])
+        states, task_ids = _roots(*trees[0], task_ids)
     elif states is None:
         raise TypeError("mymyr: encoding: the call needs the states of its rows (only a tree supplies its own)")
     return states, task_ids, flat

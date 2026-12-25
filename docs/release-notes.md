@@ -89,7 +89,8 @@ One declaration, `spec.input.rows(name)`, stands for lists of objects, sequences
 other](encoding.md#rows-that-refer-to-each-other), to actions and to goal literals; `spec.input.tree()` for [search
 trees](encoding.md#trees), so that a tree encoding can be written as a definition; and
 [`spec.actions.after`](encoding.md#the-states-after-the-actions) for what each action changes. Rows may be padded,
-ragged or a ring. References, states of rows, views and the states after the actions are encoded on the CPU.
+ragged or a ring, and environments give them to their observations
+([rollout inputs](rl.md#rollout-inputs-of-relation-definitions)).
 Definitions stored by an earlier release load with the same fingerprint, relations and batches.
 
 The [call of an encoder](encoding.md#the-call-of-a-relation-definition) with goals or subgoal layers has the optional
@@ -131,7 +132,8 @@ them at every node, as with `"unsatisfied"` in the old `goal_derivations`.
 - `literal_slots` of JAX arrays gives JAX arrays and a status, `(kinds, slots, status)`, and `literal_masks` of them
   JAX masks; both need an encoder as their source and an explicit `num_layers` with layers, and work under `jax.jit`.
 - The argument `entities` of the torch operator `mymyr::bounded_actions` is named `actions`: a bound on the encoded
-  actions, which need no entities.
+  actions, which need no entities. The operator has a seventh result, `succ`: the states that the actions lead to, for a
+  definition that reads them.
 
 ### Names and fields of the environments
 

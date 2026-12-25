@@ -21,6 +21,20 @@ from mymyr.rl._actions import ActionRows
 __all__ = ["ActionRows", "SuiteObservation"]
 
 
+class _Reached(NamedTuple):
+    """The rows of an expansion (:class:`ActionRows`) with the states they lead to."""
+
+    parent: Any
+    schema: Any
+    binding: Any
+    offsets: Any
+    succ_hash: Any
+    noop: Any
+    index: Any
+    status: Any
+    succ: Any
+
+
 def _tensor(value: Any, device: torch.device) -> Tensor:
     """An expansion array as a torch tensor on ``device`` (a uint64 host array as its int64 bit pattern)."""
     if not isinstance(value, Tensor):
@@ -188,6 +202,7 @@ class Observer:
 
         self._declared = [declared_inputs(e) for e in encoders]
         self._reads_previous = [bool(e.reads_previous) for e in encoders]
+        self._reads_after = [_device.layout_of(e).reads_after if e.custom else False for e in encoders]
         # warm() encodes the rows of the environment with its providers
         self._env = weakref.ref(env) if self.actions or any(self.custom) else None
         if any(self.custom) and self.capacities is not None:
@@ -360,10 +375,10 @@ class Observer:
         elif self.actions:
             out = _ops.bounded_actions(self._call_handles[k], states, task_ids, self._action_bounds[k],
                                        self.successors[k], self.drop_noops, self.witness)
-            labels, binding, offsets, succ_hash, noop, status = out
+            labels, binding, offsets, succ_hash, noop, status, succ = out
             index = labels[2] if self.drop_noops else None
             rows = ActionRows(labels[0], labels[1], binding, offsets, succ_hash, noop, index, status)
-            actions = rows
+            actions = _Reached(*rows, succ) if self._reads_after[k] else rows
         inputs = dict(inputs or {})
         previous = inputs.pop(PREVIOUS, None) if self._reads_previous[k] else None
         operands = _call.operands(None, states, task_ids, goals=goals, actions=actions, inputs=inputs, live=live,
@@ -382,7 +397,7 @@ class Observer:
         if self.actions:
             out = _ops.bounded_actions(self.handles[k], states, task_ids, self._action_bounds[k],
                                        self.successors[k], self.drop_noops, self.witness)
-            labels, binding, offsets, succ_hash, noop, status = out
+            labels, binding, offsets, succ_hash, noop, status, _ = out
             parent, schema = labels[0], labels[1]
             index = labels[2] if self.drop_noops else None
             rows = ActionRows(parent, schema, binding, offsets, succ_hash, noop, index, status)

@@ -47,16 +47,21 @@ enum class KernelFamily : u32
     // kernels only
     Sets = 3,
     PreviousSets = 4,
+    // the launches of definitions whose rows refer to each other, and of any definition over ragged rows
+    // (encoding/detail/row_links.hpp), with or without a previous state (encoding_links.cu): custom kernels only
+    Links = 5,
 };
 /// Whether the kernels of a family write node sets (encoding::detail::fill_graph_custom with `Sets`).
 __host__ __device__ constexpr bool writes_node_sets(KernelFamily family)
 {
-    return family == KernelFamily::Sets || family == KernelFamily::PreviousSets;
+    return family == KernelFamily::Sets || family == KernelFamily::PreviousSets || family == KernelFamily::Links;
 }
-/// The kernels of a context, or of a launch of the definition `custom` in it.
+/// The kernels of a context, or of a launch of the definition `custom` in it (`links`: with a LinkBlock).
 inline KernelFamily kernel_family(const encoding::detail::ContextView& context,
-                                  const encoding::detail::CustomView* custom = nullptr)
+                                  const encoding::detail::CustomView* custom = nullptr, bool links = false)
 {
+    if (custom && links)
+        return KernelFamily::Links;
     if (custom && custom->nodes)
         return context.previous ? KernelFamily::PreviousSets : KernelFamily::Sets;
     return context.previous     ? KernelFamily::Previous
@@ -251,10 +256,79 @@ struct CustomBlock
 static_assert(sizeof(EncodeParams) + sizeof(CustomBlock) <= k_parameter_budget,
               "the parameters of a custom launch must fit the portable 4 KiB parameter budget");
 
+/// The fixed parameters of a launch of a definition with links (LinkBlock), beside EncodeParams: the definition on the
+/// device generation with the tables of its links (EncodingContext::link_view), the scratch of the graphs' tables, the
+/// states after the actions, and what CustomFixed has of the same names.
+struct LinkFixed
+{
+    encoding::detail::CustomView custom;
+    u64 capacity[k_custom_collections]{};
+    u64 shared_bytes = 0;
+    u64* node_first = nullptr;
+    u32* links = nullptr;  // the tables of all graphs (encoding::detail::link_words of each)
+    const u64* succ = nullptr;  // the states that the expansion rows lead to, and their derived words
+    const u64* succ_derived = nullptr;
+    u64 succ_stride = 0;
+    u64 succ_derived_stride = 0;
+    u32 succ_words = 0;
+    u32 custom_counts = 0;
+    u32 graph_words = 0;   // the words of `links` that a graph has whatever its rows are,
+    u32 action_words = 0;  // and for each of its expansion rows (a row of an input has its number in LinkBlock::word)
+    static constexpr u32 declared = 0;
+};
+
+/// The parameters of a launch of a definition with links, passed by value. `word` describes the call's inputs in their
+/// order and then its collections: per state-words input its address, extent and stride (k_link_words_input entries);
+/// per rows input the addresses of its count, head, first and offsets, its extent, and the words of LinkFixed::links
+/// for each of its rows (k_link_rows entries), then per column the entries of link_column_words: the address of an
+/// int32 column; the addresses of the positive, negative, derived positive and derived negative masks, their strides
+/// and the words of a row's; the addresses of schemas and bindings and their width; the addresses, strides and widths
+/// of states and derived words. Per collection the addresses of its offsets, entity ids and exported fields. The
+/// widths of a pair of arrays share an entry, those of the derived words in its high half.
+inline constexpr u32 k_link_words_input = 3;
+inline constexpr u32 k_link_rows = 6;
+__host__ __device__ constexpr u32 link_column_words(u32 type)
+{
+    switch (type)
+    {
+    case encoding::detail::k_column_masks: return 7;
+    case encoding::detail::k_column_binding: return 3;
+    case encoding::detail::k_column_states: return 5;
+    default: return 1;
+    }
+}
+struct LinkBlock
+{
+    LinkFixed fixed;
+    static constexpr u32 k_words =
+        static_cast<u32>((k_parameter_budget - sizeof(EncodeParams) - sizeof(LinkFixed)) / sizeof(u64));
+    u64 word[k_words]{};
+};
+static_assert(sizeof(EncodeParams) + sizeof(LinkBlock) <= k_parameter_budget && LinkBlock::k_words >= 192,
+              "the parameters of a launch with links must fit the portable 4 KiB parameter budget");
+
+/// The definition of a launch, none for one without: a CustomBlock, or a LinkBlock.
+struct Definition
+{
+    const CustomBlock* plain = nullptr;
+    const LinkBlock* links = nullptr;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return plain || links; }
+    [[nodiscard]] const encoding::detail::CustomView* custom() const noexcept
+    {
+        return plain ? &plain->fixed.custom : links ? &links->fixed.custom : nullptr;
+    }
+    [[nodiscard]] u64 shared_bytes() const noexcept
+    {
+        return plain ? plain->fixed.shared_bytes : links ? links->fixed.shared_bytes : 0;
+    }
+};
+
 /// The dynamic shared memory of the views of a definition with `inputs` inputs (their `input_fields` fields) and
 /// `collections` collections (their `collection_fields` exported fields), which every block of a custom launch builds
-/// from its fixed parameters and addresses.
-[[nodiscard]] u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields);
+/// from its fixed parameters and addresses. `links`: of a LinkBlock, whose inputs can have columns of states.
+[[nodiscard]] u64 custom_shared_bytes(u32 inputs, u32 input_fields, u32 collections, u32 collection_fields,
+                                      bool links = false);
 
 /// Whether the kernels of a custom launch fit a block's shared memory (k_shared_limit) with the views of its inputs and
 /// collections (`views`: custom_shared_bytes) and a warp per graph; `family` as in EncodeKernels.
@@ -346,13 +420,13 @@ __host__ __device__ inline u32 fill_class_of(u32 lanes) { return lanes == 1 ? 0u
 template<KernelFamily Family>
 struct EncodeKernels
 {
-    /// The clear, the count kernel and the scan. A custom launch (`custom` non-null) runs the structured kernels, whose
+    /// The clear, the count kernel and the scan. A custom launch (`custom` given) runs the structured kernels, whose
     /// blocks build the views of its inputs first.
     static cudaError_t counts(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
-                              const CustomBlock* custom);
+                              const Definition& custom);
     /// The fill kernels of the launch's classes, or the structured one.
     static cudaError_t fills(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
-                             const CustomBlock* custom);
+                             const Definition& custom);
     /// The static shared memory of the kernels.
     static u64 count_static(u32 lanes);
     static u64 fill_static(u32 lanes, bool relation_major, bool index64);
@@ -365,6 +439,25 @@ cudaError_t launch_horizon_builder(const DeviceEncodeInput& parents, const u64* 
                                    const DeviceHorizonBuild& output, cudaStream_t stream);
 [[nodiscard]] u64 horizon_builder_scratch_bytes(u64 capacity, bool merge);
 
+/// The instance of each row whose derived words an encode evaluates, from the rows of a batch (EncodeParams): `ids`
+/// [rows] gets the task id of the graph that row r of the arrays belongs to, -1 for one of no graph (padding, a row of
+/// a graph whose count or offsets are not valid). The rows are those of a rows input, by its count and head or its
+/// offsets, with `extent` rows of a graph (of the arrays when ragged), or the expansion rows.
+struct RowInstances
+{
+    const i32* count = nullptr;
+    const i32* head = nullptr;
+    const i32* offsets = nullptr;
+    u64 extent = 0;
+    bool expansion = false;
+};
+cudaError_t launch_row_instances(const EncodeParams& params, const RowInstances& rows, u64 total, i32* ids,
+                                 cudaStream_t stream);
+/// Sets the input flag of a batch whose expansion offsets or the offsets of one of its ragged inputs are not those of
+/// consecutive slices of the arrays, before the tables of its graphs are placed by them: the count of such a batch
+/// reads no row.
+cudaError_t launch_check_offsets(const EncodeParams& params, const LinkBlock& links, cudaStream_t stream);
+
 /// Maps valid horizon node slices to graph task ids before evaluating the nodes' derived words.
 cudaError_t launch_horizon_instances(const EncodeParams& params, i32* instances, cudaStream_t stream);
 
@@ -372,15 +465,15 @@ cudaError_t launch_horizon_instances(const EncodeParams& params, i32* instances,
 /// the input flag before the count (the axiom evaluation) enqueues it first and sets LaunchShape::cleared.
 cudaError_t launch_clear(const LaunchShape& shape, cudaStream_t stream);
 /// Enqueues the encoding on `stream`: a clear of the flags (and cell row), the count kernel, the scan and the fill kernel.
-/// `custom` (a custom schema's launch, else null) runs the structured kernels with the definition's cells and
+/// `custom` (a custom schema's launch, else none) runs the structured kernels with the definition's cells and
 /// collections.
 cudaError_t launch_encode(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
-                          const CustomBlock* custom = nullptr);
+                          const Definition& custom = {});
 /// The first half of the encoding: the clear, the count kernel and the scan, then a one-block kernel that writes the true
 /// sizes of the batch to `params.sizes` (the capacity flag against `params.capacities`).
 cudaError_t launch_count_sizes(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
-                               const CustomBlock* custom = nullptr);
+                               const Definition& custom = {});
 /// The second half: the fill kernel, over the scratch that launch_count_sizes left for the same rows.
 cudaError_t launch_fill(const EncodeParams& params, const LaunchShape& shape, cudaStream_t stream,
-                        const CustomBlock* custom = nullptr);
+                        const Definition& custom = {});
 }  // namespace mymyr::cuda::detail

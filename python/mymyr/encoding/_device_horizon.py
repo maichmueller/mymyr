@@ -131,6 +131,29 @@ def bind_actions(encoder: Any, rows: Any, actions: Any) -> None:
                           0 if a.parent is None else a.parent.data_ptr(), a.capacity, a.binding.shape[1],
                           0 if status is None else status.data_ptr(),
                           0 if a.index is None else a.index.data_ptr()]
+    if d.layout_of(encoder).reads_after:
+        _bind_after(rows, a)
+
+
+def _bind_after(rows: Any, a: Any) -> None:
+    """The states that the expansion rows ``a`` lead to, for a definition that reads them."""
+    torch = d._torch()
+    if a.succ is None:
+        raise d._error("the definition reads the states that the actions lead to: pass the expansion with its "
+                       "successor states (mymyr.rl.expand), not its labels alone")
+    fields: list = []
+    for name, value in (("succ", a.succ), ("derived", a.derived)):
+        if value is None:
+            fields += [0, 0]
+            continue
+        words = d._words(torch, d._cuda_tensor(torch, value, f"actions.{name}", rows.tensors), f"actions.{name}")
+        if words.device != rows.device or words.shape[0] != a.capacity:
+            raise d._error(f"'actions.{name}' needs the rows' device and a row for each expansion row")
+        rows.tensors.append(words)
+        fields += [words.data_ptr() if words.numel() else 0, d._stride(words)]
+        if name == "succ":
+            fields.append(words.shape[1])
+    rows.fields[d._ROW_AFTER:d._ROW_FIELDS] = fields
 
 
 def horizon_rows(encoder: Any, view: Any, derived: Any, goals: Any, subgoals: Any, status: Any = None) -> Any:
