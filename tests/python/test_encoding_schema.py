@@ -201,7 +201,7 @@ def test_options_round_trip_and_normalize():
     assert again.schema_fingerprint == schema.schema_fingerprint and again.relation_names == schema.relation_names
     horizon = EncodingSchema(task, horizon_mode="full")
     assert horizon.options["root_policy"] == "include" and horizon.options["unsatisfied_at"] == "root"
-    assert horizon.options["nodes"] is None and horizon.options["targets"] == ()
+    assert horizon.options["nodes"] == ("object",) and horizon.options["targets"] == ("state",)
     assert schema.options["unsatisfied_at"] == "root"
     assert EncodingSchema(rl.TaskTable([task]), horizon_mode="full").schema_fingerprint == horizon.schema_fingerprint
 
@@ -240,6 +240,9 @@ FINGERPRINT_VARIANTS = {
     "horizon_full_unsatisfied_at_states": {"horizon_mode": "full", "unsatisfied_at": "states"},
     "horizon_delta": {"horizon_mode": "delta", "goal_derivations": ["added_satisfied"]},
     "horizon_action": {"horizon_mode": "action"},
+    "horizon_target_goal": {"horizon_mode": "full", "targets": ["goal"]},
+    "horizon_target_state_and_goal": {"horizon_mode": "full", "targets": ["state", "goal"]},
+    "horizon_node_goal": {"horizon_mode": "full", "nodes": ["object", "goal"]},
     "root_exclude": {"horizon_mode": "full", "root_policy": "exclude"},
     "root_encode_only": {"horizon_mode": "full", "root_policy": "encode_only"},
     "parent": {"horizon_mode": "full", "parent_relation": True},
@@ -319,8 +322,9 @@ def test_fingerprint_is_stable_across_processes():
         ({"goal_derivations": ["added_unsatisfied"], "horizon_mode": "full"}, ValueError, "which needs the delta mode"),
         ({"goal_derivations": ["kept_satisfied"], "horizon_mode": "delta"}, ValueError,
          "which a horizon does not have"),
-        ({"horizon_mode": "full", "targets": ["goal"]}, ValueError, "horizon"),
-        ({"horizon_mode": "full", "nodes": ["object"]}, ValueError, "horizon"),
+        ({"horizon_mode": "full", "targets": ["action"]}, ValueError, "horizon"),
+        ({"targets": ["state"]}, ValueError, "needs a horizon mode"),
+        ({"horizon_mode": "full", "nodes": ["object", "history"]}, ValueError, "horizon"),
         ({"horizon_mode": "action", "include_actions": False}, ValueError, "action"),
         ({"parent_relation": True}, ValueError, "parent_relation"),
         ({"root_policy": "exclude"}, ValueError, "root_policy 'exclude' needs a horizon mode"),

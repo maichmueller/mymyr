@@ -27,6 +27,12 @@
 // lists are written into `HorizonGraph::order`, a scratch of the caller's of `horizon_order_words(nodes, edges)` words
 // per graph that must survive from the count to the fill.
 //
+// Goal nodes. The literals of the goal and of the subgoal levels can have nodes, one for the whole graph whichever state
+// nodes list them. The node cells that follow a list's cells (node_cells, lanes.hpp) are those of the flat encoding,
+// read at the root: a part of the goals is the one at the root. The functions with the template argument `Nodes` write
+// and count them; without it their code is left out. A tuple of a goal cell that carries nodes (horizon_carries_node)
+// is [state]? + [literal] + [predicate]? + objects.
+//
 // The relations `_sibling_` and `_cousin_` are read from the same canonical parent edges (the ones the root policy keeps,
 // without the self-loops): a graph's kinship (horizon_kin_prepare, horizon_kin_fill_far) is built into
 // `HorizonGraph::kin`, a scratch of `kin_words(nodes, edges)` words, and, for cousins, `HorizonGraph::far`, a
@@ -85,6 +91,14 @@ MYMYR_HD constexpr bool horizon_lead(u32 op) { return ((op >> 14) & 1u) != 0; }
 MYMYR_HD constexpr bool horizon_minus(u32 op) { return ((op >> 15) & 1u) != 0; }
 MYMYR_HD constexpr u32 horizon_low(u32 op) { return op & 255u; }
 
+/// Whether `c` is a goal cell whose tuples have the node of their literal before the objects (Cell::node: 1 + the index
+/// of the node cell among those of its list).
+MYMYR_HD constexpr bool horizon_carries_node(const Cell& c)
+{
+    const HorizonKind kind = horizon_kind(c.op);
+    return c.node != 0 && (kind == HorizonKind::Goal || kind == HorizonKind::Sat || kind == HorizonKind::Added);
+}
+
 /// Everything the cells of one horizon graph read. `order` is the graph's scratch for the canonical edge lists (null for
 /// a graph without edges); it is written by canonical_horizon_edges.
 struct HorizonGraph
@@ -113,6 +127,7 @@ struct HorizonGraph
     bool use_cousins;            // the schema has the cousin relation
     bool exclude;                // the root has no entity
     bool root_target;            // the root is a target
+    bool state_targets;          // the state nodes are targets
     const i32* parent_edges = nullptr;  // optional canonical pairs, graph-local edge indices
     u32 parent_pairs = 0;
 };
@@ -141,6 +156,13 @@ MYMYR_HD RowInput horizon_node_input(const HorizonGraph& h, u32 node)
     return row;
 }
 
+/// The node cells of the list `list` of a horizon graph (cell_list with the graph's goal and constant literals).
+MYMYR_HD CellList horizon_node_cells(const InstanceView& v, const HorizonGraph& h, const CellList& list)
+{
+    return CellList{list.cells + list.count,
+                    node_cells(v, h.row.goal_pos != nullptr, true, false, false, has_row_constants<true>(h.row)).count};
+}
+
 /// The nodes [first, last) a cell lists.
 struct HorizonNodes
 {
@@ -166,7 +188,7 @@ MYMYR_HD bool horizon_over_auxiliary(const InstanceView& v, const Cell& c)
            kind != HorizonKind::Sibling && kind != HorizonKind::Cousin;
 }
 
-/// The state entities of a graph of `nodes` nodes, and its targets.
+/// The state entities of a graph of `nodes` nodes, and its candidates.
 MYMYR_HD u32 horizon_states(u32 nodes, bool exclude) { return nodes - (exclude ? 1u : 0u); }
 MYMYR_HD u32 horizon_targets(u32 nodes, bool root_target) { return nodes - (root_target ? 0u : 1u); }
 
@@ -520,6 +542,34 @@ MYMYR_HD u64 horizon_goal_word(const Cell& c, const GoalWords& g, const RowInput
     return m & (wants_set ? xw : ~xw);
 }
 
+/// The slot literals of a node cell at the root, for GoalNodeWalk.
+struct HorizonGoalWords
+{
+    const HorizonGraph* h;
+    const Cell* cell;
+    RowInput row;  // the root
+    bool mask;     // the cell has slots
+    u32 first_word, last_word;
+
+    MYMYR_HD HorizonGoalWords(const HorizonGraph& graph, const Cell& c)
+        : h(&graph), cell(&c), row(horizon_node_input(graph, 0)), mask(c.a < c.b), first_word(c.a >> 6),
+          last_word(mask ? (c.b - 1u) >> 6 : 0u)
+    {
+    }
+    MYMYR_HD u64 word(u32 w) const { return horizon_goal_word(*cell, h->goal, row, w, h->v->repeated_literals); }
+};
+
+/// The literals of a node cell at the root.
+MYMYR_HD u32 horizon_literals(const InstanceView& v, const HorizonGraph& h, const Cell& c)
+{
+    const HorizonGoalWords words(h, c);
+    u32 n = constant_count<true, true>(v, c, h.goal, words.row);
+    if (words.mask)
+        for (u32 w = words.first_word; w <= words.last_word; ++w)
+            n += popcount64(words.word(w));
+    return n;
+}
+
 /// Word `w` of the slots of cell `c` that are tuples at `node` (the cell is slot based: not static facts, not an edge
 /// cell).
 MYMYR_HD u64 horizon_cell_word(const Cell& c, const HorizonGraph& h, u32 node, u32 w)
@@ -616,10 +666,79 @@ MYMYR_HD u32 horizon_cell_count(const Cell& c, const HorizonGraph& h)
     return n;
 }
 
+/// The numbers of the literals of a node cell among its nodes, for the tuples of a goal cell that carries them. Slots
+/// are asked for in ascending order.
+struct HorizonNodeRanks
+{
+    const HorizonGraph& h;
+    Cell cell;     // the node cell
+    RowInput row;  // the root
+    ConstantRange constants;
+    u32 word = 0;
+    u32 before = 0;     // the nodes over the slots of the words before `word`
+    u64 bits = 0;       // those of `word`
+    u32 constant = 0;   // the next constant literal of the cell, and the nodes among those before it
+    u32 constant_nodes = 0;
+
+    MYMYR_HD HorizonNodeRanks(const HorizonGraph& graph, const Cell& nodes)
+        : h(graph), cell(nodes), row(horizon_node_input(graph, 0)),
+          constants(constant_range<true, true>(nodes, graph.goal, row)), word(nodes.a >> 6), constant(constants.first)
+    {
+        if (cell.a < cell.b)
+            bits = node_word(word);
+    }
+
+    MYMYR_HD u64 node_word(u32 w) const { return horizon_goal_word(cell, h.goal, row, w, h.v->repeated_literals); }
+    MYMYR_HD const i32* objects(u32 slot) const
+    {
+        return (goal_op_derived(cell.op) ? h.v->derived_args : h.v->slot_args) + u64{slot} * h.v->max_arity;
+    }
+
+    /// The constant literals with nodes that come before the literal with these objects.
+    MYMYR_HD u32 constants_before(const i32* row_objects)
+    {
+        for (; constant < constants.last; ++constant)
+        {
+            const i32* own = constants.rows.row(constant);
+            if (!tuple_before(own + k_constant_objects, row_objects, cell.logical_arity))
+                break;
+            constant_nodes += constant_listed<true>(*h.v, cell, h.goal, row, own) ? 1u : 0u;
+        }
+        return constant_nodes;
+    }
+
+    MYMYR_HD u32 of_slot(u32 slot, const i32* row_objects)
+    {
+        for (; word < (slot >> 6); bits = node_word(++word))
+            before += popcount64(bits);
+        const u32 own = before + popcount64(bits & ((u64{1} << (slot & 63u)) - 1u));
+        return constants.first == constants.last ? own : own + constants_before(row_objects);
+    }
+
+    /// The number of the constant literal with these objects.
+    MYMYR_HD u32 of_constant(const i32* row_objects)
+    {
+        u32 lo = cell.a, hi = cell.b;
+        while (lo < hi)
+        {
+            const u32 mid = lo + (hi - lo) / 2u;
+            if (tuple_before(objects(mid), row_objects, cell.logical_arity))
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        u32 n = constants_before(row_objects);
+        for (u32 w = cell.a >> 6; cell.a < lo && w <= ((lo - 1u) >> 6); ++w)
+            n += popcount64(horizon_clip_word(node_word(w), w, cell.a, lo));
+        return n;
+    }
+};
+
 /// Calls out.put(node, objects) for the tuples of a slot based cell at `node`, in the order of the cell: the cell's
-/// slots in ascending order, with the constant literals the cell lists merged in.
-template<class Out>
-MYMYR_HD void horizon_emit_node(const Cell& c, const HorizonGraph& h, u32 node, Out& out)
+/// slots in ascending order, with the constant literals the cell lists merged in. With `Nodes` the cell carries the
+/// nodes of node cell `nodes`: out.put(node, objects, number of the literal among them).
+template<bool Nodes = false, class Out>
+MYMYR_HD void horizon_emit_node(const Cell& c, const HorizonGraph& h, u32 node, Out& out, const Cell* nodes = nullptr)
 {
     const InstanceView& v = *h.v;
     const HorizonKind kind = horizon_kind(c.op);
@@ -646,31 +765,65 @@ MYMYR_HD void horizon_emit_node(const Cell& c, const HorizonGraph& h, u32 node, 
                 ++k;
     };
     next_constant();
-    if (c.a < c.b)
-        for (u32 w = c.a >> 6; w <= ((c.b - 1u) >> 6); ++w)
+    const auto emit = [&](auto& ranks)
+    {
+        const auto put_constant = [&]
         {
-            u64 bits = horizon_cell_word(c, h, node, w);
-            while (bits)
-            {
-                const u32 slot = w * 64u + lowest_bit64(bits);
-                bits &= bits - 1;
-                const i32* objects = rows + u64{slot} * stride;
-                while (k < end && tuple_before(constants.row(k) + k_constant_objects, objects, c.logical_arity))
-                {
-                    out.put(node, constants.row(k++) + k_constant_objects);
-                    next_constant();
-                }
+            const i32* objects = constants.row(k++) + k_constant_objects;
+            if constexpr (Nodes)
+                out.put(node, objects, ranks.of_constant(objects));
+            else
                 out.put(node, objects);
+        };
+        if (c.a < c.b)
+            for (u32 w = c.a >> 6; w <= ((c.b - 1u) >> 6); ++w)
+            {
+                u64 bits = horizon_cell_word(c, h, node, w);
+                while (bits)
+                {
+                    const u32 slot = w * 64u + lowest_bit64(bits);
+                    bits &= bits - 1;
+                    const i32* objects = rows + u64{slot} * stride;
+                    while (k < end && tuple_before(constants.row(k) + k_constant_objects, objects, c.logical_arity))
+                    {
+                        put_constant();
+                        next_constant();
+                    }
+                    if constexpr (Nodes)
+                        out.put(node, objects, ranks.of_slot(slot, objects));
+                    else
+                        out.put(node, objects);
+                }
             }
-        }
-    for (; k < end; next_constant())
-        out.put(node, constants.row(k++) + k_constant_objects);
+        for (; k < end; next_constant())
+            put_constant();
+    };
+    if constexpr (Nodes)
+    {
+        HorizonNodeRanks ranks(h, *nodes);
+        emit(ranks);
+    }
+    else
+    {
+        u32 none = 0;
+        emit(none);
+    }
 }
 
-/// Calls out.put(node, objects) / out.put_pair(src, dst) for the tuples of cell `c`, in order.
-template<class Out>
-MYMYR_HD void horizon_emit_cell(const Cell& c, const HorizonGraph& h, Out& out)
+/// Calls out.put(node, objects) / out.put_pair(src, dst) for the tuples of cell `c`, in order (`Nodes`: a goal cell that
+/// carries the nodes of `nodes`, see horizon_emit_node).
+template<bool Nodes = false, class Out>
+MYMYR_HD void horizon_emit_cell(const Cell& c, const HorizonGraph& h, Out& out, const Cell* literals = nullptr)
 {
+    if constexpr (Nodes)
+    {
+        const HorizonNodes states = horizon_nodes(c, h.count);
+        if (!horizon_cell_empty(c, h))
+            for (u32 node = states.first; node < states.last; ++node)
+                horizon_emit_node<true>(c, h, node, out, literals);
+        return;
+    }
+
     const HorizonKind kind = horizon_kind(c.op);
     if (kind == HorizonKind::Action)
     {
@@ -711,10 +864,40 @@ MYMYR_HD void horizon_emit_cell(const Cell& c, const HorizonGraph& h, Out& out)
     }
 }
 
+/// The state nodes among the graph's targets.
+MYMYR_HD u32 horizon_state_targets(const HorizonGraph& h)
+{
+    return h.state_targets ? horizon_targets(h.count, h.root_target) : 0u;
+}
+
+/// Adds the nodes of the goal literals and the targets among them to the graph's sizes.
+MYMYR_HD void horizon_count_nodes(const InstanceView& v, const HorizonGraph& h, const CellList& list,
+                                  GraphTotals& totals)
+{
+    const CellList nodes = horizon_node_cells(v, h, list);
+    for (u32 i = 0; i < nodes.count; ++i)
+    {
+        const Cell& c = nodes.cells[i];
+        const u32 n = horizon_literals(v, h, c);
+        (goal_op_level(c.op) != 0 ? totals.subgoal_entities : totals.goal_entities) += n;
+        const u32 unsatisfied = node_group(c.relation, false), satisfied = node_group(c.relation, true);
+        if (unsatisfied == k_no_code && satisfied == k_no_code)
+            continue;
+        if (unsatisfied != k_no_code && satisfied != k_no_code)
+            totals.targets += n;
+        else if (goal_op_mode(c.op) != GoalMode::Plain)
+            totals.targets += n;  // the nodes are of one part, which is listed
+        else
+            totals.targets += horizon_literals(
+                v, h, with_goal_mode(c, satisfied != k_no_code ? GoalMode::Satisfied : GoalMode::Unsatisfied));
+    }
+}
+
 /// The sizes of one graph: its tuples, arguments, entities, targets and the predicates that have a tuple, with
 /// `sink(i, cell, n)` called for the n tuples of each cell i of `list`. `used` is a scratch of v.num_virtual words (null
-/// without predicate virtual nodes). The graph's canonical edges must be computed (canonical_horizon_edges).
-template<class Sink>
+/// without predicate virtual nodes). The graph's canonical edges must be computed (canonical_horizon_edges). `Nodes`: the
+/// list has node cells.
+template<bool Nodes = false, class Sink>
 MYMYR_HD GraphTotals horizon_count_graph(const InstanceView& v, const HorizonGraph& h, const CellList& list,
                                          u32* used, Sink& sink)
 {
@@ -735,21 +918,26 @@ MYMYR_HD GraphTotals horizon_count_graph(const InstanceView& v, const HorizonGra
     }
     for (u32 q = 0; q < v.num_virtual; ++q)
         totals.virtuals += used[q];
-    totals.targets = horizon_targets(h.count, h.root_target);
+    totals.targets = horizon_state_targets(h);
+    if constexpr (Nodes)
+        horizon_count_nodes(v, h, list, totals);
     totals.entities = v.num_objects + ((totals.flags & k_graph_auxiliary) ? 1u : 0u) +
-                      horizon_states(h.count, h.exclude) + totals.virtuals;
+                      horizon_states(h.count, h.exclude) + totals.goal_entities + totals.subgoal_entities +
+                      totals.virtuals;
     return totals;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The entities. A horizon graph has, in this order, its objects, the auxiliary entity (iff some nullary tuple exists), a
-// state entity per node (all but the root under `exclude`) and the predicate virtual nodes.
+// The entities. A horizon graph has, in this order, its objects, the auxiliary entity (iff some nullary tuple exists), an
+// entity per literal of the goal that has a node, then of the subgoal levels, a state entity per node (all but the root
+// under `exclude`) and the predicate virtual nodes. The targets are in the order of their entities.
 
 /// The first entity of each block of a graph (batch-global ids), and how many nodes have none.
 struct HorizonEntities
 {
     u64 objects;    // the first object
     u64 auxiliary;  // the auxiliary entity, if the graph has one
+    u64 literals;   // the entity of the first goal literal that has one
     u64 state;      // the entity of the first node that has one
     u64 virtuals;   // the first virtual entity
     u32 skip;       // the nodes before the first that has an entity
@@ -764,19 +952,78 @@ MYMYR_HD HorizonEntities horizon_entities(const InstanceView& v, const HorizonGr
     e.objects = entity_base;
     e.auxiliary = entity_base + v.num_objects;
     e.has_auxiliary = (totals.flags & k_graph_auxiliary) != 0;
-    e.state = e.auxiliary + (e.has_auxiliary ? 1u : 0u);
+    e.literals = e.auxiliary + (e.has_auxiliary ? 1u : 0u);
+    e.state = e.literals + totals.goal_entities + totals.subgoal_entities;
     e.skip = h.exclude ? 1u : 0u;
     e.states = horizon_states(h.count, h.exclude);
     e.virtuals = e.state + e.states;
     return e;
 }
 
+/// Writes the entities of the goal literals with their roles, literal keys and targets, the first target at
+/// `target_at`.
+template<class I>
+MYMYR_HD void fill_horizon_goal_nodes(const InstanceView& v, const HorizonGraph& h, const HorizonEntities& e,
+                                      const CellList& list, u64 target_at, const GraphOut<I>& out)
+{
+    const RowInput root = horizon_node_input(h, 0);
+    const CellList nodes = horizon_node_cells(v, h, list);
+    u64 entity = e.literals;
+    for (u32 i = 0; i < nodes.count; ++i)
+    {
+        const Cell& c = nodes.cells[i];
+        const u32 codes = c.relation;
+        for (GoalNodeWalk<true, HorizonGoalWords> node(v, c, root, HorizonGoalWords(h, c)); node.step(); ++entity)
+        {
+            if (out.entity_role)
+            {
+                out.entity_role[entity] = static_cast<u8>(node_role(codes, node.satisfied));
+                out.entity_ref[entity] = static_cast<I>(node.ref);
+            }
+            const u32 group = node_group(codes, node.satisfied);
+            if (group == k_no_code || !out.target_entity)
+                continue;
+            out.target_entity[target_at] = static_cast<I>(entity);
+            out.target_group[target_at++] = static_cast<u8>(group);
+        }
+    }
+}
+
+/// The entity of the first literal of each node cell of a list, asked for in the order of the goal cells: the node cells
+/// of the goal and those of the subgoal levels are each in that order.
+struct HorizonNodeFirsts
+{
+    u32 cell[2] = {0, 0};  // of the goal, of the subgoal levels: the node cell reached
+    u64 first[2] = {0, 0};
+    bool started = false;
+
+    MYMYR_HD u64 of(const InstanceView& v, const HorizonGraph& h, const HorizonEntities& e, const CellList& nodes,
+                    u32 index)
+    {
+        if (!started)
+        {
+            started = true;
+            first[0] = first[1] = e.literals;
+        }
+        u32& at = cell[goal_op_level(nodes.cells[index].op) != 0 ? 1 : 0];
+        u64& entity = first[goal_op_level(nodes.cells[index].op) != 0 ? 1 : 0];
+        if (index < at)
+        {
+            at = 0;
+            entity = e.literals;
+        }
+        for (; at < index; ++at)
+            entity += horizon_literals(v, h, nodes.cells[at]);
+        return entity;
+    }
+};
+
 /// Writes the graph's header, its objects, the auxiliary entity and the state entities with their roles, node references
 /// and targets (the virtual entities are written by fill_virtual_entities). `target_base` is the batch position of the
-/// graph's first target.
+/// graph's first target, `goal_targets` the number of the goal literals among its targets, which come first.
 template<class I>
 MYMYR_HD void fill_horizon_entities(const InstanceView& v, const HorizonGraph& h, const HorizonEntities& e, u64 g,
-                                    u64 target_base, const GraphOut<I>& out)
+                                    u64 target_base, u32 goal_targets, const GraphOut<I>& out)
 {
     fill_graph_header<I>(v, h.row, g, target_base, out);
     fill_objects<I>(0, v.num_objects, e.objects, out);
@@ -788,9 +1035,10 @@ MYMYR_HD void fill_horizon_entities(const InstanceView& v, const HorizonGraph& h
             out.entity_role[e.state + k] = k_role_state;
             out.entity_ref[e.state + k] = static_cast<I>(k + e.skip);
         }
-    if (out.target_entity)
+    if (out.target_entity && h.state_targets)
     {
         const u32 first = h.root_target ? 0u : 1u;
+        target_base += goal_targets;
         for (u32 k = first; k < h.count; ++k)
         {
             out.target_entity[target_base + k - first] = static_cast<I>(e.state + k - e.skip);
@@ -834,13 +1082,25 @@ struct HorizonWriter
     bool lead;
     bool nullary;  // a nullary predicate over the auxiliary entity: it is its only argument
     u32 objects;
-    u32 tuples;  // the tuples written
+    u32 tuples;       // the tuples written
+    u64 literal = 0;  // the entity of the first literal of the cell's node cell
 
+    MYMYR_HD void put(u32 node, const i32* row, u32 number)
+    {
+        if (lead)
+            *dst++ = static_cast<I>(state(node));
+        *dst++ = static_cast<I>(literal + number);
+        arguments(row);
+    }
     MYMYR_HD u64 state(u32 node) const { return state_first + node - skip; }
     MYMYR_HD void put(u32 node, const i32* row)
     {
         if (lead)
             *dst++ = static_cast<I>(state(node));
+        arguments(row);
+    }
+    MYMYR_HD void arguments(const i32* row)
+    {
         if (predicate != k_no_entity)
             *dst++ = static_cast<I>(predicate);
         if (nullary)
@@ -860,9 +1120,11 @@ struct HorizonWriter
 
 /// Writes the tuples of cell `c` to `dst` (the entity ids; `predicate` is the cell's virtual entity or k_no_entity) and
 /// returns how many. A tuple of a nullary predicate holds the auxiliary entity, or no argument when the context gives
-/// nullary tuples none.
-template<class I>
-MYMYR_HD u32 fill_horizon_cell(const Cell& c, const HorizonGraph& h, const HorizonEntities& e, u64 predicate, I* dst)
+/// nullary tuples none. `Nodes`: a cell that carries the nodes of node cell `nodes`, the first of them the entity
+/// `literal`.
+template<class I, bool Nodes = false>
+MYMYR_HD u32 fill_horizon_cell(const Cell& c, const HorizonGraph& h, const HorizonEntities& e, u64 predicate, I* dst,
+                               const Cell* nodes = nullptr, u64 literal = 0)
 {
     const HorizonKind kind = horizon_kind(c.op);
     HorizonWriter<I> writer{dst,
@@ -876,8 +1138,9 @@ MYMYR_HD u32 fill_horizon_cell(const Cell& c, const HorizonGraph& h, const Horiz
                             kind == HorizonKind::Parent || kind == HorizonKind::Sibling || kind == HorizonKind::Cousin
                                 ? 0u
                                 : c.logical_arity,
-                            0u};
-    horizon_emit_cell(c, h, writer);
+                            0u,
+                            literal};
+    horizon_emit_cell<Nodes>(c, h, writer, nodes);
     return writer.tuples;
 }
 }  // namespace mymyr::encoding::detail

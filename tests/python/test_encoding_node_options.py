@@ -89,7 +89,7 @@ def test_the_other_kinds_resolve_as_the_reference_says(history, include_actions)
 
 
 @pytest.mark.parametrize("option", ["nodes", "targets"])
-@pytest.mark.parametrize("name", ["goals", "goal_", "goal_kept", "goal_newly_satisfied", "predicate", "state",
+@pytest.mark.parametrize("name", ["goals", "goal_", "goal_kept", "goal_newly_satisfied", "predicate", "states",
                                   "fluent", "atom", "action_satisfied", ""])
 def test_unknown_names_are_refused_with_the_kinds_there_are(option, name):
     call = {option: ("object", name) if option == "nodes" else (name,)}
@@ -98,7 +98,7 @@ def test_unknown_names_are_refused_with_the_kinds_there_are(option, name):
     with pytest.raises(ValueError) as error:
         encoding.EncodingSchema(text_task("gripper__prob05"), **call)
     assert str(error.value) == str(refused.value)
-    assert "the kinds are object, goal, subgoal, action, history, and goal_ or subgoal_ followed by" in str(error.value)
+    assert "the kinds are object, goal, subgoal, action, history, state, and goal_ or subgoal_ followed by" in str(error.value)
 
 
 PLAIN_NODES = ("goal_node_in='plain' puts the node of a goal into the tuples of its plain relation alone, which needs "
@@ -162,15 +162,18 @@ HORIZONS = {
 
 
 @pytest.mark.parametrize("name", HORIZONS)
-def test_horizon_encoders_split_the_goals_and_fix_their_nodes(name):
+def test_horizon_encoders_split_the_goals_and_have_the_targets_state(name):
     task, make = text_task("gripper__prob05"), HORIZONS[name]
     encoder = make(task)
     assert encoder.options["goal_derivations"] == DEFAULT_DERIVATIONS
-    assert encoder.options["nodes"] is None and encoder.options["targets"] == ()
+    assert encoder.options["nodes"] == ("object",) and encoder.options["targets"] == ("state",)
     assert encoder.options["unsatisfied_at"] == "root"
-    for option, value in (("nodes", ("object",)), ("targets", ("goal",))):
-        with pytest.raises(ValueError, match=f"^mymyr: encoding: {option}: .*horizon"):
-            make(task, **{option: value})
+    goals = make(task, targets=("goal",))
+    assert goals.options["targets"] == ("goal_satisfied", "goal_unsatisfied")
+    assert goals.options["nodes"] == ("object", "goal_satisfied", "goal_unsatisfied")
+    for option in ("nodes", "targets"):
+        with pytest.raises(ValueError, match=f"^mymyr: encoding: {option}: 'action' has no nodes in a horizon"):
+            make(task, **{option: ("object", "action") if option == "nodes" else ("action",)})
     states = make(task, unsatisfied_at="states")
     full = name != "FlatTransitionEffectsEncoder"  # the other modes list the root's goals alone
     assert states.options["unsatisfied_at"] == ("states" if full else "root")

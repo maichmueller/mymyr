@@ -20,7 +20,7 @@ WORDS = dict(
 )
 DEFAULT_DERIVATIONS = (SATISFIED, UNSATISFIED)
 LEVELS = ("goal", "subgoal")
-KINDS = ("object", "goal", "subgoal", "action", "history")
+KINDS = ("object", "goal", "subgoal", "action", "history", "state")
 PREFIX = "mymyr: encoding: "
 
 Names = tuple[str, ...]

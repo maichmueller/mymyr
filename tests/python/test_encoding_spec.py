@@ -237,8 +237,7 @@ def test_an_unedited_preset_is_the_schema_of_its_options():
         assert encoding.schema_to_dict(bound) == encoding.schema_to_dict(builtin), name
         # the preset of a flat schema is its definition
         assert builtin.spec.fingerprint == spec.fingerprint, name
-    with pytest.raises(ValueError, match="a horizon encoding has no definition form"):
-        EncodingSpec.preset(horizon_mode="full")
+    assert not EncodingSpec.preset(horizon_mode="full").is_preset  # a definition over the rows of a tree
     with pytest.raises(ValueError, match="are options of the encoder"):
         EncodingSpec.preset(layout="relation")
     with pytest.raises(TypeError):

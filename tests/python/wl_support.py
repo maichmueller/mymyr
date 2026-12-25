@@ -47,8 +47,6 @@ ON_THE_HOST = No("How many steps, classes or pairs there are depends on the colo
                  "Take `refine` or `stable` there, and make this call on their colours or on the batch outside.",
                  "^mymyr: wl: {call} counts classes on the host, .* so it cannot be part of ")
 NOT_IN_JAX = {
-    "horizons": No("The encoder in JAX has no operands for the nodes and edges of a horizon or a transition.",
-                   "the JAX FFI does not encode horizons or transitions"),
     "numeric": No("The encoder in JAX has no array for the values.", "the JAX FFI has no numeric output buffer"),
     "simple": No("The encoder in JAX has no arrays for the nodes and edges.", "the JAX FFI does not encode Simple"),
     "shared": No("The encoder in JAX has no arrays for the blocks of the instances.",
@@ -81,7 +79,7 @@ BATCHES = {
     "a definition with nodes of facts, goal literals and actions": {},
     "a definition with rows that name rows, actions and nodes, trees and the states after the actions": {},
     "action rows (`actions=`)": {},
-    "horizons and transitions": {"JAX": NOT_IN_JAX["horizons"]},
+    "horizons and transitions": {},
     "numeric functions": {"JAX": NOT_IN_JAX["numeric"]},
     "the Simple graph, alone and beside the relations": {"torch": SIMPLE_ON_DEVICES, "JAX": NOT_IN_JAX["simple"]},
     "shared statics": {"JAX": NOT_IN_JAX["shared"]},

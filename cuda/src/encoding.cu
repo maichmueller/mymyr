@@ -242,9 +242,13 @@ auto with_plain_kernels(KernelFamily family, Call&& call)
     default: return call(EncodeKernels<KernelFamily::Cells>{});
     }
 }
-KernelFamily launch_family(const EncodeParams& p, const Definition& custom)
+/// `call` with the kernels of a launch.
+template<class Call>
+auto with_launch_kernels(const EncodeParams& p, const Definition& custom, Call&& call)
 {
-    return kernel_family(p.context, custom.custom(), custom.links != nullptr);
+    if (p.horizon_mode && p.context.goal_nodes)
+        return call(EncodeKernels<KernelFamily::HorizonNodes>{});
+    return with_kernels(kernel_family(p.context, custom.custom(), custom.links != nullptr), call);
 }
 }  // namespace
 
@@ -294,8 +298,7 @@ namespace
 cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                           const Definition& custom)
 {
-    return with_kernels(launch_family(p, custom),
-                        [&](auto kernels) { return kernels.counts(p, shape, stream, custom); });
+    return with_launch_kernels(p, custom, [&](auto kernels) { return kernels.counts(p, shape, stream, custom); });
 }
 }  // namespace
 
@@ -346,8 +349,8 @@ cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, 
 
 cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream, const Definition& custom)
 {
-    const cudaError_t error = with_kernels(launch_family(p, custom), [&](auto kernels)
-                                           { return kernels.fills(p, shape, stream, custom); });
+    const cudaError_t error = with_launch_kernels(p, custom, [&](auto kernels)
+                                                  { return kernels.fills(p, shape, stream, custom); });
     if (error != cudaSuccess)
         return error;
     if (p.zero_unused && (p.out.history_offsets || p.out.history_entity || p.out.history_dt) &&

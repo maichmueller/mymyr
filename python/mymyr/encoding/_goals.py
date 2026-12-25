@@ -111,7 +111,7 @@ def target_mask(batch: FlatBatch | DeviceFlatBatch | JaxFlatBatch | SuiteBatch |
     options = _options(batch)
     # the group of each target listed; the options name divided goals by their parts, so "goal" is one undivided group
     listed = {name: _CODES[name.removesuffix("_plain")]
-              for name in (options["targets"] if options["horizon_mode"] is None else ("state",))}
+              for name in options["targets"]}
     held = frozenset(listed.values())
     codes: set[int] = set()
     for name in names:

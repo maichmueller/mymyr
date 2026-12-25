@@ -50,7 +50,12 @@ enum class KernelFamily : u32
     // the launches of definitions whose rows refer to each other, and of any definition over ragged rows
     // (encoding/detail/row_links.hpp), with or without a previous state (encoding_links.cu): custom kernels only
     Links = 5,
+    // horizons whose goal relations have goal nodes (encoding_horizon_nodes.cu): the structured kernels of presets only
+    HorizonNodes = 6,
 };
+/// Whether a family has the kernels of definitions, and whether it has those of the lanes (count_kernel, fill_kernel).
+__host__ __device__ constexpr bool has_custom_kernels(KernelFamily family) { return family != KernelFamily::HorizonNodes; }
+__host__ __device__ constexpr bool has_lane_kernels(KernelFamily family) { return family <= KernelFamily::Previous; }
 /// Whether the kernels of a family write node sets (encoding::detail::fill_graph_custom with `Sets`).
 __host__ __device__ constexpr bool writes_node_sets(KernelFamily family)
 {
@@ -112,6 +117,7 @@ struct EncodeParams
     u64 action_stride = 0;
     bool horizon_mode = false, horizon_actions = false, horizon_parents = false, horizon_kin = false;
     bool horizon_cousins = false, horizon_exclude = false, horizon_root_target = false;
+    bool horizon_state_targets = false;
     bool layered = false;          // some row may have subgoal layers or history steps (LayerSource::layered)
     bool classify = false, first_class = true;
     u32 fill_class = 1;  // with `classify`: the lanes per graph (fill_lanes_for) of the graphs this launch takes

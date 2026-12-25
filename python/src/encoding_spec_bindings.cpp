@@ -385,7 +385,7 @@ nb::typed<nb::object, std::optional<EncodingSpec>> spec_of(const encoding::Encod
     if (schema.custom())
         return Out(nb::cast(EncodingSpec::from_canonical(schema.spec()->canonical)));
     if (schema.has_horizon())
-        return Out(nb::none());
+        return Out(nb::none());  // a schema of its own: its definition (EncodingSpec.preset) binds to another one
     return Out(nb::cast(EncodingSpec::preset(encoding::logical_options(schema.options()))));
 }
 
@@ -901,7 +901,10 @@ void bind_encoding_spec(nb::module_& module)
             "The definition of the catalog that the keyword options give (the options of EncodingSchema without a "
             "table, at their defaults when left out). The physical options (layout, index_dtype, numeric_dtype, "
             "emit_counts, entity_arrays, statics, outputs, constant_labels) are the encoder's and must keep their "
-            "defaults here; horizons have no definition. Raises ValueError otherwise.")
+            "defaults here. With a horizon_mode it is a definition over the rows of a tree, the input `tree`: "
+            "`encode(inputs={'tree': view})` gives the graphs of the horizon encoder with these options, whose node sets "
+            "are nodes['tree'] (the states), nodes['goal'] and nodes['subgoal']; it takes neither predicate virtual nodes nor "
+            "subgoal levels with repeated_literals other than 'every'. Raises ValueError otherwise.")
         .def_static(
             "from_dict", [](const RecordDict& record) { return EncodingSpec::from_canonical(canonical_text(record)); },
             "record"_a,

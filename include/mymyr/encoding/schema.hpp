@@ -544,10 +544,11 @@ public:
     /// Whether a batch stores `goal_complete`: the schema has goal relations (of any level or derivation).
     [[nodiscard]] bool has_goal_complete() const noexcept { return m_goal_complete; }
     /// Whether a batch stores the target arrays `target_offsets`, `target_entity` and `target_group`: the options name
-    /// at least one target, a horizon mode (its candidate state nodes are the targets), or a definition lists targets.
+    /// at least one target (a horizon mode has its candidate state nodes unless they name others), or a definition lists
+    /// targets.
     [[nodiscard]] bool has_targets() const noexcept
     {
-        return !m_options.targets.empty() || m_options.horizon.mode != HorizonMode::None || m_own_targets;
+        return !m_options.targets.empty() || m_own_targets;
     }
     /// Whether goal or subgoal literals have nodes that the goal relations carry with GoalNodeIn::Every: the nodes are
     /// then made from the goal itself, not from the tuples of its plain relations.

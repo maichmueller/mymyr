@@ -336,17 +336,16 @@ on a CUDA device a batch of torch tensors.
 | a definition with nodes of facts, goal literals and actions | yes | yes | yes |
 | a definition with rows that name rows, actions and nodes, trees and the states after the actions | yes | yes | yes |
 | action rows (`actions=`) | yes | yes | yes |
-| horizons and transitions | yes | yes | no (a) |
-| numeric functions | yes | yes | no (b) |
-| the Simple graph, alone and beside the relations | yes | yes (c) | no (d) |
-| shared statics | yes | yes | no (e) |
+| horizons and transitions | yes | yes | yes |
+| numeric functions | yes | yes | no (a) |
+| the Simple graph, alone and beside the relations | yes | yes (b) | no (c) |
+| shared statics | yes | yes | no (d) |
 | suites | yes | yes | yes |
 
-- (a) The encoder in JAX has no operands for the nodes and edges of a horizon or a transition.
-- (b) The encoder in JAX has no array for the values.
-- (c) The encoder does not make the Simple graph with numeric functions or of a horizon on a device.
-- (d) The encoder in JAX has no arrays for the nodes and edges.
-- (e) The encoder in JAX has no arrays for the blocks of the instances.
+- (a) The encoder in JAX has no array for the values.
+- (b) The encoder does not make the Simple graph with numeric functions or of a horizon on a device.
+- (c) The encoder in JAX has no arrays for the nodes and edges.
+- (d) The encoder in JAX has no arrays for the blocks of the instances.
 
 **Waits.** A CUDA call of `refine` or `stable` enqueues its kernels, on torch's current stream or on XLA's, and returns.
 It [waits](cuda.md#host-waits) for the device in two cases:

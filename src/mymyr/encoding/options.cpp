@@ -28,7 +28,7 @@ std::optional<E> parse(const std::array<std::string_view, N>& names, std::string
 constexpr std::array<std::string_view, 7> k_derivations = {"plain",           "satisfied",         "unsatisfied",
                                                            "added_satisfied", "added_unsatisfied", "kept_satisfied",
                                                            "kept_unsatisfied"};
-constexpr std::array<std::string_view, 5> k_node_kinds = {"object", "goal", "subgoal", "action", "history"};
+constexpr std::array<std::string_view, 6> k_node_kinds = {"object", "goal", "subgoal", "action", "history", "state"};
 constexpr std::array<std::string_view, 2> k_goal_node_in = {"every", "plain"};
 constexpr std::array<std::string_view, 2> k_unsatisfied_at = {"root", "states"};
 constexpr std::array<std::string_view, 2> k_layouts = {"graph", "relation"};
@@ -221,6 +221,37 @@ Listed read_names(std::string_view option, const Names& names, const FlatOptions
         }
         if (name.kind == NodeKind::Subgoal && options.max_goal_level == 0)
             refuse(text + " needs subgoal levels", "max_goal_level=1");
+        const auto rest = [&] {
+            Names others;
+            std::ranges::copy_if(names, std::back_inserter(others),
+                                 [&](const NodeName& other) { return other.kind != name.kind; });
+            return others;
+        };
+        const bool horizon = options.horizon.mode != HorizonMode::None;
+        if (name.kind == NodeKind::State && !horizon)
+            refuse(text + " needs a horizon mode", "horizon_mode=\"full\", or " + rewritten(rest()));
+        if (name.kind == NodeKind::State && option == "nodes")
+            refuse("a horizon always has its state nodes", rewritten(rest()));
+        if (horizon && (name.kind == NodeKind::Action || name.kind == NodeKind::History))
+            refuse(text + (name.kind == NodeKind::Action
+                               ? " has no nodes in a horizon, whose actions are tuples of the states they lead to"
+                               : " needs history, which a horizon does not have"),
+                   option == "nodes" ? rewritten(rest()) : "targets=(\"state\",)");
+        if (horizon && name.part && compares_states(*name.part))
+        {
+            // every goal of the levels that name such parts
+            Names advice;
+            for (const NodeName& other : names)
+            {
+                const bool compared = std::ranges::any_of(names, [&](const NodeName& x)
+                                                          { return x.kind == other.kind && x.part && compares_states(*x.part); });
+                const NodeName kept = compared ? NodeName{other.kind} : other;
+                if (!std::ranges::contains(advice, kept))
+                    advice.push_back(kept);
+            }
+            refuse(text + " compares a state node with the root, and a goal node belongs to the whole graph",
+                   rewritten(advice));
+        }
         const std::span<const NodeName> before(names.data(), i);
         if (std::ranges::find(before, name) != before.end())
         {
@@ -261,7 +292,16 @@ void resolve_nodes(FlatOptions& options)
         for (const NodeName& name : names)
             if (NodeName::parse(name.str()) != name)
                 invalid(unknown_node(option, name.str()));
-    const GoalDerivations relations = options.goal_derivations;
+    const bool horizon = options.horizon.mode != HorizonMode::None;
+    if (horizon && options.targets.empty())
+        options.targets.push_back(NodeName{NodeKind::State});
+    // In a horizon the added parts compare a node with the root: they divide no goals.
+    GoalDerivations relations = options.goal_derivations;
+    if (horizon)
+        relations = {};
+    for (GoalDerivation derivation : options.goal_derivations.members())
+        if (horizon && !compares_states(derivation))
+            relations.insert(derivation);
     const Listed targets = read_names("targets", options.targets, options);
     Listed nodes;
     if (given)
@@ -279,7 +319,7 @@ void resolve_nodes(FlatOptions& options)
     else
     {
         nodes.kinds[static_cast<usize>(NodeKind::Object)] = true;
-        nodes.kinds[static_cast<usize>(NodeKind::Action)] = options.include_actions;
+        nodes.kinds[static_cast<usize>(NodeKind::Action)] = options.include_actions && !horizon;
         nodes.kinds[static_cast<usize>(NodeKind::History)] = targets.contains(NodeKind::History);
         for (usize level = 0; level < k_levels.size(); ++level)
             nodes.bare[level] = targets.contains(k_levels[level]);
@@ -307,7 +347,7 @@ void resolve_nodes(FlatOptions& options)
             if (!is_goal_kind(name.kind))
                 check_other("nodes", name);
     for (const NodeName& name : options.targets)
-        if (!is_goal_kind(name.kind))
+        if (!is_goal_kind(name.kind) && name.kind != NodeKind::State)
             check_other("targets", name);
 
     // The goal relations as a division of the goals: one group with the plain relation, else the outermost parts.
@@ -316,7 +356,7 @@ void resolve_nodes(FlatOptions& options)
     const auto classes = [](GoalDerivations derivations) { return classes_of(derivations); };
     const GoalClasses without_relation = k_all_goals & ~classes(whole);
     const auto derivations_with = [&](GoalClasses missing) {
-        return "goal_derivations=" + shown(with_classes(relations, missing));
+        return "goal_derivations=" + shown(with_classes(options.goal_derivations, missing));
     };
     struct Used
     {
@@ -340,7 +380,7 @@ void resolve_nodes(FlatOptions& options)
         // Every literal of the level as a node.
         const auto give_all_nodes = [&] {
             Names all;
-            std::ranges::copy_if(*options.nodes, std::back_inserter(all),
+            std::ranges::copy_if(given ? *options.nodes : Names{NodeName{NodeKind::Object}}, std::back_inserter(all),
                                  [&](const NodeName& name) { return name.kind != k_levels[l]; });
             all.push_back(NodeName{k_levels[l]});
             return "nodes=" + shown(all) + (without_relation != 0 ? ", " + derivations_with(without_relation) : "");
@@ -358,15 +398,39 @@ void resolve_nodes(FlatOptions& options)
                            : "relation and so no node: write " + derivations_with(lacking)));
         GoalClasses held = 0;
         for (GoalDerivation part : k_goal_parts)
-            if (relations.contains(part) && (goal_classes(part) & ~have) == 0)
+            if (horizon && relations.contains(part))
+            {
+                const bool below = options.horizon.root == RootPolicy::Exclude;
+                for (const bool anchored : {false, true})
+                    if (const HorizonGoals goals = horizon_goals(options.horizon, part, anchored);
+                        (!anchored || below) && (goals.listed & ~have) == 0)
+                        held |= goals.whole;
+            }
+            else if (relations.contains(part) && (goal_classes(part) & ~have) == 0)
                 held |= goal_classes(part);
-        if (const GoalClasses bare_nodes = have & ~held; bare_nodes != 0)
+        const GoalClasses bare_nodes = have & ~held;
+        for (GoalDerivation part : {GoalDerivation::Unsatisfied, GoalDerivation::Satisfied})
+        {
+            // the relation of these goals also lists goals without nodes, at the states below the root
+            if (!horizon || (bare_nodes & goal_classes(part)) == 0 ||
+                (horizon_goals(options.horizon, part).listed & ~have) == 0)
+                continue;
+            const bool unsatisfied = part == GoalDerivation::Unsatisfied;
+            invalid("nodes: the relations of the " + said(goal_classes(part)) + " " + level + "s also list the " + level +
+                    "s that " + (unsatisfied ? "do not hold" : "hold") +
+                    " at the other states of the horizon, which have no nodes: write " +
+                    (unsatisfied ? "unsatisfied_at=\"root\", or " : "") + give_all_nodes());
+        }
+        if (bare_nodes != 0)
             invalid("nodes: no " + level + " relation is about the " + said(bare_nodes) + " " + level +
                     "s alone, so their nodes would be in no tuple: write " + derivations_with(bare_nodes));
     }
 
     const GoalDerivations plain{GoalDerivation::Plain};
     const bool goals = !used[0].nodes.empty() || !used[1].nodes.empty();
+    if (horizon && goals && options.goal_node_in == GoalNodeIn::Plain)
+        invalid("goal_node_in='plain' refers to a goal by its tuple in the plain relation, which a horizon does not do: "
+                "write goal_node_in=\"every\"");
     if (options.goal_node_in == GoalNodeIn::Plain)
     {
         const bool fits = std::ranges::all_of(used, [&](const Used& u) {
@@ -414,6 +478,8 @@ void resolve_nodes(FlatOptions& options)
         if (targets.contains(kind))
             out_targets.push_back(NodeName{kind});
     }
+    if (targets.contains(NodeKind::State))
+        out_targets.push_back(NodeName{NodeKind::State});
     options.nodes = std::move(out_nodes);
     options.targets = std::move(out_targets);
 }
@@ -476,6 +542,25 @@ GoalNodes goal_nodes(const FlatOptions& options, NodeKind kind) noexcept
         collect(*options.nodes, out.nodes, out.node_parts, out.node_part);
     collect(options.targets, out.targets, out.target_parts, out.target_part);
     return out;
+}
+
+HorizonGoals horizon_goals(const HorizonOptions& options, GoalDerivation derivation, bool anchored) noexcept
+{
+    const bool every_state = options.mode == HorizonMode::Full && (anchored || options.root != RootPolicy::Exclude);
+    switch (derivation)
+    {
+        case GoalDerivation::Plain: return {k_all_goals, k_all_goals};
+        case GoalDerivation::Satisfied:
+            // the root is among the states of a relation unless it is that of the nodes below it
+            return {every_state ? k_all_goals : k_satisfied_goals, anchored ? GoalClasses{0} : k_satisfied_goals};
+        case GoalDerivation::Unsatisfied:
+            return {every_state && options.unsatisfied_at == UnsatisfiedAt::States ? k_all_goals : k_unsatisfied_goals,
+                    anchored ? GoalClasses{0} : k_unsatisfied_goals};
+        // what a node newly satisfies does not hold at the root, what it falsifies does
+        case GoalDerivation::AddedSatisfied: return {k_unsatisfied_goals, 0};
+        case GoalDerivation::AddedUnsatisfied: return {k_satisfied_goals, 0};
+        default: return {k_all_goals, 0};
+    }
 }
 
 bool reads_previous(const FlatOptions& options) noexcept
@@ -592,16 +677,9 @@ FlatOptions normalized(const FlatOptions& options)
         (derives(GoalDerivation::AddedSatisfied) || derives(GoalDerivation::AddedUnsatisfied)))
         invalid("in a horizon the goal derivations added_satisfied and added_unsatisfied compare a node with the root, "
                 "which needs the delta mode");
-    if (horizon && out.nodes)
-        invalid("nodes: a horizon has the nodes of its objects and its states: write nodes=None");
-    if (horizon && !out.targets.empty())
-        invalid("targets: the targets of a horizon are its state nodes: write targets=()");
-    if (horizon)
-        out.goal_node_in = GoalNodeIn::Every;
-    else
-        resolve_nodes(out);
     if (out.horizon.mode != HorizonMode::Full || !out.goal_derivations.contains(GoalDerivation::Unsatisfied))
         out.horizon.unsatisfied_at = UnsatisfiedAt::Root;
+    resolve_nodes(out);
     if (!out.history && out.history_max_steps)
         invalid("history_max_steps needs history");
     if (!out.history && out.history_actions)

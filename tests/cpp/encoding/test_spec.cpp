@@ -387,7 +387,9 @@ TEST(EncodingSpec, AnUneditedPresetBindsToTheSchemaOfItsOptions)
     }
     FlatOptions horizon;
     horizon.horizon.mode = HorizonMode::Full;
-    expect_refused([&] { (void)EncodingSpec::preset(horizon); }, "a horizon encoding has no definition form");
+    EXPECT_FALSE(EncodingSpec::preset(horizon).program()->is_preset());  // a definition over the rows of a tree
+    horizon.predicate_virtual_nodes = true;
+    expect_refused([&] { (void)EncodingSpec::preset(horizon); }, "has no predicate virtual nodes");
     FlatOptions physical;
     physical.layout = Layout::Relation;
     expect_refused([&] { (void)EncodingSpec::preset(physical); }, "are options of the encoder");

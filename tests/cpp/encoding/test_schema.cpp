@@ -469,8 +469,9 @@ TEST(EncodingSchema, InvalidOptionsAndDomainsThrow)
     fails([](FlatOptions& o)
           {
               o.horizon.mode = HorizonMode::Full;
-              o.targets = {NodeKind::Goal};
+              o.targets = {NodeKind::Action};
           });
+    fails([](FlatOptions& o) { o.targets = {NodeKind::State}; });
     fails([](FlatOptions& o)
           {
               o.horizon.mode = HorizonMode::Action;

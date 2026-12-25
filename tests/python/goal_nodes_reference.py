@@ -95,7 +95,7 @@ class Reference:
                      "unsatisfied_at"):
             del options[name]
         for name in ("nodes", "targets"):
-            options[name] = tuple(x for x in options[name] if not x.startswith(("goal", "subgoal")))
+            options[name] = tuple(x for x in options[name] if not x.startswith(("goal", "subgoal", "state")))
         self.flat = encoding.FlatRelationEncoder(encoder.table, **options)
         self.truth = encoding.FlatRelationEncoder(encoder.table, **{
             **options, "goal_derivations": ("plain", "satisfied", "unsatisfied"), "layout": "graph"})

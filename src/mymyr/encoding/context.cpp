@@ -254,6 +254,34 @@ std::vector<Cell> link_nodes(std::vector<Cell>& cells, const std::vector<Cell>& 
     return out;
 }
 
+/// Links the goal cells of a list of a horizon, sorted by relation, to its node cells, which it returns: Cell::node of
+/// a goal cell becomes 1 + the index of the node cell with its key, those of the goal before those of the subgoal
+/// levels, each in the order of the relations. The key of a node cell is in Cell::node while a list is built; a node
+/// cell without a goal cell has no literal in this list and is left out.
+std::vector<Cell> link_horizon_nodes(std::vector<Cell>& cells, const std::vector<Cell>& nodes)
+{
+    std::vector<Cell> out;
+    for (const bool subgoal : {false, true})
+        for (Cell& cell : cells)
+        {
+            if (!detail::horizon_carries_node(cell) ||
+                (detail::goal_op_level(detail::horizon_low(cell.op)) != 0) != subgoal)
+                continue;
+            const auto key = std::ranges::find(nodes, cell.node, &Cell::node);
+            if (key == nodes.end())
+                throw std::logic_error("mymyr: encoding: a goal relation has no node cell");
+            // the relations of one predicate, sign and level are side by side
+            if (out.empty() || out.back().node != key->node)
+                out.push_back(*key);
+            if (out.size() > detail::k_node_index)
+                throw std::invalid_argument("mymyr: encoding: too many goal relations for goal nodes");
+            cell.node = static_cast<u32>(out.size());
+        }
+    for (usize k = 0; k < out.size(); ++k)
+        out[k].node = static_cast<u32>(k) + 1u;
+    return out;
+}
+
 /// What one relation of a horizon schema lists, for the relations of a predicate.
 struct HorizonRelation
 {
@@ -266,6 +294,7 @@ struct HorizonRelation
     u32 level;      // Goal, Sat, Added: the goal level
     Lane lane;
     detail::GoalMode mode;  // Goal, Sat, Added: the goal op's mode
+    bool node = false;      // Goal, Sat, Added: each tuple has the node of its literal before the objects
 };
 
 /// The horizon relations of a schema's predicates (by domain predicate id), and the cells of its edge relations.
@@ -289,7 +318,9 @@ std::optional<HorizonRelation> describe_horizon(const EncodingSchema& schema, u3
     const bool nodes_too = o.horizon.mode == HorizonMode::Full && !split;
     const auto roles = schema.slot_roles(id);
     HorizonRelation d{id, HorizonKind::Facts, HorizonScope::Root, !roles.empty() && roles.front() == SlotRole::State,
-                      false, r.sign < 0, r.level.value_or(0), r.lane, detail::GoalMode::Plain};
+                      false, r.sign < 0, r.level.value_or(0), r.lane, detail::GoalMode::Plain,
+                      std::ranges::contains(roles, SlotRole::GoalTarget) ||
+                          std::ranges::contains(roles, SlotRole::SubgoalTarget)};
     switch (r.lane)
     {
     case Lane::Fluent:
@@ -740,6 +771,12 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
         // the goal and satisfaction cells of the predicates without slots: of level 0 (row goals) and of the subgoal
         // levels, for the fixed lists
         std::vector<Cell> fixed_goal, fixed_levels;
+        // the node cells of the instance's goal, and those of a row's goal and of the subgoal levels over all slots of
+        // their predicates (of predicates without slots too); the key of a level, predicate and sign links the goal
+        // cells to them
+        std::vector<Cell> own_nodes, row_nodes;
+        const auto node_key = [&](u32 level, u32 tp, u32 sign)
+        { return (level * table.num_domain_predicates() + tp) * 2u + sign + 1u; };
         for (u32 ip = 0; ip < predicates; ++ip)
         {
             const u32 tp = instance.pred_map[ip];
@@ -747,6 +784,31 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                 continue;
             const bool derived = kind[ip] == rl::k_pred_derived, fixed = kind[ip] == rl::k_pred_static;
             const u32 logical = static_cast<u32>(arity[ip]);
+            for (u32 level = 0; level <= schema.options().max_goal_level; ++level)
+                for (u32 sign = 0; sign < 2 && goal_nodes.at(level).listed; ++sign)
+                {
+                    const LevelNodes& nodes = goal_nodes.at(level);
+                    Cell cell;
+                    cell.relation = nodes.codes;
+                    cell.op = detail::goal_op_of(derived, sign == 1, nodes.classes, level);
+                    cell.a = fixed ? 0u : static_cast<u32>(derived ? derived_offsets[ip] : fluent_offsets[ip]);
+                    cell.b = fixed ? 0u : static_cast<u32>(derived ? derived_offsets[ip + 1] : fluent_offsets[ip + 1]);
+                    cell.arity = 0;
+                    cell.logical_arity = static_cast<u16>(logical);
+                    cell.node = node_key(level, tp, sign);
+                    cell.c = tp;
+                    row_nodes.push_back(cell);
+                    if (derived && cell.a != cell.b && nodes.classified)
+                        out.needs |= k_needs_state;
+                    if (level == 0)
+                    {
+                        if (cell.a != cell.b)
+                            narrow_to_set_bits(masks[derived ? 1 : 0][sign], cell.a, cell.b);
+                        const auto run = constant_runs.find({tp, sign});
+                        std::tie(cell.c, cell.d) = run == constant_runs.end() ? std::pair{0u, 0u} : run->second;
+                    }
+                    own_nodes.push_back(cell);
+                }
             const Lane lane = fixed ? Lane::Static : derived ? Lane::Derived : Lane::Fluent;
             const u32 slot_begin = static_cast<u32>(derived ? derived_offsets[ip] : fluent_offsets[ip]);
             const u32 slot_end = static_cast<u32>(derived ? derived_offsets[ip + 1] : fluent_offsets[ip + 1]);
@@ -796,6 +858,7 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                     cell.c = tp;
                     cell.op = detail::horizon_op(d.kind, d.scope, d.lead, d.minus,
                                                  detail::goal_op(derived, d.negative, d.mode, d.level));
+                    cell.node = d.node ? node_key(d.level, tp, sign) : 0u;
                     if (derived && cell.a != cell.b && d.kind != detail::HorizonKind::Goal)
                         out.needs |= k_needs_state;
                     break;
@@ -859,6 +922,12 @@ InstanceRows build_instance(const rl::TaskTable& table, u32 index, const std::ve
                 list.insert(list.end(), fixed_levels.begin(), fixed_levels.end());
                 std::sort(list.begin(), list.end(), [](const Cell& x, const Cell& y) { return x.relation < y.relation; });
             }
+        }
+        if (schema.has_goal_nodes())
+        {
+            const auto lists = lists_of(out);
+            for (usize k = 0; k < lists.size(); ++k)
+                out.nodes[k] = link_horizon_nodes(*lists[k], k % 2 == 1 ? row_nodes : own_nodes);
         }
         append_slot_rows(out.slot_args, atom_pred, atom_padded, fluent_width, arity, max_arity);
         append_slot_rows(out.derived_args, derived_pred, derived_padded, derived_width, arity, max_arity);

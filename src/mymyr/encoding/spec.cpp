@@ -1710,16 +1710,214 @@ EncodingSpec::EncodingSpec(Nullary nullary) : m_state(std::make_shared<SpecState
 
 EncodingSpec EncodingSpec::preset(const FlatOptions& options)
 {
-    if (options.horizon.mode != HorizonMode::None || !(options.horizon == HorizonOptions{}))
-        invalid("a horizon encoding has no definition form: build it with its encoder's options");
     const PhysicalOptions physical = physical_options(options);
     if (physical != PhysicalOptions{})
         invalid("the layout, index_dtype, numeric_dtype, emit_counts, entity_arrays, statics, outputs and "
                 "constant_labels are options of the encoder, not of a definition: pass them to the encoder");
+    const FlatOptions given = normalized(options);
+    if (given.horizon.mode != HorizonMode::None)
+        return tree_preset(given);
     EncodingSpec spec;
-    spec.m_state->preset = normalized(options);
+    spec.m_state->preset = given;
     for (NodeKind kind : preset_sets(spec.m_state->preset))
         spec.m_state->add(preset_set(kind), true);
+    return spec;
+}
+
+EncodingSpec EncodingSpec::tree_preset(const FlatOptions& o)
+{
+    const bool placed = o.max_goal_level != 0 && o.repeated_literals != RepeatedLiterals::Every;
+    if (o.predicate_virtual_nodes)
+        invalid("the definition of a horizon has no predicate virtual nodes: write predicate_virtual_nodes=False, or "
+                "use the horizon's encoder");
+    if (placed)
+        invalid("the definition of a horizon lists a literal at each of its levels: write repeated_literals=\"every\", "
+                "or use the horizon's encoder");
+    const HorizonOptions& h = o.horizon;
+    const bool rooted = h.root != RootPolicy::Exclude, full = h.mode == HorizonMode::Full;
+    EncodingSpec spec(o.nullary);
+    const Tree tree = spec.tree("tree", rooted);
+    const StateSource now = spec.state(), at = tree.state;
+
+    PredicateFilter goals;  // the predicates with goal relations
+    goals.equality = o.equality;
+    goals.compiled = o.include_derived != DerivedRelations::Domain;
+    PredicateFilter atoms = goals;  // those with state relations
+    atoms.types = true;
+    atoms.static_predicates = o.include_static;
+    atoms.derived = o.include_derived != DerivedRelations::None;
+    const auto changing = [](PredicateFilter filter)
+    {
+        filter.static_predicates = filter.types = filter.equality = false;
+        return filter;
+    };
+
+    // The nodes: a node per literal, with the role of its part at the root, and one per state.
+    const auto part_of = [&](const LiteralSource& literals, const NodeName& name)
+    {
+        return !name.part || *name.part == GoalDerivation::Plain ? literals
+               : *name.part == GoalDerivation::Satisfied         ? literals.true_in(now)
+                                                                 : literals.false_in(now);
+    };
+    const auto levels_of = [&](NodeKind kind)
+    {
+        std::vector<LiteralSource> out;
+        if (kind == NodeKind::Goal)
+            out.push_back(spec.goal());
+        for (u32 level = 1; kind == NodeKind::Subgoal && level <= o.max_goal_level; ++level)
+            out.push_back(spec.subgoal(level));
+        return out;
+    };
+    const auto label = [](const NodeName& name)
+    { return name.part == GoalDerivation::Plain ? std::string(to_string(name.kind)) : name.str(); };
+    std::array<std::optional<NodeSet>, 2> literal_nodes;
+    for (const NodeKind kind : {NodeKind::Goal, NodeKind::Subgoal})
+    {
+        std::vector<NodeSource> parts;
+        for (const NodeName& name : *o.nodes)
+            if (name.kind == kind)
+            {
+                std::vector<SpecHandle> sources;
+                for (const LiteralSource& literals : levels_of(kind))
+                    for (const Facts& facts : part_of(literals, name).literals())
+                        sources.push_back(facts);
+                parts.emplace_back(label(name), std::move(sources));
+            }
+        if (!parts.empty())
+            literal_nodes[kind == NodeKind::Goal ? 0 : 1] = spec.entities(to_string(kind), parts);
+    }
+    // the entities of a definition are in the order of the names of its sets: the goals, the subgoals, the states
+    const NodeSet state = spec.entities("tree", {NodeSource("state", tree.nodes)});
+
+    // The relations of the root and those of the nodes, a goal relation with the node of its literal behind the state.
+    const auto objects = [&](const Facts& x) { return x.objects_as(o.nullary); };
+    const auto of_root = [&](const NameTemplate& name, const Facts& x, const Slots& slots)
+    {
+        if (rooted)
+            spec.relation(name, x, state[tree.nodes.first()] + slots);
+        else
+            spec.relation(name, x, slots);
+    };
+    const auto of_nodes = [&](const NameTemplate& name, const Facts& x, const Slots& slots)
+    { spec.relation(name, x, state[x] + slots); };
+
+    const PredicateFamily every = spec.each_domain_predicate(atoms);
+    const PredicateFamily moving = spec.each_domain_predicate(changing(atoms));
+    if (full && rooted)
+    {
+        PredicateFilter fixed = atoms;
+        fixed.fluent = fixed.derived = false;
+        if (o.include_static)
+        {
+            const PredicateFamily p = spec.each_domain_predicate(fixed);
+            const Facts x = now.facts(p);
+            of_root(p.name(), x, objects(x));
+        }
+        const Facts x = at.facts(moving);
+        of_nodes(moving.name(), x, objects(x));
+    }
+    else
+    {
+        const Facts x = now.facts(every);
+        of_root(every.name(), x, objects(x));
+    }
+    if (full && !rooted)
+    {
+        const Facts x = at.facts(moving);
+        of_nodes(moving.name() + "[state]", x, objects(x));
+    }
+    if (h.mode == HorizonMode::Delta)
+    {
+        const PredicateFamily p = spec.each_domain_predicate(changing(goals));
+        const Facts added = at.facts(p) - now.facts(p), deleted = now.facts(p) - at.facts(p);
+        of_nodes("[+]" + p.name(), added, objects(added));
+        of_nodes("[-]" + p.name(), deleted, objects(deleted));
+    }
+
+    const PredicateFamily wanted = spec.each_domain_predicate(goals);
+    const PredicateFamily reached = spec.each_domain_predicate(changing(goals));
+    for (u32 level = 0; level <= o.max_goal_level; ++level)
+    {
+        const LiteralSource literals = level == 0 ? spec.goal() : spec.subgoal(level);
+        const std::optional<NodeSet>& nodes = literal_nodes[level == 0 ? 0 : 1];
+        const GoalClasses have = goal_nodes(o, level == 0 ? NodeKind::Goal : NodeKind::Subgoal).nodes;
+        const std::string mark = "[" + std::string(level, 's') + "g]";
+        for (const i32 sign : {1, -1})
+        {
+            const std::string side = sign > 0 ? "[+]" : "[-]";
+            const auto slots = [&](GoalDerivation part, const Facts& x, bool anchored = false)
+            {
+                const bool carries = nodes && (horizon_goals(h, part, anchored).listed & ~have) == 0;
+                return carries ? (*nodes)[x] + objects(x) : objects(x);
+            };
+            const auto root = [&](GoalDerivation part, const char* suffix, const Facts& x)
+            { of_root(side + wanted.name() + mark + suffix, x, slots(part, x)); };
+            const Facts want = literals.facts(wanted, sign);
+            if (o.goal_derivations.contains(GoalDerivation::Plain))
+                root(GoalDerivation::Plain, "", want);
+            for (const GoalDerivation part : {GoalDerivation::Satisfied, GoalDerivation::Unsatisfied})
+            {
+                if (!o.goal_derivations.contains(part))
+                    continue;
+                const bool satisfied = part == GoalDerivation::Satisfied;
+                const std::string suffix = satisfied ? "[sat]" : "[unsat]";
+                const auto in = [&](const StateSource& where)
+                { return satisfied ? want.true_in(where) : want.false_in(where); };
+                const bool everywhere = full && (satisfied || h.unsatisfied_at == UnsatisfiedAt::States);
+                if (!everywhere || !rooted)
+                    root(part, suffix.c_str(), in(now));
+                if (everywhere)
+                {
+                    const Facts x = in(at);
+                    of_nodes(side + wanted.name() + mark + suffix + (rooted ? "" : "[state]"), x,
+                             slots(part, x, !rooted));
+                }
+            }
+            for (const GoalDerivation part : {GoalDerivation::AddedSatisfied, GoalDerivation::AddedUnsatisfied})
+                if (o.goal_derivations.contains(part))
+                {
+                    const Facts all = literals.facts(reached, sign);
+                    const bool satisfied = part == GoalDerivation::AddedSatisfied;
+                    const Facts x = satisfied ? all.false_in(now).true_in(at) : all.true_in(now).false_in(at);
+                    of_nodes(side + reached.name() + mark + (satisfied ? "[sat+]" : "[sat-]"), x, slots(part, x));
+                }
+        }
+    }
+
+    // The edges: the action that leads to a node, and the kin of the nodes.
+    if (o.include_actions)
+    {
+        const ActionFamily actions = spec.each_normalized_action_family();
+        const BindingItems x = tree.actions.of(actions).distinct(tree.dst);
+        spec.relation(actions.qualified_name(), x, state[tree.dst] + x.objects_as(Nullary::Arity0));
+    }
+    if (h.parent_relation || h.sibling_relation || h.cousin_relation)
+    {
+        const Ends parents = tree.edges.distinct(tree.src, tree.dst);
+        const auto pairs = [&](const char* name, const Ends& x)
+        { spec.relation(name, x, state[x.left()] + state[x.right()]); };
+        if (h.parent_relation)
+            pairs("_parent_", parents);
+        if (h.sibling_relation)
+            pairs("_sibling_", parents.siblings());
+        if (h.cousin_relation)
+            pairs("_cousin_", parents.cousins());
+    }
+
+    for (const NodeName& name : o.targets)
+    {
+        if (name.kind == NodeKind::State)
+        {
+            if (h.root == RootPolicy::EncodeOnly)
+                spec.targets("state", state[tree.nodes.from(1)]);
+            else
+                spec.targets("state", state);
+            continue;
+        }
+        const NodeSet& nodes = *literal_nodes[name.kind == NodeKind::Goal ? 0 : 1];
+        for (const LiteralSource& literals : levels_of(name.kind))
+            spec.targets(label(name), nodes[part_of(literals, name)]);
+    }
     return spec;
 }
 
@@ -1811,10 +2009,15 @@ Tree EncodingSpec::tree(std::string_view name, bool root)
 {
     const std::string group(name);
     std::lock_guard lock(m_state->mutex);
-    Rows nodes = rows(group + ".nodes");
+    const auto declared = [&](const std::string& input) -> Rows
+    {
+        const auto found = m_state->by_key.find(std::pair{HandleKind::Input, input});
+        return found == m_state->by_key.end() ? rows(input) : typed<Rows>(SpecHandle(m_state, found->second));
+    };
+    Rows nodes = declared(group + ".nodes");
     if (!root)
         nodes = nodes.from(1);
-    const Rows edges = rows(group + ".edges");
+    const Rows edges = declared(group + ".edges");
     const StateSource state = nodes.states("state");
     const RefColumn src = edges.ref("src", nodes), dst = edges.ref("dst", nodes);
     return {nodes, edges, state, src, dst, edges.bindings("actions")};

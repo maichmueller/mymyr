@@ -1046,16 +1046,17 @@ def test_a_suite_encoder_is_refused_before_tracing_on_every_platform(cases):
 
 
 def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
-    """The refusals of horizons, the Simple graph, shared statics and numeric tables name encoder.encode, which takes
-    JAX arrays outside jax.jit; so do the encoders whose actions the call takes."""
+    """The refusals of horizons without a definition, the Simple graph, shared statics and numeric tables name
+    encoder.encode, which takes JAX arrays outside jax.jit; so do the encoders whose actions the call takes."""
     case = cases["gripper"]
     task, rows = case.source, jnp.asarray(halves(case.rows))
     encoder = encoding.FlatRelationEncoder(task)
     expansion = rl.expand(task, rows)
     view = encoding.horizon(task, rows)
     horizons = encoding.FlatHorizonEncoder(task, horizon_mode="full")
-    with pytest.raises(ValueError, match="does not encode horizons or transitions: .*outside jax.jit, encoder.encode"):
-        ej.register(horizons)
+    marked = encoding.FlatHorizonEncoder(task, horizon_mode="full", predicate_virtual_nodes=True)
+    with pytest.raises(ValueError, match="by the definition of its options: .*outside jax.jit, encoder.encode"):
+        ej.register(marked)
     n = len(case.rows)
     assert encoder.encode(rows, actions=expansion).num_graphs == horizons.encode(view).num_graphs == n
     want = encoder.encode(case.rows, actions=rl.expand(task, case.rows))

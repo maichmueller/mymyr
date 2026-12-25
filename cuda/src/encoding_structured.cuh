@@ -4,14 +4,13 @@
 // (LaunchShape::custom_lanes, raised to what the scratch needs).
 // Included inside encoding_lanes.cuh's implementation namespace, after its scan and output helpers.
 
-/// row_of with the graph's expansion rows, or its horizon (in the family KernelFamily::Cells: a horizon has no goal
-/// nodes).
+/// row_of with the graph's expansion rows, or its horizon (in the families of k_horizons).
 template<KernelFamily Family>
 __device__ bool structured_row(const EncodeParams& p, u64 g, RowView& r, ed::HorizonGraph& h)
 {
     if (!row_of<true, launch_rows<Family>(true)>(p, g, r))
         return false;
-    const bool horizon = !k_goal_nodes<Family> && p.horizon_mode;
+    const bool horizon = Family == KernelFamily::HorizonNodes || (k_horizons<Family> && p.horizon_mode);
     if (!horizon && !p.actions.offsets)
         return true;
     if (!horizon)
@@ -62,6 +61,7 @@ __device__ bool structured_row(const EncodeParams& p, u64 g, RowView& r, ed::Hor
     h.use_cousins = p.horizon_cousins;
     h.exclude = p.horizon_exclude;
     h.root_target = p.horizon_root_target;
+    h.state_targets = p.horizon_state_targets;
     if (h.src)
         for (u32 e = 0; e < h.edges; ++e)
         {
@@ -496,7 +496,7 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Bl
     const bool counted = ok;  // a relation-major count writes the graph's cell segments
     if (ok)
     {
-        if (!Nodes && p.horizon_mode)
+        if (Family == KernelFamily::HorizonNodes || (k_horizons<Family> && p.horizon_mode))
         {
             ed::canonical_horizon_edges(h);
             if (h.kin)
@@ -516,7 +516,7 @@ __device__ __forceinline__ void structured_count(const EncodeParams& p, const Bl
                                                                                  p.graphs, r.v.num_relations), n);
             };
             if (ok)
-                t = ed::horizon_count_graph(r.v, h, list, rank, sink);
+                t = ed::horizon_count_graph<Nodes>(r.v, h, list, rank, sink);
         }
         else
         {
@@ -744,7 +744,7 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Blo
                 history, ed::ArrayArgPositions<I>{out}, node_first);
         return;
     }
-    if (Nodes || !p.horizon_mode)
+    if (Family != KernelFamily::HorizonNodes && (!k_horizons<Family> || !p.horizon_mode))
     {
         fill_levels(p, r, g);
         const ed::GraphTotals t =
@@ -768,9 +768,16 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Blo
     }
     const ed::CellList list = horizon_cells(r);
     auto sink = [](u32, const ed::Cell&, u32) {};
-    const ed::GraphTotals t = ed::horizon_count_graph(r.v, h, list, rank, sink);
+    const ed::GraphTotals t = ed::horizon_count_graph<Nodes>(r.v, h, list, rank, sink);
     const ed::HorizonEntities entities = ed::horizon_entities(r.v, h, t, entity);
-    ed::fill_horizon_entities<I>(r.v, h, entities, g, target, out);
+    ed::fill_horizon_entities<I>(r.v, h, entities, g, target, u32(t.targets) - ed::horizon_state_targets(h), out);
+    [[maybe_unused]] ed::CellList nodes{};
+    [[maybe_unused]] ed::HorizonNodeFirsts literals;
+    if constexpr (Nodes)
+    {
+        nodes = ed::horizon_node_cells(r.v, h, list);
+        ed::fill_horizon_goal_nodes<I>(r.v, h, entities, list, target, out);
+    }
     if (r.v.num_virtual)
     {
         ed::horizon_virtual_ranks(r.v, list, counts, rank);
@@ -798,7 +805,15 @@ __device__ __forceinline__ void structured_fill(const EncodeParams& p, const Blo
                     predicate = entities.virtuals + rank[q];
             }
             const u64 at = p.relation_major ? positions.args(segment, relation) : args;
-            n = ed::fill_horizon_cell<I>(c, h, entities, predicate, out.relation_args + at);
+            I* const dst = out.relation_args + at;
+            if (Nodes && ed::horizon_carries_node(c))
+            {
+                if constexpr (Nodes)
+                    n = ed::fill_horizon_cell<I, true>(c, h, entities, predicate, dst, &nodes.cells[c.node - 1u],
+                                                       literals.of(r.v, h, entities, nodes, c.node - 1u));
+            }
+            else
+                n = ed::fill_horizon_cell<I>(c, h, entities, predicate, dst);
             tuples += n;
             args += u64(n) * c.arity;
         }

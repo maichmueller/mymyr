@@ -68,7 +68,7 @@ constexpr std::array k_group_kinds = {NodeKind::Goal, NodeKind::Subgoal, NodeKin
 bool names_more_nodes(const FlatOptions& options)
 {
     if (options.horizon.mode != HorizonMode::None)
-        return false;
+        return options.nodes->size() != 1 || options.targets != std::vector{NodeName{NodeKind::State}};
     for (NodeKind kind : {NodeKind::Goal, NodeKind::Subgoal})
         if (const GoalNodes goals = goal_nodes(options, kind);
             goals.nodes != 0 && (options.goal_node_in == GoalNodeIn::Every || goals.targets == 0))
@@ -286,15 +286,27 @@ void Catalog::build_horizon(u32 predicate, bool state_relation, bool top)
     const bool split = o.horizon.mode == HorizonMode::Full && !root_slot;
     // The atoms a delta node adds and deletes only exist for predicates that change.
     const bool changing = source.kind != PredicateKind::Static;
-    // The relations of the root carry a state slot unless the root is excluded; those of a candidate node always do.
-    auto add_root = [&](Lane lane, const Key& key)
+    // The relations of the root carry a state slot unless the root is excluded; those of a candidate node always do. A
+    // goal relation has the node of its literal next, when every literal that it can list has one.
+    auto add_slots = [&](Lane lane, const Key& key, bool state)
     {
-        if (root_slot)
+        const bool subgoal = key.level.value_or(0) != 0;
+        const SlotRole node = subgoal ? SlotRole::SubgoalTarget : SlotRole::GoalTarget;
+        const GoalClasses nodes = key.level ? goal_nodes(o, subgoal ? NodeKind::Subgoal : NodeKind::Goal).nodes : 0;
+        const GoalClasses listed =
+            horizon_goals(o.horizon, key.derivation.value_or(GoalDerivation::Plain), key.anchored).listed;
+        const bool carries = nodes != 0 && (listed & ~nodes) == 0;
+        if (state && carries)
+            add_predicate(predicate, lane, key, {SlotRole::State, node});
+        else if (state)
             add_predicate(predicate, lane, key, {SlotRole::State});
+        else if (carries)
+            add_predicate(predicate, lane, key, {node});
         else
             add_predicate(predicate, lane, key, {});
     };
-    auto add_candidate = [&](Lane lane, const Key& key) { add_predicate(predicate, lane, key, {SlotRole::State}); };
+    auto add_root = [&](Lane lane, const Key& key) { add_slots(lane, key, root_slot); };
+    auto add_candidate = [&](Lane lane, const Key& key) { add_slots(lane, key, true); };
 
     if (state_relation)
     {

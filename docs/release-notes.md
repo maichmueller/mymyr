@@ -52,6 +52,14 @@ no `outputs` and none of `of_horizons`. The horizon encoders take `of_horizons` 
 Schema records, pickled encoders and relation definitions that were stored by an earlier release keep their relations,
 arrays and fingerprints: reading them translates the options below.
 
+### Horizons name their nodes and targets
+
+`FlatHorizonEncoder` and its kin take `nodes=` and `targets=`, so goals and subgoals can be nodes and targets of a
+horizon ([goal nodes of a horizon](encoding.md#goal-nodes-of-a-horizon)). The options of an encoder without them now
+read `("object",)` and `("state",)`, in place of `None` and `()`; its relations, arrays and fingerprint are unchanged.
+`EncodingSpec.preset(horizon_mode=...)` gives the definition of a horizon, and `mymyr.encoding.jax.encode` takes horizon
+and transition encoders.
+
 ### Nodes and targets
 
 | Before | Now |

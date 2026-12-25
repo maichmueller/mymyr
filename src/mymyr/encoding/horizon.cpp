@@ -48,6 +48,7 @@ struct HPass
     bool simple;  // the batch stores the Simple graph
     SimpleParams simple_params;
     bool one_schema_per_relation;  // no two schemas share an action relation
+    bool state_targets;            // the state nodes are targets
 
     [[nodiscard]] u32 instance_of(u64 g) const noexcept { return in.task_ids ? static_cast<u32>(in.task_ids[g]) : 0; }
     [[nodiscard]] u64 first_node(u64 g) const noexcept { return static_cast<u64>(in.horizon.node_offsets[g]); }
@@ -141,6 +142,7 @@ struct HPass
         out.use_cousins = cousins;
         out.exclude = exclude;
         out.root_target = include_root_target;
+        out.state_targets = state_targets;
         return out;
     }
 
@@ -360,7 +362,9 @@ void count_range(const HPass& p, u32 t)
             if (p.relation_major)
                 m.tally[c.relation] += n;
         };
-        const GraphTotals totals = horizon_count_graph(v, h, list, m.virtual_scratch.data(), sink);
+        const GraphTotals totals = p.view.goal_nodes
+                                       ? horizon_count_graph<true>(v, h, list, m.virtual_scratch.data(), sink)
+                                       : horizon_count_graph(v, h, list, m.virtual_scratch.data(), sink);
         if (too_many)
         {
             m.kin->overflow = std::min(m.kin->overflow, g);
@@ -416,8 +420,13 @@ void fill_range(const HPass& p, const FlatBuffers& b, u32 t)
         b.task_ids[g] = p.in.task_ids ? p.in.task_ids[g] : 0;
         const HorizonEntities entities = horizon_entities(v, h, totals, entity);
         entity_offsets[g] = static_cast<I>(entity);
-        fill_horizon_entities<I>(v, h, entities, g, target, out);
+        fill_horizon_entities<I>(v, h, entities, g, target,
+                                 static_cast<u32>(totals.targets) - horizon_state_targets(h), out);
         const CellList list = p.cells_of(v, g);
+        const CellList nodes = p.view.goal_nodes ? horizon_node_cells(v, h, list) : CellList{};
+        HorizonNodeFirsts literals;
+        if (p.view.goal_nodes)
+            fill_horizon_goal_nodes<I>(v, h, entities, list, target, out);
         // the virtual entities: the predicates that have a tuple, in the order of their names
         u32* rank = m.virtual_scratch.empty() ? nullptr : m.virtual_scratch.data();
         if (rank)
@@ -464,7 +473,11 @@ void fill_range(const HPass& p, const FlatBuffers& b, u32 t)
                 if (q != k_no_virtual && rank[q] != k_no_virtual)
                     predicate = entities.virtuals + rank[q];
             }
-            const u64 n = fill_horizon_cell<I>(c, h, entities, predicate, dst);
+            const u64 n =
+                horizon_carries_node(c)
+                    ? fill_horizon_cell<I, true>(c, h, entities, predicate, dst, &nodes.cells[c.node - 1u],
+                                                 literals.of(v, h, entities, nodes, c.node - 1u))
+                    : fill_horizon_cell<I>(c, h, entities, predicate, dst);
             assert(!graph_counts || n == graph_counts[i]);
             if (counts)
                 counts[c.relation] = static_cast<I>(n);
@@ -535,7 +548,8 @@ HPass make_pass(const EncodeInput& in, Scratch& s, const EncodingContext& contex
                  context.schema().emits_simple(),
                  SimpleParams{static_cast<u32>(context.schema().num_relations()), context.schema().simple_max_arity(),
                               context.schema().simple_constants(), context.schema().simple_roles()},
-                 one_schema_per_relation(context.schema())};
+                 one_schema_per_relation(context.schema()),
+                 names_target(o, NodeKind::State)};
 }
 }  // namespace
 

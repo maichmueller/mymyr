@@ -2345,6 +2345,7 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     p.horizon_cousins = opts.horizon.cousin_relation;
     p.horizon_exclude = opts.horizon.root == encoding::RootPolicy::Exclude;
     p.horizon_root_target = opts.horizon.root == encoding::RootPolicy::Include;
+    p.horizon_state_targets = encoding::names_target(opts, encoding::NodeKind::State);
     p.layers = layers;
     p.layered = layers.layered();
     if (declared)

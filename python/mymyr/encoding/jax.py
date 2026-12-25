@@ -25,7 +25,7 @@ the handle needs the encoder kept alive elsewhere).
 
 What the target encodes: what the device encodes, on both platforms (a function gives the same arrays wherever it
 runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that
-``reads_previous``) and the actions of their expansion, but no horizons, no schema the device refuses, no actions
+``reads_previous``) and the actions of their expansion, but no schema the device refuses, no actions
 of rows with numeric values, and the rows' derived words are required where the device cannot evaluate the axioms a
 graph reads (an axiom body or object set beyond the device's matcher limits). Shared statics are refused because the
 fixed FFI result signature has no static-block arrays. Such calls raise ``ValueError`` (``mymyr: encoding: ...``) when
@@ -36,6 +36,10 @@ Actions: ``encode(actions=True)`` expands the rows with ``mymyr.rl.jax.expand_fl
 ``Observation.actions``). The batch of ``actions=True`` keeps their labels (``batch.action_rows``), and the maps of
 ``mymyr.encoding`` (``action_of_target``, ``target_of_action``, ``action_rows``, ...) work on the batch under
 ``jax.jit``.
+
+Horizons and transitions: a horizon or transition encoder encodes the definition of its options
+(``EncodingSpec.preset``) over the padded rows of trees, ``encode(encoder, inputs={"tree": encoding.pad_rows(view,
+(nodes, edges))})``; :func:`successor_tree` makes the trees of the transitions of rows from an expansion.
 
 Relation definitions: the encoder of a schema with relation definitions (``EncodingSpec``) encodes through the target
 ``mymyr_encode_flat_v2``, the encoder's call signature (``mymyr.encoding.call_signature``): the operands its call
@@ -58,6 +62,7 @@ from __future__ import annotations
 import functools
 import threading
 import weakref
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import jax
@@ -70,7 +75,7 @@ from mymyr._waits import to_numpy
 from mymyr.encoding import _device
 from mymyr.encoding._device_actions import actions_bound
 from mymyr.encoding._literals import GoalMasks, LayerMasks, LiteralKind
-from mymyr.encoding._spec import call_inputs
+from mymyr.encoding._spec import call_inputs, pad_rows
 from mymyr.encoding._suite import SuiteEncoder
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
@@ -80,7 +85,7 @@ from mymyr.rl.jax._expand import (
 )
 from mymyr.rl.jax._expand import rounded as _rounded
 
-__all__ = ["ActionRows", "JaxFlatBatch", "encode", "register", "registered", "unregister"]
+__all__ = ["ActionRows", "JaxFlatBatch", "encode", "register", "registered", "successor_tree", "unregister"]
 
 jax.tree_util.register_pytree_node_class(GoalMasks)
 jax.tree_util.register_pytree_node_class(LayerMasks)
@@ -89,6 +94,8 @@ _ARRAYS = tuple(name for name in _device._ARRAYS
                 if name not in (*_device._SIMPLE_ARRAYS, "numeric_values", *_device._STATIC_ARRAYS))
 _SIZE_FIELDS = _device._SIZE_FIELDS
 _OVERFLOW_WORD = _SIZE_FIELDS.index("overflow")
+_PHYSICAL = ("layout", "index_dtype", "numeric_dtype", "emit_counts", "entity_arrays", "statics", "outputs",
+             "constant_labels")
 # what a refusal of a form that a jitted function cannot encode offers instead
 _OUTSIDE = "outside jax.jit, encoder.encode takes them as JAX arrays"
 _NEEDS_DERIVED = ("the rows' derived words are required: a graph reads derived atoms whose axioms the device cannot "
@@ -131,6 +138,8 @@ class _Registration:
 _lock = threading.Lock()
 _handles: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
 _registrations: dict[int, _Registration] = {}
+# of each horizon or transition encoder the encoder of its definition
+_definitions: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
 _finalizers: dict[int, weakref.finalize] = {}
 
 
@@ -142,11 +151,34 @@ def _release(handle: int) -> None:
         _encoding_jax.unregister(handle)
 
 
+def _definition_of(encoder: Any) -> Any:
+    """The encoder that the target calls for ``encoder``: itself, or for a horizon or transition encoder the one of the
+    definition of its options, which lives as long as it does."""
+    options = getattr(encoder, "options", None)
+    if not isinstance(options, dict) or options["horizon_mode"] is None:
+        return encoder
+    with _lock:
+        defined = _definitions.get(encoder)
+    if defined is None:
+        from mymyr.encoding import EncodingSpec, FlatRelationEncoder
+
+        physical = {name: options[name] for name in _PHYSICAL if name in options}
+        try:
+            spec = EncodingSpec.preset(**{name: value for name, value in options.items() if name not in physical})
+        except ValueError as error:
+            raise _error("the JAX FFI encodes a horizon or transition encoder by the definition of its options: "
+                         f"{str(error).removeprefix('mymyr: encoding: ')}; {_OUTSIDE}") from None
+        made = FlatRelationEncoder(encoder.table, spec=spec, **physical)
+        with _lock:
+            defined = _definitions.setdefault(encoder, made)
+    return defined
+
+
 def register(encoder: Any) -> int:
-    """The FFI handle of ``encoder``, a ``FlatRelationEncoder`` (the same handle for the same encoder while it is
-    registered). The registration lasts while the encoder lives (it does not keep the encoder alive) or until
-    :func:`unregister`; executables compiled with the handle keep the native encoder they call. ``ValueError`` for an
-    encoder whose batches have no form in JAX."""
+    """The FFI handle of ``encoder``, a ``FlatRelationEncoder`` or a horizon or transition encoder, whose handle is that
+    of the definition of its options (the same handle for the same encoder while it is registered). The registration
+    lasts while the encoder lives (it does not keep the encoder alive) or until :func:`unregister`; executables compiled
+    with the handle keep the native encoder they call. ``ValueError`` for an encoder whose batches have no form in JAX."""
     if isinstance(encoder, SuiteEncoder):
         raise _error("a call encodes the rows of one domain, and a SuiteEncoder has an encoder per domain: encode the "
                      "rows of domain d with suite_encoder.encoders[d], or give the suite encoder to "
@@ -154,9 +186,7 @@ def register(encoder: Any) -> int:
     options = getattr(encoder, "options", None)
     if not isinstance(options, dict):
         raise TypeError(f"mymyr: encoding: expected a FlatRelationEncoder, not {type(encoder).__name__}")
-    if options["horizon_mode"] is not None:
-        raise _error(f"the JAX FFI does not encode horizons or transitions: its operands carry no node offsets or "
-                     f"edges; {_OUTSIDE}")
+    encoder = _definition_of(encoder)
     with _lock:
         handle = _handles.get(encoder)
         if handle is not None and handle in _registrations:
@@ -177,7 +207,7 @@ def register(encoder: Any) -> int:
 def registered(encoder: Any) -> Optional[int]:
     """The handle of ``encoder`` if it is registered, else None."""
     with _lock:
-        handle = _handles.get(encoder)
+        handle = _handles.get(_definitions.get(encoder, encoder))
         return handle if handle in _registrations else None
 
 
@@ -192,7 +222,7 @@ def unregister(encoder: Any) -> None:
         if isinstance(encoder, int) and not isinstance(encoder, bool):
             handle: Optional[int] = encoder
         else:
-            handle = _handles.pop(encoder, None)
+            handle = _handles.pop(_definitions.get(encoder, encoder), None)
         if handle is None:
             return
         finalizer = _finalizers.get(handle)
@@ -214,6 +244,8 @@ def _check_observation(encoder: Any, goals: bool) -> None:
     """Raises ``ValueError`` for an encoder that no ``encode(encoder, states, task_ids)`` takes, with the goal masks
     ``(goal_pos, goal_neg)`` (``goals``) or without: what an environment, which gives no derived words, asks before it
     has rows to encode."""
+    if encoder.options["horizon_mode"] is not None:
+        raise _error("a horizon or transition encoder encodes trees, not the rows of an environment")
     _, reg = _registration(encoder)
     _check(reg)
     need = reg.info["needs_derived"]
@@ -233,6 +265,100 @@ def _registration(encoder: Any) -> tuple[int, _Registration]:
     handle = register(encoder)
     with _lock:
         return handle, _registrations[handle]
+
+
+# ------------------------------------------------------------------------------------------------ the trees
+
+
+def successor_tree(states: Any, expansion: Any, most: int, *, derived: Any = None) -> dict[str, Any]:
+    """The trees of depth one of the rows ``states`` (uint32 [N, 2 W] halves, as the expansion took them) and their
+    successors in ``expansion`` (``mymyr.rl.jax.expand_flat``, with its successor rows): the input ``tree`` of a
+    transition encoder or of a definition over ``spec.input.tree()``. Node 0 of a tree is the row and node ``1 + k`` its
+    successor ``k``, to which edge ``k`` leads with its action.
+
+    The nodes are padded to ``most + 1`` and the edges to ``most``, an int: usable inside ``jax.jit`` and it waits for no
+    device. A row with more successors than ``most``, and every row of an expansion whose status is not 0, is invalid
+    for the encoder (the batch's ``invalid_input``). ``derived``: the derived words of ``states`` [N, 2 D], which go with
+    those of the successors (``expand_flat(derived=True)``) into the tree; without either the encoder evaluates them."""
+    if getattr(expansion, "succ", None) is None:
+        raise _error("the trees need the successor states of the expansion: expand with rows=True")
+    if (derived is None) != (getattr(expansion, "derived", None) is None):
+        raise _error("give the derived words of the rows and of their successors, or neither")
+    states = _halves(states, "states", True)
+    below = _halves(expansion.succ, "the successor states", True)
+    if states.shape[1] != below.shape[1]:
+        raise _error(f"the rows have {states.shape[1] // 2} words, their successors {below.shape[1] // 2}")
+    if states.shape[0] + 1 != expansion.offsets.shape[0]:
+        raise _error(f"the expansion is of {expansion.offsets.shape[0] - 1} rows, not of {states.shape[0]}")
+    offsets, schema, binding = (jnp.asarray(x) for x in (expansion.offsets, expansion.schema, expansion.binding))
+    rows = {"offsets": offsets, "state": below, "schema": schema, "binding": binding}
+    if derived is not None:
+        rows["derived"] = _halves(expansion.derived, "the successors' derived words", True)
+    padded = pad_rows(rows, most)
+    count = padded["count"]
+    status = getattr(expansion, "status", None)
+    if status is not None:
+        count = jnp.where(jnp.any(jnp.asarray(status) != 0), -1, count)
+
+    def nodes(root: Any, below: Any) -> Any:
+        return jnp.concatenate([root[:, None].astype(below.dtype), below], axis=1)
+
+    columns = {"state": nodes(states, padded["state"])}
+    if derived is not None:
+        columns["state.derived"] = nodes(_halves(derived, "derived", True), padded["derived"])
+    held = padded["schema"].shape
+    return {
+        "nodes": {"count": jnp.where(count < 0, -1, count + 1), **columns},
+        "edges": {"count": count, "src": jnp.zeros(held, jnp.int32),
+                  "dst": jnp.broadcast_to(jnp.arange(1, held[1] + 1, dtype=jnp.int32), held),
+                  "actions": {"schema": padded["schema"], "binding": padded["binding"]}},
+    }
+
+
+def _of_trees(encoder: Any, states: Any, task_ids: Any, inputs: Any, actions: Any,
+              derived: Any) -> tuple[Any, Any, Any, Any]:
+    """The states, task ids, inputs and actions of a call: a HorizonView, as the states or as an input, becomes the
+    padded rows of its trees, and so do the rows of a transition encoder with their expansion. A horizon encoder takes
+    trees alone."""
+    given = dict(inputs) if isinstance(inputs, Mapping) else {}
+    if hasattr(states, "node_offsets"):
+        if "tree" in given:
+            raise _error("the trees are given twice: as a HorizonView and as the input 'tree'")
+        states, given["tree"] = None, states
+    views = {name: value for name, value in given.items() if hasattr(value, "node_offsets")}
+    for name, view in views.items():
+        if _traced(view.node_offsets, view.edge_offsets):
+            raise _error("the offsets of a HorizonView are traced, so the number of its rows is not known: pass "
+                         "inputs={'tree': encoding.pad_rows(view, (nodes, edges))}, and its task_ids")
+        if view.task_ids is not None:
+            if task_ids is not None:
+                raise _error("the HorizonView has the task ids of the call: leave out task_ids")
+            task_ids = view.task_ids
+        most = (int(np.diff(np.asarray(x)).max(initial=0)) for x in (view.node_offsets, view.edge_offsets))
+        given[name] = pad_rows(view, tuple(_rounded(m) for m in most))
+    options = getattr(encoder, "options", None)
+    if not isinstance(options, dict) or options["horizon_mode"] is None:
+        return states, task_ids, given or inputs, actions
+    from mymyr import encoding, rl
+
+    if "tree" not in given and "tree.nodes" not in given:
+        transitions = isinstance(encoder, (encoding.FlatTransitionEncoder, encoding.FlatTransitionEffectsEncoder))
+        if states is None or not transitions:
+            raise TypeError("mymyr: encoding: a horizon encoder encodes trees: pass a HorizonView, or inputs={'tree': "
+                            "...} with encoding.pad_rows of one")
+        rows = _halves(states, "states", True)
+        own = actions is None or actions is True
+        if _traced(rows, *(() if own else (actions.offsets,))):
+            raise _error("how many successors a traced row has is not known: pass inputs={'tree': "
+                         "successor_tree(states, expansion, most)} with an expand_flat of the rows")
+        if own:
+            ids = np.zeros(rows.shape[0], np.int32) if task_ids is None else task_ids
+            actions = rl.expand(encoder.table, rows, ids, derived=derived is not None, framework="jax")
+        most = int(np.diff(np.asarray(actions.offsets)).max(initial=0))
+        states, given["tree"] = None, successor_tree(rows, actions, _rounded(most), derived=derived)
+    elif actions is not None and actions is not False:
+        raise _error("the actions of a tree are those of its edges: leave out actions")
+    return states, task_ids, given, None
 
 
 # ------------------------------------------------------------------------------------------------ the literals
@@ -1396,13 +1522,18 @@ def encode(
     ``FlatRelationEncoder.encode`` takes them (state words [N, W] words or [N, 2 W] halves, rows ``(count,
     *columns)``, a dict with an optional ``head`` and ``first`` or a ``RowRing``; int32 counts, integers, objects and
     references), arrays or tracers; a call without rows (N = 0) may leave them out. Rows have a count here, not offsets.
-    A tree given as ``{"tree": {"nodes": ..., "edges": ...}}`` supplies the states of the call: leave them out. Such a
+    A tree given as ``{"tree": {"nodes": ..., "edges": ...}}`` supplies the states of the call: leave them out. The
+    input of a horizon or transition encoder is the ``tree`` of its definition (``encoding.pad_rows`` of a HorizonView,
+    :func:`successor_tree`). Outside of traced functions it also takes the arguments of its own ``encode``: the
+    HorizonView as ``states``, or the rows of the transitions with or without their expansion. The batch has the graphs
+    of the encoder, as the batch of that definition. Such a
     schema's capacities name each collection's capacity (``collections``: by name or handle).
 
     previous: the state before each row, in the form of ``states``, for a schema that splits the goals by a previous
     state (``encoder.reads_previous``: 'goal_added_satisfied' and the other added and kept parts), at the first state of
     an episode the state itself. previous_derived: their derived words, in the form of ``derived``; the target evaluates
     them, as well as those of the rows, unless both are given."""
+    states, task_ids, inputs, actions = _of_trees(encoder, states, task_ids, inputs, actions, derived)
     actions = None if actions is False else actions
     if (drop_noops or witness_pruning) and actions is not True:
         raise _error(f"{'drop_noops' if drop_noops else 'witness_pruning'} needs actions=True")

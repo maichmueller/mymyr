@@ -431,14 +431,16 @@ def target_tuples(batch: Any) -> Any:
     and a satisfied goal, has one target and a tuple in each: the first of them, in the relation with the lowest id. -1
     past the live targets.
 
-    Raises ``ValueError`` for a schema without targets, and for horizon batches, whose targets are the states. Supports
+    Raises ``ValueError`` for a schema without targets, and for horizon batches, whose state nodes are in many tuples and
+    whose goal nodes are in a tuple per state (``goal_of_target`` gives the literals of goal targets). Supports
     JAX JIT and CUDA graph capture without device-to-host reads. A SuiteBatch gives a dict by domain (a SuiteObservation
     a tuple), with tuple indices local to each domain's batch.
     """
     if _of_suite(batch):
         return _by_domain(target_tuples, batch)
     if _options(batch)["horizon_mode"] is not None:
-        raise ValueError("mymyr: encoding: the targets of a horizon batch are its states, which are no tuples")
+        raise ValueError("mymyr: encoding: the targets of a horizon batch are its states and goals, which are no "
+                         "single tuples")
     layout = getattr(batch, "_layout", None)
     roles = target_roles(batch.schema) if layout is None else layout.target_roles
     if not hasattr(batch, "target_entity"):

@@ -67,8 +67,9 @@ enum class GoalDerivation : u8
 };
 
 /// The things that can be entities of a graph and targets of a batch: the objects, the literals of the goal, those of
-/// the subgoal levels, the ground actions, and the literals and actions of the history steps. State nodes, history
-/// steps and the auxiliary entity exist whenever a relation needs them.
+/// the subgoal levels, the ground actions, the literals and actions of the history steps, and the states of a horizon,
+/// which can be named as targets only. State nodes, history steps and the auxiliary entity exist whenever a relation
+/// needs them.
 enum class NodeKind : u8
 {
     Object,
@@ -76,6 +77,7 @@ enum class NodeKind : u8
     Subgoal,
     Action,
     History,
+    State,
 };
 
 /// A name of FlatOptions::nodes and FlatOptions::targets: a kind of node, for goals and subgoals optionally one part of
@@ -253,11 +255,12 @@ struct FlatOptions
     GoalDerivations goal_derivations = k_default_goal_derivations;
     /// What has an entity of its own. A relation starts with the node of its item when every item of it has one, so the
     /// arities depend on the options alone. nullopt: the objects, the actions (with include_actions), and what targets
-    /// name. Every graph has its objects. A goal node needs a goal relation whose literals all have nodes. Horizons fix
-    /// their nodes: nullopt there.
+    /// name. Every graph has its objects. A goal node needs a goal relation whose literals all have nodes. In a horizon
+    /// the objects and the goals can have nodes beside its states; a part of the goals is then the one at the root, the
+    /// state that all of the graph shares.
     std::optional<std::vector<NodeName>> nodes = std::nullopt;
     /// The nodes a batch lists as targets, all but the objects. `goal` is every goal, in the groups its nodes have; a
-    /// part is one group (`goal_unsatisfied`). Horizons have their state nodes as targets: empty there.
+    /// part is one group (`goal_unsatisfied`). In a horizon `state` names its state nodes, the targets of an empty list.
     std::vector<NodeName> targets{};
     /// Which goal relations carry the goal nodes; normalized to Every without goal and subgoal nodes.
     GoalNodeIn goal_node_in = GoalNodeIn::Every;
@@ -324,7 +327,7 @@ struct FlatOptions
 };
 
 /// Checks the options and returns them in normal form: nodes and targets are resolved to the names of what exists, in
-/// the order object, goal, subgoal, action, history, so that applying it again changes nothing. Throws
+/// the order object, goal, subgoal, action, history, state, so that applying it again changes nothing. Throws
 /// std::invalid_argument ("mymyr: encoding: ...") for
 /// - max_goal_level above 3;
 /// - nodes without the objects, and names of nodes or targets that repeat or share goals;
@@ -335,7 +338,8 @@ struct FlatOptions
 /// - history_max_steps, history_actions or history_order without history, history_max_steps of 0, or history together
 ///   with a horizon mode;
 /// - added goal derivations in a horizon mode other than delta, and kept ones in any horizon mode;
-/// - nodes or targets together with a horizon mode (the state nodes are the targets of a horizon);
+/// - state targets without a horizon mode; with one, nodes and targets other than states, objects and goals, added and
+///   kept parts of the goals among them, and goal_node_in = Plain with goal nodes;
 /// - the action horizon mode without action relations;
 /// - a parent, sibling or cousin relation, or a root policy other than Include, without a horizon mode;
 /// - no output, constant_labels without the Simple output, the Simple output with predicate virtual nodes or with
@@ -392,6 +396,20 @@ struct GoalNodes
 [[nodiscard]] GoalNodes goal_nodes(const FlatOptions& options, NodeKind kind) noexcept;
 /// Whether some nodes or targets of the normalized options are parts of the goals or subgoals.
 [[nodiscard]] bool has_goal_parts(const FlatOptions& options) noexcept;
+
+/// The goal literals of a goal relation of a horizon, by their truth at the root. A relation that lists the literals
+/// that hold at a node below the root can have any of them.
+struct HorizonGoals
+{
+    /// The classes that the tuples of the relation can be of.
+    GoalClasses listed = 0;
+    /// The classes all of whose literals the relation has.
+    GoalClasses whole = 0;
+};
+/// Those of the relations of `derivation` in a horizon with these options; `anchored`: the relation `[state]` of the
+/// nodes below an excluded root.
+[[nodiscard]] HorizonGoals horizon_goals(const HorizonOptions& options, GoalDerivation derivation,
+                                         bool anchored = false) noexcept;
 /// Whether the normalized options have relations, nodes or targets of an added or a kept part of the goals, outside of
 /// a horizon: the rows of such an encoding bring a previous state each (EncodeInput::previous).
 [[nodiscard]] bool reads_previous(const FlatOptions& options) noexcept;

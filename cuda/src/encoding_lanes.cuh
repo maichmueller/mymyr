@@ -53,6 +53,9 @@ __host__ __device__ constexpr u32 launch_rows(bool layered, bool live = false)
 }
 template<KernelFamily Family>
 constexpr bool k_goal_nodes = Family != KernelFamily::Cells;
+/// Whether the structured kernels of a family encode horizons.
+template<KernelFamily Family>
+constexpr bool k_horizons = Family == KernelFamily::Cells || Family == KernelFamily::HorizonNodes;
 
 /// The blocks of a live fill launch that stay to zero the tails when the live graphs need fewer: enough to keep the
 /// memory system busy, few enough that each one's sizes computation costs little.
@@ -1177,7 +1180,12 @@ cudaError_t launch_structured_counts(const EncodeParams& p, const LaunchShape& s
     const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
     const u64 shared = views + count_shared_bytes(p.context.num_virtual, q.structured_lanes);
     if (custom)
-        custom_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q, block_of<Family>(custom));
+    {
+        if constexpr (has_custom_kernels(Family))
+            custom_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q, block_of<Family>(custom));
+        else
+            return cudaErrorInvalidValue;
+    }
     else if constexpr (writes_node_sets(Family))
         return cudaErrorInvalidValue;
     else
@@ -1194,9 +1202,9 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
     cudaError_t error = shape.cleared ? cudaSuccess : launch_clear(shape, stream);
     if (error != cudaSuccess)
         return error;
-    if (writes_node_sets(Family) || runs_structured(p, Live, custom))
+    if (!has_lane_kernels(Family) || runs_structured(p, Live, custom))
         return launch_structured_counts<Family, Live>(p, shape, stream, custom);
-    if constexpr (!writes_node_sets(Family))
+    if constexpr (has_lane_kernels(Family))
     {
         bool first = true;
         for (u32 kind = 0; kind < 3; ++kind)
@@ -1238,14 +1246,17 @@ template<KernelFamily Family>
 cudaError_t launch_structured_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                                     const Definition& custom)
 {
-    if (writes_node_sets(Family) && !custom)
+    if ((writes_node_sets(Family) && !custom) || (custom && !has_custom_kernels(Family)))
         return cudaErrorInvalidValue;
     EncodeParams q = p;
     const u64 table = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
     const u64 views = custom.shared_bytes();
     u64 fixed = 0;
     if (custom)
-        fixed = EncodeKernels<Family>::custom_fill_static(p.index64);
+    {
+        if constexpr (has_custom_kernels(Family))
+            fixed = EncodeKernels<Family>::custom_fill_static(p.index64);
+    }
     else if constexpr (!writes_node_sets(Family))
         fixed = p.index64 ? static_shared(structured_fill_kernel<i64, Family>)
                           : static_shared(structured_fill_kernel<i32, Family>);
@@ -1258,7 +1269,10 @@ cudaError_t launch_structured_fills(const EncodeParams& p, const LaunchShape& sh
     const u32 blocks = std::max<u32>(1, blocks_for(p.graphs * q.structured_lanes));
     const u64 shared = views + fill_shared_bytes(p.context.num_virtual, p.context.num_relations,
                                                  q.structured_lanes, p.relation_major);
-    if (custom)
+    if constexpr (!has_custom_kernels(Family))
+        p.index64 ? structured_fill_kernel<i64, Family><<<blocks, k_block, shared, stream>>>(q)
+                  : structured_fill_kernel<i32, Family><<<blocks, k_block, shared, stream>>>(q);
+    else if (custom)
     {
         const auto& block = block_of<Family>(custom);
         const auto launch = [&]<u32 Lanes>()
@@ -1282,9 +1296,9 @@ template<KernelFamily Family, bool Live>
 cudaError_t launch_fills(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                          const Definition& custom)
 {
-    if (writes_node_sets(Family) || runs_structured(p, Live, custom))
+    if (!has_lane_kernels(Family) || runs_structured(p, Live, custom))
         return launch_structured_fills<Family>(p, shape, stream, custom);
-    if constexpr (!writes_node_sets(Family))
+    if constexpr (has_lane_kernels(Family))
     {
         bool first = true;
         for (u32 kind = 0; kind < 3; ++kind)

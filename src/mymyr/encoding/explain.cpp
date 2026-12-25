@@ -282,7 +282,10 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
                     const Relation& r = schema.relation(id);
                     if (schema.custom_relation(id))
                         return holds_node(id, of_plan);
-                    if (!(goal_classes(r.derivation.value_or(GoalDerivation::Plain)) & held))
+                    const GoalDerivation part = r.derivation.value_or(GoalDerivation::Plain);
+                    if (!((schema.has_horizon() ? horizon_goals(options.horizon, part, r.state_anchored).listed
+                                                : goal_classes(part)) &
+                          held))
                         return false;
                     signs.emplace(r.predicate, r.sign);
                     return true;
@@ -314,7 +317,7 @@ std::vector<NodePlan> node_plans(const EncodingContext& context, const EncodingS
         add("history", "the literals and actions of the history's steps", static_cast<u8>(EntityRole::HistoryTarget),
             SlotRole::HistoryTarget, target_of(NodeKind::History), "the tuples of the history", std::nullopt);
     add("state", "the states of the horizon", static_cast<u8>(EntityRole::State), SlotRole::State,
-        {std::string(to_string(TargetGroup::State))}, "the horizon's states", std::nullopt);
+        target_of(NodeKind::State), "the horizon's states", std::nullopt);
     add("predicate", "the predicates with a tuple", static_cast<u8>(EntityRole::PredicateVirtual), SlotRole::Predicate,
         {}, "predicates", predicates);
     if (program)

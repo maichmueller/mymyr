@@ -3282,15 +3282,15 @@ MYMYR_HD u32 fill_goal_cell(const InstanceView& v, const Cell& c, const RowInput
 
 /// The nodes of the literals of node cell `c` in this graph, one after the other: `step` writes the next literal's
 /// objects, reference and truth. The slot literals ascend with their objects, and the constant literals are merged into
-/// them.
-template<u32 Rows>
+/// them. `Words`: where the slot literals are read (GoalCellWords, or HorizonGoalWords of horizon.hpp).
+template<u32 Rows, class Words = GoalCellWords<Rows>>
 struct GoalNodeWalk
 {
     const InstanceView& v;
     const Cell& c;
     const RowInput& in;
     GoalWords goal;
-    GoalCellWords<Rows> words;
+    Words words;
     ConstantRange constants;
     const i32* table;
     const u64* state;
@@ -3306,8 +3306,11 @@ struct GoalNodeWalk
     bool changed = false;  // since the previous state
 
     MYMYR_HD GoalNodeWalk(const InstanceView& view, const Cell& cell, const RowInput& input)
-        : v(view), c(cell), in(input), goal(goal_words(view, input)),
-          words(goal_cell_words<Rows>(cell, goal, input)),
+        : GoalNodeWalk(view, cell, input, goal_cell_words<Rows>(cell, goal_words(view, input), input))
+    {
+    }
+    MYMYR_HD GoalNodeWalk(const InstanceView& view, const Cell& cell, const RowInput& input, const Words& cell_words)
+        : v(view), c(cell), in(input), goal(goal_words(view, input)), words(cell_words),
           constants(constant_range<Rows, true>(cell, goal, input)),
           table(goal_op_derived(cell.op) ? view.derived_args : view.slot_args),
           state(goal_op_derived(cell.op) ? input.derived : input.atoms),

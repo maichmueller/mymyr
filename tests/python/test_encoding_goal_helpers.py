@@ -174,7 +174,7 @@ def test_the_targets_of_a_horizon_are_its_states():
     assert mask.all() and len(mask) == len(view.nodes)
     with pytest.raises(ValueError, match="no targets 'goal': its targets are 'state'"):
         encoding.target_mask(batch, "goal")
-    with pytest.raises(ValueError, match="no goal targets: its schema's targets are none"):
+    with pytest.raises(ValueError, match="no goal targets: its schema's targets are 'state'"):
         encoding.goal_of_target(batch, np.zeros(3, int))
 
 

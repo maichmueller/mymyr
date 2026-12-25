@@ -1028,9 +1028,12 @@ public:
     /// are: the auxiliary entity, nothing (Arity0), or no relation (Omit).
     explicit EncodingSpec(Nullary nullary = Nullary::Auxiliary);
     /// The definition of the built-in catalog of `options`: binding it unchanged gives the schema
-    /// EncodingSchema::create gives for the options (same relations, ids and fingerprint). Throws std::invalid_argument
-    /// for invalid options, a horizon (a horizon has no definition form), and physical options that differ from their
-    /// defaults (they are the encoder's: see PhysicalOptions).
+    /// EncodingSchema::create gives for the options (same relations, ids and fingerprint). With a horizon mode it is a
+    /// definition over the rows of a tree, the input `tree` (EncodingSpec::tree): its relations have the names and the
+    /// tuples of the horizon encoder's, over the node sets `tree` (the states), `goal` and `subgoal`. Throws
+    /// std::invalid_argument for invalid options, a horizon with predicate virtual nodes or with subgoal levels whose
+    /// repeated literals are placed at one of them, and physical options that differ from their defaults (they are the
+    /// encoder's: see PhysicalOptions).
     [[nodiscard]] static EncodingSpec preset(const FlatOptions& options);
     /// The definition that `canonical` (SpecProgram::canonical) serializes, frozen. Throws std::invalid_argument for a
     /// malformed text, a format it does not know and a definition that the builder would refuse (including cyclic or
@@ -1059,7 +1062,8 @@ public:
     /// `keep_last` at least 1.
     [[nodiscard]] Rows rows(std::string_view name, u32 keep_last = k_keep_all, bool optional = false);
     /// The rows `<name>.nodes` and `<name>.edges` of a tree. Without `root` the root is no item: `nodes` is the view
-    /// without it, and a reference to it names nothing.
+    /// without it, and a reference to it names nothing. Declaring a tree again, or that of a horizon's preset, returns
+    /// it.
     [[nodiscard]] Tree tree(std::string_view name = "tree", bool root = true);
 
     /// A node set with one entity per item of `each`: facts and literals (their conjunctions included), actions, or the
@@ -1131,6 +1135,8 @@ public:
 
 private:
     explicit EncodingSpec(std::shared_ptr<detail::SpecState> state) : m_state(std::move(state)) {}
+    /// The preset of the normalized options of a horizon.
+    [[nodiscard]] static EncodingSpec tree_preset(const FlatOptions& options);
     /// Gives every tuple of a relation over an event log a target entity of its own in front.
     void tuple_targets(const RelationHandle& relation, std::string_view group);
     std::shared_ptr<detail::SpecState> m_state;

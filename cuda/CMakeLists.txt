@@ -94,7 +94,7 @@ target_sources(mymyr_cuda PRIVATE src/state_space.cu src/state_space.cpp)
 # IW over task tables (cuda/multi_iw.hpp: the searches grouped by instance)
 target_sources(mymyr_cuda PRIVATE src/multi_iw_table.cpp)
 # the relational encoder on the device: its context, scratch and kernels (cuda/encoding.hpp)
-target_sources(mymyr_cuda PRIVATE src/encoding.cpp src/encoding_prepared.cpp src/encoding.cu src/encoding_goal_nodes.cu src/encoding_previous.cu src/encoding_sets.cu src/encoding_previous_sets.cu src/encoding_links.cu src/encoding_literals.cu src/encoding_horizon.cu src/encoding_space_horizon.cu src/encoding_rows.cu src/encoding_stream.cpp src/encoding_collate.cpp src/encoding_collate.cu)
+target_sources(mymyr_cuda PRIVATE src/encoding.cpp src/encoding_prepared.cpp src/encoding.cu src/encoding_goal_nodes.cu src/encoding_previous.cu src/encoding_sets.cu src/encoding_previous_sets.cu src/encoding_links.cu src/encoding_horizon_nodes.cu src/encoding_literals.cu src/encoding_horizon.cu src/encoding_space_horizon.cu src/encoding_rows.cu src/encoding_stream.cpp src/encoding_collate.cpp src/encoding_collate.cu)
 # the Weisfeiler-Leman refinement of encoded batches (cuda/wl.hpp)
 target_sources(mymyr_cuda PRIVATE src/wl.cpp src/wl.cu)
 # task suites (several domains) on the device: the suite expand and the domain split of a batch
@@ -108,7 +108,7 @@ target_sources(mymyr_cuda PRIVATE src/row_goals.cu src/row_goals.cpp)
 set_source_files_properties(src/numeric.cu src/row_goals.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
 # Most of what the encode kernels write is read by later kernels, not by the encoder: their global stores are
 # cache-streaming (evict-first), which leaves the L2 to the rows and to the kernels around an encode.
-set_source_files_properties(src/encoding.cu src/encoding_goal_nodes.cu src/encoding_previous.cu src/encoding_sets.cu src/encoding_previous_sets.cu src/encoding_links.cu PROPERTIES COMPILE_OPTIONS "-Xptxas=-dscm=cs")
+set_source_files_properties(src/encoding.cu src/encoding_goal_nodes.cu src/encoding_previous.cu src/encoding_sets.cu src/encoding_previous_sets.cu src/encoding_links.cu src/encoding_horizon_nodes.cu PROPERTIES COMPILE_OPTIONS "-Xptxas=-dscm=cs")
 set_target_properties(mymyr_cuda PROPERTIES
     CUDA_STANDARD 23
     CUDA_STANDARD_REQUIRED ON

@@ -767,7 +767,10 @@ constexpr const char* k_unsatisfied_at_doc =
     " unsatisfied_at: with horizon_mode 'full', where the unsatisfied goal relations list the goal literals that do "
     "not hold: 'root' at the root alone, which shows the whole goal once (the satisfied relations show at every node "
     "which of it holds there; with root_policy 'exclude' the graph has the root's unsatisfied goals without a state), "
-    "'states' at every node. A horizon has its state nodes as entities and targets and takes no `nodes` and `targets`.";
+    "'states' at every node. A horizon always has its state nodes. `nodes` can add those of the goals and subgoals: one "
+    "node per literal for the whole graph, in the tuples of every state that list it, behind the state; "
+    "'goal_satisfied' and 'goal_unsatisfied' are then the goals that hold and do not hold at the root. `targets` can "
+    "name them and 'state', the candidate states; without `targets` a horizon has the targets 'state'.";
 
 /// Which options of the horizon a class that is built from a table takes, and their defaults: EncodingSchema takes
 /// them all and none is required; FlatRelationEncoder takes none; FlatHorizonEncoder requires `horizon_mode`;

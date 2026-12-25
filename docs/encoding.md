@@ -59,8 +59,8 @@ Every encoder is built from a `Task`, a `TaskHandle` or a one-domain `rl.TaskTab
 | Option | Values | Default | What it changes |
 |---|---|---|---|
 | `goal_derivations` | a collection of `'plain'`, `'satisfied'`, `'unsatisfied'`, `'added_satisfied'`, `'added_unsatisfied'`, `'kept_satisfied'`, `'kept_unsatisfied'` | `('satisfied', 'unsatisfied')` | which [goal relations](#goals) a predicate has |
-| `nodes` | a collection of the [node names](#nodes-and-targets), or `None` | `None`: the objects, the actions of `include_actions` and what `targets` names | which items have an entity of their own |
-| `targets` | a collection of the node names but `'object'` | `()` | which of these entities the batch lists as targets |
+| `nodes` | a collection of the [node names](#nodes-and-targets), or `None` | `None`: the objects, the actions of `include_actions` (not in a horizon) and what `targets` names | which items have an entity of their own |
+| `targets` | a collection of the node names but `'object'`, and `'state'` in a horizon | `()`; `('state',)` with a horizon | which of these entities the batch lists as targets |
 | `goal_node_in` | `'every'`, `'plain'` | `'every'` | whether a goal's node is in [every relation of the goal](#nodes-and-targets) or in the plain one alone |
 | `max_goal_level` | 0 to 3 | 0 | the [subgoal](#subgoals) levels beyond the goal |
 | `repeated_literals` | `"every"`, `"lowest"`, `"highest"` | `"every"` | placement of literals listed at several goal levels |
@@ -102,11 +102,12 @@ raises `ValueError` naming the allowed ones, an option a class does not take `Ty
   `include_actions`, history items without `history`, goals whose [part](#nodes-and-targets) has no relation), targets
   without nodes, and two names for the same goals; `goal_node_in='plain'` with divided goals; `history_max_steps`,
   `history_actions` or `history_order` without `history`;
-- in a horizon mode, kept derivations, and added ones unless the mode is `delta`; `nodes` or `targets` together with a
-  horizon mode (the state nodes of a horizon are its targets); `history` together with a horizon mode; the action
-  horizon mode without `include_actions`; `parent_relation`, `sibling_relation`, `cousin_relation` or a `root_policy`
-  other than `include` without a horizon mode; a horizon mode over a domain with fluent numeric functions, whatever
-  `include_numeric` says;
+- in a horizon mode, kept derivations, and added ones unless the mode is `delta`; `nodes` or `targets` other than
+  states, objects, goals and subgoals, added parts of the goals among them ([goal nodes of a
+  horizon](#goal-nodes-of-a-horizon)), and `goal_node_in='plain'` with goal nodes; `state` targets without a horizon
+  mode; `history` together with a horizon mode; the action horizon mode without `include_actions`; `parent_relation`,
+  `sibling_relation`, `cousin_relation` or a `root_policy` other than `include` without a horizon mode; a horizon mode
+  over a domain with fluent numeric functions, whatever `include_numeric` says;
 - `statics='shared'` together with a horizon mode or with the `'simple'` output; no `outputs`; `constant_labels`
   without the `'simple'` output, with a definition (`spec=`), or for a table whose instances have no common constants;
   the `'simple'` output with `predicate_virtual_nodes` or `entity_arrays='auto'`; and, without the `'relations'` output,
@@ -333,7 +334,8 @@ or JAX batch it is a bound that the shapes give: the extent of `relation_args`, 
 relation without arguments. An index without a tuple has relation 0 and the last live graph, and a target past the live
 ones the tuple -1. The tuples of [shared static blocks](#shared-statics) have no index. A goal node that stands in
 several relations, in `[+]on[g]` and `[+]on[g][sat]` say, stands for its first tuple in the order of the batch.
-`target_tuples` raises `ValueError` for a batch without targets and for a horizon batch, whose targets are states.
+`target_tuples` raises `ValueError` for a batch without targets and for a horizon batch, whose targets, states and
+goals, are in many tuples.
 
 Per-graph object sizes are already `batch.num_objects`; the source of each relation is `batch.schema.relation_lanes`
 ([Lanes](#lanes)).
@@ -1147,12 +1149,13 @@ graph (`[G, ...]`, or one row for all graphs) and replace the instance's goal an
 raise `ValueError` naming the graph (`graph 3 of the horizon has no nodes`, `edge 2 of graph 0 of the horizon has an
 endpoint outside the graph's nodes`, `node 1 of graph 2 sets an atom bit its instance does not have`).
 
-**State entities.** The graph has an entity of role 7 (`state`) per node, after the objects and the auxiliary entity
-and before the predicate virtual nodes. Its `entity_ref` is the **graph-local node index** `k`, so the node is row
-`horizon.node_offsets[g] + entity_ref` of the view's `nodes`, whatever the layout or the graph's place in the batch.
-Names are `target:k` (`encoder.entity_names`). The nodes that are candidates for a model's choice (`target_group` 4)
-are all state entities under `root_policy='include'` and all but the root otherwise; the batch lists them in
-`target_entity`, so the schema has targets (the capacity form needs `targets`).
+**State entities.** The graph has an entity of role 7 (`state`) per node, after the objects, the auxiliary entity and
+the [goal nodes](#goal-nodes-of-a-horizon) and before the predicate virtual nodes. Its `entity_ref` is the **graph-local
+node index** `k`, so the node is row `horizon.node_offsets[g] + entity_ref` of the view's `nodes`, whatever the layout
+or the graph's place in the batch. Names are `target:k` (`encoder.entity_names`). The nodes that are candidates for a
+model's choice (`target_group` 4) are all state entities under `root_policy='include'` and all but the root otherwise;
+the batch lists them in `target_entity` unless `targets` names other nodes, so the schema has targets (the capacity form
+needs `targets`).
 
 **Root policies.** `include` (the default) makes the root node 0 a state entity and a target candidate. `encode_only`
 gives it a state entity but does not list it as a target. `exclude` has no state entity for the root: the graph's
@@ -1209,6 +1212,34 @@ view = encoding.HorizonView(
 horizon = encoding.FlatHorizonEncoder(task, horizon_mode="full", parent_relation=True)
 horizon_batch = horizon.encode(view)
 assert horizon.entity_names(horizon_batch, 0)[-n - 1:] == [f"target:{k}" for k in range(n + 1)]
+```
+
+### Goal nodes of a horizon
+
+`nodes` and `targets` give the goals and subgoals of a horizon [nodes of their own](#nodes-and-targets), as in the flat
+encoder: `targets=("goal", "state")` makes both the goals and the candidate states targets, `targets=("goal",)` the
+goals alone, and `nodes=("object", "goal")` gives them nodes that are no targets. A graph has **one node per literal**,
+whichever of its states list it, with the literal key as `entity_ref`:
+
+- Every tuple of the literal starts with the state and the node, `[+]on[g][sat](state, goal, a, b)`, and with the node
+  alone where the relation has no state (`exclude`). The goals that hold at a state are thus the edges from the state
+  to the goals of the graph.
+- The node belongs to the whole graph, so its part is the one at the **root**: `goal_unsatisfied` is a goal that is open
+  at the root, whichever node below reaches it. The parts of the relations stay those of each state. The added parts
+  are relations between a state and its root and no part of a node.
+- A relation has the nodes when every literal it can list has one. The satisfied relation of a `full` horizon lists the
+  goals that hold at any of its states, also ones that are open at the root, and needs the nodes of all goals; with
+  `nodes=("object", "goal_unsatisfied")` only the relation of the root's open goals has them. Nodes that would be in no
+  relation are refused.
+- The goal nodes come before the states, and the targets are in the order of their entities: the goals, the subgoals,
+  the states. `target_mask(batch, "state")` tells them apart, and `goal_of_target` gives the keys of the goals.
+
+```python
+goal_tree = encoding.horizon(rl.as_table(task), task.encode([task.initial_state]), depth=1)
+goal_horizon = encoding.FlatHorizonEncoder(task, horizon_mode="full", targets=("goal", "state"))
+goal_batch = goal_horizon.encode(goal_tree)
+states = encoding.target_mask(goal_batch, "state")
+assert states.sum() == len(goal_tree.nodes) and encoding.target_mask(goal_batch, "goal").sum() > 0
 ```
 
 ### Building horizons
@@ -1300,7 +1331,7 @@ successor, in the order of `rl.expand`. `FlatTransitionEncoder` is the `full` mo
 `FlatTransitionEffectsEncoder` the `delta` mode, each successor with what it adds to and deletes from its state (a
 self-loop, or any transition that changes nothing, has no tuples). By default the state is not encoded as an entity
 (`root_policy='exclude'`: its facts are the plain relations). The goal and action options are those of the horizon
-encoder; the horizon mode is fixed.
+encoder, [goal nodes](#goal-nodes-of-a-horizon) included; the horizon mode is fixed.
 
 `encoder.encode(states, task_ids=None, *, derived=None, goals=None, actions=None, subgoals=None, framework=None,
 threads=1, pool=None, capacities=None)` takes the parent states: the expansion is made here (on the pool), or given as
@@ -1363,8 +1394,48 @@ tensors; other forms raise `ValueError` before anything is enqueued.
 The device refuses horizons and transitions of a numeric table (`"... do not encode numeric state rows"`) and the
 Simple graph of a horizon (`"the device does not encode Simple horizons"`). `BatchedEnv.encode_transitions` encodes the
 rows of an environment ([rl.md](rl.md)). The [torch op](#the-torch-op) takes node and edge offsets, endpoints and
-labels, or parent rows with `action_succ` and expansion labels to build the transitions; the JAX FFI refuses horizons
-and transitions because it has no node-offset or edge operands.
+labels, or parent rows with `action_succ` and expansion labels to build the transitions, and the JAX function [padded
+trees](#horizons-and-transitions-inside-jax).
+
+### Horizons and transitions inside JAX
+
+`mymyr.encoding.jax.encode` takes a horizon or transition encoder and encodes the [definition of its
+options](#rows-that-refer-to-each-other), `EncodingSpec.preset(...)`, on the CPU and on CUDA. The graphs are those of
+the encoder; the batch is that of the definition, whose node set `batch.nodes("tree")` has the entities of the states.
+A compiled function needs shapes that do not depend on values, so it takes the trees as padded rows:
+
+- a view: `inputs={"tree": encoding.pad_rows(view, (nodes, edges))}`, with `task_ids=view.task_ids`;
+- the transitions of rows: `ej.successor_tree(rows, expansion, most)` makes the trees from the rows and their
+  `mymyr.rl.jax.expand_flat`, for at most `most` successors of a row. A row with more, and an expansion that
+  overflowed, set `invalid_input`.
+
+`capacities["collections"]` holds the room of each node set by its name, `tree` with one entry per state entity. Outside
+of compiled functions `ej.encode(encoder, view)` and `ej.encode(transitions, rows, task_ids)` take the arguments of the
+encoder's own `encode`.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+import mymyr.encoding.jax as ej
+from mymyr.rl.jax import expand_flat
+
+gripper = mymyr.Task.from_text("tests/data/tasks/gripper__prob05.txt")
+moves = encoding.FlatTransitionEncoder(gripper, targets=("goal", "state"))
+parents = np.asarray(gripper.encode([gripper.initial_state]))
+expected = moves.encode(parents)
+room = dict(entities=256, args=2048, targets=64, collections={"goal": 64, "tree": 64})
+
+
+@jax.jit
+def of_transitions(rows):
+    reached = expand_flat(rl.as_table(gripper), rows, capacity=64)
+    return ej.encode(moves, inputs={"tree": ej.successor_tree(rows, reached, 32)}, capacities=room)
+
+
+found = of_transitions(jnp.asarray(parents.view(np.uint32)))
+assert int(found.overflow) == 0 and found.sizes["targets"] == len(expected.target_entity)
+assert np.array_equal(np.asarray(found.relation_args)[: found.sizes["args"]], expected.relation_args)
+```
 
 ## The HGraph view
 
@@ -2132,13 +2203,30 @@ padded = encoding.pad_rows(below, (len(below.nodes), len(below.edge_src)))   # w
 assert np.array_equal(searching.encode(inputs={"tree": padded}).relation_args, grown.relation_args)
 ```
 
-Every relation of a [horizon encoder](#horizons-and-transitions) can be written this way, for each mode and root policy.
-The horizon encoders are the fast path of those forms.
+**The horizon encoders as definitions.** `EncodingSpec.preset(horizon_mode=..., ...)` is the definition of a [horizon
+encoder](#horizons-and-transitions) over the input `tree`, for each mode, root policy and nullary policy, with kin
+relations, subgoal levels and [goal nodes](#goal-nodes-of-a-horizon). It gives the graphs of the encoder with the same
+options: the same relation names and tuples, entities and targets. Its node sets are `nodes["tree"]`, the states, and
+`nodes["goal"]` and `nodes["subgoal"]` where the options name them, and `input.tree()` returns the handles of the tree,
+so declarations extend it:
+
+```python
+judged = encoding.EncodingSpec.preset(horizon_mode="full", root_policy="encode_only", targets=("goal", "state"))
+below_root = judged.input.tree()
+left = judged.goal.facts("on", 1, arity=2).false_in(below_root.state)        # the open goals of every node
+judged.relation("open_on", left, judged.nodes["tree"][left] + judged.nodes["goal"][left])
+judging = encoding.FlatRelationEncoder(blocks, spec=judged)
+assert judging.encode(inputs={"tree": below}).relation("open_on").counts()[0] > 0
+```
+
+The horizon encoders are the fast path of these definitions and take what they do not say: predicate virtual nodes,
+subgoal levels with `repeated_literals` other than `"every"`, and the Simple graph.
 
 **On devices** a view [built on the device](#horizons-on-the-device) is taken as it is, exact and with capacities. The
 JAX function takes the tree as padded rows, `encode(encoder, inputs={"tree": {"nodes": ..., "edges": ...}})`,
-and the torch op the operands of its two inputs: `encoding.pad_rows(view, (nodes, edges))` gives them from a view. A tree without a node has no root: the host raises `ValueError`, and a call of device arrays
-reports the row as invalid.
+and the torch op the operands of its two inputs: `encoding.pad_rows(view, (nodes, edges))` gives them from a view. In
+JAX a [horizon or transition encoder](#horizons-and-transitions-inside-jax) takes the same trees. A tree without a node
+has no root: the host raises `ValueError`, and a call of device arrays reports the row as invalid.
 
 ### The states after the actions
 
@@ -2300,7 +2388,7 @@ print(nodes.source, nodes.max_nodes)                        # the goal literals 
 | Tables | a `Task` or `TaskTable` of one domain; `SuiteEncoder(suite, spec=definition)` binds it to every domain of a suite | |
 | Outputs | the relation arrays and the node sets, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph with its `constant_labels` and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
 | Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
-| Encoders | `FlatRelationEncoder`, `SuiteEncoder` | horizons, transitions and the Simple encoder (they take no definition) |
+| Encoders | `FlatRelationEncoder`, `SuiteEncoder` | the horizon, transition and Simple encoders take no definition; the definition of a horizon is a preset with `horizon_mode` |
 | Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and node set arrays |
 
 A definition may extend a preset that [compares the goals with the previous
@@ -2310,8 +2398,8 @@ state](#goals-newly-reached-and-undone): its calls take `previous=`, and it can 
 `encoder.reads_goals` (the goals of the rows, with `goal_complete` in the batch), `encoder.reads_previous`,
 `encoder.reads_actions` and `encoder.has_targets`.
 
-The horizon, transition, numeric and shared-static presets keep their own paths. A definition encodes numeric tasks
-as well, but holds no numeric relations: one that extends a preset of a numeric domain is refused unless the preset
+The horizon and transition encoders and the numeric and shared-static presets keep their own paths. A definition
+encodes numeric tasks as well, but holds no numeric relations: one that extends a preset of a numeric domain is refused unless the preset
 has `include_numeric=False`.
 
 ### Sizes and capacities
@@ -2556,7 +2644,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Refused |
 | Shared static blocks | Yes, including streams and collation | Refused |
 | Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output on classical tables; the rows of an expansion also in device row streams | Yes, for the same tables |
-| Horizons, rooted horizons, transitions | Yes, classical relational output | Refused |
+| Horizons, rooted horizons, transitions | Yes, classical relational output | Yes, as the [definitions](#rows-that-refer-to-each-other) of their options over padded trees; predicate virtual nodes and `repeated_literals` other than `"every"` with subgoal levels refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
 | Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2` |
 
@@ -3073,10 +3161,9 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   input. The lookup of literals is the FFI target `mymyr_literal_slots`, which takes any flat encoder, also one that the
   encode targets refuse. `literal_masks` needs an explicit `num_layers` with `layers` and makes masks with
   `fixed='decide'`; constant literals are made on the host.
-- **What it encodes.** What [the device encodes](#what-the-device-encodes) but numeric tables, the Simple graph,
-  horizons and transitions, on both platforms: the rows with their goals, subgoal layers, history steps and actions
-  (without `actions=` the action relations have no tuples). Horizons and transitions are refused, since the FFI operand
-  list has no node offsets or edges: outside `jax.jit`, `encoder.encode` takes them as JAX arrays. A call encodes the
+- **What it encodes.** What [the device encodes](#what-the-device-encodes) but numeric tables and the Simple graph, on
+  both platforms: the rows with their goals, subgoal layers, history steps and actions (without `actions=` the action
+  relations have no tuples), and [horizons and transitions](#horizons-and-transitions-inside-jax). A call encodes the
   rows of one domain, so a `SuiteEncoder` raises `ValueError`: encode a domain's rows with
   `suite_encoder.encoders[d]`, or give the suite encoder to `mymyr.rl.jax.Env(observation=)`, which groups the rows. A
   schema or input the device refuses raises `ValueError` (`mymyr: encoding: ...`) when the function is traced. Where an
