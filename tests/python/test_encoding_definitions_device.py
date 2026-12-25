@@ -97,6 +97,53 @@ def test_a_definition_that_reads_only_actions_beside_its_preset_equals_the_host(
     same_batch(host, encoder.encode(actions=True, capacities=needed(host), **device_given))
 
 
+def test_rows_that_the_device_does_not_encode_are_refused():
+    """Definitions whose rows refer to each other, and the forms of rows that the host alone takes."""
+    dev = gpu()
+    task = two_rooms()
+    words = to_device(np.asarray(task.encode([task.initial_state])), dev)
+    count, place = (torch.tensor(x, dtype=torch.int32, device=dev) for x in ([1], [[0]]))
+
+    def linked(declare):
+        spec = encoding.EncodingSpec()
+        declare(spec, spec.input.rows("log"))
+        return FlatRelationEncoder(task, spec=spec)
+
+    def named(spec, log):
+        entry = spec.entities("entry", log)
+        spec.relation("before", log, entry[log.item] + entry[log.ref("before", log)])
+
+    def held(spec, log):
+        now = log.states("state").facts("free", arity=1)
+        spec.relation("free", now, now.objects)
+
+    def left(spec, log):
+        gone = spec.state.facts("free", arity=1).false_in(spec.actions.after)
+        spec.relation("taken", gone, gone.objects)
+
+    for declare, inputs in ((named, {"log": {"count": count, "before": place}}),
+                            (held, {"log": {"count": count, "state": words[:, None]}}), (left, {})):
+        encoder = linked(declare)
+        capacities = {"graphs": 1, "entities": 64, "args": 64}
+        if encoder.schema.spec.nodes:
+            capacities["collections"] = dict.fromkeys(encoder.schema.spec.nodes, 4)
+        for room in ({}, {"capacities": capacities}):
+            with pytest.raises(ValueError, match="mymyr: .* the device does not encode this definition"):
+                encoder.encode(words, inputs=inputs, actions=encoder.reads_actions or None, **room)
+        with pytest.raises(ValueError, match="mymyr: .* the device does not encode this definition"):
+            encoder.device_stream(2, **({"input_shapes": {"log": 1}} if inputs else {"actions": 8}))
+
+    def plain(spec, log):
+        spec.entities("entry", log, fields={"at": log.field("at")})
+
+    encoder = linked(plain)
+    ring = encoding.RowRing(count, count - 1, count, at=place)
+    ragged = {"offsets": torch.tensor([0, 1], dtype=torch.int32, device=dev), "at": place[0]}
+    for value in (ring, ragged):
+        with pytest.raises(ValueError, match="mymyr: .* the input 'log' .* the device does not encode"):
+            encoder.encode(words, inputs={"log": value})
+
+
 # ------------------------------------------------------------------------------------------------ the operator
 
 
