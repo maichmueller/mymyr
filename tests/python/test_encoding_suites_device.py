@@ -426,7 +426,7 @@ def test_bounded_labels_preserve_raw_overflow_and_allocate_no_successors(monkeyp
     live = torch.ones(1, dtype=torch.int64, device=device)
 
     def expand(table, states, task_ids, **outputs):
-        assert "succ" not in outputs
+        assert outputs.get("succ") is None
         outputs["status"].fill_(1)
         outputs["offsets"].copy_(torch.tensor([0, 1, 100], dtype=torch.int32, device=device))
         return {}
