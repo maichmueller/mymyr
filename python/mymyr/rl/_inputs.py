@@ -169,7 +169,8 @@ class ExternalInput:
     (state words [N, W]; rows ``{"count": [N], column: [N, K, ...], ...}``, or for one column of objects ``(count [N],
     objects [N, K, arity])``, or a ``RowRing``, with signed masks as ``{"pos", "neg", "derived_pos", "derived_neg"}``
     of ``[N, K, words]`` and bindings as ``{"schema": [N, K], "binding": [N, K, B]}``, or a :class:`Trace`), row ``i``
-    for environment ``i`` (rows by offsets have no row per environment: pass padded ones).
+    for environment ``i`` (rows by offsets have no row per environment: pass the padded ones of
+    ``mymyr.encoding.pad_rows``).
 
     The torch and host environments read ``value`` at every observation, so the producer writes into these arrays in
     place before each step (on a device on the environments' stream: the encoding depends on the producer's work in
