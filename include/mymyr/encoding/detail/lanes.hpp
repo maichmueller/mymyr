@@ -1191,6 +1191,17 @@ MYMYR_HD u32 lowest_bit64(u64 x)
 #endif
 }
 
+/// Sets a word that several lanes may set to the same value at the same time: a relaxed atomic store, which in PTX is a
+/// volatile one.
+MYMYR_HD void store_shared(u32& word, u32 value)
+{
+#if defined(__CUDA_ARCH__)
+    *static_cast<volatile u32*>(&word) = value;
+#else
+    __atomic_store_n(&word, value, __ATOMIC_RELAXED);
+#endif
+}
+
 /// Word `w` of the bit range [lo, hi) (lo < hi) of `words`, with the bits outside the range cleared.
 MYMYR_HD u64 range_word(const u64* words, u32 w, u32 lo, u32 hi)
 {
@@ -2594,7 +2605,7 @@ MYMYR_HD GraphTotals count_graph_group_into(const Group& grp, const InstanceView
         {
             const u32 p = v.relation_virtual[c.relation];
             if (p != k_no_virtual)
-                virtual_scratch[p] = 1;
+                store_shared(virtual_scratch[p], 1);  // the relations of a predicate may be other lanes' cells
         }
     }
     if (virtual_nodes)
