@@ -261,7 +261,8 @@ void compare(const Batch& batch, const Config& config, encoding::Layout layout, 
         compare_rows<I, ed::k_row_layers>(batch, config, layout, lanes);
 }
 
-class EncodingLaneCorpus : public ::testing::TestWithParam<u32> {};
+/// The case of the corpus, and the quarter of the option flags.
+class EncodingLaneCorpus : public ::testing::TestWithParam<std::tuple<u32, u32>> {};
 
 TEST_P(EncodingLaneCorpus, EverySupportedOptionEqualsThePlainForms)
 {
@@ -270,9 +271,10 @@ TEST_P(EncodingLaneCorpus, EverySupportedOptionEqualsThePlainForms)
              {"logistics00", "probLOGISTICS-6-1"}, {"visitall", "test_problem"}, {"delivery", "test_problem"},
              {"blocks_flags", "p01"}, {"relay", "p01"}})
         cases.push_back({"additional", table_of(domain, {problem}), true});
-    const auto& c = cases[GetParam()];
+    const auto [which, quarter] = GetParam();
+    const auto& c = cases[which];
     const auto batch = make_batch(c.table, 33, c.walk, 13);
-    for (u32 flags = 0; flags < 256; ++flags)
+    for (u32 flags = 64 * quarter; flags < 64 * (quarter + 1); ++flags)
         for (u32 goals = 0; goals < 8; ++goals)
             for (u32 targets = 0; targets < 4; ++targets)
             {
@@ -309,7 +311,8 @@ TEST_P(EncodingLaneCorpus, EverySupportedOptionEqualsThePlainForms)
                 }
             }
 }
-INSTANTIATE_TEST_SUITE_P(Corpus, EncodingLaneCorpus, ::testing::Range(u32{0}, u32{11}));
+INSTANTIATE_TEST_SUITE_P(Corpus, EncodingLaneCorpus,
+                         ::testing::Combine(::testing::Range(u32{0}, u32{11}), ::testing::Range(u32{0}, u32{4})));
 
 TEST(EncodingLaneGroups, GoalNodesEqualThePlainForms)
 {
