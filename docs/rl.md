@@ -2246,15 +2246,19 @@ row mapping `"env"`, the task mapping `"row"`, the dtypes, the device and the ti
   `"timestamp"` (the episode's step counter when it was taken, invalid actions included). A column of literals
   (`signed_masks`) takes `"effects"`: `pos` the atoms the transition made true and `neg` those it made false, in
   the state words of the environment's task (no derived masks). A column of actions (`bindings`) takes
-  `"action"`: the transition's label. With both, a recorder feeds an event log declared by `event_relations`, under
-  names of its own or the history relations' (`EventNames.history()`). `words=True` stores the pre-step state words and
+  `"action"`: the transition's label. A column of [states](encoding.md#rows-that-refer-to-each-other) takes `"state"`:
+  the state before the transition. With effects and actions, a recorder feeds an event log declared by `event_relations`, under
+  names of its own or the history relations' (`EventNames.history()`). `words=True` (or a `"state"` column, which shares
+  their storage) stores the pre-step state words and
   `action=True` the label (schema id and binding, `-1` past the arity) that the step emitted; the JAX environment then
   emits the bindings even with `labels=False`. The arrays are in the ring layout: `count` [N], `head` [N] (the
   physical slot of the oldest item) and per column `[N, H, ...]`, logical item `j` at slot `(head + j) % H`; a full
   ring overwrites its oldest item without moving the others, and the encoder numbers items by their logical position
   in the window (the `entity_ref` of its node), never by physical slot.
-- **`rl.ExternalInput(value)`** (any input): arrays the caller produces, in the form the encoder takes, a row per
-  environment. The torch and host environments read `value` at every observation: the producer writes into it in
+- **`rl.ExternalInput(value)`** (any input): arrays the caller produces, padded or a `RowRing`, a row per environment.
+  Rows with [references](encoding.md#rows-that-refer-to-each-other) come this way: the notes of a planner about its
+  actions and goals, or the padded nodes and edges of a [tree](encoding.md#trees), one provider for each of its two
+  inputs. The torch and host environments read `value` at every observation: the producer writes into it in
   place before each step (on a device on the environments' stream, so the encoding depends on it in stream order and
   captures with it). The JAX environment is functional and takes them with each call (`inputs=` of `reset`,
   `reset_where`, `step` and `observation`; attach `ExternalInput()` without arrays), keyed by the input's handle (of
@@ -2282,7 +2286,7 @@ from a saved state treat them like the environment's own state; both backends ru
 that does not donate its state (`donate_argnums`) leaves the old leaves alive, so XLA copies the aliased ones before
 the call; inside `lax.scan` the carry is updated in place. An environment records at most four inputs of rows.
 
-**Bytes per environment.** A recorder keeps `12 + H * (8 * words [words=True] + 16 * words [an effects field] +
+**Bytes per environment.** A recorder keeps `12 + H * (8 * words [words=True or a state field] + 16 * words [an effects field] +
 4 * (1 + label_width) [action=True or an action field] + 4 [a clock or age field] + 4 [a timestamp field])` bytes
 (`TransitionRecorder.bytes_per_env`); the environment adds 4 for the task its providers' state is numbered by,
 `8 * words` for the previous words (with a `PreviousObservation` or a recorder of words or effects) and 4 for the
@@ -2307,7 +2311,8 @@ providers' tensors among its operands, and a suite's domains as the live rows of
 through the target `mymyr_encode_flat_v2` (see [the call of a relation
 definition](encoding.md#the-call-of-a-relation-definition)). No host round trip happens in either: the replayed or
 compiled step reads the providers' buffers in place. The expansion rows of the observation (`obs_actions`) are operands
-of the same call.
+of the same call, with the [states that they lead to](encoding.md#the-states-after-the-actions) if the definition reads
+those.
 
 ```python
 import numpy as np

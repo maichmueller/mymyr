@@ -466,10 +466,20 @@ _GRAPH_VARIABLE = ("entity_role", "entity_ref", "relation_args", "target_entity"
 _GRAPH_ENTITIES = ("relation_args", "target_entity")  # batch-global entity ids
 
 
+def _leaves(value: Any) -> list:
+    """The arrays of an input's value."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, (tuple, list)):
+        return [x for v in value for x in _leaves(v)]
+    return [] if value is None else [value]
+
+
 def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[str, Optional[int]]:
     """The most rows of a graph in each input of rows of a definition (``spec.to_dict()``), as capacity_bounds'
     ``input_shapes`` takes it: a recorder's capacity, the K of an external producer's arrays (``probe``: the
     arrays of one row), 0 for an optional input without a provider and None where the arrays do not say."""
+    from mymyr.encoding import RowRing
     from mymyr.rl._inputs import Trace, TransitionRecorder
 
     providers = {a.name: a.provider for a in attachments}
@@ -483,14 +493,12 @@ def _input_extents(definition: dict, attachments: tuple, probe: dict) -> dict[st
             out[name] = 0
         elif isinstance(provider, TransitionRecorder):
             out[name] = provider.capacity
-        elif isinstance(probe[name], (tuple, list)) and not isinstance(probe[name], Trace):
-            shapes = [np.shape(c) for c in probe[name][1:] if hasattr(c, "shape") and np.ndim(c) >= 2]
-            out[name] = int(shapes[0][1]) if shapes else None
         else:
             value = probe[name]
-            columns = (list(value.fields.values()) + [value.words, value.schema, value.binding]
-                       if isinstance(value, Trace) else list(value[1].values()))  # fmt: skip
-            shapes = [np.shape(c) for c in columns if c is not None and np.ndim(c) >= 2]
+            if isinstance(value, (Trace, RowRing)):
+                stored = [value.words, value.schema, value.binding] if isinstance(value, Trace) else []
+                value = [value.fields, *stored]
+            shapes = [np.shape(c) for c in _leaves(value) if np.ndim(c) >= 2]
             out[name] = int(shapes[0][1]) if shapes else None
     return out
 

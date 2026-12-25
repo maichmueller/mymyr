@@ -75,7 +75,7 @@ class _Ring:
                 t.masked_fill_(mask, 0)
 
     def trace(self, final: bool) -> Trace:
-        columns = dict(clock=self.clock, age=self.age, timestamp=self.timestamp, added=self.added,
+        columns = dict(clock=self.clock, age=self.age, timestamp=self.timestamp, words=self.words, added=self.added,
                        removed=self.removed, schema=self.schema, binding=self.binding)
         return Trace(self.final_count if final else self.count, self.final_head if final else self.head,
                      self.recorder.trace_fields(columns), self.words, self.schema, self.binding)

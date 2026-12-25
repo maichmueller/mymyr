@@ -213,8 +213,8 @@ class JaxInputs:
                 k = rings[a.name]
                 r = p.rings[k]
                 count, head = (r.count, r.head) if final is None else final.rings[k]
-                columns = dict(clock=r.clock, age=r.age, timestamp=r.timestamp, added=r.added, removed=r.removed,
-                               schema=r.schema, binding=r.binding)
+                columns = dict(clock=r.clock, age=r.age, timestamp=r.timestamp, words=r.words, added=r.added,
+                               removed=r.removed, schema=r.schema, binding=r.binding)
                 out[a.name] = Trace(count, head, a.provider.trace_fields(columns), r.words, r.schema, r.binding)
             else:
                 value = None if external is None else external.get(a.name)

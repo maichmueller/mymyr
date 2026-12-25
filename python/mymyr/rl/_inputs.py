@@ -25,6 +25,7 @@ from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
+from mymyr.encoding._spec import RowRing
 from mymyr.rl._ops import host_array
 from mymyr.rl._state import EnvSnapshot, check_layout, check_rows, row_index
 
@@ -45,8 +46,8 @@ PREVIOUS = "previous"
 # The int32 columns a recorder can give a field of the rows.
 FIELD_COLUMNS = ("age", "clock", "timestamp")
 # The columns a recorder can give another column of the rows, by its type: the transition's effects for signed atom
-# masks, its label for tagged bindings.
-ITEM_COLUMNS = {"effects": "signed_atom_masks", "action": "tagged_binding"}
+# masks, its label for tagged bindings, the state before it for states.
+ITEM_COLUMNS = {"effects": "signed_atom_masks", "action": "tagged_binding", "state": "states"}
 
 
 @dataclass(frozen=True)
@@ -86,8 +87,10 @@ class TransitionRecorder:
       episode's step counter when the transition was taken (``steps`` before the step: invalid actions count,
       absorbing steps do not). A column of signed masks takes ``"effects"``: ``pos`` the atoms the transition made
       true, ``neg`` those it made false (state words on the environment's task; no derived masks). A column of
-      bindings takes ``"action"``: the transition's label;
-    - ``words=True`` the pre-step state words of each transition (on the environment's task);
+      bindings takes ``"action"``: the transition's label. A column of states takes ``"state"``: the state before the
+      transition;
+    - ``words=True`` the pre-step state words of each transition (on the environment's task). A field mapped to
+      ``"state"`` stores them as well;
     - ``action=True`` the transition's label: its schema id (of the environment's domain) and its binding
       (instance-local objects, -1 past the schema's arity), as the step emits them. A field mapped to ``"action"``
       stores it as well.
@@ -115,7 +118,7 @@ class TransitionRecorder:
             pairs.append((name, column))
         object.__setattr__(self, "capacity", int(capacity))
         object.__setattr__(self, "fields", tuple(sorted(pairs)))
-        object.__setattr__(self, "words", bool(words))
+        object.__setattr__(self, "words", bool(words) or any(c == "state" for _, c in pairs))
         object.__setattr__(self, "action", bool(action) or any(c == "action" for _, c in pairs))
 
     @property
@@ -144,15 +147,17 @@ class TransitionRecorder:
         return 12 + self.capacity * item
 
     def trace_fields(self, columns: Mapping[str, Any]) -> dict[str, Any]:
-        """The columns of the rows from those of the ring (``clock``, ``age``, ``timestamp``, ``added``,
-        ``removed``, ``schema``, ``binding``): an int32 field its column, signed masks ``{"pos": added, "neg":
-        removed}``, tagged bindings ``{"schema": schema, "binding": binding}``."""
+        """The columns of the rows from those of the ring (``clock``, ``age``, ``timestamp``, ``words``, ``added``,
+        ``removed``, ``schema``, ``binding``): an int32 field its column, states ``words``, signed masks ``{"pos":
+        added, "neg": removed}``, tagged bindings ``{"schema": schema, "binding": binding}``."""
         out: dict[str, Any] = {}
         for name, column in self.fields:
             if column == "effects":
                 out[name] = {"pos": columns["added"], "neg": columns["removed"]}
             elif column == "action":
                 out[name] = {"schema": columns["schema"], "binding": columns["binding"]}
+            elif column == "state":
+                out[name] = columns["words"]
             else:
                 out[name] = columns[column]
         return out
@@ -162,8 +167,9 @@ class TransitionRecorder:
 class ExternalInput:
     """An input that the caller produces: ``value`` holds its arrays in the form the encoder takes for the input
     (state words [N, W]; rows ``{"count": [N], column: [N, K, ...], ...}``, or for one column of objects ``(count [N],
-    objects [N, K, arity])``, with signed masks as ``{"pos", "neg", "derived_pos", "derived_neg"}`` of ``[N, K, words]``
-    and bindings as ``{"schema": [N, K], "binding": [N, K, B]}``, or a :class:`Trace`), row ``i`` for environment ``i``.
+    objects [N, K, arity])``, or a ``RowRing``, with signed masks as ``{"pos", "neg", "derived_pos", "derived_neg"}``
+    of ``[N, K, words]`` and bindings as ``{"schema": [N, K], "binding": [N, K, B]}``, or a :class:`Trace`), row ``i``
+    for environment ``i`` (rows by offsets have no row per environment: pass padded ones).
 
     The torch and host environments read ``value`` at every observation, so the producer writes into these arrays in
     place before each step (on a device on the environments' stream: the encoding depends on the producer's work in
@@ -176,10 +182,10 @@ class ExternalInput:
 class Trace(NamedTuple):
     """The arrays of a :class:`TransitionRecorder` at an observation, in the ring layout: ``count`` int32 [N] items,
     ``head`` int32 [N] the physical slot of the oldest one (0 for an empty ring), ``fields`` the declared fields (an
-    int32 field ``[N, H]``, signed masks ``{"pos", "neg"}`` of ``[N, H, W]`` words, tagged bindings ``{"schema",
-    "binding"}`` of int32 ``[N, H]`` and ``[N, H, L]``), and with ``words=True`` / ``action=True`` the columns
-    ``words`` [N, H, W] (the framework's word form), ``schema`` int32 [N, H] and ``binding`` int32 [N, H, L]. Physical
-    slots outside a row's live items are unspecified."""
+    int32 field ``[N, H]``, states ``[N, H, W]``, signed masks ``{"pos", "neg"}`` of ``[N, H, W]`` words, tagged
+    bindings ``{"schema", "binding"}`` of int32 ``[N, H]`` and ``[N, H, L]``), and with ``words=True`` / ``action=True``
+    the columns ``words`` [N, H, W] (the framework's word form), ``schema`` int32 [N, H] and ``binding`` int32 [N, H, L].
+    Physical slots outside a row's live items are unspecified."""
 
     count: Any
     head: Any
@@ -275,7 +281,7 @@ def _dtypes(record: dict, provider: Any, words_dtype: str) -> tuple:
         elif f["type"] == "tagged_binding":
             out += [(field + ".schema", "int32"), (field + ".binding", "int32")]
         elif f["type"] == "states":
-            out += [(field, words_dtype), (field + ".derived", words_dtype)]
+            out += [(field, words_dtype)] if recorded else [(field, words_dtype), (field + ".derived", words_dtype)]
         else:
             out.append((field, "int32"))
     if recorded:
@@ -437,6 +443,8 @@ def check_external(attachment: Attachment, rows: int, device_ok: Any) -> None:
     ``device_ok(array)`` says (ValueError otherwise)."""
 
     def leaves(value: Any) -> list:
+        if isinstance(value, RowRing):
+            return leaves((value.count, value.head, value.first, value.fields))
         if isinstance(value, Mapping):
             return [x for v in value.values() for x in leaves(v)]
         if isinstance(value, (tuple, list)):
@@ -520,8 +528,9 @@ class _HostRing:
 
     def trace(self, rows: Any) -> Trace:
         take = lambda a: None if a is None else a[rows].copy()  # noqa: E731
-        columns = dict(clock=take(self.clock), timestamp=take(self.timestamp), added=take(self.added),
-                       removed=take(self.removed), schema=take(self.schema), binding=take(self.binding))
+        columns = dict(clock=take(self.clock), timestamp=take(self.timestamp), words=take(self.words),
+                       added=take(self.added), removed=take(self.removed), schema=take(self.schema),
+                       binding=take(self.binding))
         if self.clock is not None:
             columns["age"] = self.executed[rows][:, None] - columns["clock"]
         fields = self.recorder.trace_fields(columns)
@@ -688,10 +697,17 @@ class HostInputs:
         return out
 
 
+def _ring_of(ring: RowRing, take: Any) -> RowRing:
+    """``take`` of every array of a RowRing."""
+    return RowRing(take(ring.count), take(ring.head), take(ring.first), **take(ring.fields))
+
+
 def _take(value: Any, rows: np.ndarray) -> Any:
     """The rows of an external value (arrays, tuples, dicts and Traces of them)."""
     if isinstance(value, Trace):
         return Trace(*(_take(v, rows) for v in value))
+    if isinstance(value, RowRing):
+        return _ring_of(value, lambda v: _take(v, rows))
     if isinstance(value, Mapping):
         return {k: _take(v, rows) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
@@ -711,6 +727,8 @@ def take_rows(inputs: Mapping[str, Any], rows: Any) -> dict[str, Any]:
         if isinstance(value, Trace):
             return Trace(take(value.count), take(value.head), take(value.fields), take(value.words),
                          take(value.schema), take(value.binding))
+        if isinstance(value, RowRing):
+            return _ring_of(value, take)
         if isinstance(value, Mapping):
             return {k: take(v) for k, v in value.items()}
         if isinstance(value, (tuple, list)):
@@ -750,8 +768,8 @@ def probe_inputs(attachments: tuple[Attachment, ...], words: np.ndarray) -> dict
             H = provider.capacity
             zeros = lambda *shape: np.zeros((b, *shape), np.int32)  # noqa: E731
             masks = np.zeros((b, H, words.shape[1]), np.uint64)
-            columns = dict(clock=zeros(H), age=zeros(H), timestamp=zeros(H), added=masks, removed=masks,
-                           schema=zeros(H), binding=zeros(H, 1))
+            columns = dict(clock=zeros(H), age=zeros(H), timestamp=zeros(H), words=masks, added=masks,
+                           removed=masks, schema=zeros(H), binding=zeros(H, 1))
             out[a.name] = Trace(zeros(), zeros(), provider.trace_fields(columns), masks if provider.words else None,
                                 zeros(H) if provider.action else None, zeros(H, 1) if provider.action else None)
         elif provider.value is not None:
