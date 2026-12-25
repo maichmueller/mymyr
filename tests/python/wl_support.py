@@ -79,6 +79,7 @@ BATCHES = {
     "exact, with capacities, and with a count of live rows": {},
     "a definition (`spec=`) with collections and their fields": {},
     "a definition with nodes of facts, goal literals and actions": {},
+    "a definition with rows that name rows, actions and nodes, trees and the states after the actions": {},
     "action rows (`actions=`)": {},
     "horizons and transitions": {"JAX": NOT_IN_JAX["horizons"]},
     "numeric functions": {"JAX": NOT_IN_JAX["numeric"]},
@@ -118,7 +119,8 @@ def moved(value: Any, put: Any) -> Any:
     if isinstance(value, dict):
         return {name: moved(each, put) for name, each in value.items()}
     if isinstance(value, encoding.RowRing):
-        return encoding.RowRing(put(value.count), put(value.head), **moved(value.fields, put))
+        first = None if value.first is None else put(value.first)
+        return encoding.RowRing(put(value.count), put(value.head), first, **moved(value.fields, put))
     if isinstance(value, encoding.HorizonView):
         fields = ("nodes", "node_offsets", "edge_offsets", "edge_src", "edge_dst", "edge_schema", "edge_binding",
                   "task_ids")
@@ -229,6 +231,48 @@ def _nodes(layout, index):
     return Case(encoder, states, goals=(np.flip(states, 0).copy(), np.zeros_like(states)), expand=task)
 
 
+def _links(layout, index):
+    """Rows with a state each that name the row before them, an action and a goal, some of them dropped by their ring,
+    and the changes and the goals that the actions of the call give."""
+    from test_encoding_rows import keys_of
+
+    task = text_task(BLOCKS)
+    states, rng = rows(task, steps=2, walks=1), np.random.default_rng(5)
+    spec = encoding.EncodingSpec()
+    p, visits, actions = spec.each_domain_predicate(static=False), spec.input.rows("visits"), spec.actions
+    visit, goal = spec.entities("visit", visits), spec.entities("goal", spec.goal)
+    move = spec.entities("move", actions.of(spec.each_normalized_action_family()))
+    before, act = visits.ref("before", visits, optional=True), visits.ref("act", actions, optional=True)
+    spec.relation("chose", visits, visit[visits] + move[act])
+    spec.relation("follows", visits, visit[before] + visit[visits] + goal[visits.ref("aim", goal)])
+    new = visits.states("state").facts(p) - spec.state.facts(p)
+    spec.relation("new_" + p.name, new, visit[new] + new.objects)
+    adds = actions.after.facts(p) - spec.state.facts(p)
+    spec.relation("adds_" + p.name, adds, move[adds] + adds.objects)
+    gain = spec.goal.facts(p, 1).false_in(spec.state).true_in(actions.after)
+    spec.relation("reaches_" + p.name, gain, move[gain] + goal[gain])
+    encoder = encoding.FlatRelationEncoder(task, spec=spec, layout=layout, index_dtype=index)
+    n, k = len(states), 4
+    count, first = rng.integers(0, k + 1, n, np.int32), rng.integers(0, 9, n, np.int32)
+    head, place = rng.integers(0, k, n, np.int32), np.arange(k, dtype=np.int32)
+    serial = first[:, None] + (place - head[:, None]) % k  # of the row in each slot
+    pairs = rng.integers(0, len(task.objects), (n * k, 2)).tolist()
+    aims = keys_of(task, [("on", pair, True) for pair in pairs]).astype(np.int32)  # not all of them are goals
+    ring_rows = encoding.RowRing(
+        count, head, first, state=states[rng.integers(0, n, (n, k))], before=(serial - 1).astype(np.int32),
+        act=rng.integers(-1, 1, (n, k), np.int32), aim=aims.reshape(n, k))
+    return Case(encoder, states, inputs={"visits": ring_rows}, expand=task)
+
+
+def _tree(layout, index):
+    """The states and the edges of a tree under each of some roots, as rows."""
+    from test_encoding_rows import padded_trees
+
+    encoder, tree = padded_trees()
+    return Case(encoding.FlatRelationEncoder(encoder.table, spec=encoder.spec, layout=layout, index_dtype=index),
+                inputs={"tree": tree})
+
+
 def _shared(layout):
     front_end()
     domain = mymyr.Domain.from_string((ROOT / "tests/data/ipc/ferry-ipc/train/domain.pddl").read_text())
@@ -254,7 +298,7 @@ def _graphs(count=60, most=6, seed=4, **options):
     return Case(arena.encoder(test_wl.ARITIES, **options), states, ids, inputs=inputs)
 
 
-(_RELATIONS, _LAYERS, _PREVIOUS, _ROOM, _DEFINITION, _NODES, _ACTIONS, _HORIZONS, _NUMERIC, _SIMPLE, _STATICS,
+(_RELATIONS, _LAYERS, _PREVIOUS, _ROOM, _DEFINITION, _NODES, _LINKS, _ACTIONS, _HORIZONS, _NUMERIC, _SIMPLE, _STATICS,
  _SUITES) = BATCHES
 # for each kind of batch the row of BATCHES that it is an example of, and what makes its Case; the row _ROOM is every
 # kind with capacities, and _SUITES several batches in one
@@ -291,6 +335,10 @@ KINDS = {
     "collections in the relation layout": (_DEFINITION, lambda: _collections("relation", "int64")),
     "nodes of facts, goals and actions": (_NODES, lambda: _nodes("graph", "int32")),
     "nodes of facts, goals and actions in the relation layout": (_NODES, lambda: _nodes("relation", "int64")),
+    "rows that name rows, actions and goals": (_LINKS, lambda: _links("graph", "int32")),
+    "rows that name rows, actions and goals in the relation layout": (_LINKS, lambda: _links("relation", "int64")),
+    "trees": (_LINKS, lambda: _tree("graph", "int64")),
+    "trees in the relation layout": (_LINKS, lambda: _tree("relation", "int32")),
     "simple": (_SIMPLE, lambda: _simple(("simple",))),
     "simple beside relations": (_SIMPLE, lambda: _simple(("relations", "simple"))),
     "shared statics": (_STATICS, lambda: _shared("graph")),

@@ -334,6 +334,7 @@ on a CUDA device a batch of torch tensors.
 | exact, with capacities, and with a count of live rows | yes | yes | yes |
 | a definition (`spec=`) with collections and their fields | yes | yes | yes |
 | a definition with nodes of facts, goal literals and actions | yes | yes | yes |
+| a definition with rows that name rows, actions and nodes, trees and the states after the actions | yes | yes | yes |
 | action rows (`actions=`) | yes | yes | yes |
 | horizons and transitions | yes | yes | no (a) |
 | numeric functions | yes | yes | no (b) |
