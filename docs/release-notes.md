@@ -90,7 +90,8 @@ other](encoding.md#rows-that-refer-to-each-other), to actions and to goal litera
 trees](encoding.md#trees), so that a tree encoding can be written as a definition; and
 [`spec.actions.after`](encoding.md#the-states-after-the-actions) for what each action changes. Rows may be padded,
 ragged or a ring, and environments give them to their observations
-([rollout inputs](rl.md#rollout-inputs-of-relation-definitions)).
+([rollout inputs](rl.md#rollout-inputs-of-relation-definitions)); `encoding.pad_rows` pads ragged ones for the calls of
+compiled functions, and `capacity_bounds(input_totals=)` bounds batches in which few graphs have many rows.
 Definitions stored by an earlier release load with the same fingerprint, relations and batches.
 
 The [call of an encoder](encoding.md#the-call-of-a-relation-definition) with goals or subgoal layers has the optional
