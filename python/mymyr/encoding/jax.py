@@ -315,6 +315,12 @@ def successor_tree(states: Any, expansion: Any, most: int, *, derived: Any = Non
     }
 
 
+def _most(offsets: Any) -> int:
+    """The most rows of a graph, rounded up, so that calls of similar trees share one compiled call."""
+    return _rounded(int(np.diff(to_numpy("encode of a view or of transitions", "the offsets of the trees", offsets))
+                        .max(initial=0)))
+
+
 def _of_trees(encoder: Any, states: Any, task_ids: Any, inputs: Any, actions: Any,
               derived: Any) -> tuple[Any, Any, Any, Any]:
     """The states, task ids, inputs and actions of a call: a HorizonView, as the states or as an input, becomes the
@@ -334,8 +340,7 @@ def _of_trees(encoder: Any, states: Any, task_ids: Any, inputs: Any, actions: An
             if task_ids is not None:
                 raise _error("the HorizonView has the task ids of the call: leave out task_ids")
             task_ids = view.task_ids
-        most = (int(np.diff(np.asarray(x)).max(initial=0)) for x in (view.node_offsets, view.edge_offsets))
-        given[name] = pad_rows(view, tuple(_rounded(m) for m in most))
+        given[name] = pad_rows(view, (_most(view.node_offsets), _most(view.edge_offsets)))
     options = getattr(encoder, "options", None)
     if not isinstance(options, dict) or options["horizon_mode"] is None:
         return states, task_ids, given or inputs, actions
@@ -354,8 +359,7 @@ def _of_trees(encoder: Any, states: Any, task_ids: Any, inputs: Any, actions: An
         if own:
             ids = np.zeros(rows.shape[0], np.int32) if task_ids is None else task_ids
             actions = rl.expand(encoder.table, rows, ids, derived=derived is not None, framework="jax")
-        most = int(np.diff(np.asarray(actions.offsets)).max(initial=0))
-        states, given["tree"] = None, successor_tree(rows, actions, _rounded(most), derived=derived)
+        states, given["tree"] = None, successor_tree(rows, actions, _most(actions.offsets), derived=derived)
     elif actions is not None and actions is not False:
         raise _error("the actions of a tree are those of its edges: leave out actions")
     return states, task_ids, given, None

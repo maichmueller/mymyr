@@ -1424,11 +1424,12 @@ moves = encoding.FlatTransitionEncoder(gripper, targets=("goal", "state"))
 parents = np.asarray(gripper.encode([gripper.initial_state]))
 expected = moves.encode(parents)
 room = dict(entities=256, args=2048, targets=64, collections={"goal": 64, "tree": 64})
+of_moves = rl.as_table(gripper)                            # a compiled function does not keep its table alive
 
 
 @jax.jit
 def of_transitions(rows):
-    reached = expand_flat(rl.as_table(gripper), rows, capacity=64)
+    reached = expand_flat(of_moves, rows, capacity=64)
     return ej.encode(moves, inputs={"tree": ej.successor_tree(rows, reached, 32)}, capacities=room)
 
 

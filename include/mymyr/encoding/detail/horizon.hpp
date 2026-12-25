@@ -795,8 +795,11 @@ MYMYR_HD void horizon_emit_node(const Cell& c, const HorizonGraph& h, u32 node, 
                         out.put(node, objects);
                 }
             }
-        for (; k < end; next_constant())
+        while (k < end)
+        {
             put_constant();
+            next_constant();
+        }
     };
     if constexpr (Nodes)
     {

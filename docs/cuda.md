@@ -557,8 +557,9 @@ Choose the path by where rows arrive:
 - Scores of a policy network: the [policy helpers](rl.md#policy-helpers-over-action-sets) normalize, sample and pad the
   ragged action sets of a batch, and compute advantages, on the current stream without waiting.
 - Jitted JAX code: the [XLA FFI encoder](encoding.md#encoding-inside-jax) uses XLA's stream and fixed capacity shapes,
-  with the [actions](rl.md#jax-expansions) of the rows too; it takes no numeric tables, Simple graphs, shared statics or
-  horizons.
+  with the [actions](rl.md#jax-expansions) of the rows too and [horizons and
+  transitions](encoding.md#horizons-and-transitions-inside-jax); it takes no numeric tables, Simple graphs or shared
+  statics.
 
 Torch operations use the current stream. Order cross-stream producers and consumers with events or `wait_stream`.
 Create rings, collators and encoder contexts before capture; keep the required owners through completion of the last
