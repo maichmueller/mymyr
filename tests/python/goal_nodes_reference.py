@@ -31,15 +31,19 @@ class Graph(NamedTuple):
     relations: dict[str, list[tuple[int, ...]]]
 
 
+def on_host(array: Any) -> np.ndarray:
+    return np.asarray(array.cpu() if hasattr(array, "cpu") else array)
+
+
 def graphs_of(batch: Any, graphs: int | None = None) -> list[Graph]:
-    """The graphs of a host batch in either layout; ``graphs`` of them are live where the batch has more."""
+    """The graphs of a batch in either layout; ``graphs`` of them are live where the batch has more."""
     schema = batch.schema
     roles, groups = schema.entity_role_names, schema.target_group_names
     count, relations = batch.num_graphs if graphs is None else graphs, schema.num_relations
-    entity_offsets, relation_offsets = np.asarray(batch.entity_offsets), np.asarray(batch.relation_offsets)
-    arg_offsets, args = np.asarray(batch.relation_arg_offsets), np.asarray(batch.relation_args)
-    role, ref = np.asarray(batch.entity_role), np.asarray(batch.entity_ref)
-    target_offsets = np.asarray(batch.target_offsets) if hasattr(batch, "target_offsets") else np.zeros(count + 1, int)
+    entity_offsets, relation_offsets = on_host(batch.entity_offsets), on_host(batch.relation_offsets)
+    arg_offsets, args = on_host(batch.relation_arg_offsets), on_host(batch.relation_args)
+    role, ref = on_host(batch.entity_role), on_host(batch.entity_ref)
+    target_offsets = on_host(batch.target_offsets) if hasattr(batch, "target_offsets") else np.zeros(count + 1, int)
     by_relation = schema.options["layout"] == "relation"
     out = []
     for g in range(count):
@@ -54,8 +58,8 @@ def graphs_of(batch: Any, graphs: int | None = None) -> list[Graph]:
         first, last = target_offsets[g], target_offsets[g + 1]
         targets = []
         if last > first:
-            entities = np.asarray(batch.target_entity)[first:last] - begin
-            group = np.asarray(batch.target_group)[first:last]
+            entities = on_host(batch.target_entity)[first:last] - begin
+            group = on_host(batch.target_group)[first:last]
             targets = [(e, groups[c]) for e, c in zip(entities.tolist(), group.tolist())]
         entities = [(roles[c], v) for c, v in zip(role[begin:end].tolist(), ref[begin:end].tolist())]
         out.append(Graph(entities, targets, tuples))

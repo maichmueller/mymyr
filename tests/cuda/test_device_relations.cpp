@@ -2488,11 +2488,18 @@ TEST(DeviceRelations, RowsThatNameEachOtherAndTheStatesAfterTheActionsEqualTheHo
             const auto encoder = FlatEncoder::create(table, linked_definition(), physical_of(layout, index));
             const EncodingSchema& schema = encoder->schema();
             const LogicalSignature signature = logical_signature(schema);
-            const cuda::DeviceEncoder device(ctx, encoder);
+            cuda::DeviceEncoder device(ctx, encoder);
             const test::Rows rows = test::random_walk(*table, 0, G, ++seed);
             const auto w = linked_rows(*table, rows, seed);
             const auto host = encoder->encode(w->in);
             const Operands operands = operands_of(schema, w->in);
+            {
+                // the scratch of a call whose rows name each other depends on their number
+                const Capacities caps = capacities_of(*host);
+                const Call call = device_call(ctx, stream, schema, signature, operands, caps);
+                const auto eager = eager_of(schema, signature, operands, call, caps, G);
+                device.reserve(cuda::BatchShape{G, 0, 0, 0}, stream, device.link_scratch(eager->in));
+            }
             expect_device_equals_host(ctx, stream, device, *host, operands);
             expect_device_equals_host(ctx, stream, device, *host, operands, capacities_of(*host, 3));
             if (::testing::Test::HasFailure())
@@ -2579,8 +2586,8 @@ TEST(DeviceRelations, ACapturedEncodeOfRowsThatNameEachOtherReplaysNewRowsAndCou
                                     w->edge_count.begin());
     ASSERT_LT(g, G);
     i32& src = w->src[g * Linked::k_edges + static_cast<u64>(w->edge_head[g])];
-    for (const i32 wrong : {w->node_first[g] + w->node_count[g], w->node_first[g] - 1, -1,
-                            std::numeric_limits<i32>::max(), std::numeric_limits<i32>::min()})
+    for (const i32 wrong : {w->node_first[g] + w->node_count[g], -1, std::numeric_limits<i32>::max(),
+                            std::numeric_limits<i32>::min()})
     {
         SCOPED_TRACE(wrong);
         const i32 kept = std::exchange(src, wrong);
@@ -2590,6 +2597,11 @@ TEST(DeviceRelations, ACapturedEncodeOfRowsThatNameEachOtherReplaysNewRowsAndCou
         EXPECT_TRUE(std::ranges::all_of(got.at("relation_offsets"), [](std::byte b) { return b == std::byte{0}; }));
         src = kept;
     }
+    // a serial number below the first is a row that the ring has dropped: the row of the reference has no tuple
+    ASSERT_GT(w->node_first[g], 0);
+    src = w->node_first[g] - 1;
+    rewrite(call, signature, stream, "edges.src", operands_of(schema, w->in).at("edges.src"));
+    expect_replay(G);
 }
 
 TEST(DeviceRowStream, RowsThatNameEachOtherKeepTheirNamesAroundTheRingAndEqualTheHost)

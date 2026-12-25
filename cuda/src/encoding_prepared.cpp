@@ -208,8 +208,6 @@ u64 mul(u64 a, u64 b, const std::string& name)
         invalid("the operand '" + name + "' has more entries than 64 bits count");
     return a * b;
 }
-
-/// The items of a present sequence without fields: no operand has its extent, any count of an int32 is in range.
 }  // namespace
 
 bool PreparedEncode::wide() const noexcept { return m_state->layout.wide; }
@@ -694,18 +692,7 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
     std::array<encoding::CollectionBuffers, detail::k_custom_collections> collections{};
     std::array<i32*, detail::LinkBlock::k_words> collection_fields{};
     for (usize k = 0; k < s.inputs.size(); ++k)
-    {
         inputs[k] = s.inputs[k];
-        // the columns of rows; a list of objects has its one in `objects`
-        const encoding::SpecProgram::Input& input = m_encoder->schema().spec()->inputs[k];
-        if (!input.fields.empty() && input.list_arity() == 0)
-        {
-            inputs[k].fields = input_fields.data() + s.input_fields[k];
-            if (std::ranges::any_of(input.fields, [](const encoding::SpecProgram::Field& f)
-                                    { return f.type == encoding::FieldType::States; }))
-                inputs[k].states = states.data() + s.input_fields[k];
-        }
-    }
     for (usize k = 0; k < s.collection_capacities.size(); ++k)
         collections[k].fields = collection_fields.data() + s.collection_fields[k];
     if (!s.inputs.empty())
@@ -787,6 +774,17 @@ void PreparedEncode::encode(const EncodingAcquisition& context, cudaStream_t str
         case detail::Binding::InputBinding: inputs[b.index].binding = ints; break;
         default: break;
         }
+    }
+    for (usize k = 0; k < s.inputs.size(); ++k)
+    {
+        // the columns of the rows that the call gives; a list of objects has its one in `objects`
+        const encoding::SpecProgram::Input& input = m_encoder->schema().spec()->inputs[k];
+        if (!inputs[k].count || input.fields.empty() || input.list_arity() != 0)
+            continue;
+        inputs[k].fields = input_fields.data() + s.input_fields[k];
+        if (std::ranges::any_of(input.fields, [](const encoding::SpecProgram::Field& f)
+                                { return f.type == encoding::FieldType::States; }))
+            inputs[k].states = states.data() + s.input_fields[k];
     }
     for (usize i = 0; i < results.size(); ++i)
     {

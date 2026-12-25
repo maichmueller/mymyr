@@ -20,6 +20,7 @@ from conftest import cuda_graph, no_host_waits, text_task
 import definition_reference as reference
 from goal_nodes_reference import graphs_of
 from test_encoding_cuda import device_masks, gpu, same_batch, to_device
+from test_encoding_device_actions import upload
 from test_encoding_rows import (derivations_of, horizon_as_rows, keys_of, linked_definition, padded_trees, random_roots,
                                 rows_of_links, suite_of_trees)
 from test_encoding_definitions import (definition_of, larger, larger_of, moved, needed, rows_of_open_goals, same_room,
@@ -147,8 +148,8 @@ def test_a_value_of_a_column_that_names_nothing_is_flagged(exact):
 @pytest.mark.parametrize("root_policy", ["include", "encode_only", "exclude"])
 @pytest.mark.parametrize("mode", ["full", "delta", "action"])
 def test_trees_of_a_view_on_the_device_equal_the_host(mode, root_policy, nullary):
-    """A view built on the device is a tree without a copy: its batches are the host's, exact and with capacities, and
-    their graphs those of the horizon encoder."""
+    """A view on the device, built there or uploaded, is a tree without a copy: its batches are the host's, exact and with
+    capacities, and their graphs those of the horizon encoder."""
     dev = gpu()
     rng = random.Random(f"{mode}{root_policy}{nullary}")
     table = reference.table()
@@ -160,8 +161,8 @@ def test_trees_of_a_view_on_the_device_equal_the_host(mode, root_policy, nullary
         roots, ids, goals = random_roots(rng, encoder, 6)
         view = encoding.horizon(table, roots, depth, task_ids=ids, merge=depth == 2)
         host = written.encode(inputs={"tree": view}, **goals)
-        on_device = encoding.horizon(table, to_device(roots, dev), depth, task_ids=to_device(ids, dev),
-                                     merge=depth == 2)
+        on_device = upload(view, dev) if depth != 1 else encoding.horizon(
+            table, to_device(roots, dev), task_ids=to_device(ids, dev), merge=False)
         given = moved(goals, lambda x: to_device(x, dev))
         same_batch(host, written.encode(inputs={"tree": on_device}, **given))
         for capacities in (needed(host), larger(needed(host))):
@@ -180,7 +181,7 @@ def test_a_tree_without_a_node_is_flagged_on_the_device():
     assert not encoder.encode(inputs={"tree": given}, capacities=capacities).sizes["overflow"]
     given["nodes"]["count"][1] = given["edges"]["count"][1] = 0
     assert encoder.encode(inputs={"tree": given}, capacities=capacities).sizes["overflow"]
-    view = encoding.horizon(two_rooms(), given["nodes"]["state"][:, 0], 0)
+    view = upload(encoding.horizon(two_rooms(), tree["nodes"]["state"][:, 0].copy(), 0), dev)
     for offsets in ([0, 1, 1, 1], [0, 0, 1, 1], [0, 1, 2, 9]):
         view.node_offsets.copy_(torch.tensor(offsets, dtype=torch.int32))
         assert encoder.encode(inputs={"tree": view}, capacities=capacities).sizes["overflow"]
@@ -373,6 +374,26 @@ def test_device_streams_equal_one_encode(made, seed):
             for part in ((0, 4), (4, 6)):
                 ring.append(**on(call, dev, *part))
             same_batch(call.encode(), ring.flush(capacities=capacities))
+
+
+def test_a_stream_takes_states_without_an_applicable_action():
+    """An append whose expansion has no row, for an encoder that reads the states after the actions."""
+    dev = gpu()
+    spec = encoding.EncodingSpec()
+    p, after = spec.each_domain_predicate(static=False), spec.actions.after
+    added = after.facts(p) - spec.state.facts(p)
+    spec.relation("added_" + p.name, added, added.objects)
+    encoder = FlatRelationEncoder(reference.table(), spec=spec)
+    ids = np.zeros(2, np.int32)
+    states = reference.words_of([{("open", ())}, {("open", ()), ("at", (0,))}], ids)
+    counts = np.diff(np.asarray(rl.expand(reference.table(), states, ids).offsets))
+    assert counts[0] == 0 < counts[1]
+    want = encoder.encode(states, ids, actions=True)
+    ring = encoder.device_stream(2, actions=8)
+    for row in (0, 1):
+        at = to_device(states[row:row + 1], dev), to_device(ids[row:row + 1], dev)
+        ring.append(*at, actions=rl.expand(reference.table(), *at, framework="torch"))
+    same_batch(want, ring.flush(capacities=needed(want)))
 
 
 @pytest.mark.parametrize("capacity", [False, True])

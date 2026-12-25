@@ -91,13 +91,16 @@ void check_ring_actions(const DeviceActionInput& in, const DeviceActionInput& ri
         refuse("the expansion rows of a device ring are counted in int32: at most 2**31 - 1");
 }
 
-/// The states that the expansion rows lead to against those of a ring (none: ring.succ null).
-void check_ring_after(const DeviceAfterInput& in, const DeviceAfterInput& ring)
+/// The states that `rows` expansion rows lead to against those of a ring (none: ring.succ null). Without a row their
+/// arrays may be missing.
+void check_ring_after(const DeviceAfterInput& in, const DeviceAfterInput& ring, u64 rows)
 {
     if (!in.succ && !in.derived && !ring.succ)
         return;
     if (!ring.succ)
         refuse("the device ring holds no states after the actions: its schema reads none");
+    if (rows == 0)
+        return;
     if (!in.succ)
         refuse("the device ring holds the states that the expansion rows lead to: every append gives them");
     if (in.words != ring.words || in.stride < in.words || ring.stride < ring.words)
@@ -154,7 +157,7 @@ void append_rows(const DeviceEncodeInput& in, const DeviceEncodeInput& ring, u64
     check_ring_history(in.history, ring.history);
     check_ring_subgoals(in, ring);
     check_ring_actions(in.actions, ring.actions);
-    check_ring_after(in.after, ring.after);
+    check_ring_after(in.after, ring.after, in.actions.capacity);
     check_ring_previous(in, ring);
     if (!status || !ring.graphs || !ring.states || !ring.task_ids || in.graphs_device || in.row_start || in.dropped ||
         !in.states || in.state_words != ring.state_words || in.numeric_words != ring.numeric_words ||
