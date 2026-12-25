@@ -13,7 +13,9 @@ Workload fields:
   binding...)) or ``events-targets`` (the same with a per-tuple target first in each tuple), or ``nodes`` (nodes of
   every fluent fact, goal literal and applicable action, their relations, and one over the node of a goal literal and
   that of the fact that satisfies it; the open goals and the actions are targets, and the call takes the expansion of
-  the rows);
+  the rows), or ``links`` (rows with a state each that name the row before them and an action of the call: the states
+  of a window with the node of the action chosen in each, the facts that a row adds to the one before it, and the facts
+  and goals that every applicable action gives);
 - ``window``: H, the sequence items per row (the newest ``KEEP`` are retained); ``candidates``: K, the object rows
   per row.
 
@@ -30,7 +32,8 @@ import importlib.util
 from pathlib import Path
 
 KEEP = 8
-DEFINITIONS = ("worked", "preset-and-worked", "facts", "object-rows", "sequence", "events", "events-targets", "nodes")
+DEFINITIONS = ("worked", "preset-and-worked", "facts", "object-rows", "sequence", "events", "events-targets", "nodes",
+               "links")
 
 
 def _harness():
@@ -86,6 +89,22 @@ def definition(name):
             spec.relation(mark + p.name + "@", both, fact[both] + goal[both])
         spec.targets("unmet", goal[unmet])
         spec.targets("move", move)
+    if name == "links":
+        p, a, now = spec.each_domain_predicate(static=False), spec.each_normalized_action_family(), spec.state
+        inputs["visits"] = spec.input.rows("visits")
+        visits, actions = inputs["visits"], spec.actions
+        state, act = visits.states("state"), visits.ref("act", actions, optional=True)
+        before = visits.ref("before", visits, optional=True)
+        visit, move = spec.entities("visit", visits), spec.entities("move", actions.of(a))
+        goal = spec.entities("goal", spec.goal)
+        spec.relation("follows", visits, visit[before] + visit[visits])
+        spec.relation("chose", visits, visit[visits] + move[act])
+        new = state.facts(p) - state[before].facts(p)
+        spec.relation("new_" + p.name, new, visit[new] + new.objects)
+        adds = actions.after.facts(p) - now.facts(p)
+        spec.relation("adds_" + p.name, adds, move[adds] + adds.objects)
+        gain = spec.goal.facts(p, 1).false_in(now).true_in(actions.after)
+        spec.relation("reaches_" + p.name, gain, move[gain] + goal[gain])
     if worked or name == "sequence":
         trace = inputs["trace"] = spec.input.rows("trace", keep_last=KEEP)
         step = spec.entities("step", trace,
@@ -117,6 +136,15 @@ def make_inputs(workload, context):
                   trace_head=(rng.integers(0, max(H, 1), size=n) if H else np.zeros(n)).astype(np.int32),
                   trace_dt=rng.integers(-64, 64, size=(n, H)).astype(np.int32),
                   trace_act=rng.integers(0, 1000, size=(n, H)).astype(np.int32))
+    if workload.get("definition") == "links":
+        head, first = arrays["trace_head"], rng.integers(0, 100, size=n).astype(np.int32)
+        serial = first[:, None] + (np.arange(H) - head[:, None]) % max(H, 1)  # of the row in each slot
+        states = np.stack([np.zeros_like(rows)] * H, 1) if H else np.zeros((n, 0, rows.shape[1]), rows.dtype)
+        for instance in np.unique(ids):
+            rows_of = np.flatnonzero(ids == instance)
+            states[rows_of] = rows[rng.choice(rows_of, (len(rows_of), H))]
+        arrays.update(visit_first=first, visit_state=states, visit_before=(serial - 1).astype(np.int32),
+                      visit_act=rng.integers(-1, 1, size=(n, H)).astype(np.int32))
     if str(workload.get("definition", "")).startswith("events"):
         log = _harness().make_inputs(dict(workload, history=H, goals=False, options={"history_actions": True}), context)
         arrays.update(log_count=(np.arange(n) % (H + 1)).astype(np.int32),
@@ -155,6 +183,11 @@ def RelationCall(workload, context):  # noqa: N802 (a setup is called like a cla
                 if "trace" in handles:
                     out["trace"] = encoding.RowRing(put(arrays["trace_count"]), put(arrays["trace_head"]),
                                                     dt=put(arrays["trace_dt"]), act=put(arrays["trace_act"]))
+                if "visits" in handles:
+                    out["visits"] = encoding.RowRing(
+                        put(arrays["trace_count"]), put(arrays["trace_head"]), put(arrays["visit_first"]),
+                        state=put(arrays["visit_state"]), before=put(arrays["visit_before"]),
+                        act=put(arrays["visit_act"]))
                 if "log" in handles:
                     out["log"] = {"count": put(arrays["log_count"]), "head": put(arrays["log_head"]),
                                   "dt": put(arrays["log_dt"]),

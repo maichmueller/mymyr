@@ -61,7 +61,7 @@
 
   {"name": "python/relations/{definition}/b{rows}/{layout}", "backend": "python",
    "task": "blocks8", "rows": [1, 256, 8192], "layout": ["graph", "relation"], "window": 16, "candidates": 8,
-   "definition": ["worked", "preset-and-worked", "facts", "object-rows", "sequence", "nodes"],
+   "definition": ["worked", "preset-and-worked", "facts", "object-rows", "sequence", "nodes", "links"],
    "inputs": "encoding_ab_relations.py:make_inputs", "setup": "encoding_ab_relations.py:RelationCall"},
   {"name": "python/relations/mixed-widths/b{rows}/window{window}/candidates{candidates}", "backend": "python",
    "task": "blocks-p01e+blocks-p05m+blocks-p20m", "rows": 8192, "definition": "worked",
@@ -69,7 +69,7 @@
    "inputs": "encoding_ab_relations.py:make_inputs", "setup": "encoding_ab_relations.py:RelationCall"},
   {"name": "python-device/relations/{definition}/b{rows}/{layout}/{mode}", "backend": "python-device",
    "task": "blocks-p01e", "rows": [1, 1024, 8192], "layout": ["graph", "relation"], "window": 16, "candidates": 8,
-   "definition": ["worked", "preset-and-worked", "facts", "object-rows", "sequence", "nodes"],
+   "definition": ["worked", "preset-and-worked", "facts", "object-rows", "sequence", "nodes", "links"],
    "mode": ["exact", "capacity", "replay"],
    "inputs": "encoding_ab_relations.py:make_inputs", "setup": "encoding_ab_relations.py:RelationCall"},
   {"name": "python-device/relations/mixed-widths/b{rows}/window{window}/{mode}", "backend": "python-device",
