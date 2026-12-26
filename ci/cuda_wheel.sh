@@ -195,9 +195,11 @@ until=()
 if [ -n "$deadline" ]; then
     until=("$python" -I "$repo/ci/run_until.py" "$deadline" --)
 fi
-cuda_flags=()
+# nvcc's default compression mode leaves part of the device code uncompressed; "size" compresses all of it, the rest
+# to about two thirds of the default's size, and the driver loads it as fast
+cuda_flags="--compress-mode=size"
 if [ "$nvcc_threads" -gt 1 ]; then
-    cuda_flags=(-C cmake.define.CMAKE_CUDA_FLAGS="--threads=$nvcc_threads")
+    cuda_flags+=" --threads=$nvcc_threads"
 fi
 status=0
 ${until[@]+"${until[@]}"} "$build_venv/bin/python" -m pip wheel -v --no-deps --no-build-isolation -w "$work/dist" \
@@ -209,7 +211,7 @@ ${until[@]+"${until[@]}"} "$build_venv/bin/python" -m pip wheel -v --no-deps --n
     -C cmake.define.CMAKE_CUDA_ARCHITECTURES="$archs" \
     -C cmake.define.CMAKE_JOB_POOLS="cuda_compile=$cuda_jobs;cuda_compile_heavy=$heavy_jobs" \
     -C cmake.define.MYMYR_XLA_FFI_INCLUDE="$xla_include" \
-    ${cuda_flags[@]+"${cuda_flags[@]}"} \
+    -C cmake.define.CMAKE_CUDA_FLAGS="$cuda_flags" \
     "$src" || status=$?
 if [ $status -eq 75 ]; then
     if [ "$stage" = compile ] || [ "$stage" = resume ]; then
