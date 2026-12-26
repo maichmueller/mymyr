@@ -90,14 +90,19 @@ once.
 
 **On CUDA** the rows are valued on the device, with the host's values and status bit for bit, on torch's current stream
 or XLA's. A JAX function's calls run inside XLA's command buffers with a scratch that is XLA's; tracing uploads nothing,
-and a compiled function keeps the tables that it uses. The first call on a device uploads the groundings and waits for the upload; later calls wait for nothing and capture
-into CUDA graphs (the first use inside a capture raises `ValueError`, and the object must live as long as the graph).
-There an invalid row never raises: it gets NaN and its status. Instances of different size are launched in different
-forms (a warp or a block of threads per row, scratch in shared or in global memory); `counters` reports the number of
-these launch classes and the bytes of the uploaded tables (torch and JAX upload their own). `max_scratch_bytes` (default 512 MiB) bounds the global
-memory that one call uses for its searches, which only large groundings and `h2` need; with less room than every
-resident block would take, fewer run at a time, and an instance that does not fit one block raises `ValueError` at the
-first use on the device. The call takes the scratch from torch's allocator.
+and a compiled function keeps the tables that it uses. The first call on a device uploads the groundings and waits for
+the upload; later calls wait for nothing and capture into CUDA graphs (the first use inside a capture raises
+`ValueError`, and the object must live as long as the graph). There an invalid row never raises: it gets NaN and its
+status. Instances of different size are launched in different forms (a warp or a block of threads per row, scratch in
+shared or in global memory); `counters` reports the number of these launch classes and the bytes of the uploaded tables
+(torch and JAX upload their own).
+
+`max_scratch_bytes` (default 512 MiB) bounds the global memory that one call uses for its searches, which only large
+groundings and `h2` need; with less room than every resident block would take, fewer run at a time, and an instance
+that does not fit one block raises `ValueError` at the first use on the device. The call takes the scratch from torch's
+allocator or from XLA. `h2` is the case to watch: every row in work has two triangular cost tables beside its
+proposition and operator arrays, `4 * P * (P + 1) + 4 * P + 4 * O` bytes, rounded up to 16 bytes, for `P` propositions
+(at most 8191, as on the CPU) and `O` operators, and `4 * P` bytes more under goals given as masks.
 
 `ff` and `set_additive` choose among the supporters of a proposition as `search.Heuristic` does: of the operators that
 reach it at its final cost, the lowest level and then the smallest operator id.

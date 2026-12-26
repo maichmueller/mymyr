@@ -34,10 +34,9 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   raises only when no domain fits.
   Goals may be ground conjunctions of fluent/derived literals and numeric constraints, one per start; rollouts share
   one conjunction across their seeds. Callable goals and any-of alternatives within one search require CPU search.
-- :class:`Heuristic`, :func:`astar`, :func:`gbfs`: batched grounded h_max, h_add, h_FF, h² and set-additive on the device
-  (``Heuristic.evaluate``: host states give NumPy float64 values, CUDA word arrays uint32 device values in the input's
-  framework, ``Heuristic.DEAD_END`` for dead ends; the values equal ``mymyr.search.Heuristic``'s), and A* / GBFS with
-  batched expansion (a :class:`DeviceSearchResult`: with 'max', 'h2' or 'blind' the plan cost of ``mymyr.search.astar``).
+- :func:`astar`, :func:`gbfs`: A* and GBFS with batched expansion and batched grounded heuristics on the device (a
+  :class:`DeviceSearchResult`: with 'max', 'h2' or 'blind' the plan cost of ``mymyr.search.astar``). Heuristic values of
+  state rows on the device are :class:`mymyr.rl.RowHeuristic`'s.
 - :func:`state_space`, :func:`state_spaces`, :func:`generate_state_space`, :func:`generate_state_spaces`:
   ``mymyr.datasets``' state spaces generated on the device, for one task or for every instance of a
   ``mymyr.rl.TaskTable`` in one pipeline (waves bound the device memory). A :class:`DeviceStateSpace` holds the
@@ -94,7 +93,6 @@ IwBatch = _impl.IwBatch
 SuiteIwBatch = _suite.SuiteIwBatch
 rollouts = _impl.rollouts
 liw = _impl.liw
-Heuristic = _impl.Heuristic
 DeviceSearchResult = _impl.DeviceSearchResult
 astar = _impl.astar
 gbfs = _impl.gbfs
@@ -144,7 +142,7 @@ def sync_debug_mode(mode: Literal["default", "warn", "error"], *, torch: bool = 
 
     The mode is the calling thread's; the threads that a call starts (``threads=``) take it over, other threads keep
     theirs. Blocks nest. :func:`sync_count` counts in every mode. The construction and destruction of a
-    :class:`Context`, a table, an encoder, a :class:`Heuristic` or a ``BatchedEnv`` is counted, never reported or
+    :class:`Context`, a table, an encoder or a ``BatchedEnv`` is counted, never reported or
     refused, and so is the first use of a table or an encoder on a device, which uploads it. What is built from arrays
     that are on a device (``encoding.hgraph(batch)``, ``datasets.StateSpaceSampler(space)``, a ``DeviceCollator`` over
     capacity batches with ``device_graphs``) reads them, and is reported and refused like any call that waits.
@@ -193,7 +191,6 @@ __all__ = [
     "DeviceSearchResult",
     "DeviceStateSpace",
     "DeviceTask",
-    "Heuristic",
     "IwBatch",
     "StateArena",
     "SuiteIwBatch",

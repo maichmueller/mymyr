@@ -1,6 +1,5 @@
-"""mymyr.cuda: batched device heuristics, device A* and GBFS. Heuristic.evaluate against mymyr.search.Heuristic
-on walk states, from host states and from torch
-CUDA rows read in place (uint32 values on the caller's stream); astar / gbfs at batch 1 against mymyr.search.astar /
+"""The device heuristics and searches: rl.RowHeuristic on torch CUDA rows of walk states against
+mymyr.search.Heuristic; astar / gbfs at batch 1 against mymyr.search.astar /
 gbfs (statistics and plan), larger batches against the optimal cost with replayed plans; refusals.
 
 Runs only when a GPU is made visible explicitly (conftest.py hides GPUs by default), e.g.
@@ -19,6 +18,7 @@ import pytest  # noqa: E402
 
 import mymyr  # noqa: E402
 import mymyr.search  # noqa: E402
+from mymyr import rl  # noqa: E402
 from conftest import ROOT, SMALL_TASKS, text_task, walk  # noqa: E402
 
 mc = pytest.importorskip("mymyr.cuda", reason="mymyr was built without the CUDA backend", exc_type=ImportError)
@@ -41,77 +41,80 @@ def replay(task, plan, start=None):
     return s
 
 
-@pytest.mark.parametrize("name", SMALL_TASKS)
-@pytest.mark.parametrize("kind", ["max", "add", "ff", "h2", "set_additive"])
-def test_heuristic_equals_cpu(ctx, name, kind):
-    task = text_task(name)
-    states = walk(task, steps=25, seed=5, walks=3)
-    h = mc.Heuristic(task, kind, ctx=ctx)
-    values = h.evaluate(states)
-    assert isinstance(values, np.ndarray) and values.dtype == np.float64 and values.shape == (len(states),)
-    cpu = mymyr.search.Heuristic(task, kind)
-    ref = [cpu(s) for s in states]
-    assert list(values) == ref
-    assert h.kind == kind
-    assert h.counters["evaluations"] >= len(states) and h.counters["operators"] > 0
-    # the launch configuration changes no value
-    for kw in ({"variant": "frontier"}, {"warp_groups": True}, {"block_threads": 64, "force_global": True}, {"max_blocks": 1}):
-        assert list(mc.Heuristic(task, kind, ctx=ctx, **kw).evaluate(states)) == ref, kw
-
-
-def test_heuristic_real_costs_and_one_state(ctx):
-    task = text_task("depot__p02")
-    s = walk(task, steps=10, seed=2, walks=1)[-1]
-    for kind in ("max", "add", "h2", "set_additive"):
-        h = mc.Heuristic(task, kind, ctx=ctx, costs="real")
-        assert list(h.evaluate(s)) == [mymyr.search.Heuristic(task, kind, costs="real")(s)]
-
-
-@pytest.mark.parametrize("kind", ["ff", "h2", "set_additive"])
-def test_heuristic_from_torch_rows(ctx, kind):
+def device_rows(task, states, extra=0):
+    """The atom words of States as a torch CUDA tensor [N, W + extra]."""
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("torch has no CUDA device")
-    task = text_task("blocks__probBLOCKS-8-0")
-    states = walk(task, steps=30, seed=7, walks=4)
-    W = max(task.words, max(s.num_words for s in states)) + 1  # padded rows
+    W = max(task.words, max(s.num_words for s in states)) + extra
     rows = np.zeros((len(states), W), dtype=np.uint64)
     for i, s in enumerate(states):
         rows[i, : s.num_words] = s.words
-    h = mc.Heuristic(task, kind, ctx=ctx)
-    host = h.evaluate(states)
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        dev = torch.from_numpy(rows.view(np.int64)).cuda()
-        out = h.evaluate(dev[:, : W - 1], stream=stream)
-        assert isinstance(out, torch.Tensor) and out.is_cuda and out.dtype == torch.uint32 and out.shape == (len(states),)
-        got = out.to(torch.int64).cpu().numpy()
-    assert [float(v) if v != mc.Heuristic.DEAD_END else math.inf for v in got] == list(host)
-    # the default stream of the context
+    return torch.from_numpy(rows.view(np.int64)).cuda()
+
+
+def values_of(heuristic, rows):
+    """The values of device rows as floats; every row has one."""
+    value, status = heuristic(rows)
+    assert value.is_cuda and not status.any().item()
+    return value.cpu().tolist()
+
+
+def as_float32(values):
+    return [float(np.float32(v)) for v in values]
+
+
+@pytest.mark.parametrize("name", SMALL_TASKS)
+@pytest.mark.parametrize("kind", ["max", "add", "ff", "h2", "set_additive"])
+def test_heuristic_equals_cpu(name, kind):
+    task = text_task(name, atoms="dense")
+    states = walk(task, steps=25, seed=5, walks=3)
+    h = rl.RowHeuristic(task, kind)
+    cpu = mymyr.search.Heuristic(task, kind)
+    assert values_of(h, device_rows(task, states)) == as_float32(cpu(s) for s in states)
+    assert h.kind == kind and h.counters["operators"] > 0 and h.counters["device_bytes"] > 0
+
+
+def test_heuristic_real_costs():
+    task = text_task("depot__p02", atoms="dense")
+    states = walk(task, steps=10, seed=2, walks=1)[-3:]
+    for kind in ("max", "add", "h2", "set_additive"):
+        h = rl.RowHeuristic(task, kind, costs="real")
+        cpu = mymyr.search.Heuristic(task, kind, costs="real")
+        assert values_of(h, device_rows(task, states)) == as_float32(cpu(s) for s in states)
+
+
+@pytest.mark.parametrize("kind", ["ff", "h2", "set_additive"])
+def test_heuristic_of_wider_rows_on_another_stream(kind):
+    torch = pytest.importorskip("torch")
+    task = text_task("blocks__probBLOCKS-8-0", atoms="dense")
+    states = walk(task, steps=30, seed=7, walks=4)
+    rows = device_rows(task, states, extra=1)
+    h = rl.RowHeuristic(task, kind)
+    want = values_of(h, rows)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        copy = rows.clone()
+        value = h(copy).value
+        assert value.cpu().tolist() == want
     torch.cuda.synchronize()
-    again = torch.from_dlpack(h.evaluate(dev)).to(torch.int64).cpu().numpy()
-    assert list(again) == list(got)
+    assert want == as_float32(mymyr.search.Heuristic(task, kind)(s) for s in states)
 
 
-def test_heuristic_dead_ends(ctx):
-    task = text_task("philosophers__p03-phil4")
+def test_heuristic_dead_ends():
+    task = text_task("philosophers__p03-phil4", atoms="dense")
     states = walk(task, steps=40, seed=1, walks=6)
-    h = mc.Heuristic(task, "max", ctx=ctx)
     cpu = mymyr.search.Heuristic(task, "max")
-    assert list(h.evaluate(states)) == [cpu(s) for s in states]
-    assert mc.Heuristic.DEAD_END == 0xFFFFFFFF
+    assert values_of(rl.RowHeuristic(task, "max"), device_rows(task, states)) == as_float32(cpu(s) for s in states)
 
 
 @pytest.mark.parametrize("problem", ["static_false", "contradiction"])
 def test_a_goal_that_no_state_can_have_is_a_dead_end(ctx, problem):
     goals = ROOT / "tests/data/pddl/goals"
-    task = mymyr.Task.from_pddl(goals / "domain.pddl", goals / f"{problem}.pddl")
+    task = mymyr.Task.from_pddl(goals / "domain.pddl", goals / f"{problem}.pddl", atoms="dense")
     states = walk(task, steps=10)
+    rows = device_rows(task, states)
     for kind in ("max", "add", "ff", "h2", "set_additive"):
-        h = mc.Heuristic(task, kind, ctx=ctx)
-        cpu = mymyr.search.Heuristic(task, kind)
-        assert list(h.evaluate(states)) == [cpu(s) for s in states]
-        assert set(h.evaluate(states)) == {math.inf}, kind
+        assert set(values_of(rl.RowHeuristic(task, kind), rows)) == {math.inf}, kind
     dev, cpu = mc.astar(task, heuristic="max", ctx=ctx), mymyr.search.astar(task, heuristic="max")
     assert not dev.solved and (dev.status, dev.stats.expanded) == (cpu.status, cpu.stats.expanded)
 
@@ -175,32 +178,20 @@ def test_start_and_budgets(ctx):
 
 def test_errors(ctx):
     numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
-    assert mc.Heuristic(numeric, "max", ctx=ctx).evaluate(numeric.initial_state).shape == (1,)
     assert mc.astar(numeric, ctx=ctx, max_expanded=10).status == mymyr.search.astar(numeric, heuristic="max", max_expanded=10).status
     task = text_task("depot__p02")
     other = text_task("gripper__prob05")
-    with pytest.raises(ValueError):
-        mc.Heuristic(task, "goal_count", ctx=ctx)
     for kind in ("lmcut", "lmcount"):
-        with pytest.raises(ValueError, match=f"'{kind}'"):
-            mc.Heuristic(task, kind, ctx=ctx)
         with pytest.raises(ValueError, match=f"'{kind}'"):
             mc.astar(task, heuristic=kind, ctx=ctx)
         with pytest.raises(ValueError, match=f"'{kind}'"):
             mc.gbfs(task, heuristic=kind, ctx=ctx)
     with pytest.raises(ValueError, match="heuristic"):
         mc.astar(task, heuristic="nope", ctx=ctx)
-    with pytest.raises(ValueError, match="costs"):
-        mc.Heuristic(task, "max", ctx=ctx, costs="free")
-    with pytest.raises(ValueError, match="variant"):
-        mc.Heuristic(task, "max", ctx=ctx, variant="fast")
     with pytest.raises(ValueError, match="batch"):
         mc.astar(task, ctx=ctx, batch=0)
     with pytest.raises(ValueError, match="another task"):
         mc.astar(task, ctx=ctx, start=other.initial_state)
-    with pytest.raises(ValueError):
-        mc.Heuristic(task, "ff", ctx=ctx, max_operators=10)
-    assert mc.Heuristic(task, "max", ctx=ctx).evaluate([]).shape == (0,)
 
 
 NEGATIVE_COSTS = """(define (domain d) (:requirements :strips :negative-preconditions :action-costs)
@@ -269,22 +260,20 @@ def test_pair_heuristics_search_plans(ctx, kind, name):
                 assert result.cost == cpu.cost
 
 
-def test_pair_heuristic_names_and_scratch_budget(ctx):
-    task = text_task("depot__p02")
-    assert mc.Heuristic(task, "set_additive", ctx=ctx).kind == "set_additive"
+def test_pair_heuristic_names_and_scratch_budget():
+    task = text_task("depot__p02", atoms="dense")
+    assert rl.RowHeuristic(task, "set_additive").kind == "set_additive"
     for kind in ("hsa", "setadd"):
         with pytest.raises(ValueError, match="unknown heuristic"):
-            mc.Heuristic(task, kind, ctx=ctx)
-    base = mc.Heuristic(task, "h2", ctx=ctx)
-    size = base.counters["group_bytes"]
-    with pytest.raises(ValueError, match=r"propositions.*limit is"):
-        mc.Heuristic(task, "h2", ctx=ctx, max_scratch_bytes=size - 1)
-    one = mc.Heuristic(task, "h2", ctx=ctx, max_scratch_bytes=size)
-    assert one.counters["blocks"] == 1 and not one.counters["shared"]
-    assert np.array_equal(one.evaluate(task.initial_state), base.evaluate(task.initial_state))
+            rl.RowHeuristic(task, kind)
+    rows = device_rows(task, [task.initial_state])
+    with pytest.raises(ValueError, match="instance 0 .*max_scratch_bytes is 16"):
+        rl.RowHeuristic(task, "h2", max_scratch_bytes=16)(rows)
+    assert values_of(rl.RowHeuristic(task, "h2"), rows) == values_of(
+        rl.RowHeuristic(task, "h2", max_scratch_bytes=64 << 20), rows)
 
 
-def test_h2_proposition_limit_names_the_size_and_limit(ctx, tmp_path):
+def test_h2_proposition_limit_names_the_size_and_limit(tmp_path):
     n = 8192
     path = tmp_path / "initial-propositions.txt"
     path.write_text(
@@ -292,9 +281,9 @@ def test_h2_proposition_limit_names_the_size_and_limit(ctx, tmp_path):
         + "".join(f"0 {i}\n" for i in range(n))
         + "G 0\nA 0\nX 0\n"
     )
-    task = mymyr.Task.from_text(str(path))
+    task = mymyr.Task.from_text(str(path), atoms="dense")
     with pytest.raises(ValueError) as caught:
-        mc.Heuristic(task, "h2", ctx=ctx)
+        rl.RowHeuristic(task, "h2")
     assert "8192" in str(caught.value) and "8191" in str(caught.value)
 
 

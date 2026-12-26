@@ -16,11 +16,12 @@ import math
 import os
 import random
 
+import numpy as np
 import pytest
 
 import mymyr
 import mymyr.datasets
-from mymyr import search
+from mymyr import rl, search
 
 if not hasattr(mymyr, "Domain"):
     pytest.skip("built without the loki front end", allow_module_level=True)
@@ -611,6 +612,10 @@ def test_device_against_the_reference(tasks):
     mc = pytest.importorskip("mymyr.cuda", reason="mymyr was built without the CUDA backend", exc_type=ImportError)
     if not mc.available():
         pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES)")
+    try:
+        import torch
+    except ImportError:
+        torch = None
     ctx = mc.Context(0, max_bytes=1 << 30)
     searched = spaces = 0
     for seed, t, task, ref in tasks:
@@ -633,12 +638,15 @@ def test_device_against_the_reference(tasks):
             spaces += 1
             assert space.num_states == len(ref.states), seed
         try:
-            h = mc.Heuristic(task, "max", ctx=ctx)
+            h = rl.RowHeuristic(task, "max")
         except ValueError:
             continue
         states = explore(t, task, ref)
-        for i, v in enumerate(h.evaluate(states)):
-            assert v <= ref.hstar[i] + 1e-9, (seed, i, v, ref.hstar[i])
+        rows = task.encode(states)
+        if torch is not None and torch.cuda.is_available():
+            rows = torch.from_numpy(np.ascontiguousarray(rows).view(np.int64)).cuda()
+        for i, v in enumerate(h(rows).value.tolist()):
+            assert v <= float(np.float32(ref.hstar[i])), (seed, i, v, ref.hstar[i])
     ctx.synchronize()
     print(f"device differential: {len(tasks)} tasks, {searched} device searches, {spaces} device state spaces")
     assert searched >= len(tasks) // 2 and spaces >= len(tasks) // 2
