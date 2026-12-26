@@ -488,8 +488,10 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         const Task& task = *host.table().instance(i).task;
         for (const auto& st : task.compiled().strata)
             for (const auto& a : st.axioms)
-                if (a.body.total > lifted::k_max_depth || a.body.steps.size() > lifted::k_max_depth ||
-                    !a.body.npre.empty() || !a.body.nchecks.empty())
+                if (!a.body.npre.empty() || !a.body.nchecks.empty())
+                    axioms.refusal = "an axiom reads numeric values, which the device does not evaluate: pass derived "
+                                     "words";
+                else if (a.body.total > lifted::k_max_depth || a.body.steps.size() > lifted::k_max_depth)
                     axioms.refusal = "the axiom body exceeds the device matcher limits: pass derived words";
         axioms.ow = host.table().instance(i).ow;
         if (!(axioms.ow <= 8 || axioms.ow == 12 || axioms.ow == 16 || axioms.ow == 24 || axioms.ow == 32))
@@ -2046,8 +2048,9 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
     {
         if (opts.outputs != encoding::Outputs{encoding::Output::Relations})
             invalid("device action rows and horizons require relational output");
-        if (facts.numeric_table)
-            invalid("device action rows and horizons do not encode numeric state rows");
+        if (horizon && facts.numeric_table)
+            invalid("device horizons do not encode numeric state rows: encode the states of a numeric table without a "
+                    "horizon schema");
     }
     const u64 input_rows = horizon ? in.horizon.nodes : graphs;
     const bool live = in.graphs_device || in.row_start || in.dropped || out.graphs;
@@ -2467,10 +2470,14 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             derived_words += total * facts.derived_words;
             return out_words;
         };
+        // the device evaluates the derived atoms of these states from their atom words alone, which is exact unless an
+        // axiom of the table reads a numeric value (the matcher refuses such axioms): their derived words are given
         const auto refuse_numeric = [&](const std::string& what)
         {
-            if (facts.numeric_table)
-                invalid(what + " have no numeric values, which derived atoms may depend on: give their derived words");
+            if (facts.numeric_table &&
+                std::ranges::any_of(facts.axioms, [](const detail::EncodingFacts::Axioms& a) { return !a.refusal.empty(); }))
+                invalid(what + " have no numeric values, which the derived atoms of this table depend on: give their "
+                               "derived words");
         };
         const u64 array_rows = in.row_start ? in.row_capacity : graphs;
         for (const auto& [k, f] : facts.state_columns)

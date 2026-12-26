@@ -448,3 +448,106 @@ def test_an_invalid_row_gives_the_same_size_words_on_every_platform(cases):
             assert np.array_equal(a, b)
     with pytest.raises(ValueError, match="a row is invalid"):
         ej.encode(encoder, halves(case.rows), ids)
+
+
+# ----------------------------------------------------------------------------------------------- expansion rows
+
+
+def action_case(cases, name, steps=3):
+    """The first rows of a case (the successors with their derived words for a task with axioms that read numeric
+    values, which the device does not evaluate), and the encoder with action targets."""
+    case = cases[name]
+    n = min(len(case.rows), 6)
+    rows, ids = np.ascontiguousarray(case.rows[:n]), np.ascontiguousarray(case.ids[:n])
+    derived = None if case.derived is None else np.ascontiguousarray(case.derived[:n])
+    return case, rows, ids, derived
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("name", NAMES)
+def test_every_numeric_task_encodes_its_expansion_rows_as_the_host(cases, name, platform):
+    """The labels of the expansion of the states (``actions=True``, or the rows of ``expand_flat``) with and without
+    capacities, jitted and eager, equal the host's encoding, in two of the eight combinations of layout, index type and
+    value dtype."""
+    import mymyr.rl.jax as rj
+
+    case, rows, ids, derived = action_case(cases, name)
+    given = {} if derived is None else dict(derived=derived)
+    for step in (1, 4):
+        layout, index, dtype = COMBOS[(NAMES.index(name) + step) % len(COMBOS)]
+        with wide(index, dtype):
+            encoder = encoding.FlatRelationEncoder(case.table, **options_of(layout, index, dtype, targets=("action",)))
+            host = rl.expand(case.table, rows, ids)
+            exact = encoder.encode(rows, ids, actions=host, **given)
+            caps = numeric_capacities(exact, 3)
+            caps["successors"] = int(host.total) + 3
+            x, i = put(halves(rows), platform), put(ids, platform)
+            kwargs = {} if derived is None else dict(derived=put(halves(derived), platform))
+            labels = rj.expand_flat(case.table, x, i, capacity=int(host.total) + 3, device=platform)
+            plain = {k: v for k, v in caps.items() if k != "successors"}
+            want = encoder.encode(rows, ids, actions=host, **given, capacities=plain)
+            for actions in (True, labels):
+                same_numeric(want, ej.encode(encoder, x, i, actions=actions, capacities=caps if actions is True else plain,
+                                             **kwargs))
+                same_numeric(exact, ej.encode(encoder, x, i, actions=actions, **kwargs))
+            jitted = jax.jit(lambda s, t, d=None: ej.encode(encoder, s, t, actions=True, capacities=caps,
+                                                            **({} if d is None else dict(derived=d))))
+            same_numeric(want, jitted(x, i, *(() if derived is None else (kwargs["derived"],))))
+            # labels that the caller expanded are encoded without waiting for the device
+            plain = {k: v for k, v in caps.items() if k != "successors"}
+            labelled = jax.jit(lambda s, t, a, d=None: ej.encode(encoder, s, t, actions=a, capacities=plain,
+                                                                 **({} if d is None else dict(derived=d))))
+            args = (x, i, labels, *(() if derived is None else (kwargs["derived"],)))
+            labelled(*args), labelled(*args)
+            with no_host_waits(platform == "cuda"):
+                again = jax.block_until_ready(labelled(*args))
+            same_numeric(want, again)
+
+
+def after_definition(table):
+    """A definition with a relation of its own over the atoms that each action adds."""
+    spec = EncodingSpec.preset(targets=("action",), goal_derivations=(), include_numeric=False)
+    p, after = spec.each_domain_predicate(static=False), spec.actions.after
+    added = after.facts(p) - spec.state.facts(p)
+    spec.relation("added_" + p.name, added, added.objects)
+    return encoding.FlatRelationEncoder(table, spec=spec)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("name", [*NAMES, "axiom"])
+def test_definitions_read_the_numeric_states_after_the_actions(cases, name, platform):
+    """The states after the actions are rows with numeric words. Their derived atoms are evaluated by the device where
+    no axiom reads a number, and given with the expansion (derived=True) where one does."""
+    import mymyr.rl.jax as rj
+
+    if name == "axiom":
+        import numeric_axiom_task as mix
+
+        table = mix.table()
+        rows, ids = mix.rows()
+        derived = None
+    else:
+        _, rows, ids, derived = action_case(cases, name)
+        table = cases[name].table
+    encoder = after_definition(table)
+    given = {} if derived is None else dict(derived=derived)
+    x, i = put(halves(rows), platform), put(ids, platform)
+    kwargs = {} if derived is None else dict(derived=put(halves(derived), platform))
+    full = rl.expand(table, rows, ids, derived=True)
+    exact = encoder.encode(rows, ids, actions=full, **given)
+    caps = {**numeric_capacities(exact, 3), "successors": int(full.total) + 3}
+    plain = {k: v for k, v in caps.items() if k != "successors"}
+    want = encoder.encode(rows, ids, actions=full, **given, capacities=plain)
+    labels = rj.expand_flat(table, x, i, capacity=int(full.total) + 3, device=platform, derived=True)
+    for actions, capacities in ((True, caps), (labels, plain)):
+        same_numeric(want, ej.encode(encoder, x, i, actions=actions, capacities=capacities, **kwargs))
+    if name == "axiom":
+        # without the derived words of the successors: the device evaluates them (the host's batch is the same)
+        bare = rj.expand_flat(table, x, i, capacity=int(full.total) + 3, device=platform)
+        same_numeric(want, ej.encode(encoder, x, i, actions=bare, capacities=plain))
+    if name == "cs-block-grouping" and platform == "cuda":
+        # the rows of an expansion without the derived words of the successors, whose atoms depend on numbers
+        bare = rj.expand_flat(table, x, i, capacity=int(full.total) + 3, device=platform)
+        with pytest.raises(Exception, match="the states after the actions have no numeric values, which the derived "
+                                            "atoms of this table depend on: give their derived words"):
+            ej.encode(encoder, x, i, actions=bare, capacities=plain, **kwargs).as_dict("numpy")

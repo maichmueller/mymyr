@@ -2623,7 +2623,11 @@ void bind_cuda(nb::module_& parent)
               cuda::check(cudaStreamGetCaptureInfo(s, &capture, &id), "cudaStreamGetCaptureInfo");
               auto check = [&](const cuda::SuiteExpander& ex) {
                   if (const std::string why = ex.async_unsupported(rows, options); !why.empty())
-                      throw std::invalid_argument("mymyr: device action expansion needs an asynchronous backend: " + why);
+                      throw std::invalid_argument("mymyr: device action expansion needs an asynchronous backend: " + why +
+                                              ": the expansion of these states waits for the host, so a call with "
+                                              "capacities (an environment's obs_capacities) cannot make it: encode "
+                                              "without capacities, or expand the rows first (rl.expand) and pass "
+                                              "them as actions=");
               };
               if (capture != cudaStreamCaptureStatusNone)
                   check(*captured_workspace(ref, c, s, id)->expander);

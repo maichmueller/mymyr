@@ -896,11 +896,6 @@ def test_encodings_refuse_actions_they_cannot_take():
                           (dict(schema=None), "must be an array")):
         with pytest.raises(ValueError, match=match):
             ej.encode(encoder, x, ids, actions=rows._replace(**change), capacities=caps)
-    task = numeric_task()
-    numeric = encoding.FlatRelationEncoder(task)
-    row = jnp.asarray(halves(np.ascontiguousarray(np.asarray(task.encode([task.initial_state])))))
-    with pytest.raises(ValueError, match="numeric"):
-        ej.encode(numeric, row, actions=True, capacities={"graphs": 1, "entities": 100, "args": 100, "numeric": 100})
 
 
 # ------------------------------------------------------------------------------------------------ observations
@@ -951,6 +946,26 @@ def test_observed_actions_are_the_expansion_of_the_states(gripper, dev, drop, wi
         assert obs.action_visited is None
         with no_host_waits(dev == "cuda" and t > 1):  # the first two steps set the compiled function up
             state, obs, *_, info = step(jax.random.key(t), state)
+    assert not info["final_obs"].sizes["overflow"]
+
+
+@pytest.mark.parametrize("dev", devices())
+@pytest.mark.parametrize("drop", [False, True])
+@pytest.mark.parametrize("name", ["cs-drone", "cs-counters"])
+def test_a_numeric_environment_observes_its_actions(dev, drop, name):
+    """The observation of an environment over a numeric table has the numeric values and the expansion rows of the
+    states, the numeric words of which the expansion keeps; the step of a numeric table waits for the device."""
+    table = rl.TaskTable([mymyr.Task.from_text(str(NUMERIC / f"{name}.txt"))])
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",), goal_derivations=())
+    caps = dict(OBS_CAPS, numeric=1000)
+    env = rj.Env(table, device=dev, max_steps=3, observation=encoder, obs_capacities=caps, obs_actions=True,
+                 obs_drop_noops=drop)
+    state, obs = env.reset(jax.random.key(0), 5)
+    step = jax.jit(env.step)
+    for t in range(4):
+        observed(encoder, table, obs, obs.encoding, obs.actions, drop)
+        assert obs.encoding.numeric_values.shape == (caps["numeric"],)
+        state, obs, *_, info = step(jax.random.key(t), state)
     assert not info["final_obs"].sizes["overflow"]
 
 

@@ -214,3 +214,14 @@ numeric values. Code that unpacks `device_sizes` of such batches by its length s
 as they were. The target `mymyr_encode_flat` has one more attribute (`numeric`) and one more result
 (`numeric_values`, after `history_dt`), so a call written against the target itself needs both. See
 [Numeric functions](encoding.md#numeric-functions) and [Encoding inside JAX](encoding.md#encoding-inside-jax).
+
+### Action rows of numeric tables on CUDA and in JAX
+
+`encoder.encode(rows, actions=...)` on CUDA (torch tensors, the torch op, environments with `obs_actions=True`) and
+`mymyr.encoding.jax.encode(..., actions=...)` encode the action rows of a table with numeric functions, in place of
+raising `ValueError` ("do not encode numeric state rows"), exact and with capacities, and equal to the CPU's batch. A
+definition that reads the states after the actions takes `succ` rows with their numeric words; the device evaluates the
+derived atoms of those states where no axiom reads a numeric value, and otherwise asks for `derived=` (the message
+names the states after the actions). The expansion of numeric rows still waits for the host: a call with capacities that
+expands the rows itself, and an environment with `obs_capacities` and `obs_actions=True`, over a numeric table in torch
+on CUDA, are refused with a message that says to encode without capacities or to expand first and pass the labels.

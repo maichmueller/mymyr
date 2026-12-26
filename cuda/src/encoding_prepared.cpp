@@ -381,7 +381,10 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
                 break;
             case detail::Binding::ActionSchema: in.actions.capacity = extent(i, 0); break;
             case detail::Binding::ActionSucc:
-                in.after.words = narrow(extent(i, 1), name);
+                if (extent(i, 1) < in.numeric_words)
+                    invalid("the states after the actions have " + std::to_string(extent(i, 1)) + " words, fewer than "
+                            "the " + std::to_string(in.numeric_words) + " numeric words of the table");
+                in.after.words = narrow(extent(i, 1) - in.numeric_words, name);
                 in.after.stride = extent(i, 1);
                 break;
             case detail::Binding::ActionSuccDerived: in.after.derived_stride = extent(i, 1); break;
@@ -400,8 +403,6 @@ PreparedEncode DeviceEncoder::prepare(const PreparedShape& shape) const
         const bool rows = present(at(encoding::OperandRole::ActionOffsets));
         if (rows && opts.outputs != encoding::Outputs{encoding::Output::Relations})
             invalid("expansion rows require relational output");
-        if (rows && facts.numeric_table)
-            invalid("expansion rows do not encode numeric state rows");
         if (rows && in.actions.label_width < facts.label_width)
             invalid("the expansion rows have bindings of " + std::to_string(in.actions.label_width) +
                     " objects, fewer than the table's label width " + std::to_string(facts.label_width));

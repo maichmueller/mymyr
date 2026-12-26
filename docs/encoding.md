@@ -1391,7 +1391,7 @@ own capacity. The automatic expansion does not run during CUDA graph capture: ca
 expansion that an encode used before the capture (that warm-up imports its columns), or with its columns as torch
 tensors; other forms raise `ValueError` before anything is enqueued.
 
-The device refuses horizons and transitions of a numeric table (`"... do not encode numeric state rows"`) and the
+The device refuses horizons and transitions of a numeric table (`"device horizons do not encode numeric state rows"`) and the
 Simple graph of a horizon (`"the device does not encode Simple horizons"`). `BatchedEnv.encode_transitions` encodes the
 rows of an environment ([rl.md](rl.md)). The [torch op](#the-torch-op) takes node and edge offsets, endpoints and
 labels, or parent rows with `action_succ` and expansion labels to build the transitions, and the JAX function [padded
@@ -1672,6 +1672,18 @@ processors. Capacity calls of a schema that stores `numeric_values` take the cap
 ([Encoding inside JAX](#encoding-inside-jax)) encodes them on both platforms with the same arrays: the rows are
 `[N, 2 (W + NN)]` halves, `numeric_values` is `float32`, or `float64` with `jax_enable_x64`, the capacity `numeric` is
 named as here, and `device_sizes` has the numeric count as its seventh word.
+
+The action rows of a numeric table (`actions=True`, or the labels of an expansion) are encoded on the device and in JAX
+as they are on the CPU, exact and with capacities: the rows of the states and the states after the actions (`succ`, read
+by a definition through `spec.actions.after`) have their numeric words, and the actions are over atoms, so that the
+numeric values and the action rows of a batch come from the same rows. The expansion of numeric rows waits for the host
+(`rl.jax.expand_unsupported` says why), so that a call with capacities that has to expand the rows itself is refused on
+CUDA, and so is `actions=True` in a captured graph: expand the rows first and pass the labels (`actions=rl.expand(...)`
+or the rows of `rl.jax.expand_flat`), which a captured call and the JAX encoder under `jax.jit` take. The derived atoms
+of the states after the actions are evaluated on the device where no axiom of the table reads a numeric value; where one
+does, the call asks for the derived words of the expansion (`rl.expand(..., derived=True)`). An environment with
+`obs_actions=True` over a numeric table observes the actions of its states, in torch without `obs_capacities` (its
+observation then expands the states itself) and in JAX with or without.
 
 ## Shared statics
 
@@ -2392,7 +2404,7 @@ print(nodes.source, nodes.max_nodes)                        # the goal literals 
 | Outputs | the relation arrays and the node sets, both layouts, int32 and int64 indices, with or without counts and entity arrays | the Simple graph with its `constant_labels` and the HGraph view (`outputs=('relations',)` only), shared statics (`statics='repeat'` only) |
 | Options | the physical options of the encoder | the logical options beside `spec=`: a preset goes into the definition (`EncodingSpec.preset(...)`) |
 | Encoders | `FlatRelationEncoder`, `SuiteEncoder` | the horizon, transition and Simple encoders take no definition; the definition of a horizon is a preset with `horizon_mode` |
-| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | the actions of numeric tables on CUDA and in JAX; on CUDA a definition with more than 64 input and node set arrays |
+| Backends | the CPU encoder; on CUDA exact, capacity and captured calls, streams and collation; the torch op `mymyr::encode_flat_v2`; the JAX target `mymyr_encode_flat_v2` | on CUDA a definition with more than 64 input and node set arrays |
 
 A definition may extend a preset that [compares the goals with the previous
 state](#goals-newly-reached-and-undone): its calls take `previous=`, and it can have no input named `previous` or

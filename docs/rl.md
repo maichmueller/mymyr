@@ -1632,6 +1632,9 @@ derived atoms whose axioms the device encoder cannot evaluate (an environment do
   the successors before `obs_drop_noops` drops the no-op rows (default: the same rows), so with the drop set it to the
   most successors an observed state batch has; it is at most 2**31 - 1, and with the drop a device holds that many
   working rows of about `38 + 8 * label_width` bytes each.
+  A numeric table observes its actions the same way, with its numeric values, on the CPU, in JAX on both platforms and
+  in torch on a device without `obs_capacities`: the expansion of numeric rows waits for the host, so the capacity
+  form, which expands without waiting, is refused for it in torch (`ValueError`: encode without capacities).
   More kept rows or more successors is an overflow, and the CPU environment reports it as a device does, for the same
   capacities: the capacity overflow flag, every output array and the batch's sizes zero (the encoding does not run).
   This requires a table whose expansion runs asynchronously on the device; tables needing host expansion are rejected

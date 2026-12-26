@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import cuda_graph, no_host_waits, split_task, text_task, walk
+from conftest import ROOT, cuda_graph, no_host_waits, split_task, text_task, walk
 from test_rl_table import sets  # noqa: F401
 from encoding_options import GOAL_FORMS
 
@@ -199,6 +199,42 @@ def test_torch_op_actions_compile_and_capture():
     try:
         same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, call()))
         same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, torch.compile(call, fullgraph=True, backend="aot_eager")()))
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            call()
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with cuda_graph(graph, stream=stream):
+            arrays = call()
+        graph.replay()
+        same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, arrays))
+    finally:
+        rt.unregister(handle)
+
+
+@pytest.mark.needs_gil
+def test_a_numeric_call_with_labels_expanded_before_the_capture_is_captured():
+    """The labels of rows with numeric words, expanded before the capture, are encoded in a captured graph with
+    numeric values (``actions=True`` of a numeric table is not: its expansion waits for the host)."""
+    device = gpu()
+    import mymyr.rl.torch as rt
+    task = mymyr.Task.from_text(str(ROOT / NUMERIC_TASK))
+    rows, _ = numeric_rows(task)
+    words = tensor(rows, device)
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",), goal_derivations=())
+    x = rl.expand(task, words, framework="torch")
+    expected = encoder.encode(rows, actions=rl.expand(task, rows))
+    handle = rt.register(encoder)
+    capacity = {**caps(expected), "numeric": len(expected.numeric_values)}
+    graphs = len(rows)
+    schema, binding, offsets, parent = x.schema, x.binding, x.offsets, x.parent
+
+    def call():
+        return torch.ops.mymyr.encode_flat(handle, words, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None,
+            graphs, capacity["entities"], capacity["args"], capacity["targets"], 0, capacity["numeric"],
+            action_schema=schema, action_binding=binding, action_offsets=offsets, action_parent=parent)
+    try:
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
             call()
@@ -423,23 +459,128 @@ def test_transition_builder_normalizes_parent_and_child_word_padding(padding):
 NUMERIC_TASK = "tests/data/numeric_tasks/cs-counters.txt"
 
 
-@pytest.mark.parametrize("include_numeric", [True, False])
-def test_numeric_tables_refuse_device_action_rows_horizons_and_transitions(include_numeric):
-    device = gpu()
-    from conftest import ROOT
+NUMERIC_NAMES = sorted(p.stem for p in (ROOT / "tests/data/numeric_tasks").glob("*.txt"))
+NUMERIC_COMBOS = [(layout, index, dtype) for layout in ("graph", "relation") for index in ("int32", "int64")
+                  for dtype in ("float32", "float64")]
 
-    task = mymyr.Task.from_text(str(ROOT / NUMERIC_TASK))
-    rows = np.asarray(task.encode([task.initial_state]))
+
+def numeric_rows(task, steps=3, walks=2):
+    """Rows of a few walks of a numeric task (atom words, then numeric words) and, for a task with derived atoms, the
+    derived words of the rows: the device does not evaluate axioms that read numeric values."""
+    rows = np.ascontiguousarray(np.asarray(task.encode(walk(task, steps=steps, walks=walks))))
+    if not task.derived_words:
+        return rows, None
+    x = rl.expand(task, rows, derived=True)
+    return np.ascontiguousarray(np.asarray(x.succ)[:8]), np.ascontiguousarray(np.asarray(x.derived)[:8])
+
+
+@pytest.mark.parametrize("include_numeric", [True, False])
+@pytest.mark.parametrize("name", NUMERIC_NAMES)
+def test_numeric_expansion_rows_equal_the_host_on_every_task(name, include_numeric):
+    """The expansion rows of a numeric table: given as labels (the expansion of the device) and as the expansion that
+    the encoder makes of the states itself, exact and with capacities, in each of the layouts, index types and value
+    dtypes in turn."""
+    device = gpu()
+    task = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks" / f"{name}.txt"))
+    rows, derived = numeric_rows(task)
     words = tensor(rows, device)
-    encoder = encoding.FlatRelationEncoder(task, include_numeric=include_numeric)
-    actions = rl.expand(task, words, framework="torch")
-    torch.cuda.synchronize(device)
-    before = torch.cuda.memory_allocated(device)
-    with pytest.raises(ValueError, match="^mymyr: encoding: device action rows and horizons do not encode numeric state rows"):
-        encoder.encode(words, actions=actions)
-    with pytest.raises(ValueError, match="do not encode numeric state rows"):
-        encoder.encode(words, actions=actions, capacities=dict(graphs=1, entities=64, args=256, numeric=64))
-    assert torch.cuda.memory_allocated(device) <= before
+    given_derived = {} if derived is None else dict(derived=tensor(derived, device))
+    host_derived = {} if derived is None else dict(derived=derived)
+    for step in (0, 5):
+        layout, index, dtype = NUMERIC_COMBOS[(NUMERIC_NAMES.index(name) + step) % len(NUMERIC_COMBOS)]
+        encoder = encoding.FlatRelationEncoder(task, layout=layout, index_dtype=index, numeric_dtype=dtype,
+                                               include_numeric=include_numeric, goal_derivations=(),
+                                               targets=("action",))
+        host_rows = rl.expand(task, rows)
+        expected = encoder.encode(rows, actions=host_rows, **host_derived)
+        assert len(host_rows.schema) > 0
+        # the labels of an expansion made on the device (numeric rows wait for the host) and of the host's
+        given = rl.expand(task, words, framework="torch")
+        same(expected, encoder.encode(words, actions=given, **given_derived))
+        same(expected, encoder.encode(words, actions=given, **given_derived, capacities={
+            **caps(expected), **({"numeric": len(expected.numeric_values)} if hasattr(expected, "numeric_values") else {})}))
+        # an encoder that makes the expansion itself reads the same rows
+        same(expected, encoder.encode(words, actions=True, **given_derived))
+
+
+def after_definition(task, **options):
+    """A definition with a relation of its own over the atoms that each action adds (the states after the actions, which
+    carry numeric words of their own, minus the states)."""
+    spec = encoding.EncodingSpec.preset(targets=("action",), goal_derivations=(), include_numeric=False, **options)
+    p, after = spec.each_domain_predicate(static=False), spec.actions.after
+    added = after.facts(p) - spec.state.facts(p)
+    spec.relation("added_" + p.name, added, added.objects)
+    return encoding.FlatRelationEncoder(task, spec=spec)
+
+
+@pytest.mark.parametrize("name", NUMERIC_NAMES)
+def test_definitions_read_the_numeric_states_after_the_actions(name):
+    """The successor rows of an expansion are as wide as the states, the numeric words too. The device evaluates the
+    derived atoms of the states after the actions where no axiom reads a numeric value; where one does, it asks for the
+    derived words of the expansion."""
+    device = gpu()
+    task = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks" / f"{name}.txt"))
+    rows, derived = numeric_rows(task)
+    words = tensor(rows, device)
+    given = {} if derived is None else dict(derived=tensor(derived, device))
+    host = {} if derived is None else dict(derived=derived)
+    encoder = after_definition(task)
+    full = rl.expand(task, rows, derived=True)
+    expected = encoder.encode(rows, actions=full, **host)
+    assert expected.num_graphs == len(rows)
+    same(expected, encoder.encode(words, actions=rl.expand(task, words, framework="torch", derived=True), **given))
+    same(expected, encoder.encode(words, actions=rl.expand(task, words, framework="torch", derived=True), **given,
+                                  capacities=caps(expected)))
+    try:
+        got = encoder.encode(words, actions=rl.expand(task, words, framework="torch"), **given)
+    except ValueError as error:
+        assert task.derived_words
+        assert "the states after the actions have no numeric values, which the derived atoms of this table depend on: " \
+               "give their derived words" in str(error)
+    else:
+        same(expected, got)
+
+
+def test_the_derived_atoms_after_the_actions_of_a_numeric_table_are_evaluated_where_no_axiom_reads_a_number():
+    device = gpu()
+    import numeric_axiom_task as mix
+
+    table = mix.table()
+    rows, ids = mix.rows()
+    words, task_ids = tensor(rows, device), tensor(ids, device)
+    encoder = after_definition(table)
+    expected = encoder.encode(rows, ids, actions=rl.expand(table, rows, ids, derived=True))
+    assert len(expected.relation_args) > 0
+    # no derived words of the successors are given: the device evaluates them from the atom words
+    given = rl.expand(table, words, task_ids, framework="torch")
+    same(expected, encoder.encode(words, task_ids, actions=given))
+    same(expected, encoder.encode(words, task_ids, actions=given, capacities=caps(expected)))
+    same(expected, encoder.encode(words, task_ids, actions=True))
+    # the expansion of numeric rows waits for the host: a call with capacities that makes it itself says what to do
+    with pytest.raises(ValueError, match="needs an asynchronous backend: .*numeric fluents.*waits for the host.*expand the rows first"):
+        encoder.encode(words, task_ids, actions=True, capacities=caps(expected))
+
+
+def test_numeric_expansion_rows_overflow_in_the_numeric_capacity_alone():
+    device = gpu()
+    task = mymyr.Task.from_text(str(ROOT / NUMERIC_TASK))
+    rows, _ = numeric_rows(task)
+    words = tensor(rows, device)
+    encoder = encoding.FlatRelationEncoder(task, goal_derivations=(), targets=("action",))
+    expected = encoder.encode(rows, actions=rl.expand(task, rows))
+    full = {**caps(expected), "numeric": len(expected.numeric_values)}
+    given = rl.expand(task, words, framework="torch")
+    short = encoder.encode(words, actions=given, capacities={**full, "numeric": full["numeric"] - 1})
+    assert short.sizes["capacity_overflow"] and short.sizes["numeric"] == full["numeric"]
+    assert not np.asarray(short.numeric_values.cpu()).any()
+    same(expected, encoder.encode(words, actions=given, capacities=full))
+
+
+@pytest.mark.parametrize("include_numeric", [True, False])
+def test_horizons_and_transitions_of_numeric_tables_are_still_refused(include_numeric):
+    device = gpu()
+    task = mymyr.Task.from_text(str(ROOT / NUMERIC_TASK))
+    words = tensor(np.asarray(task.encode([task.initial_state])), device)
     # the horizon and transition encoders of a numeric table do not exist, on the device or the host
     for make in (lambda: encoding.FlatHorizonEncoder(task, horizon_mode="full", include_numeric=include_numeric),
                  lambda: encoding.FlatTransitionEncoder(task, include_numeric=include_numeric)):
@@ -447,8 +588,10 @@ def test_numeric_tables_refuse_device_action_rows_horizons_and_transitions(inclu
             make()
     import mymyr.rl.torch as rt
     env = rt.BatchedEnv(task, 2, device=device)
+    encoder = encoding.FlatRelationEncoder(task, include_numeric=include_numeric)
     with pytest.raises(ValueError, match="encode_transitions needs a transition encoder"):
         env.encode_transitions(encoder)
+    assert words.shape[0] == 1
 
 
 @pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())

@@ -30,9 +30,9 @@ the handle needs the encoder kept alive elsewhere).
 
 What the target encodes: what the device encodes, on both platforms (a function gives the same arrays wherever it
 runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that
-``reads_previous``) and the actions of their expansion, but no schema the device refuses, no actions
-of rows with numeric values, and the rows' derived words are required where the device cannot evaluate the axioms a
-graph reads (an axiom body or object set beyond the device's matcher limits). Shared statics are refused because the
+``reads_previous``) and the actions of their expansion, but no schema the device refuses, and the rows'
+derived words are required where the device cannot evaluate the axioms a graph reads (an axiom that reads a numeric
+value, a body or object set beyond the device's matcher limits). Shared statics are refused because the
 fixed FFI result signature has no static-block arrays. Such calls raise ``ValueError`` (``mymyr: encoding: ...``) when
 the function is traced.
 
@@ -1395,8 +1395,6 @@ def _action_operands(encoder: Any, reg: _Registration, actions: Any, rows: Any, 
     if not encoder.reads_actions:
         raise _error("actions are given, but the schema has no action relations")
     table = table_of(encoder)
-    if table.numeric:
-        raise _error("expansion rows do not encode numeric state rows")
     graphs = int(rows.shape[0])
     if actions is not True:
         return _given_rows(actions, graphs, table.label_width, reg.layout.reads_after), None
@@ -1410,18 +1408,21 @@ def _expanded(encoder: Any, reg: _Registration, table: Any, rows: Any, ids: Any,
     batches of similar sizes share its compiled form, and the batch keeps exactly the rows. The call's also have the
     states they lead to where the encoder reads those."""
     after = reg.layout.reads_after
+    # the device evaluates the derived atoms of the states after the actions from their atom words, which is exact
+    # unless an axiom reads a numeric value: the expansion of a numeric table gives their derived words
+    derived = bool(after and table.numeric and table.derived_words)
     if ids is not None and ids.shape[0] != rows.shape[0]:
         ids = None  # a table of one instance
     if bound is not None:
         given = bounded_rows(encoder, table, rows, ids, bound, successors=successors, live=live, succ=after,
-                             **expansion)
+                             derived=derived, **expansion)
         return given, ActionRows(*given[:len(ActionRows._fields)])
     if _traced(rows, *(() if ids is None else (ids,))):
         raise _need_capacities(reg)
     key = ("actions", int(rows.shape[0]))
     with _lock:
         (held,) = reg.held.get(key, (0,))
-    given, total, room = exact_rows(table, rows, ids, held, succ=after, **expansion)
+    given, total, room = exact_rows(table, rows, ids, held, succ=after, derived=derived, **expansion)
     with _lock:
         reg.held[key] = (max(room, *reg.held.get(key, (0,))),)
     return given, ActionRows(*(a if a is None or name in ("offsets", "status") else a[:total]

@@ -679,6 +679,26 @@ def test_device_actions_are_the_expansion_of_the_observed_states(gripper, suite,
             assert arrays(batch)["relation_counts"][:, lanes[k]].sum() > 0
 
 
+@pytest.mark.parametrize("name", ["cs-drone", "cs-counters", "m-refuel"])
+def test_numeric_environments_observe_the_actions_of_their_states(name):
+    """A numeric table steps on the general path; the observation of its states has their numeric values and the
+    expansion rows of the states (their numeric words are what the expansion reads). Its expansion waits for the host,
+    so an environment with obs_capacities, which makes the expansion without waiting, says what to do instead."""
+    device = gpu_device()
+    task = mymyr.Task.from_text(str(ROOT / f"tests/data/numeric_tasks/{name}.txt"))
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",), goal_derivations=())
+    env = rt.BatchedEnv(task, 5, device=device, seed=4, max_steps=4, observation=encoder, obs_actions=True)
+    for _ in range(3):
+        r = env.step()
+        states = np.ascontiguousarray(r.states.cpu().numpy())
+        expected = host(encoder, r.states, r.task_ids, actions=rl.expand(task, states))
+        assert_same(r.obs, expected)
+    caps = dict(entities=2048, args=8192, targets=2048, numeric=2048)
+    with pytest.raises(ValueError, match="needs an asynchronous backend: .*numeric.*obs_capacities.*encode without "
+                                         "capacities"):
+        rt.BatchedEnv(task, 5, device=device, seed=4, observation=encoder, obs_actions=True, obs_capacities=caps)
+
+
 @pytest.mark.parametrize("division", GOAL_FORMS.values(), ids=GOAL_FORMS.keys())
 @pytest.mark.parametrize("over", ["table", "suite"])
 @pytest.mark.parametrize("layout", ["graph", "relation"])
