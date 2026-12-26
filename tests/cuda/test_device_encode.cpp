@@ -322,7 +322,38 @@ u64 matrix_batch_cap(const Corpus& c, const Config& config)
     return layered && std::string_view(c.name) == "wide" ? 4097 : std::numeric_limits<u64>::max();
 }
 
-TEST(DeviceEncode, EqualsTheHostEncoderBitForBit)
+/// One task table of corpus() in one layout: the tests over the whole matrix in parts that can run at the same time.
+class DeviceEncodeMatrix : public ::testing::TestWithParam<std::tuple<const char*, encoding::Layout, encoding::IndexType>>
+{
+};
+class DeviceEncodeLaunches : public ::testing::TestWithParam<std::tuple<const char*, encoding::Layout>>
+{
+};
+
+constexpr std::array k_corpus_names = {"blocks", "features", "goals", "philosophers", "gripper", "wide"};
+
+Corpus corpus_named(std::string_view name)
+{
+    for (Corpus& c : corpus())
+        if (name == c.name)
+            return std::move(c);
+    throw std::invalid_argument("no corpus entry " + std::string(name));
+}
+
+const char* layout_name(encoding::Layout layout)
+{
+    return layout == encoding::Layout::Graph ? "graph_major" : "relation_major";
+}
+
+TEST(DeviceEncode, TheMatrixHasEveryCorpusEntry)
+{
+    const std::vector<Corpus> all = corpus();
+    ASSERT_EQ(all.size(), k_corpus_names.size());
+    for (std::size_t i = 0; i < all.size(); ++i)
+        EXPECT_STREQ(all[i].name, k_corpus_names[i]);
+}
+
+TEST_P(DeviceEncodeMatrix, EqualsTheHostEncoderBitForBit)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
@@ -330,56 +361,48 @@ TEST(DeviceEncode, EqualsTheHostEncoderBitForBit)
     const std::vector<u64> sizes = batch_sizes();
     const u64 max_n = *std::max_element(sizes.begin(), sizes.end());
     u64 compared = 0, capped = 0, declared = 0;
-    for (const Corpus& c : corpus())
+    const auto [name, layout, index] = GetParam();
+    const Corpus c = corpus_named(name);
+    const Batch batch = layered_batch(c.table, max_n, c.walk, 13);
+    const DeviceRows rows(ctx, stream, batch);
+    for (const Config& config : all_configs())
     {
-        SCOPED_TRACE(c.name);
-        const Batch batch = layered_batch(c.table, max_n, c.walk, 13);
-        const DeviceRows rows(ctx, stream, batch);
-        for (const Config& config : all_configs())
+        SCOPED_TRACE(config.name);
+        const auto encoder = encoding::FlatEncoder::create(c.table, with(config.options, layout, index));
+        cuda::DeviceEncoder device(ctx, encoder);
+        // the device holds the context it executes: with a history, the one that declares the preset's
+        // history (every history configuration of the matrix is flat, relations only, repeated statics)
+        // unless its nodes are no targets; its batches still equal the host's built-in history cells byte
+        // for byte
+        const auto executed = encoding::EncodingContext::for_device(encoder->context_ptr());
+        const encoding::FlatOptions& options = encoder->schema().options();
+        const bool declares = options.history && names_node(options, encoding::NodeKind::History) ==
+                                                     names_target(options, encoding::NodeKind::History);
+        ASSERT_EQ(executed->declares_history(), declares);
+        ASSERT_EQ(executed == encoder->context_ptr(), !declares);
+        declared += declares ? 1 : 0;
+        const auto host_bytes = device.context().download();
+        ASSERT_EQ(host_bytes.size(), executed->arrays().bytes());
+        ASSERT_EQ(std::memcmp(host_bytes.data(), executed->arrays().block(), host_bytes.size()), 0);
+        const u64 cap = matrix_batch_cap(c, config);
+        device.reserve(cuda::BatchShape{std::min(max_n, cap), 0, 0, 0}, stream);
+        for (const u64 n : sizes)
         {
-            SCOPED_TRACE(config.name);
-            for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
-                for (const auto index : {encoding::IndexType::I32, encoding::IndexType::I64})
-                {
-                    SCOPED_TRACE(std::string(layout == encoding::Layout::Graph ? "graph-major " : "relation-major ") +
-                                 (index == encoding::IndexType::I32 ? "int32" : "int64"));
-                    const auto encoder = encoding::FlatEncoder::create(c.table, with(config.options, layout, index));
-                    cuda::DeviceEncoder device(ctx, encoder);
-                    // the device holds the context it executes: with a history, the one that declares the preset's
-                    // history (every history configuration of the matrix is flat, relations only, repeated statics)
-                    // unless its nodes are no targets; its batches still equal the host's built-in history cells byte
-                    // for byte
-                    const auto executed = encoding::EncodingContext::for_device(encoder->context_ptr());
-                    const encoding::FlatOptions& options = encoder->schema().options();
-                    const bool declares = options.history && names_node(options, encoding::NodeKind::History) ==
-                                                                 names_target(options, encoding::NodeKind::History);
-                    ASSERT_EQ(executed->declares_history(), declares);
-                    ASSERT_EQ(executed == encoder->context_ptr(), !declares);
-                    declared += declares ? 1 : 0;
-                    const auto host_bytes = device.context().download();
-                    ASSERT_EQ(host_bytes.size(), executed->arrays().bytes());
-                    ASSERT_EQ(std::memcmp(host_bytes.data(), executed->arrays().block(), host_bytes.size()), 0);
-                    const u64 cap = matrix_batch_cap(c, config);
-                    device.reserve(cuda::BatchShape{std::min(max_n, cap), 0, 0, 0}, stream);
-                    for (const u64 n : sizes)
-                    {
-                        SCOPED_TRACE("N = " + std::to_string(n));
-                        if (n > cap)
-                        {
-                            ++capped;
-                            continue;
-                        }
-                        const Reference host = host_reference(*encoder, host_input(batch, n, config.inputs));
-                        ASSERT_FALSE(host.sizes.overflowed());
-                        const DeviceResult result =
-                            run_device(device, ctx, stream, rows.input(batch, n, config.inputs), shape_of(n, host.sizes));
-                        expect_sizes(host.sizes, result.sizes);
-                        expect_same_arrays(*host.bundle, result);
-                        ++compared;
-                        if (::testing::Test::HasFailure())
-                            return;
-                    }
-                }
+            SCOPED_TRACE("N = " + std::to_string(n));
+            if (n > cap)
+            {
+                ++capped;
+                continue;
+            }
+            const Reference host = host_reference(*encoder, host_input(batch, n, config.inputs));
+            ASSERT_FALSE(host.sizes.overflowed());
+            const DeviceResult result =
+                run_device(device, ctx, stream, rows.input(batch, n, config.inputs), shape_of(n, host.sizes));
+            expect_sizes(host.sizes, result.sizes);
+            expect_same_arrays(*host.bundle, result);
+            ++compared;
+            if (::testing::Test::HasFailure())
+                return;
         }
     }
     EXPECT_GT(compared, 0u);
@@ -390,77 +413,90 @@ TEST(DeviceEncode, EqualsTheHostEncoderBitForBit)
     RecordProperty("capped", static_cast<int>(capped));
 }
 
+INSTANTIATE_TEST_SUITE_P(Tasks, DeviceEncodeMatrix,
+                         ::testing::Combine(::testing::ValuesIn(k_corpus_names),
+                                            ::testing::Values(encoding::Layout::Graph, encoding::Layout::Relation),
+                                            ::testing::Values(encoding::IndexType::I32, encoding::IndexType::I64)),
+                         [](const auto& p)
+                         {
+                             return std::string(std::get<0>(p.param)) + "_" + layout_name(std::get<1>(p.param)) +
+                                    (std::get<2>(p.param) == encoding::IndexType::I32 ? "_int32" : "_int64");
+                         });
+
 // ------------------------------------------------------------------------------------------------ launches
 
 /// The results of every launch configuration are the same bytes.
-TEST(DeviceEncode, EveryLaunchConfigurationGivesTheSameBytes)
+TEST_P(DeviceEncodeLaunches, EveryLaunchConfigurationGivesTheSameBytes)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = device_context();
     cuda::Stream stream;
     const u64 n = 1000;
-    for (const Corpus& c : corpus())
+    const auto [name, layout] = GetParam();
+    const Corpus c = corpus_named(name);
+    const Batch batch = layered_batch(c.table, n, c.walk, 17);
+    const DeviceRows rows(ctx, stream, batch);
+    // rich configurations: goals with targets, virtual nodes, row goals; with subgoal levels and history; and with
+    // goal nodes that every relation of their goals has
+    for (const Config& config : {configs().back(), layered_configs()[9],
+                                 config_named("split_open_targets_row_goals"),
+                                 config_named("all_relations_targets_virtual"),
+                                 config_named("split_levels_and_history_targets"),
+                                 config_named("added_nodes_of_divided_relations"),
+                                 config_named("levels_and_history_targets_by_part")})
     {
-        SCOPED_TRACE(c.name);
-        const Batch batch = layered_batch(c.table, n, c.walk, 17);
-        const DeviceRows rows(ctx, stream, batch);
-        // rich configurations: goals with targets, virtual nodes, row goals; with subgoal levels and history; and with
-        // goal nodes that every relation of their goals has
-        for (const Config& config : {configs().back(), layered_configs()[9],
-                                     config_named("split_open_targets_row_goals"),
-                                     config_named("all_relations_targets_virtual"),
-                                     config_named("split_levels_and_history_targets"),
-                                     config_named("added_nodes_of_divided_relations"),
-                                     config_named("levels_and_history_targets_by_part")})
-        for (const auto layout : {encoding::Layout::Graph, encoding::Layout::Relation})
+        SCOPED_TRACE(config.name);
+        const auto encoder =
+            encoding::FlatEncoder::create(c.table, with(config.options, layout, encoding::IndexType::I32));
+        cuda::DeviceEncoder device(ctx, encoder);
+        device.reserve(cuda::BatchShape{n, 0, 0, 0}, stream);
+        const auto input = rows.input(batch, n, config.inputs);
+        const Reference host = host_reference(*encoder, host_input(batch, n, config.inputs));
+        const cuda::BatchShape shape = shape_of(n, host.sizes);
+        // permutations of the graphs: reversed, a stride, a shuffle
+        std::vector<u32> reversed(n), stride(n), shuffled(n);
+        std::iota(reversed.begin(), reversed.end(), 0u);
+        std::reverse(reversed.begin(), reversed.end());
+        for (u64 i = 0; i < n; ++i)
+            stride[i] = static_cast<u32>((i * 7) % n);  // 7 is coprime with 1000
+        std::iota(shuffled.begin(), shuffled.end(), 0u);
+        std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937_64(5));
+        std::vector<std::pair<const char*, const std::vector<u32>*>> orders = {
+            {"batch order", nullptr}, {"reversed", &reversed}, {"stride", &stride}, {"shuffled", &shuffled}};
+        for (const auto& [order_name, order] : orders)
         {
-            SCOPED_TRACE(std::string(config.name) + (layout == encoding::Layout::Graph ? " graph-major" : " relation-major"));
-            const auto encoder =
-                encoding::FlatEncoder::create(c.table, with(config.options, layout, encoding::IndexType::I32));
-            cuda::DeviceEncoder device(ctx, encoder);
-            device.reserve(cuda::BatchShape{n, 0, 0, 0}, stream);
-            const auto input = rows.input(batch, n, config.inputs);
-            const Reference host = host_reference(*encoder, host_input(batch, n, config.inputs));
-            const cuda::BatchShape shape = shape_of(n, host.sizes);
-            // permutations of the graphs: reversed, a stride, a shuffle
-            std::vector<u32> reversed(n), stride(n), shuffled(n);
-            std::iota(reversed.begin(), reversed.end(), 0u);
-            std::reverse(reversed.begin(), reversed.end());
-            for (u64 i = 0; i < n; ++i)
-                stride[i] = static_cast<u32>((i * 7) % n);  // 7 is coprime with 1000
-            std::iota(shuffled.begin(), shuffled.end(), 0u);
-            std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937_64(5));
-            std::vector<std::pair<const char*, const std::vector<u32>*>> orders = {
-                {"batch order", nullptr}, {"reversed", &reversed}, {"stride", &stride}, {"shuffled", &shuffled}};
-            for (const auto& [order_name, order] : orders)
+            cuda::DeviceBuffer device_order;
+            if (order)
             {
-                cuda::DeviceBuffer device_order;
-                if (order)
-                {
-                    device_order = cuda::DeviceBuffer(ctx, n * 4, stream);
-                    cuda::check(cudaMemcpyAsync(device_order.data(), order->data(), n * 4, cudaMemcpyHostToDevice, stream),
-                                "upload the order");
-                }
-                for (const u32 lanes : {0u, 4u, 8u, 32u})
-                    for (const auto fill : {cuda::FillMode::Auto, cuda::FillMode::Thread, cuda::FillMode::Group,
-                                            cuda::FillMode::Warp})
-                    {
-                        SCOPED_TRACE(std::string(order_name) + ", lanes " + std::to_string(lanes) + ", fill " +
-                                     std::to_string(static_cast<int>(fill)));
-                        cuda::LaunchConfig launch;
-                        launch.count_lanes = lanes;
-                        launch.fill = fill;
-                        launch.order = order ? static_cast<const u32*>(device_order.data()) : nullptr;
-                        const DeviceResult result = run_device(device, ctx, stream, input, shape, nullptr, launch);
-                        expect_sizes(host.sizes, result.sizes);
-                        expect_same_arrays(*host.bundle, result);
-                        if (::testing::Test::HasFailure())
-                            return;
-                    }
+                device_order = cuda::DeviceBuffer(ctx, n * 4, stream);
+                cuda::check(cudaMemcpyAsync(device_order.data(), order->data(), n * 4, cudaMemcpyHostToDevice, stream),
+                            "upload the order");
             }
+            for (const u32 lanes : {0u, 4u, 8u, 32u})
+                for (const auto fill : {cuda::FillMode::Auto, cuda::FillMode::Thread, cuda::FillMode::Group,
+                                        cuda::FillMode::Warp})
+                {
+                    SCOPED_TRACE(std::string(order_name) + ", lanes " + std::to_string(lanes) + ", fill " +
+                                 std::to_string(static_cast<int>(fill)));
+                    cuda::LaunchConfig launch;
+                    launch.count_lanes = lanes;
+                    launch.fill = fill;
+                    launch.order = order ? static_cast<const u32*>(device_order.data()) : nullptr;
+                    const DeviceResult result = run_device(device, ctx, stream, input, shape, nullptr, launch);
+                    expect_sizes(host.sizes, result.sizes);
+                    expect_same_arrays(*host.bundle, result);
+                    if (::testing::Test::HasFailure())
+                        return;
+                }
         }
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(Tasks, DeviceEncodeLaunches,
+                         ::testing::Combine(::testing::ValuesIn(k_corpus_names),
+                                            ::testing::Values(encoding::Layout::Graph, encoding::Layout::Relation)),
+                         [](const auto& p)
+                         { return std::string(std::get<0>(p.param)) + "_" + layout_name(std::get<1>(p.param)); });
 
 TEST(DeviceEncode, ALaunchRefusesWhatItCannotRun)
 {

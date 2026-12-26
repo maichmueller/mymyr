@@ -38,6 +38,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
+#include <map>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -93,10 +95,48 @@ std::string param_name(const ::testing::TestParamInfo<std::tuple<std::string, bo
     return n;
 }
 
-/// The grounding of a suite task, or nullptr beyond the budget (organic-synthesis).
+/// The grounding of a task, or nullptr beyond the budget.
 std::shared_ptr<const heuristics::RelaxedTask> grounding(const Task& task)
 {
     return heuristics::RelaxedTask::build(task, {}, nullptr);
+}
+
+/// Whether the grounding of a suite task is beyond the budget (organic-synthesis), found once per process: it takes as
+/// long as grounding up to the budget.
+bool beyond_budget(const std::string& name, bool frozen)
+{
+    static std::map<std::pair<std::string, bool>, bool> found;
+    const auto [it, first] = found.try_emplace({name, frozen}, false);
+    if (first)
+        it->second = !grounding(*load(name, frozen));
+    return it->second;
+}
+
+/// Whether the device refuses the heuristics `kinds` of a task whose grounding is beyond the budget. Each one grounds
+/// it, at the same time.
+bool refused(const std::string& name, bool frozen, const std::vector<heuristics::Kind>& kinds)
+{
+    const cuda::ContextPtr ctx = context();
+    std::vector<std::future<bool>> refusals;
+    for (const heuristics::Kind k : kinds)
+        refusals.push_back(std::async(std::launch::async, [&, k]
+        {
+            cuda::DeviceHeuristicOptions o;
+            o.kind = k;
+            try
+            {
+                (void)cuda::DeviceHeuristic(ctx, load(name, frozen), o);
+            }
+            catch (const std::invalid_argument&)
+            {
+                return true;
+            }
+            return false;
+        }));
+    bool all = true;
+    for (auto& f : refusals)
+        all = f.get() && all;
+    return all;
 }
 
 /// Collects the new states a CPU search generates (its frontier and closed states), at most `cap`.
@@ -215,16 +255,14 @@ TEST_P(CudaHeuristicSuite, EqualsTheCpu)
 {
     SKIP_WITHOUT_GPU();
     const auto& [name, frozen] = GetParam();
-    const TaskPtr task = load(name, frozen);
-    const auto R = grounding(*task);
-    if (!R)
+    if (beyond_budget(name, frozen))
     {
-        // beyond the budget: refused, as the CPU's Evaluation::Grounded
-        cuda::DeviceHeuristicOptions o;
-        o.kind = heuristics::Kind::Max;
-        EXPECT_THROW((void)cuda::DeviceHeuristic(context(), task, o), std::invalid_argument);
+        // refused, as the CPU's Evaluation::Grounded
+        EXPECT_TRUE(refused(name, frozen, {heuristics::Kind::Max}));
         GTEST_SKIP() << "grounding beyond the budget";
     }
+    const TaskPtr task = load(name, frozen);
+    const auto R = grounding(*task);
     const std::vector<State> states = sample_states(*task, 0x6b4 + (frozen ? 1 : 0));
     const cuda::ContextPtr ctx = context();
     std::vector<heuristics::Costs> costs{heuristics::Costs::Unit};
@@ -296,10 +334,10 @@ TEST(CudaHeuristic, DoesNotDependOnTheLaunchConfigurationOrTheBatch)
     for (const std::string& name : names)
     {
         SCOPED_TRACE(name);
+        if (beyond_budget(name, true))
+            continue;
         const TaskPtr task = load(name, true);
         const auto R = grounding(*task);
-        if (!R)
-            continue;
         const std::vector<State> states = device_ref_walks(*task, sanitizer_size() ? 2 : 4, sanitizer_size() ? 6 : 25, 99);
         const DeviceRows rows = upload(ctx, *task, states);
         for (heuristics::Kind k : {heuristics::Kind::Max, heuristics::Kind::Add, heuristics::Kind::FF})
@@ -352,10 +390,10 @@ TEST(CudaHeuristic, StatesOutsideTheGroundingUseCpuEvaluation)
     u32 found = 0;
     for (const SuiteTask& t : suite())
     {
+        if (beyond_budget(t.name, true))
+            continue;
         const TaskPtr task = load(t.name, true);
         const auto R = grounding(*task);
-        if (!R)
-            continue;
         const AtomIndex& A = task->atoms();
         u32 outside = ~u32{0};
         for (u32 slot = 0; slot < A.fluent_slots() && outside == ~u32{0}; ++slot)
@@ -559,9 +597,9 @@ TEST_P(CudaBestFirstSuite, OptimalCostsAndValidPlans)
 {
     SKIP_WITHOUT_GPU();
     const auto& [name, frozen] = GetParam();
-    const TaskPtr task = load(name, frozen);
-    if (!grounding(*task))
+    if (beyond_budget(name, frozen))
         GTEST_SKIP() << "grounding beyond the budget";
+    const TaskPtr task = load(name, frozen);
     const cuda::ContextPtr ctx = context();
     const u64 cpu_budget = sanitizer_size() ? 200 : full_suite() ? 2000000 : 20000;
     const u32 batch = sanitizer_size() ? 16 : full_suite() ? 10000 : 1000;
@@ -907,18 +945,13 @@ TEST_P(CudaHeuristicSuite, H2AndSetAdditiveEqualTheirReferences)
 {
     SKIP_WITHOUT_GPU();
     const auto& [name, frozen] = GetParam();
-    const TaskPtr task = load(name, frozen);
-    const auto R = grounding(*task);
-    if (!R)
+    if (beyond_budget(name, frozen))
     {
-        for (auto k : {heuristics::Kind::H2, heuristics::Kind::SetAdditive})
-        {
-            cuda::DeviceHeuristicOptions o;
-            o.kind = k;
-            EXPECT_THROW((void)cuda::DeviceHeuristic(context(), task, o), std::invalid_argument);
-        }
+        EXPECT_TRUE(refused(name, frozen, {heuristics::Kind::H2, heuristics::Kind::SetAdditive}));
         GTEST_SKIP() << "grounding beyond the budget";
     }
+    const TaskPtr task = load(name, frozen);
+    const auto R = grounding(*task);
     const auto ctx = context();
     // Fixed seeded samples keep the quadratic evaluation bounded even for large groundings.
     const auto states = device_ref_walks(*task, sanitizer_size() ? 1 : 4, sanitizer_size() ? 3 : 15, 1701);
@@ -1003,44 +1036,56 @@ TEST(CudaHeuristic, H2ScratchBudgetBoundsResidentStates)
     EXPECT_EQ(other.evaluate(states), base.evaluate(states));
 }
 
-TEST(CudaBestFirst, H2AndSetAdditiveReturnValidPlansAndH2OptimalCosts)
+class CudaPairSearch : public ::testing::TestWithParam<std::tuple<const char*, heuristics::Kind, bool, bool>>
+{
+};
+
+std::string pair_search_name(const ::testing::TestParamInfo<CudaPairSearch::ParamType>& info)
+{
+    const auto [name, k, greedy, single] = info.param;
+    std::string n = std::string(name) + "_" + kind_name(k) + (greedy ? "_gbfs" : "_astar") + (single ? "_one" : "_batch");
+    std::replace_if(n.begin(), n.end(), [](char c) { return !std::isalnum(static_cast<unsigned char>(c)); }, '_');
+    return n;
+}
+
+TEST_P(CudaPairSearch, ReturnsValidPlansAndH2OptimalCosts)
 {
     SKIP_WITHOUT_GPU();
     const auto ctx = context();
-    for (const char* name : {"depot__p02", "blocks__probBLOCKS-8-0", "pegsol-08-strips__p22"})
+    const auto [name, k, greedy, single] = GetParam();
+    const u32 batch = single ? 1u : sanitizer_size() ? 8u : 64u;
+    const u64 budget = sanitizer_size() ? 40 : 100000;
+    const auto task = load(name, false);
+    const auto R = grounding(*task);
+    auto o = device_search(k, batch, budget);
+    o.search.heuristic.relaxed = R;
+    const auto r = greedy ? cuda::gbfs(ctx, task, o) : cuda::astar(ctx, task, o);
+    if (r.result.status == search::SearchStatus::Solved)
     {
-        const auto task = load(name, false);
-        const auto R = grounding(*task);
-        auto co = cpu_search(heuristics::Kind::H2, sanitizer_size() ? 40 : 100000);
-        co.heuristic.relaxed = R;
-        const auto optimal = search::astar_eager(*task, co);
-        for (auto k : {heuristics::Kind::H2, heuristics::Kind::SetAdditive})
-            for (bool greedy : {false, true})
-                for (u32 batch : {1u, sanitizer_size() ? 8u : 64u})
-                {
-                    SCOPED_TRACE(std::string(name) + " " + kind_name(k) + (greedy ? " gbfs" : " astar"));
-                    auto o = device_search(k, batch, sanitizer_size() ? 40 : 100000);
-                    o.search.heuristic.relaxed = R;
-                    const auto r = greedy ? cuda::gbfs(ctx, task, o) : cuda::astar(ctx, task, o);
-                    if (r.result.status == search::SearchStatus::Solved)
-                    {
-                        EXPECT_EQ(replay(*task, task->initial_state(), r.result.plan), r.result.cost);
-                        if (!greedy && k == heuristics::Kind::H2)
-                        {
-                            EXPECT_EQ(optimal.status, search::SearchStatus::Solved);
-                            EXPECT_EQ(r.result.cost, optimal.cost);
-                        }
-                    }
-                    if (!sanitizer_size())
-                    {
-                        EXPECT_EQ(r.result.status, search::SearchStatus::Solved);
-                    }
-                    std::printf("PAIR_SEARCH %s %s %s batch %u solved %d cost %g cpu_h2 %g\n", name, kind_name(k),
-                                greedy ? "gbfs" : "astar", batch, r.result.status == search::SearchStatus::Solved,
-                                r.result.cost, optimal.cost);
-                }
+        EXPECT_EQ(replay(*task, task->initial_state(), r.result.plan), r.result.cost);
+        if (!greedy && k == heuristics::Kind::H2)
+        {
+            auto co = cpu_search(heuristics::Kind::H2, budget);
+            co.heuristic.relaxed = R;
+            const auto optimal = search::astar_eager(*task, co);
+            EXPECT_EQ(optimal.status, search::SearchStatus::Solved);
+            EXPECT_EQ(r.result.cost, optimal.cost);
+        }
     }
+    if (!sanitizer_size())
+    {
+        EXPECT_EQ(r.result.status, search::SearchStatus::Solved);
+    }
+    std::printf("PAIR_SEARCH %s %s %s batch %u solved %d cost %g\n", name, kind_name(k), greedy ? "gbfs" : "astar", batch,
+                r.result.status == search::SearchStatus::Solved, r.result.cost);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    Tasks, CudaPairSearch,
+    ::testing::Combine(::testing::Values("depot__p02", "blocks__probBLOCKS-8-0", "pegsol-08-strips__p22"),
+                       ::testing::Values(heuristics::Kind::H2, heuristics::Kind::SetAdditive), ::testing::Bool(),
+                       ::testing::Bool()),
+    pair_search_name);
 
 TEST(CudaHeuristic, H2RefusesTooManyPropositions)
 {
