@@ -453,8 +453,6 @@ ffi::ErrorOr<std::unique_ptr<Call>> instantiate_heuristic(ffi::Dictionary attrs)
     return call;
 }
 
-/// Operands states uint32 [N, 2 RW], task_ids int32 [N] or [0], goal_pos and goal_neg uint32 [M, 2 GW] (M = N, 1 or 0:
-/// the goals of the instances); results value float32 [N] and status uint8 [N]. An invalid row is marked.
 /// The arrays of a call of mymyr_row_heuristic; `states.words` are the atom words of a row.
 struct HeuristicArrays
 {

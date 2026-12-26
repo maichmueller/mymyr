@@ -42,6 +42,9 @@ public:
 
     /// The unit of the integer costs is 1 / scale(): 1 for unit costs.
     [[nodiscard]] virtual f64 scale() const noexcept = 0;
+
+    /// The bytes of the arrays that the evaluator holds beside the grounding.
+    [[nodiscard]] virtual u64 bytes() const noexcept = 0;
     static constexpr u32 k_dead_end_cost = ~u32{0};
 };
 

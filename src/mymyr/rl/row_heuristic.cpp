@@ -20,6 +20,7 @@ namespace mymyr::rl
 namespace
 {
 constexpr u32 k_chunk = 64;  // rows of one instance that a member evaluates at a time
+constexpr u64 k_idle_bytes = u64{64} << 20;  // of the evaluators that stay between calls
 
 using Evaluator = std::unique_ptr<heuristics::GroundedEvaluator>;
 }  // namespace
@@ -38,18 +39,22 @@ struct RowHeuristic::Impl
     {
         u32 g = 0;
         Evaluator e;
+        u64 bytes = 0;                           // of e when it was made
         std::list<Idle>::iterator newer, older;  // of the same instance; idle.end(): none
     };
 
-    // the evaluators that are not in use, the most recently used first; at most max_idle of them stay
+    // the evaluators that are not in use, the most recently used first. Making one costs as much as some evaluations,
+    // so those of k_idle_bytes stay, and always one for each member of the pool
     mutable std::mutex lock;
     mutable std::list<Idle> idle;
     mutable std::vector<std::list<Idle>::iterator> newest;  // [I]; idle.end(): none of the instance
-    u64 max_idle = 1;
+    mutable u64 idle_bytes = 0;
+    u64 min_idle = 1;
 
-    /// Moves the node out of its instance's chain (under the lock).
+    /// Takes the node out of its instance's chain (under the lock); it leaves `idle` next.
     void unchain(std::list<Idle>::iterator it) const noexcept
     {
+        idle_bytes -= it->bytes;
         if (it->newer != idle.end())
             it->newer->older = it->older;
         else
@@ -58,8 +63,17 @@ struct RowHeuristic::Impl
             it->older->newer = it->newer;
     }
 
-    /// Takes over the node, the only one of `node`, as the most recently used one. When that makes more than max_idle,
-    /// the least recently used one moves to `evicted`, for the caller to destroy without the lock. Allocates nothing.
+    /// A new evaluator of instance g, the only one of a list.
+    [[nodiscard]] std::list<Idle> make(u32 g) const
+    {
+        std::list<Idle> node;
+        node.push_back({g, heuristics::make_grounded_evaluator(*suite->task(g), heuristic_options(g)), 0, {}, {}});
+        node.front().bytes = node.front().e->bytes();
+        return node;
+    }
+
+    /// Takes over the node, the only one of `node`, as the most recently used one. The least recently used ones beyond
+    /// the bound move to `evicted`, for the caller to destroy without the lock. Allocates nothing.
     void keep(std::list<Idle>& node, std::list<Idle>& evicted) const noexcept
     {
         std::lock_guard guard(lock);
@@ -70,7 +84,8 @@ struct RowHeuristic::Impl
         if (it->older != idle.end())
             it->older->newer = it;
         newest[it->g] = it;
-        if (idle.size() > max_idle)
+        idle_bytes += it->bytes;
+        while (idle_bytes > k_idle_bytes && idle.size() > min_idle)
         {
             const auto last = std::prev(idle.end());
             unchain(last);
@@ -123,8 +138,7 @@ struct RowHeuristic::Impl
                 }
             }
             if (m_node.empty())
-                m_node.push_back({g, heuristics::make_grounded_evaluator(*impl.suite->task(g), impl.heuristic_options(g)),
-                                  {}, {}});
+                m_node = impl.make(g);
         }
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
@@ -163,7 +177,7 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, con
     impl->relaxed.resize(I);
     impl->scale.assign(I, 1);
     impl->newest.assign(I, impl->idle.end());
-    impl->max_idle = impl->pool ? impl->pool->size() : 1;
+    impl->min_idle = impl->pool ? impl->pool->size() : 1;
     std::vector<std::string> errors(I);
     std::vector<u8> invalid(I, 0);
     impl->each(I,
@@ -182,9 +196,7 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, con
                        if (heuristics::resolve_costs(*task, options.costs) == heuristics::Costs::Real)
                            impl->scale[g] = heuristics::ActionCosts(*task).relaxed_scale();
                        // one evaluator checks that the kind runs on the grounding (costs, h2's size) and stays idle
-                       std::list<Impl::Idle> node, evicted;
-                       node.push_back(
-                           {g, heuristics::make_grounded_evaluator(*task, impl->heuristic_options(g)), {}, {}});
+                       std::list<Impl::Idle> node = impl->make(g), evicted;
                        impl->keep(node, evicted);
                    }
                    catch (const std::invalid_argument& e)

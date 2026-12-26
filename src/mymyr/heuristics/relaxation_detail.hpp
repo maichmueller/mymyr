@@ -32,6 +32,13 @@ inline constexpr u32 k_none = ~u32{0};
     return h >= k_inf ? k_dead_end : scale == 1 ? static_cast<Value>(h) : static_cast<Value>(h) / scale;
 }
 
+/// The bytes of the elements of some vectors.
+template<class... T>
+[[nodiscard]] u64 bytes_of(const std::vector<T>&... v) noexcept
+{
+    return (u64{0} + ... + (u64{v.size()} * sizeof(T)));
+}
+
 /// Monotone priority queue of the relaxed exploration: buckets for small keys, a binary heap beyond.
 class RelaxedQueue
 {
@@ -39,6 +46,8 @@ public:
     static constexpr u32 k_buckets = 1024;
 
     RelaxedQueue() : m_b(k_buckets) {}
+    /// The bytes of the empty queue.
+    [[nodiscard]] u64 bytes() const noexcept { return bytes_of(m_b); }
     void clear()
     {
         if (m_size)
@@ -103,6 +112,8 @@ public:
     static constexpr u32 k_buckets = RelaxedQueue::k_buckets;
 
     LeveledQueue() : m_b(k_buckets), m_level(k_buckets, 0), m_mixed(k_buckets, 0) {}
+    /// The bytes of the empty queue.
+    [[nodiscard]] u64 bytes() const noexcept { return bytes_of(m_b, m_level, m_mixed); }
     void clear()
     {
         if (m_size)

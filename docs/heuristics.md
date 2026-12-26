@@ -62,7 +62,8 @@ rows is. `"goal_count"` and `"blind"` are kinds of it too; `"lmcut"` and `"lmcou
 stay with `search.Heuristic`. The object grounds every instance when it is made, in parallel on `pool=` (a
 `mymyr.rl.ThreadPool`, which the calls use as well), and shares what it grounded with others that value the same task.
 An instance whose grounding exceeds `max_operators` raises `ValueError` with its number. The object pickles by its
-arguments without `pool=`, so unpickling grounds again.
+arguments without `pool=`, so unpickling grounds again. Between calls it keeps up to 64 MiB of search arrays on the host,
+those of the instances valued last (and always those of one instance per thread of the pool).
 
 ```python
 import numpy as np

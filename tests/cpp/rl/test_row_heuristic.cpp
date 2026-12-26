@@ -5,6 +5,7 @@
 //   - a state outside the relaxed grounding gives NaN and k_row_outside without a throw, and its neighbours are
 //     unaffected; padding and invalid rows follow the rules of the row functions;
 //   - pools of 1, 2 and 7 threads and four threads calling at once give equal values;
+//   - so does a suite of more instances than evaluators stay between calls;
 //   - goals given as masks equal the instance goal when they are its masks, and follow the rules of the grounding for
 //     unreachable, negative and empty goals;
 //   - groundings are shared while a RowHeuristic that uses them lives.
@@ -295,6 +296,58 @@ TEST(RowHeuristic, GoalsGivenAsMasks)
         const Values flagged = run(*h, mix.view(), mix.ids, &wrong, rl::Invalid::Mark);
         for (u64 i = 0; i < mix.size(); ++i)
             ASSERT_TRUE(flagged.status[i] & rl::k_row_goal) << i;
+    }
+}
+
+TEST(RowHeuristic, MoreInstancesThanEvaluatorsStay)
+{
+    const std::vector<TaskPtr> tasks = benchmark_tasks();
+    u64 bytes = 0;  // of an evaluator of each task
+    for (const TaskPtr& t : tasks)
+    {
+        H::Options o;
+        o.kind = H::Kind::FF;
+        o.relaxed = H::shared_grounding(t, {});
+        ASSERT_TRUE(o.relaxed);
+        const auto e = H::make_grounded_evaluator(*t, o);
+        EXPECT_GT(e->bytes(), u64{4} * (o.relaxed->num_props() + o.relaxed->num_ops()));
+        bytes += e->bytes();
+    }
+    // 64 MiB of evaluators stay: a quarter more instances than that
+    std::vector<TaskPtr> many;
+    for (u64 k = 0; k < (u64{80} << 20) / bytes; ++k)
+        many.insert(many.end(), tasks.begin(), tasks.end());
+    const auto suite = rl::TaskSuite::group(many);
+    const u32 I = suite->size(), W = suite->words(), NN = suite->numeric_words();
+    std::vector<u64> words(u64{I} * (W + NN), 0);
+    std::vector<i32> ids(I);
+    for (u32 i = 0; i < I; ++i)
+    {
+        ids[i] = static_cast<i32>(i * u64{7919} % I);  // (a prime: every instance once)
+        const State state = suite->task(static_cast<u32>(ids[i]))->initial_state();
+        const StateView s = state.view();
+        std::copy_n(s.w, s.nw, words.begin() + static_cast<std::ptrdiff_t>(u64{i} * (W + NN)));
+    }
+    std::vector<f32> want(I);
+    for (const TaskPtr& t : tasks)
+    {
+        H::Options o;
+        o.kind = H::Kind::FF;
+        const State state = t->initial_state();
+        const f32 h = static_cast<f32>(H::make_heuristic(*t, o)->evaluate(state.view()));
+        for (u32 i = 0; i < I; ++i)
+            if (suite->task(static_cast<u32>(ids[i])) == t)
+                want[i] = h;
+    }
+    for (const u32 threads : {1u, 3u})
+    {
+        const auto h = rl::RowHeuristic::create(suite, options(H::Kind::FF), std::make_shared<ThreadPool>(threads));
+        for (u32 repeat = 0; repeat < 3; ++repeat)
+        {
+            const Values got = run(*h, {words.data(), I, W, W + NN, NN}, ids);
+            for (u32 i = 0; i < I; ++i)
+                ASSERT_EQ(bits_of(got.value[i]), bits_of(want[i])) << threads << " threads, row " << i;
+        }
     }
 }
 

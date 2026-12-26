@@ -143,6 +143,15 @@ public:
     }
 
     [[nodiscard]] f64 scale() const noexcept override { return m_scale; }
+    [[nodiscard]] u64 bytes() const noexcept override
+    {
+        u64 lists = 0;
+        for (const Lists* l : {&m_pre, &m_add, &m_excl, &m_pre_of, &m_ga_ops})
+            lists += detail::bytes_of(l->begin, l->items);
+        return sizeof(*this) + m_q.bytes() + lists +
+               detail::bytes_of(m_comp, m_base_init, m_opcost, m_empty_ops, m_cost, m_base, m_fired, m_negmark, m_true,
+                                m_targets, m_settled, m_target, m_goal_props, m_goal_begin, m_goal_dead);
+    }
 
     Value evaluate(StateView s, std::span<const search::GoalSpec::AtomGoal> goals) override
     {
