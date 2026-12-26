@@ -27,7 +27,8 @@
 #   --jobs       parallel build jobs of the toolchain and the wheel (default: the number of CPUs)
 #   --cuda-jobs  parallel nvcc compiles (default 2) besides those of the largest kernels; the compiler processes of
 #                one architecture take about 1.3 GB on average, up to 3.5 GB
-#   --heavy-jobs parallel nvcc compiles of the six largest kernels (default 1), up to 4.8 GB per architecture
+#   --heavy-jobs parallel nvcc compiles of the eight units of the largest kernels (default 1), up to 4.8 GB per
+#                architecture
 #   --nvcc-threads
 #                architectures that one nvcc compile builds at once (default 1: one after another), each with the
 #                memory above

@@ -29,12 +29,12 @@
 #
 # Parallelism: an nvcc compile builds T = --nvcc-threads architectures at once (nvcc --threads), and so takes up to T
 # cores and the memory of T compiler processes, 1.25 GB each on average and up to 5 GB for the largest kernels (the
-# units of mymyr_cuda_lifted_heavy in cuda/lifted_units.cmake, whose compiles run in a pool of --heavy-jobs). A build of
-# J jobs, H of them heavy, thus takes up to J T cores and about 2 + T (5 H + 1.25 (J - H)) GB, 2 GB for Ninja, the
-# linker and pip. The defaults give each ABI its share of --cpus and --memory-gb (divided by --parallel): the most
-# jobs that the cores allow, with the most heavy compiles (up to 3) that leave room for them, and else fewer jobs and
-# one heavy compile. With podman and docker each container is limited to that share of the memory; the cores are
-# bounded only through the jobs. The ABIs build side by side as --parallel allows, each in a container of its own,
+# units of mymyr_cuda_lifted_heavy and mymyr_cuda_encoding_heavy, whose compiles run in a pool of --heavy-jobs). A
+# build of J jobs, H of them heavy, thus takes up to J T cores and about 2 + T (5 H + 1.25 (J - H)) GB, 2 GB for
+# Ninja, the linker and pip. The defaults give each ABI its share of --cpus and --memory-gb (divided by --parallel):
+# the most jobs that the cores allow, with the most heavy compiles (up to 3) that leave room for them, and else fewer
+# jobs and one heavy compile. With podman and docker each container is limited to that share of the memory; the cores
+# are bounded only through the jobs. The ABIs build side by side as --parallel allows, each in a container of its own,
 # after a first container has installed the toolchain.
 #
 # With rootful docker the files in --toolchain, --work and --out belong to root.
@@ -66,7 +66,8 @@ dry_run=0
 compile_cgb=125
 heavy_cgb=500
 reserve_gb=2
-# the largest kernels are six units (cuda/lifted_units.cmake); at most half of them compile at once per build
+# the largest kernels are eight units (cuda/lifted_units.cmake, cuda/encoding_units.cmake); at most three of them compile
+# at once per build
 max_heavy=3
 
 usage() {

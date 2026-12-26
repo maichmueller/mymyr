@@ -102,7 +102,7 @@ apptainer exec --containall --bind "$PWD":/src --bind ~/.cache/mymyr-cuda-toolch
 `--archs` takes `CMAKE_CUDA_ARCHITECTURES` (SASS for the GPUs you run on: `80-real` for A100, `90-real` for H100,
 `100-real` for B200), `--python` a CPython ABI of the image (`cp314t`, `cp315t`, `cp314`, `cp315`), and
 `--jobs`, `--cuda-jobs` and `--heavy-jobs` bound the parallel compiles (nvcc needs about 1.3 GB per architecture
-of a compile on average, up to 3.5 GB, and up to 4.8 GB for the six units of the largest kernels), and
+of a compile on average, up to 3.5 GB, and up to 4.8 GB for the eight units of the largest kernels), and
 `--nvcc-threads` builds that many architectures of a compile at once; `ci/cuda_wheel.sh --help` lists the options. The wheel lands in `--out`. To test it on the GPU, run
 `ci/attach_cuda_wheels.sh --dry-run --dir /scratch/mymyr-cuda-wheel/wheelhouse --python <python3.14t> --abis cp314t --archs 80 v<version>`
 from a checkout of the same version on a GPU node: it installs the pinned test requirements (torch 2.14 for CUDA 13.0

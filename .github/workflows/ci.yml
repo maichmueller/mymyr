@@ -208,7 +208,7 @@ jobs:
   # also assemble SASS, one job per architecture (sm_80, sm_90).
   #
   # Time: the successor kernels are instantiated in about 70 generated units (cuda/lifted_units.cmake), most of the
-  # build: for SASS sm_90 up to 12 minutes of nvcc time and 3.5 GB each, except six kernels of up to 5 GB (sm_80 takes
+  # build: for SASS sm_90 up to 12 minutes of nvcc time and 3.5 GB each, except eight units of up to 5 GB (sm_80 takes
   # about 0.7 of the time). A hosted runner has 4 vCPUs and 16 GB, so three ordinary CUDA compiles run at a time (the
   # pool cuda_compile) next to one of the large kernels (the pool cuda_compile_heavy), at most about 13 GB; the C++
   # compiles stay parallel. A build from scratch takes 0.5 to 1.5 hours for PTX and 1.25 to 2.25 hours for one SASS
