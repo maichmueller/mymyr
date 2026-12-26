@@ -107,4 +107,3 @@ proposition and operator arrays, `4 * P * (P + 1) + 4 * P + 4 * O` bytes, rounde
 
 `ff` and `set_additive` choose among the supporters of a proposition as `search.Heuristic` does: of the operators that
 reach it at its final cost, the lowest level and then the smallest operator id.
-

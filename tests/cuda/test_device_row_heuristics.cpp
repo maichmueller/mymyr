@@ -89,7 +89,7 @@ std::vector<TaskPtr> mixed_tasks()
 std::vector<TaskPtr> small_tasks()
 {
     std::vector<TaskPtr> tasks;
-    for (const char* name : {"gripper__prob05", "driverlog__p03", "philosophers__p03-phil4", 
+    for (const char* name : {"gripper__prob05", "driverlog__p03", "philosophers__p03-phil4",
                              "openstacks-opt08-adl__p03", "parcprinter-opt11-strips__p03", "sokoban-opt08-strips__p14",
                              "logistics00__probLOGISTICS-6-1"})
         tasks.push_back(load(name));
@@ -246,7 +246,7 @@ void expect_equal(const Values& got, const Values& want, const Batch& b)
     ASSERT_EQ(got.value.size(), want.value.size());
     for (u64 i = 0; i < want.value.size(); ++i)
         ASSERT_TRUE(got.value[i] == want.value[i] && got.status[i] == want.status[i])
-            << "row " << i << " of instance " << b.ids[i] << ": device " << std::bit_cast<f32>(got.value[i]) 
+            << "row " << i << " of instance " << b.ids[i] << ": device " << std::bit_cast<f32>(got.value[i])
             << " status " << int{got.status[i]} << ", host " << std::bit_cast<f32>(want.value[i]) << " status "
             << int{want.status[i]};
 }
