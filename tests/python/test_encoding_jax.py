@@ -771,7 +771,7 @@ def test_eager_calls_grow_the_held_history_capacity(cases):
         batch = ej.encode(handle, rows, history=history)
         same_batch(host_encode(encoder, case, **kwargs), batch)
     held = ej._registrations[handle].held[8]
-    assert len(held) == 4 and held[3] >= int(host_encode(encoder, case, **many).history_offsets[-1])
+    assert len(held) == 5 and held[3] >= int(host_encode(encoder, case, **many).history_offsets[-1])
 
 
 @pytest.mark.parametrize("options", ["levels_history_virtual", "divided_levels_history_virtual"])
@@ -1046,8 +1046,8 @@ def test_a_suite_encoder_is_refused_before_tracing_on_every_platform(cases):
 
 
 def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
-    """The refusals of horizons without a definition, the Simple graph, shared statics and numeric tables name
-    encoder.encode, which takes JAX arrays outside jax.jit; so do the encoders whose actions the call takes."""
+    """The refusals of horizons without a definition, the Simple graph and shared statics name encoder.encode, which
+    takes JAX arrays outside jax.jit; so do the encoders whose actions the call takes."""
     case = cases["gripper"]
     task, rows = case.source, jnp.asarray(halves(case.rows))
     encoder = encoding.FlatRelationEncoder(task)
@@ -1063,23 +1063,17 @@ def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
     same_batch(want, ej.encode(encoder, rows, actions=expansion))
     assert encoding.SimpleEncoder(task).encode(rows).num_graphs == n
     assert encoding.FlatRelationEncoder(task, statics="shared").encode(rows).num_graphs == n
-    numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
-    numeric_rows = jnp.asarray(halves(numeric.encode([numeric.initial_state])))
-    assert encoding.FlatRelationEncoder(numeric).encode(numeric_rows).num_graphs == 1
 
 
-@pytest.mark.parametrize("lane", ["numeric", "numeric_table", "simple", "simple_numeric_table"])
-def test_numeric_relations_and_the_simple_graph_are_refused_before_tracing_on_every_platform(cases, lane):
+@pytest.mark.parametrize("lane", ["simple", "simple_numeric_table"])
+def test_the_simple_graph_is_refused_before_tracing_on_every_platform(cases, lane):
     if lane == "simple":
         task = cases["gripper"].source
         encoder = encoding.SimpleEncoder(task)
-        message = r"^mymyr: encoding: the JAX FFI does not encode Simple: its fixed result layout has no node or edge arrays"
-    else:
-        # a numeric table is refused first, whatever the outputs
+    else:  # the numeric functions of a table are no reason to take the graph
         task = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
-        outputs = ("simple",) if lane == "simple_numeric_table" else ("relations",)
-        encoder = encoding.FlatRelationEncoder(task, include_numeric=lane == "numeric", outputs=outputs)
-        message = r"^mymyr: encoding: the JAX FFI has no numeric output buffer"
+        encoder = encoding.FlatRelationEncoder(task, outputs=("simple",))
+    message = r"^mymyr: encoding: the JAX FFI does not encode Simple: its fixed result layout has no node or edge arrays"
     rows = halves(np.asarray(task.encode([task.initial_state])))
     caps = dict(graphs=1, entities=64, args=64, targets=0)
     with pytest.raises(ValueError, match=message):
@@ -1321,7 +1315,7 @@ def test_eager_calls_without_capacities_reuse_the_capacities_held_for_their_size
         assert calls() == 3 + k  # one compiled call from then on
     # a batch larger than the held capacities is encoded again at capacities that hold it, and they stay
     reg = ej._registrations[handle]
-    reg.held[8] = (0, 0, 0, 0)
+    reg.held[8] = (0, 0, 0, 0, 0)
     same_batch(want, ej.encode(handle, rows))
     assert calls() == 7
     assert all(h >= 64 for h in reg.held[8][:2])

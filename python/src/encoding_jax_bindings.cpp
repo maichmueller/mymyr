@@ -10,7 +10,9 @@
 //
 // The target mymyr_encode_flat (typed XLA FFI; CPU: FlatEncoder::encode_into, CUDA: cuda::DeviceEncoder on XLA's
 // stream with XLA's scratch). Every array is XLA's: the handlers allocate no output.
-//   operands    states uint32 [N, 2 W] (the u64 words of each row as uint32 halves, low word first); task_ids int32 [N]
+//   operands    states uint32 [N, 2 W] (the u64 words of each row as uint32 halves, low word first; the rows of a table
+//               with numeric functions are the W0 words of the atoms followed by the table's numeric words, W = W0 +
+//               numeric words); task_ids int32 [N]
 //               (or [0]: every row is instance 0); derived uint32 [N, 2 D] (or [0]: none); goal_pos and goal_neg
 //               uint32 [M, 2 GW] and goal_derived_pos and goal_derived_neg uint32 [M, 2 GD] (or [0]: none), M = N or
 //               M = 1 (one goal for every row); subgoal_pos and subgoal_neg uint32 [M, L, 2 SW] and subgoal_derived_pos
@@ -32,15 +34,16 @@
 //               (encoding::refused_actions); previous uint32 [N, 2 W], the state before each row, for a schema that
 //               compares with it (EncodingSchema::reads_previous), and for no other ([0]), and previous_derived uint32
 //               [N, 2 D] (or [0]: evaluated like the derived words of the states), its derived words
-//   attributes  args, entities, targets, history: the capacities of relation_args, of the entity arrays, of the
-//               target arrays and of the history step arrays; handle: the registry handle; threads: the CPU target's
-//               worker threads (0: one per hardware thread; the CUDA target ignores it)
-//   results     the 16 arrays of a batch in the order of mymyr.encoding.jax._ARRAYS (an array the
+//   attributes  args, entities, targets, history, numeric: the capacities of relation_args, of the entity arrays, of
+//               the target arrays, of the history step arrays and of numeric_values; handle: the registry handle;
+//               threads: the CPU target's worker threads (0: one per hardware thread; the CUDA target ignores it)
+//   results     the 17 arrays of a batch in the order of mymyr.encoding.jax._ARRAYS (an array the
 //               schema does not store is [0]): the per-graph and per-cell arrays sized by N, the variable-size ones by
-//               the capacities; then sizes uint32 [S, 2] (the S 64-bit words of encoding::FlatSizes as uint32 halves,
-//               low half first, in the field order of the struct, the overflow flags among them); then, required on
-//               CUDA and ignored on the CPU, a uint8 scratch of at least scratch_bytes(handle, N, device, derived) +
-//               255 bytes
+//               the capacities, numeric_values (float32 or float64 as the schema's numeric_dtype says) last; then
+//               sizes uint32 [S, 2] (the S 64-bit words of encoding::FlatSizes as uint32 halves, low half first, in
+//               the field order of the struct, the overflow flags among them, and for a schema that stores
+//               numeric_values one word more: the true number of numeric values); then, required on CUDA and ignored
+//               on the CPU, a uint8 scratch of at least scratch_bytes(handle, N, device, derived) + 255 bytes
 // Both targets give the capacity form's result: the arrays hold the batch and are zero past its sizes, or are all
 // zero when a flag is set (1: a capacity, 2: the index type, 4: an invalid row). A batch with an invalid row reports the
 // sizes of its valid rows on both targets (an invalid row counts as an empty graph), with the flag 4 and the flags of
@@ -295,12 +298,12 @@ using CudaCall = EncodeCall<1>;
 [[noreturn]] void fail(const std::string& msg) { throw FfiFailure("mymyr: encoding: " + msg); }
 
 /// The number of results before the sizes and the scratch.
-constexpr usize k_arrays = 16;
+constexpr usize k_arrays = 17;
 constexpr const char* k_array_names[k_arrays] = {
     "task_ids",        "num_objects",      "entity_offsets",       "entity_role",     "entity_ref",
     "relation_counts", "relation_offsets", "relation_arg_offsets", "relation_args",   "goal_complete",
     "target_offsets",  "target_entity",    "target_group",         "history_offsets", "history_entity",
-    "history_dt"};
+    "history_dt",      "numeric_values"};
 
 /// A pair of row inputs as u64 words: rows and words per row (uint32 [rows, 2 words], or [0]: absent).
 struct Words
@@ -426,6 +429,9 @@ struct Call
     std::array<void*, k_arrays> arrays{};   // null: absent or without entries
     std::array<u64, k_arrays> bytes{};
     encoding::FlatSizes* sizes = nullptr;
+    u64* numeric_size = nullptr;  // the word after the sizes: the numeric values of a schema that stores them
+    u32 numeric_words = 0;        // the numeric words at the end of each state row (the table's)
+    bool stores_numeric = false;
     void* scratch = nullptr;
     u64 scratch_bytes = 0;
 };
@@ -505,16 +511,19 @@ void set_actions(const EncoderEntry& e, const std::array<ffi::AnyBuffer, operand
         x.binding = const_cast<i32*>(&none);
 }
 
-Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 targets, const ffi::RemainingArgs& ops,
-             const ffi::RemainingRets& rets, bool scratch_required)
+Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 numeric, i64 targets,
+             const ffi::RemainingArgs& ops, const ffi::RemainingRets& rets, bool scratch_required)
 {
     const encoding::FlatEncoder& enc = *e.encoder;
     const encoding::EncodingSchema& schema = enc.schema();
     Call c;
     if (schema.custom())
         fail("the schema binds relation definitions: its calls are those of mymyr_encode_flat_v2");
-    if (args < 0 || entities < 0 || targets < 0 || history < 0)
+    if (args < 0 || entities < 0 || targets < 0 || history < 0 || numeric < 0)
         fail("the capacities must be at least 0");
+    c.stores_numeric = schema.stores_numeric_values();
+    if (numeric != 0 && !c.stores_numeric)
+        fail("the schema stores no numeric values, so its numeric capacity is 0");
     if (ops.size() != operand::count)
         fail("mymyr_encode_flat has " + std::to_string(operand::count) + " operands, not " + std::to_string(ops.size()));
     std::array<ffi::AnyBuffer, operand::count> buffers = [&]<usize... K>(std::index_sequence<K...>) {
@@ -538,6 +547,10 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
         fail("'states' is not 8-byte aligned");
     c.states = {c.graphs ? static_cast<const u64*>(states.untyped_data()) : nullptr, c.graphs,
                 static_cast<u32>(sdims[1] / 2)};
+    c.numeric_words = enc.table().numeric_words();
+    if (c.states.words < c.numeric_words)
+        fail("'states' has " + std::to_string(c.states.words) + " words per row, fewer than the " +
+             std::to_string(c.numeric_words) + " numeric words that the rows of the table end with");
     if (task_ids.element_type() != ffi::DataType::S32)
         fail("'task_ids' must be int32");
     if (task_ids.element_count() != 0 && task_ids.element_count() != c.graphs)
@@ -715,7 +728,7 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
     c.subgoal_constants = constants(operand::subgoal_constants, sub.layers != 0);
     set_actions(e, buffers, c);
     c.capacities = {c.graphs, static_cast<u64>(entities), static_cast<u64>(args), static_cast<u64>(targets),
-                    static_cast<u64>(history)};
+                    static_cast<u64>(history), static_cast<u64>(numeric)};
 
     const usize expected = k_arrays + 1 + (scratch_required ? 1 : 0);
     if (rets.size() != expected && !(rets.size() == k_arrays + 2 && !scratch_required))
@@ -745,6 +758,8 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
         {has_history ? G + 1 : 0, I},
         {has_history ? c.capacities.history : 0, I},
         {has_history ? c.capacities.history : 0, 4},
+        {c.stores_numeric ? c.capacities.numeric : 0,
+         schema.options().numeric_dtype == encoding::NumericDtype::F64 ? 8u : 4u},
     }};
     for (usize k = 0; k < k_arrays; ++k)
     {
@@ -760,9 +775,12 @@ Call call_of(const EncoderEntry& e, i64 args, i64 entities, i64 history, i64 tar
         c.bytes[k] = n * size;
     }
     auto s = rets.get<ffi::AnyBuffer>(k_arrays);
-    if (!s.has_value() || (**s).size_bytes() != sizeof(encoding::FlatSizes))
-        fail("the result 'sizes' must be uint32 [" + std::to_string(sizeof(encoding::FlatSizes) / 8) + ", 2]");
+    const u64 size_words = sizeof(encoding::FlatSizes) / 8 + (c.stores_numeric ? 1 : 0);
+    if (!s.has_value() || (**s).size_bytes() != size_words * 8)
+        fail("the result 'sizes' must be uint32 [" + std::to_string(size_words) + ", 2]");
     c.sizes = static_cast<encoding::FlatSizes*>((**s).untyped_data());
+    if (c.stores_numeric)
+        c.numeric_size = reinterpret_cast<u64*>(c.sizes + 1);
     if (rets.size() == k_arrays + 2)
     {
         auto x = rets.get<ffi::AnyBuffer>(k_arrays + 1);
@@ -814,6 +832,7 @@ encoding::FlatBuffers buffers_of(const Call& c)
     b.history_offsets = c.arrays[13];
     b.history_entity = c.arrays[14];
     b.history_dt = static_cast<i32*>(c.arrays[15]);
+    b.numeric_values = c.arrays[16];
     return b;
 }
 
@@ -843,12 +862,12 @@ ffi::ErrorOr<std::unique_ptr<Call>> encode_instantiate(ffi::Dictionary attrs)
 
 // ---- CPU
 
-ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64 history, i64 targets, i64 threads,
-                      ffi::RemainingArgs ops, ffi::RemainingRets rets)
+ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64 history, i64 numeric, i64 targets,
+                      i64 threads, ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded([&] {
         EncoderEntry& e = *state_of(call)->entry;
-        const Call c = call_of(e, args, entities, history, targets, ops, rets, false);
+        const Call c = call_of(e, args, entities, history, numeric, targets, ops, rets, false);
         ++e.cpu_calls;
         const u64 graphs = c.live ? encoding::live_graphs(*c.live, c.graphs) : c.graphs;
         const u32 refused =
@@ -861,15 +880,18 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
             encoding::FlatSizes sizes;
             sizes.overflow = refused;
             std::memcpy(c.sizes, &sizes, sizeof sizes);
+            if (c.numeric_size)
+                *c.numeric_size = 0;
             return;
         }
         encoding::EncodeInput in;
-        in.states = rl::StateBatchView{c.states.data, graphs, c.states.words, c.states.words, 0};
+        in.states = rl::StateBatchView{c.states.data, graphs, c.states.words - c.numeric_words, c.states.words,
+                                       c.numeric_words};
         in.task_ids = c.task_ids;
         in.derived = c.derived.data;
         in.derived_stride = c.derived.words;
         if (e.encoder->schema().reads_previous())
-            in.previous = {c.previous.data, graphs, c.states.words, c.states.words, 0};
+            in.previous = {c.previous.data, graphs, c.states.words - c.numeric_words, c.states.words, c.numeric_words};
         in.previous_derived = c.previous_derived.data;
         in.previous_derived_stride = c.previous_derived.words;
         set_goal(c, c.goal_pos, c.goal_neg, in, false);
@@ -881,12 +903,13 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
         in.actions = c.actions.offsets ? &c.actions : nullptr;
         const encoding::FlatBuffers out = buffers_of(c);
         encoding::FlatSizes sizes;
+        encoding::ExtraSizes extra;
         {
             std::lock_guard lock(e.host_mutex);
             ThreadPool& pool = e.pool_of(resolve_threads(static_cast<u64>(std::max<i64>(threads, 0))));
             try
             {
-                sizes = e.encoder->encode_into(in, c.capacities, out, pool, e.scratch);
+                sizes = e.encoder->encode_into(in, c.capacities, out, pool, e.scratch, nullptr, &extra);
             }
             catch (const std::invalid_argument&)
             {
@@ -894,7 +917,7 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
                 // narrower than its instance, a bit its instance has no atom for, a history count outside the row's
                 // steps, a derived literal over a predicate the encoding leaves out, offsets that give it no slice of
                 // the expansion rows): as on the device, the sizes of the valid rows with the input flag
-                sizes = encoding::invalid_batch_sizes(*e.encoder, in, c.capacities, {}, pool, e.scratch);
+                sizes = encoding::invalid_batch_sizes(*e.encoder, in, c.capacities, {}, pool, e.scratch, &extra);
             }
         }
         auto zero_from = [&](usize k, u64 from, u64 size) {
@@ -914,6 +937,7 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
             zero_from(12, sizes.targets, 1);
             zero_from(14, sizes.history, I);
             zero_from(15, sizes.history, 4);
+            zero_from(16, extra.numeric, e.encoder->schema().options().numeric_dtype == encoding::NumericDtype::F64 ? 8 : 4);
             if (graphs < c.graphs)  // the per-graph and per-cell entries past the live graphs
             {
                 const u64 R = e.encoder->schema().num_relations();
@@ -929,6 +953,8 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
             }
         }
         std::memcpy(c.sizes, &sizes, sizeof sizes);
+        if (c.numeric_size)
+            *c.numeric_size = extra.numeric;
     });
 }
 
@@ -937,6 +963,7 @@ ffi::Error encode_cpu(CpuCall* call, i64 args, i64 entities, i64 /*handle*/, i64
         .Attr<i64>("entities")                                                                                          \
         .Attr<i64>("handle")                                                                                            \
         .Attr<i64>("history")                                                                                           \
+        .Attr<i64>("numeric")                                                                                           \
         .Attr<i64>("targets")                                                                                           \
         .Attr<i64>("threads")
 // the operands of `operand` (checked by call_of), then the results
@@ -955,12 +982,13 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_encode_cpu, encode_cpu,
 constexpr u64 k_scratch_align = 256;
 
 ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i64 entities, i64 /*handle*/,
-                       i64 history, i64 targets, i64 /*threads*/, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+                       i64 history, i64 numeric, i64 targets, i64 /*threads*/, ffi::RemainingArgs ops,
+                       ffi::RemainingRets rets)
 {
     return guarded([&] {
         const cuda::CallScope scope("encode");
         EncoderEntry& e = *state_of(call)->entry;
-        const Call c = call_of(e, args, entities, history, targets, ops, rets, true);
+        const Call c = call_of(e, args, entities, history, numeric, targets, ops, rets, true);
         cuda::DeviceGuard guard(ordinal);
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
         cuda::check(cudaStreamIsCapturing(st, &status), "cudaStreamIsCapturing");
@@ -991,7 +1019,8 @@ ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i
             for (usize k = 0; k < k_arrays; ++k)
                 if (c.arrays[k])
                     cuda::check(cudaMemsetAsync(c.arrays[k], 0, c.bytes[k], st), "cudaMemsetAsync");
-            cuda::check(cudaMemsetAsync(c.sizes, 0, sizeof(encoding::FlatSizes), st), "cudaMemsetAsync");
+            cuda::check(cudaMemsetAsync(c.sizes, 0, sizeof(encoding::FlatSizes) + (c.numeric_size ? sizeof(u64) : 0), st),
+                        "cudaMemsetAsync");
             if (!capturing)
                 d->record(st);
             completion.complete = true;
@@ -1011,7 +1040,8 @@ ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i
         in.graphs = c.graphs;
         in.states = c.states.data;
         in.state_stride = c.states.words;
-        in.state_words = c.states.words;
+        in.state_words = c.states.words - c.numeric_words;
+        in.numeric_words = c.numeric_words;
         in.task_ids = c.task_ids;
         in.derived = c.derived.data;
         in.derived_stride = c.derived.words;
@@ -1041,6 +1071,7 @@ ffi::Error encode_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 args, i
         out.arrays = buffers_of(c);
         out.capacities = shape;
         out.sizes = c.sizes;
+        out.numeric_size = c.numeric_size;
         out.zero_unused = true;
         d->encoder->encode(*d->held, st, reinterpret_cast<void*>(base + pad), c.scratch_bytes - pad, shape, in, out);
         if (!capturing)
@@ -1583,10 +1614,6 @@ void bind_encoding_jax(nb::module_& parent)
             auto flat = flat_encoder_of(encoder);
             if (literals_only)
                 return ffi_registry().add(std::make_shared<EncoderEntry>(std::move(flat)));
-            if (flat->table().numeric() || flat->schema().has_numeric())
-                throw nb::value_error("mymyr: encoding: the JAX FFI has no numeric output buffer: it does not encode a "
-                                      "table with numeric functions, whatever include_numeric; outside jax.jit, "
-                                      "encoder.encode takes its rows as JAX arrays");
             if (flat->schema().emits_simple())
                 throw nb::value_error("mymyr: encoding: the JAX FFI does not encode Simple: "
                                       "its fixed result layout has no node or edge arrays "
@@ -1619,6 +1646,7 @@ void bind_encoding_jax(nb::module_& parent)
             nb::dict d;
             d["instances"] = enc.table().size();
             d["derived_words"] = enc.context().max_derived_words();
+            d["numeric_words"] = enc.table().numeric_words();
             d["constant_width"] = encoding::detail::k_constant_objects + enc.context().max_arity();
 #if defined(MYMYR_HAS_CUDA)
             try
@@ -1644,7 +1672,8 @@ void bind_encoding_jax(nb::module_& parent)
             return d;
         },
         "handle"_a,
-        "What the Python side checks at trace time: instances, derived_words (the widest instance's), constant_width "
+        "What the Python side checks at trace time: instances, derived_words (the widest instance's), numeric_words (the "
+        "table's: the words that end each state row), constant_width "
         "(the columns a constant literal needs at least), device_refusal "
         "(why the device does not encode the schema, or None), needs_derived (whether the device needs the rows' "
         "derived words without goal masks, with fluent goal masks, with derived goal masks too, then the same three "

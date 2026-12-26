@@ -87,9 +87,15 @@ class JaxInputs:
     the operands and results of the step's FFI call (:meth:`operands`, :meth:`results`, :meth:`unpack`) and
     :meth:`arrays`."""
 
-    def __init__(self, attachments: tuple[Attachment, ...], words: int, label_width: int) -> None:
+    def __init__(self, attachments: tuple[Attachment, ...], words: int, label_width: int,
+                 row_words: Optional[int] = None) -> None:
+        from mymyr.rl._inputs import state_width
+
         self.attachments = attachments
         self.words = words
+        # the words kept of a state row: the atom words, or the whole row (the numeric words too) for an encoder that
+        # compares the goals with the previous states
+        self.state_words = state_width(attachments, words, words if row_words is None else row_words)
         self.label_width = label_width
         self.recorders = [a for a in attachments if isinstance(a.provider, TransitionRecorder)]
         if len(self.recorders) > _MAX_RINGS:
@@ -109,11 +115,11 @@ class JaxInputs:
 
     @property
     def nbytes_per_env(self) -> int:
-        """The bytes of an environment's InputState: the task (4), the staged words (``8 * words``) and step counter
-        (4), the previous words (``8 * words``) and per recorder ``12 + H * (4 [clock] + 4 [age] + 4 [timestamp] +
+        """The bytes of an environment's InputState: the task (4), the staged words (``8 * state_words``) and step counter
+        (4), the previous words (``8 * state_words``) and per recorder ``12 + H * (4 [clock] + 4 [age] + 4 [timestamp] +
         8 * words [words] + 16 * words [effects] + 4 * (1 + label_width) [action])``."""
         w = 8 * self.words
-        total = 4 + w * (self.stage + self.previous) + 4 * self.stage_steps
+        total = 4 + 8 * self.state_words * (self.stage + self.previous) + 4 * self.stage_steps
         for a in self.recorders:
             r = a.provider
             item = 4 * (self._reads(r, "clock") + self._reads(r, "age") + r.timestamp) + w * (r.words + 2 * r.effects)
@@ -121,7 +127,7 @@ class JaxInputs:
         return total
 
     def _words(self, states: Any) -> Any:
-        return states[..., : 2 * self.words]
+        return states[..., : 2 * self.state_words]
 
     def init(self, states: Any, steps: Any, task_ids: Any) -> InputState:
         n = states.shape[0]
@@ -177,7 +183,7 @@ class JaxInputs:
         words, then per ring their count and head (empty unless ``finals``: a step with autoreset that returns its
         final states)."""
         i32 = lambda shape: jax.ShapeDtypeStruct(shape, jnp.int32)  # noqa: E731
-        out = [jax.ShapeDtypeStruct((*n, 2 * self.words) if finals and self.previous else (0,), jnp.uint32)]
+        out = [jax.ShapeDtypeStruct((*n, 2 * self.state_words) if finals and self.previous else (0,), jnp.uint32)]
         for _ in self.recorders:
             out += [i32(n if finals else (0,)), i32(n if finals else (0,))]
         return out
@@ -208,7 +214,9 @@ class JaxInputs:
         rings = dict(zip((a.name for a in self.recorders), range(len(self.recorders)), strict=True))
         for a in self.attachments:
             if isinstance(a.provider, PreviousObservation):
-                out[a.name] = p.previous if final is None else final.previous
+                previous = p.previous if final is None else final.previous
+                whole = a.kind == "state_rows" or previous is None or self.state_words == self.words
+                out[a.name] = previous if whole else previous[..., : 2 * self.words]
             elif isinstance(a.provider, TransitionRecorder):
                 k = rings[a.name]
                 r = p.rings[k]

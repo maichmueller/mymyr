@@ -270,8 +270,8 @@ class Env:
     does not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives
     one per domain. Without capacities the encodings are exact (eager calls only). An encoder whose batches JAX does
     not hold raises ValueError when the environment is made: one with the Simple graph (a ``SimpleEncoder`` or
-    ``outputs`` with ``'simple'``), with ``statics='shared'``, of a table with numeric functions, with
-    ``index_dtype='int64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA backend and whatever the
+    ``outputs`` with ``'simple'``), with ``statics='shared'``, with ``index_dtype='int64'`` or
+    ``numeric_dtype='float64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA backend and whatever the
     environments' device, one that reads derived atoms whose axioms the device cannot evaluate: the environments pass
     no derived words.
 
@@ -376,7 +376,7 @@ class Env:
         from ._inputs import JaxInputs, external_keys
 
         attachments = attach(obs_inputs, self.observation_encoders, device=str(self.device), words_dtype="uint32")
-        self._inputs = JaxInputs(attachments, self.words, self.label_width) if attachments else None
+        self._inputs = JaxInputs(attachments, self.words, self.label_width, self.row_words) if attachments else None
         # the attached inputs that each domain's encoder reads (its rows are encoded with these)
         self._domain_inputs = (domain_inputs(attachments, self.observation_encoders)
                                if self.observation_encoders is not None else ())

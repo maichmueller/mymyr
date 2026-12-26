@@ -202,3 +202,15 @@ arrays are.
 - Task id -1 is a padding row for the functions of rows, also in host memory: it does not raise there.
 - State rows and goal masks that repeat one row in memory (`np.broadcast_to`, `torch.expand`) are read as what they show
   in host memory. On a device calls such as `rl.expand` raise `TypeError` for them: pass a contiguous copy.
+
+### Numeric tasks in JAX
+
+`mymyr.encoding.jax.encode`, `register` and `mymyr.rl.jax.Env(observation=)` take an encoder of a table with numeric
+functions, on the CPU and on CUDA, in place of raising `ValueError` ("no numeric output buffer"): the rows are
+`[N, 2 (W + NN)]` halves, `batch.numeric_values` is `float32` (`float64` with `numeric_dtype='float64'`, which needs
+`jax_enable_x64` as `index_dtype='int64'` does), and `capacities` takes the key `numeric` as the torch op does. The
+size words of a batch with numeric values are one more, `device_sizes` `[7, 2]`: the seventh is the number of
+numeric values. Code that unpacks `device_sizes` of such batches by its length sees the new word; the six before it are
+as they were. The target `mymyr_encode_flat` has one more attribute (`numeric`) and one more result
+(`numeric_values`, after `history_dt`), so a call written against the target itself needs both. See
+[Numeric functions](encoding.md#numeric-functions) and [Encoding inside JAX](encoding.md#encoding-inside-jax).

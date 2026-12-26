@@ -177,21 +177,17 @@ def test_refusals(gripper, sets):  # noqa: F811
 
 def test_an_encoder_whose_batches_jax_does_not_hold_is_refused_at_construction(gripper, suite):
     """The environment names the option when it is made, not at the first reset; the suite's encoder too."""
-    numeric = rl.TaskTable([mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))])
     refused = [
         (encoding.SimpleEncoder(gripper), "does not encode Simple.*outputs="),
         (encoding.FlatRelationEncoder(gripper, outputs=("simple",)), "does not encode Simple.*outputs="),
         (encoding.FlatRelationEncoder(gripper, outputs=("relations", "simple")), "does not encode Simple.*outputs="),
         (encoding.FlatRelationEncoder(gripper, statics="shared"), "does not encode shared statics.*statics="),
         (encoding.FlatRelationEncoder(gripper, index_dtype="int64"), "index_dtype='int64' needs .*jax_enable_x64"),
-        (encoding.FlatRelationEncoder(numeric), "no numeric output buffer.*include_numeric"),
-        (encoding.FlatRelationEncoder(numeric, include_numeric=False), "no numeric output buffer.*include_numeric"),
     ]
     for encoder, message in refused:
-        table = numeric if "numeric" in message else gripper
         for capacities in (CAPS, None):
             with pytest.raises(ValueError, match=f"^mymyr: observation: .*{message}"):
-                rj.Env(table, device="cpu", observation=encoder, obs_capacities=capacities)
+                rj.Env(gripper, device="cpu", observation=encoder, obs_capacities=capacities)
     encoders = [encoding.FlatRelationEncoder(suite.tables[0]), encoding.SimpleEncoder(suite.tables[1])]
     for observation in (encoders, encoding.SuiteEncoder(suite, encoding.SimpleEncoder)):
         with pytest.raises(ValueError, match="^mymyr: observation: encoder [01]: .*does not encode Simple"):
@@ -366,3 +362,126 @@ def test_suite_refusals(suite, gripper):
     encoders = [encoding.FlatRelationEncoder(t) for t in reversed(suite.tables)]
     with pytest.raises(ValueError, match="domain 0 of the suite"):
         rj.Env(suite, device="cpu", observation=encoders)
+
+
+def numeric_table(name="cs-drone"):
+    return rl.TaskTable([mymyr.Task.from_text(str(ROOT / f"tests/data/numeric_tasks/{name}.txt"))])
+
+
+def fitted(encoder, env, key, margin=2):
+    """Capacities that hold what some steps of the environments observe, measured with the host encoder."""
+    state, obs = env.reset(key, 8)
+    most = {}
+    for t in range(6):
+        batch = host(encoder, obs.states, obs.task_ids)
+        sizes = {"entities": int(batch.entity_offsets[-1]), "args": int(batch.relation_arg_offsets[-1]),
+                 "numeric": len(batch.numeric_values)}
+        most = {k: max(most.get(k, 0), v) for k, v in sizes.items()}
+        state, obs, *_ = env.step(jax.random.key(100 + t), state)
+    return {k: margin * v for k, v in most.items()}
+
+
+@pytest.mark.parametrize("fit", ["fitted", "given"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("dev", devices())
+def test_numeric_observations_are_the_host_encoding_in_jit_and_scan(dev, dtype, fit):
+    """A table with numeric functions: reset, step, a scan and Env.rollout encode the rows with their numeric values."""
+    table = numeric_table()
+    old = jax.config.read("jax_enable_x64")
+    jax.config.update("jax_enable_x64", dtype == "float64")
+    try:
+        encoder = encoding.FlatRelationEncoder(table, numeric_dtype=dtype, goal_derivations=())
+        env = rj.Env(table, device=dev, max_steps=4, observation=encoder)
+        caps = fitted(encoder, env, jax.random.key(0)) if fit == "fitted" else {"entities": 512, "args": 512,
+                                                                                "numeric": 256}
+        env = rj.Env(table, device=dev, max_steps=4, observation=encoder, obs_capacities=caps)
+        state, obs = env.reset(jax.random.key(1), 8)
+        assert obs.encoding.numeric_values.shape == (caps["numeric"],)
+        assert_same(obs.encoding, host(encoder, obs.states, obs.task_ids))
+        step = jax.jit(env.step)
+        for t in range(6):
+            before = state
+            # a numeric table steps on the general path, which waits for the device to read the successor count;
+            # the observation's encoding is what this test is about
+            state, obs, _, _, _, info = step(jax.random.key(t), state)
+            want = host(encoder, obs.states, obs.task_ids)
+            assert_same(obs.encoding, want)
+            assert obs.encoding.sizes["numeric"] == len(want.numeric_values)
+            assert_same(info["final_obs"], host(encoder, info["final_states"], before.task_ids))
+        K = 5
+
+        def body(s, key):
+            s2, o, _, _, _, i = env.step(key, s)
+            return s2, (o.states, o.task_ids, o.encoding, i["final_states"], s.task_ids, i["final_obs"])
+
+        keys = jax.random.split(jax.random.key(5), K)
+        _, (states, ids, scanned, final, before, final_obs) = jax.jit(lambda s: jax.lax.scan(body, s, keys))(state)
+        for k in range(K):
+            assert_same(at(scanned, k), host(encoder, states[k], ids[k]))
+            assert_same(at(final_obs, k), host(encoder, final[k], before[k]))
+        state, taken = jax.jit(lambda key, s: env.rollout(key, s, K, final=True))(jax.random.key(7), state)
+        for k in range(K):
+            assert_same(at(taken.obs, k), host(encoder, taken.states[k], taken.task_ids[k]))
+        assert taken.obs.numeric_values.shape == (K, caps["numeric"])
+        assert not np.asarray(taken.obs_sizes[:, 5, 0]).any()
+    finally:
+        jax.config.update("jax_enable_x64", old)
+
+
+def test_numeric_observations_of_the_cpu_and_cuda_are_equal():
+    if "cuda" not in devices():
+        pytest.skip("no visible CUDA device for JAX")
+    table = numeric_table()
+    encoder = encoding.FlatRelationEncoder(table, goal_derivations=())
+    out = []
+    for dev in ("cpu", "cuda"):
+        env = rj.Env(table, device=dev, max_steps=3, observation=encoder,
+                     obs_capacities={"entities": 512, "args": 512, "numeric": 256})
+        state, _ = env.reset(jax.random.key(6), 10)
+        step = jax.jit(env.step)
+        batches = []
+        for t in range(4):
+            state, obs, *_ = step(jax.random.key(t), state)
+            batches.append({k: np.asarray(v) for k, v in obs.encoding.as_dict("numpy").items()})
+        out.append(batches)
+    for a, b in zip(*out):
+        assert a.keys() == b.keys()
+        for key in a:
+            assert np.array_equal(a[key], b[key]), key
+
+
+def test_a_numeric_environment_names_what_its_observation_needs():
+    table = numeric_table()
+    old = jax.config.read("jax_enable_x64")
+    jax.config.update("jax_enable_x64", False)
+    try:
+        wide = encoding.FlatRelationEncoder(table, numeric_dtype="float64")
+        with pytest.raises(ValueError, match="^mymyr: observation: numeric_dtype='float64' needs 64-bit JAX arrays: "
+                                             "enable jax_enable_x64, or encode with numeric_dtype='float32'"):
+            rj.Env(table, device="cpu", observation=wide)
+    finally:
+        jax.config.update("jax_enable_x64", old)
+
+
+@pytest.mark.parametrize("dev", devices())
+def test_numeric_observations_compare_the_goals_with_the_previous_states(dev):
+    """An encoder that reads the previous states gets whole rows of a numeric table, the numeric words too."""
+    table = numeric_table()
+    encoder = encoding.FlatRelationEncoder(table, goal_derivations=("plain", "added_satisfied"),
+                                           targets=("goal_added_satisfied",))
+    assert encoder.reads_previous
+    env = rj.Env(table, device=dev, max_steps=3, observation=encoder,
+                 obs_capacities={"entities": 512, "args": 512, "numeric": 256, "targets": 256})
+
+    def want(obs, previous):
+        return encoder.encode(words(obs.states), np.ascontiguousarray(np.asarray(obs.task_ids, np.int32)),
+                              previous=words(previous))
+
+    state, obs = env.reset(jax.random.key(3), 8)
+    assert_same(obs.encoding, want(obs, obs.states))  # at the first state of an episode the state is its own previous
+    step = jax.jit(env.step)
+    for t in range(6):
+        before = state
+        state, obs, _, terminated, truncated, _ = step(jax.random.key(t), state)
+        previous = jnp.where((terminated | truncated)[:, None], obs.states, before.states)
+        assert_same(obs.encoding, want(obs, previous))

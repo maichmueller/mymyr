@@ -145,7 +145,8 @@ private:
 
 /// The size words of a batch with an invalid row (`in`, G rows): the sizes of its valid rows, each invalid row an empty
 /// graph, with k_overflow_input and the capacity and index flags of those sizes against `capacities` and
-/// `collection_capacities` (the status a device encode reports). `extra` receives the collections' entities.
+/// `collection_capacities` (the status a device encode reports). `extra` receives the numeric values of the valid rows
+/// and the collections' entities.
 [[nodiscard]] FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
                                             const BatchShape& capacities, std::span<const u64> collection_capacities,
                                             ThreadPool& pool, EncodeScratch& scratch, ExtraSizes* extra = nullptr);

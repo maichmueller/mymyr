@@ -1019,6 +1019,16 @@ std::optional<rl::Inputs> step_providers(const Entry& e, const StepCall& c, ffi:
         fail("the input providers' operands and results do not match their " + std::to_string(R) + " recorders");
     const u64 N = c.N, W2 = 2 * u64{e.W};
     const u64 L = c.o.binding.count ? c.o.binding.cols : 0;
+    // the words that the providers keep of a state row: its atom words, or the whole row (the numeric words too) for an
+    // encoder that compares the goals with the previous states; the staged and previous operands say which
+    u32 state_words = e.W;
+    for (const usize k : {usize{1}, usize{3}})
+        if (const auto b = args.get<ffi::AnyBuffer>(first_arg + k); b.has_value() && b->element_count() != 0 && N != 0)
+            state_words = static_cast<u32>(b->element_count() / N / 2);
+    if (state_words < e.W || state_words > e.row_words())
+        fail("the input providers keep " + std::to_string(state_words) + " words of a state row, not " +
+             std::to_string(e.W) + " to " + std::to_string(e.row_words()));
+    const u64 S2 = 2 * u64{state_words};
     // a leaf's data (null when empty, unless required) after checking its type and its elements per row
     auto checked = [&](const ffi::AnyBuffer& b, const char* name, ffi::DataType t, u64 per_row, bool required) -> void*
     {
@@ -1063,7 +1073,7 @@ std::optional<rl::Inputs> step_providers(const Entry& e, const StepCall& c, ffi:
     p.rows = N;
     p.words = e.W;
     p.row_words = e.row_words();
-    p.state_words = e.W;  // the encoder in JAX takes no table with numeric functions
+    p.state_words = state_words;
     p.label_width = static_cast<u32>(L);
     p.autoreset = e.cfg.autoreset;
     p.states = c.s.states.as<u64>();
@@ -1075,12 +1085,12 @@ std::optional<rl::Inputs> step_providers(const Entry& e, const StepCall& c, ffi:
     p.truncated = c.o.truncated.as<u8>();
     p.final_states = c.o.final_states.as<u64>();
     p.task = static_cast<i32*>(leaf("task", ffi::DataType::S32, 1, true));
-    p.stage = static_cast<u64*>(leaf("stage", ffi::DataType::U32, W2));
+    p.stage = static_cast<u64*>(leaf("stage", ffi::DataType::U32, S2));
     p.stage_steps = static_cast<i32*>(leaf("stage_steps", ffi::DataType::S32, 1));
-    p.previous = static_cast<u64*>(leaf("previous", ffi::DataType::U32, W2));
+    p.previous = static_cast<u64*>(leaf("previous", ffi::DataType::U32, S2));
     p.num_rings = static_cast<u32>(R);
     usize f = num_args;
-    p.final_previous = static_cast<u64*>(result(f++, "final_previous", ffi::DataType::U32, W2));
+    p.final_previous = static_cast<u64*>(result(f++, "final_previous", ffi::DataType::U32, S2));
     for (usize r = 0; r < R; ++r)
     {
         if (capacities[r] < 1 || capacities[r] > i64{1} << 30)

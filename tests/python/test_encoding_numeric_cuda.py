@@ -230,8 +230,13 @@ def test_numeric_layout_and_simple_refusals_without_a_gpu():
     with pytest.raises(ValueError, match="Simple"):
         layout_of(encoding.SimpleEncoder(task))
     from mymyr._core import _encoding_jax
-    with pytest.raises(ValueError, match="JAX FFI has no numeric output buffer"):
-        _encoding_jax.register(encoder)
+    handle = _encoding_jax.register(encoder)  # the JAX FFI takes numeric tables
+    try:
+        assert _encoding_jax.info(handle)["numeric_words"] == task.numeric_words
+    finally:
+        _encoding_jax.unregister(handle)
+    with pytest.raises(ValueError, match="Simple"):
+        _encoding_jax.register(encoding.SimpleEncoder(task))
 
 
 @pytest.mark.parametrize("name", ["cs-counters", "cs-hydropower"])

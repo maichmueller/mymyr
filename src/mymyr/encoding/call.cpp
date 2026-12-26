@@ -392,6 +392,7 @@ FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
     const EncodingSchema& schema = encoder.schema();
     const SpecProgram* program = schema.custom() ? schema.spec().get() : nullptr;
     FlatSizes total;
+    u64 numeric = 0;
     std::vector<u64> collections(collection_capacities.size(), 0);
     std::vector<InputArrays> inputs;
     ColumnArrays columns;
@@ -421,13 +422,14 @@ FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
         total.args += s.args;
         total.targets += s.targets;
         total.history += s.history;
+        numeric += e.numeric;
         for (usize k = 0; k < collections.size() && k < e.collections.size(); ++k)
             collections[k] += e.collections[k];
     }
     total.overflow = k_overflow_input;
     const u64 limit = schema.options().index == IndexType::I64 ? u64{0x7fffffffffffffffull} : u64{0x7fffffffu};
     if (total.entities > capacities.entities || total.args > capacities.args || total.targets > capacities.targets ||
-        total.history > capacities.history)
+        total.history > capacities.history || numeric > capacities.numeric)
         total.overflow |= k_overflow_capacity;
     for (usize k = 0; k < collections.size(); ++k)
         if (collections[k] > collection_capacities[k])
@@ -436,7 +438,10 @@ FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
         total.history > limit)
         total.overflow |= k_overflow_index;
     if (extra)
+    {
+        extra->numeric = numeric;
         extra->collections = std::move(collections);
+    }
     return total;
 }
 

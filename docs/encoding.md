@@ -1668,8 +1668,10 @@ refuse a domain with fluent numeric functions.
 The device ([Encoding on the device](#encoding-on-the-device)) encodes numeric rows into the same tuples, order and
 values as the CPU, for both layouts, both index types and both numeric dtypes, in exact and capacity calls, the torch
 op, device streams and collation; the conversion of a value to `float32` rounds to nearest, ties to even, on both
-processors. Capacity calls of a schema that stores `numeric_values` take the capacity `numeric`. The JAX FFI refuses
-numeric tables, with or without `include_numeric`: its result layout has no numeric buffer.
+processors. Capacity calls of a schema that stores `numeric_values` take the capacity `numeric`. The JAX FFI
+([Encoding inside JAX](#encoding-inside-jax)) encodes them on both platforms with the same arrays: the rows are
+`[N, 2 (W + NN)]` halves, `numeric_values` is `float32`, or `float64` with `jax_enable_x64`, the capacity `numeric` is
+named as here, and `device_sizes` has the numeric count as its seventh word.
 
 ## Shared statics
 
@@ -2400,8 +2402,9 @@ state](#goals-newly-reached-and-undone): its calls take `previous=`, and it can 
 `encoder.reads_actions` and `encoder.has_targets`.
 
 The horizon and transition encoders and the numeric and shared-static presets keep their own paths. A definition
-encodes numeric tasks as well, but holds no numeric relations: one that extends a preset of a numeric domain is refused unless the preset
-has `include_numeric=False`.
+encodes numeric tasks as well, also on CUDA and in JAX, where the rows end with their numeric words, but holds no
+numeric relations: one that extends a preset of a numeric domain is refused unless the preset has
+`include_numeric=False`.
 
 ### Sizes and capacities
 
@@ -2641,7 +2644,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | [Literals](#goals-a-policy-chooses) to slots, keys and masks, targets to goals (`literal_slots`, `literal_keys`, `literal_masks`, `target_mask`, `goal_of_target`, `goal_masks_of`) | Yes; masks with `fixed='decide'` | Yes; masks with `fixed='decide'` |
 | History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
-| Numeric relations and values | Yes | Numeric tables refused |
+| Numeric relations and values | Yes | Yes; `numeric_dtype='float64'` needs `jax_enable_x64` |
 | Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Refused |
 | Shared static blocks | Yes, including streams and collation | Refused |
 | Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output on classical tables; the rows of an expansion also in device row streams | Yes, for the same tables |
@@ -3162,18 +3165,18 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   input. The lookup of literals is the FFI target `mymyr_literal_slots`, which takes any flat encoder, also one that the
   encode targets refuse. `literal_masks` needs an explicit `num_layers` with `layers` and makes masks with
   `fixed='decide'`; constant literals are made on the host.
-- **What it encodes.** What [the device encodes](#what-the-device-encodes) but numeric tables and the Simple graph, on
-  both platforms: the rows with their goals, subgoal layers, history steps and actions (without `actions=` the action
-  relations have no tuples), and [horizons and transitions](#horizons-and-transitions-inside-jax). A call encodes the
+- **What it encodes.** What [the device encodes](#what-the-device-encodes) but the Simple graph, on both platforms:
+  the rows with their goals, subgoal layers, history steps and actions (without `actions=` the action relations have
+  no tuples), and [horizons and transitions](#horizons-and-transitions-inside-jax). A call encodes the
   rows of one domain, so a `SuiteEncoder` raises `ValueError`: encode a domain's rows with
   `suite_encoder.encoders[d]`, or give the suite encoder to `mymyr.rl.jax.Env(observation=)`, which groups the rows. A
   schema or input the device refuses raises `ValueError` (`mymyr: encoding: ...`) when the function is traced. Where an
   instance of the table has axioms the device cannot evaluate, a call with rows but without `derived` raises
   `ValueError` when traced, whichever its rows (the torch path flags those rows in `invalid_input` instead). Otherwise
   the device evaluates missing derived words, as the CPU encoder does. In a mymyr built without the CUDA backend, only
-  the CPU target exists, and no device refusal applies, except that an encoder of a numeric table (with or without
-  `include_numeric`: the result layout has no numeric buffer), of the Simple graph (it has no node or edge arrays) or
-  with shared statics (`statics='shared'`) has no form on either target: registering it raises `ValueError`.
+  the CPU target exists, and no device refusal applies, except that an encoder of the Simple graph (it has no node or
+  edge arrays) or with shared statics (`statics='shared'`) has no form on either target: registering it raises
+  `ValueError`.
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place
   of the encoder, so a function can hold the integer only). The registration lasts while the encoder lives: the
