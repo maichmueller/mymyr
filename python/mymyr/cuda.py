@@ -36,8 +36,7 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   one conjunction across their seeds. Callable goals and any-of alternatives within one search require CPU search.
 - :class:`Heuristic`, :func:`astar`, :func:`gbfs`: batched grounded h_max, h_add, h_FF, h² and set-additive on the device
   (``Heuristic.evaluate``: host states give NumPy float64 values, CUDA word arrays uint32 device values in the input's
-  framework, ``Heuristic.DEAD_END`` for dead ends; h_max, h_add and h² equal ``mymyr.search.Heuristic``'s, h_FF and set-additive break
-  supporter ties by BFS level and operator id, ``Heuristic.reference`` is that rule on the CPU), and A* / GBFS with
+  framework, ``Heuristic.DEAD_END`` for dead ends; the values equal ``mymyr.search.Heuristic``'s), and A* / GBFS with
   batched expansion (a :class:`DeviceSearchResult`: with 'max', 'h2' or 'blind' the plan cost of ``mymyr.search.astar``).
 - :func:`state_space`, :func:`state_spaces`, :func:`generate_state_space`, :func:`generate_state_spaces`:
   ``mymyr.datasets``' state spaces generated on the device, for one task or for every instance of a

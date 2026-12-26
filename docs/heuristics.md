@@ -32,6 +32,11 @@ effects. Set-additive sums the costs of its union of supporting actions. A goal 
 a static predicate or a constraint over static functions fails, or an atom is wanted both true and false) is a dead end
 for every one of them, and for `lmcut` and `lmcount`: the value is infinity in every state.
 
+`ff` and `set_additive` choose, among the operators that reach a proposition at its final cost, the one of lowest level
+(1 + the largest level of its preconditions; propositions that cost 0 from the start have level 0), and of those the
+smallest operator id. No queue order decides, so the CPU and the CUDA heuristics give equal values. A state outside the
+grounding is valued by the lifted evaluation, which keeps its own order.
+
 Costs follow the task's objective by default (`costs="auto"`): every action costs 1 in a task without action costs and
 metric, and its action cost otherwise. `costs="unit"` and `costs="real"` override this. Real costs are exact for zero
 and fractional costs with up to 6 decimal places (the relaxation counts them in units of 10^-k) and rounded down

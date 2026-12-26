@@ -388,8 +388,8 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
     nb::class_<PyDeviceHeuristic>(m, "Heuristic",
                                   "A batched grounded heuristic on the device: h_max, h_add, h_FF, h² or set-additive of many states "
                                   "per launch over the relaxed grounding, uploaded once. h_max, h_add and h² equal "
-                                  "mymyr.search.Heuristic's; h_FF and set-additive break ties among equally cheap supporters by BFS level "
-                                  "and operator id (reference() is the CPU implementation of that rule). Numeric values "
+                                  "mymyr.search.Heuristic's; h_FF and set-additive break ties among equally cheap supporters by level "
+                                  "and operator id, as mymyr.search.Heuristic does. Numeric values "
                                   "and constraints are ignored in relaxation, as on the CPU. Real costs are those of "
                                   "mymyr.search.Heuristic (exact up to 6 decimal places); costs below 2^31 units of that "
                                   "scale only: larger costs and groundings beyond the budget raise ValueError.")
@@ -438,17 +438,6 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
              "(inf for dead ends). A CUDA word array [N, W] uint64 / [N, 2W] uint32 (torch, JAX, DLPack) is read in place "
              "after the work on `stream` (None: the context's stream) and gives a uint32 device array of N values in the "
              "input's framework (Heuristic.DEAD_END for dead ends), produced on that stream.")
-        .def(
-            "reference",
-            [](PyDeviceHeuristic& self, StateArg state) {
-                const State& s = task_state(self.o, state, "state");
-                nb::gil_scoped_release release;
-                std::lock_guard lock(self.m);
-                return self.h->reference(s.view());
-            },
-            "state"_a,
-            "The CPU reference of the device's value (h_max, h_add, h²: mymyr.search.Heuristic's; h_FF, set-additive: the device's "
-            "supporter rule on the CPU); inf for dead ends.")
         .def_prop_ro("kind", [](const PyDeviceHeuristic& self) { return std::string(heuristics::to_string(self.h->kind())); },
                      "The heuristic: 'max', 'add', 'ff', 'h2' or 'set_additive'.")
         .def_prop_ro("counters", [](const PyDeviceHeuristic& self) { return heuristic_stats(self.h->stats()); },

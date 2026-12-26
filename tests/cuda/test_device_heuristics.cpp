@@ -1,8 +1,7 @@
 // Device heuristics tests (run on GPU 0: CUDA_VISIBLE_DEVICES=0; they skip without a device):
 //   - heuristics: the device h_max, h_add and h² equal heuristics::make_heuristic's on the states of random walks
 //     and of CPU A* / GBFS frontiers of every suite task whose grounding fits the budget, frozen and lazy, unit and
-//     real costs; the device h_FF and set-additive equal DeviceHeuristic::reference (the CPU implementation of the device's supporter
-//     rule; the agreement with the CPU's h_FF is printed as "FF_AGREE"); no value depends on the variant, the
+//     real costs; the device h_FF and set-additive equal heuristics::make_heuristic's (one rule for ties); no value depends on the variant, the
 //     group size, the grid, the scratch placement or how the states are split into launches; states outside the
 //     grounding use CPU evaluation; numeric tails are ignored, and unsupported kinds and groundings are refused;
 //   - searches: device A* and GBFS at batch 1 are search::astar_eager and gbfs_eager (every statistic, the
@@ -195,24 +194,15 @@ std::unique_ptr<heuristics::Heuristic> cpu_heuristic(const Task& task, heuristic
     return heuristics::make_heuristic(task, o);
 }
 
+/// make_heuristic's value of `s` with the kind, costs and grounding of the device heuristic's options.
+f64 cpu_value(const Task& task, const cuda::DeviceHeuristicOptions& o, StateView s)
+{
+    return cpu_heuristic(task, o.kind, o.costs, o.relaxed)->evaluate(s);
+}
+
 u32 as_u32(f64 v) { return v == heuristics::k_dead_end ? cuda::DeviceHeuristic::k_dead_end : static_cast<u32>(v); }
 
 /// Every operator of R an action of one positive cost (h_FF on the device then has no levels phase).
-bool uniform_costs(const heuristics::RelaxedTask& R, heuristics::Costs c)
-{
-    u32 first = 0;
-    for (u32 op = 0; op < R.num_ops(); ++op)
-    {
-        if (R.is_axiom(op))
-            return false;
-        const u32 v = c == heuristics::Costs::Real ? R.real_cost(R.ground_action(op)) : 1;
-        if (v == 0 || (op > 0 && v != first))
-            return false;
-        first = v;
-    }
-    return R.num_ops() > 0;
-}
-
 const char* kind_name(heuristics::Kind k) { return heuristics::to_string(k); }
 
 // ------------------------------------------------------------------------------------------------ equality
@@ -254,36 +244,18 @@ TEST_P(CudaHeuristicSuite, EqualsTheCpu)
             const std::vector<u32> got = eval_u32(d, rows);
             const std::vector<f64> got64 = eval_f64(d, rows);
             auto cpu = cpu_heuristic(*task, k, c, R);
-            u64 agree = 0, failures = 0, lower = 0, finite = 0;
-            f64 sum_device = 0, sum_cpu = 0;
+            u64 failures = 0;
             for (usize i = 0; i < states.size() && failures < 5; ++i)
             {
-                const f64 want = k == heuristics::Kind::FF ? d.reference(states[i].view()) : cpu->evaluate(states[i].view());
+                const f64 want = cpu->evaluate(states[i].view());
                 if (got[i] != as_u32(want) || got64[i] != want)
                 {
                     ADD_FAILURE() << "state " << i << ": device " << got[i] << " / " << got64[i] << ", expected " << want;
                     ++failures;
                 }
-                if (k == heuristics::Kind::FF)
-                {
-                    const f64 v = cpu->evaluate(states[i].view());
-                    agree += v == want ? 1 : 0;
-                    lower += want < v ? 1 : 0;
-                    if (v != heuristics::k_dead_end && want != heuristics::k_dead_end)
-                    {
-                        ++finite;
-                        sum_device += want;
-                        sum_cpu += v;
-                    }
-                }
             }
             EXPECT_EQ(d.stats().evaluations, 2 * states.size());
-            EXPECT_EQ(d.stats().supporter_levels, k == heuristics::Kind::FF && !uniform_costs(*R, c));
-            if (k == heuristics::Kind::FF)
-                std::printf("FF_AGREE %s %s %s equal %llu/%zu device_lower %llu mean_device %.3f mean_cpu %.3f\n",
-                            name.c_str(), frozen ? "frozen" : "lazy", c == heuristics::Costs::Real ? "real" : "unit",
-                            static_cast<unsigned long long>(agree), states.size(), static_cast<unsigned long long>(lower),
-                            finite ? sum_device / static_cast<f64>(finite) : 0.0, finite ? sum_cpu / static_cast<f64>(finite) : 0.0);
+            EXPECT_EQ(d.stats().supporter_levels, k == heuristics::Kind::FF && !heuristics::uniform_cost(*R, c == heuristics::Costs::Real));
             // host states
             if (!sanitizer_size())
             {
@@ -407,16 +379,16 @@ TEST(CudaHeuristic, StatesOutsideTheGroundingUseCpuEvaluation)
             if (k == heuristics::Kind::H2 || k == heuristics::Kind::SetAdditive)
             {
                 EXPECT_THROW((void)eval_u32(d, rows), std::runtime_error);
-                EXPECT_THROW((void)d.reference(states[1].view()), std::runtime_error);
+                EXPECT_THROW((void)cpu_value(*task, o, states[1].view()), std::runtime_error);
                 const std::vector<State> good{s0};
-                EXPECT_EQ(d.evaluate(good)[0], d.reference(s0.view()));
+                EXPECT_EQ(d.evaluate(good)[0], cpu_value(*task, o, s0.view()));
                 continue;
             }
             auto cpu = cpu_heuristic(*task, k, heuristics::Costs::Unit, R);
             const std::vector<u32> got = eval_u32(d, rows);
             EXPECT_EQ(d.stats().fallbacks, 1u);
             EXPECT_EQ(got[1], as_u32(cpu->evaluate(states[1].view())));
-            EXPECT_EQ(got[1], as_u32(d.reference(states[1].view())));
+            EXPECT_EQ(got[1], as_u32(cpu_value(*task, o, states[1].view())));
             EXPECT_EQ(got[0], got[2]);
         }
         if (++found == 3 || sanitizer_size())
@@ -434,7 +406,7 @@ TEST(CudaHeuristic, IgnoresNumericValuesAndRefusesOtherKindsAndLargeGroundings)
     EXPECT_TRUE(cuda::DeviceHeuristic::unsupported(*numeric, {}).empty());
     cuda::DeviceHeuristic nh(ctx, numeric);
     const std::vector<State> starts{numeric->initial_state()};
-    EXPECT_EQ(nh.evaluate(starts)[0], nh.reference(starts[0].view()));
+    EXPECT_EQ(nh.evaluate(starts)[0], cpu_value(*numeric, {}, starts[0].view()));
     const TaskPtr task = load("depot__p02", true);
     for (heuristics::Kind k : {heuristics::Kind::Blind, heuristics::Kind::GoalCount, heuristics::Kind::Perfect,
                                heuristics::Kind::LmCut, heuristics::Kind::LmCount})
@@ -474,7 +446,7 @@ TEST(CudaHeuristic, IgnoresNumericValuesAndRefusesOtherKindsAndLargeGroundings)
     EXPECT_THROW((void)eval_u32(d, rows), std::invalid_argument);
     // and the heuristic still works afterwards
     const std::vector<State> good{task->initial_state()};
-    EXPECT_EQ(eval_u32(d, upload(ctx, *task, good))[0], as_u32(d.reference(good[0].view())));
+    EXPECT_EQ(eval_u32(d, upload(ctx, *task, good))[0], as_u32(cpu_value(*task, add, good[0].view())));
 }
 
 // ------------------------------------------------------------------------------------------------ A* and GBFS
@@ -849,22 +821,16 @@ TEST(DeviceHeuristicsPddl, RealActionCosts)
                     const DeviceRows r = upload(ctx, *task, states);
                     const std::vector<u32> got = eval_u32(d, r);
                     auto cpu = cpu_heuristic(*task, k, c, R);
-                    u64 failures = 0, agree = 0;
+                    u64 failures = 0;
                     for (usize i = 0; i < states.size() && failures < 5; ++i)
                     {
-                        const f64 want = k == heuristics::Kind::FF ? d.reference(states[i].view()) : cpu->evaluate(states[i].view());
+                        const f64 want = cpu->evaluate(states[i].view());
                         if (got[i] != as_u32(want))
                         {
                             ADD_FAILURE() << "state " << i << ": device " << got[i] << ", expected " << want;
                             ++failures;
                         }
-                        if (k == heuristics::Kind::FF)
-                            agree += cpu->evaluate(states[i].view()) == want ? 1 : 0;
                     }
-                    if (k == heuristics::Kind::FF)
-                        std::printf("FF_AGREE %s pddl %s equal %llu/%zu\n", name.c_str(),
-                                    c == heuristics::Costs::Real ? "real" : "unit", static_cast<unsigned long long>(agree),
-                                    states.size());
                 }
         }
         // A*: unit heuristic costs, and real ones where the task has them (the plan cost is the task's either way)
@@ -979,22 +945,19 @@ TEST_P(CudaHeuristicSuite, H2AndSetAdditiveEqualTheirReferences)
             auto cpu = cpu_heuristic(*task, k, c, R);
             const auto got = eval_u32(h, rows);
             const auto got64 = eval_f64(h, rows);
-            u64 mismatches = 0, cpu_differ = 0, dead = 0;
+            u64 mismatches = 0, dead = 0;
             for (usize i = 0; i < states.size(); ++i)
             {
                 const f64 v = cpu->evaluate(states[i].view());
-                const f64 ref = k == heuristics::Kind::H2 ? v : h.reference(states[i].view());
-                mismatches += got[i] != as_u32(ref) || got64[i] != ref;
-                cpu_differ += v != ref;
-                dead += ref == heuristics::k_dead_end;
-                EXPECT_EQ(got[i], as_u32(ref)) << i;
-                EXPECT_EQ(got64[i], ref) << i;
+                mismatches += got[i] != as_u32(v) || got64[i] != v;
+                dead += v == heuristics::k_dead_end;
+                EXPECT_EQ(got[i], as_u32(v)) << i;
+                EXPECT_EQ(got64[i], v) << i;
             }
-            std::printf("PAIR_EQUAL %s %s %s %s P %u O %u states %zu mismatches %llu cpu_differ %llu dead %llu\n",
+            std::printf("PAIR_EQUAL %s %s %s %s P %u O %u states %zu mismatches %llu dead %llu\n",
                         name.c_str(), frozen ? "frozen" : "lazy", kind_name(k),
                         c == heuristics::Costs::Real ? "real" : "unit", R->num_props(), R->num_ops(), states.size(),
-                        static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(cpu_differ),
-                        static_cast<unsigned long long>(dead));
+                        static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(dead));
             EXPECT_EQ(h.evaluate(states), got64);
             if (name == "folding-opt23-adl__p01" && k == heuristics::Kind::H2)
                 for (u32 repeat = 0; repeat < 8; ++repeat)
@@ -1136,7 +1099,7 @@ TEST(CudaHeuristic, H2MutexesConditionalEffectsAndSetAdditiveAxiomUnions)
                 o.relaxed = R;
                 cuda::DeviceHeuristic h(ctx, task, o);
                 for (const auto& state : states)
-                    expected.push_back(k == heuristics::Kind::H2 ? cpu->evaluate(state.view()) : h.reference(state.view()));
+                    expected.push_back(cpu->evaluate(state.view()));
                 for (auto variant : {cuda::HeuristicVariant::Sweep, cuda::HeuristicVariant::Frontier})
                     for (bool global : {false, true})
                     {
@@ -1166,7 +1129,7 @@ TEST(CudaHeuristic, H2AndSetAdditiveHandleEmptyGroundings)
         o.kind = k;
         cuda::DeviceHeuristic h(ctx, task, o);
         EXPECT_EQ(h.evaluate(states), std::vector<f64>{0});
-        EXPECT_EQ(h.reference(states[0].view()), 0);
+        EXPECT_EQ(cpu_value(*task, o, states[0].view()), 0);
         if (k == heuristics::Kind::H2)
         {
             EXPECT_GE(h.stats().group_bytes, 16u);
@@ -1192,11 +1155,11 @@ TEST(CudaHeuristic, H2AndSetAdditiveRejectInvalidSlotsAndIgnoreNumericTails)
         cuda::DeviceHeuristic h(ctx, task, o);
         EXPECT_THROW((void)eval_u32(h, rows), std::invalid_argument);
         const std::vector<State> good{task->initial_state()};
-        EXPECT_EQ(h.evaluate(good)[0], h.reference(good[0].view()));
+        EXPECT_EQ(h.evaluate(good)[0], cpu_value(*task, o, good[0].view()));
         EXPECT_TRUE(cuda::DeviceHeuristic::unsupported(*numeric, o).empty());
         cuda::DeviceHeuristic nh(ctx, numeric, o);
         const std::vector<State> initial{numeric->initial_state()};
-        EXPECT_EQ(nh.evaluate(initial)[0], nh.reference(initial[0].view()));
+        EXPECT_EQ(nh.evaluate(initial)[0], cpu_value(*numeric, o, initial[0].view()));
     }
 }
 
@@ -1228,7 +1191,7 @@ TEST(CudaHeuristic, SetAdditiveMatchesCpuWithoutSupporterTies)
         cuda::DeviceHeuristic h(ctx, task, o);
         auto cpu = cpu_heuristic(*task, o.kind, c, R);
         EXPECT_EQ(h.evaluate(states)[0], cpu->evaluate(states[0].view()));
-        EXPECT_EQ(h.reference(states[0].view()), c == heuristics::Costs::Unit ? 2 : 6);
+        EXPECT_EQ(cpu_value(*task, o, states[0].view()), c == heuristics::Costs::Unit ? 2 : 6);
     }
     for (auto k : {heuristics::Kind::H2, heuristics::Kind::SetAdditive})
         for (bool greedy : {false, true})
@@ -1277,7 +1240,7 @@ TEST(DeviceHeuristicsPddl, ZeroAndFractionalCostsByDefault)
         EXPECT_EQ(h.cost_scale(), 100);
         const std::vector<State> states{classical->initial_state()};
         EXPECT_EQ(h.evaluate(states).at(0), 0.75) << kind_name(k);
-        EXPECT_EQ(h.reference(states[0].view()), 0.75) << kind_name(k);
+        EXPECT_EQ(cpu_value(*classical, o, states[0].view()), 0.75) << kind_name(k);
         o.costs = heuristics::Costs::Unit;
         cuda::DeviceHeuristic unit(ctx, classical, o);
         EXPECT_EQ(unit.evaluate(states).at(0), 1) << kind_name(k);

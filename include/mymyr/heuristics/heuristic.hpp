@@ -11,18 +11,19 @@
 //              goal states. The goal-count layer order and SIW use the same number.
 //   Max, Add   h_max and h_add over the delete relaxation (relaxed_task.hpp): generalized Dijkstra with per-operator
 //              counters of unsatisfied preconditions; an axiom combines its preconditions by max in both ; unit action costs by default.
-//   FF         the relaxed plan: best supporters by h_max cost (the first operator reaching an atom's
-//              final cost supports it), a derived atom takes over the supporter of its axiom's last settled
-//              precondition, every ground action counts once. Among equally cheap supporters the operator
-//              order decides.
+//   FF         the relaxed plan: best supporters by h_max cost, a derived atom takes over the supporter of its axiom's
+//              precondition one level below it, every ground action counts once. Among the operators that reach an atom
+//              at its final cost, the one of lowest level (1 + the largest level of its preconditions; atoms that cost 0
+//              from the start have level 0) supports it, and of those the smallest operator id: no queue order decides.
+//              The grounded evaluation of every backend follows this rule; the lifted evaluation (states outside the
+//              grounding) keeps its own order.
 //   SetAdditive  the set-additive heuristic (after Keyder and Geffner 2008): every proposition gets the achiever
-//              set of its h_max best supporter (the first operator reaching its h_max cost, as for h_FF) plus the
+//              set of its h_max best supporter (the operator of the rule of h_FF) plus the
 //              member (supporter, proposition), a unary action; an operator's set is the union of its
 //              preconditions' sets, and an axiom adds no member of its own. h is the number of members of the union of
 //              the goal's sets (unit costs) or the sum of the costs of their actions (real costs). An action that
 //              supports two needed propositions is two members, so h >= h_FF for the same supporters; the relaxed plan
-//              (preferred operators) is the set of the members' ground actions. Ties among equally cheap supporters
-//              are broken as for h_FF.
+//              (preferred operators) is the set of the members' ground actions.
 //   H2         h² (Haslum and Geffner 2000): the cost of the most expensive pair of goal literals, from a fixpoint over the
 //              costs of all pairs of propositions in which a pair is reached by an operator adding both, or adding one
 //              while the other held before and is not deleted (mutexes count). Admissible, and h_max <= h² <= h*. Over the

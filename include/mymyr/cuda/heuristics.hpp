@@ -9,14 +9,8 @@
 // effect, preconditions, effects, action costs) is uploaded once; every launch evaluates a batch of states, a group of
 // threads per state (cuda/heuristics_kernels.hpp). Values:
 //   - h_max, h_add and h² equal heuristics::make_heuristic's (grounded evaluation) exactly, dead ends (+inf) included;
-//   - h_FF extracts the relaxed plan over h_max best supporters as the CPU does (a derived atom passes on its axiom's
-//     supporter, every ground action counts once), but it breaks ties among equally cheap supporters by the lowest BFS
-//     level and then the smallest operator id, where the CPU takes the first supporter its queue reaches. The two agree
-//     where no tie decides; reference() is the CPU implementation of the device's rule (tests compare against it).
-//   - set-additive uses the same BFS-level and operator-id ties. A proposition keeps its chosen operator, including
-//     an axiom; its achiever set is the union of the preconditions' sets, plus (operator, proposition) for an action.
-//     Axioms add no member. The goal union counts one member per supported proposition, weighted by its action cost.
-//     reference() implements this rule on the CPU.
+//   - h_FF and set-additive equal make_heuristic's too, with the rule for ties of heuristics/heuristic.hpp: among the
+//     operators that reach a proposition at its final cost, the lowest level, then the smallest operator id.
 // h² sweeps over two global triangular pair tables. A block evaluates a state and reuses its slice for later rows;
 // the number of resident blocks is reduced to fit max_scratch_bytes (default 512 MiB). More than 8191 propositions,
 // or a single state's scratch larger than the budget, raises std::invalid_argument naming the size and limit.
@@ -127,10 +121,6 @@ public:
     void evaluate_async(const u64* rows, u64 stride, u32 words, u64 n, const u32* count, u32* out, u32* flags, cudaStream_t stream);
     /// Sizes the scratch for evaluate_async of up to n rows on `stream` and refreshes the lazy slots' tables.
     void prepare(u64 n, cudaStream_t stream);
-
-    /// The CPU reference of the device's value of s: heuristics::make_heuristic's for h_max, h_add and h², the device's
-    /// supporter rule for h_FF and set-additive (see above); +inf for dead ends.
-    [[nodiscard]] f64 reference(StateView s);
 
     [[nodiscard]] heuristics::Kind kind() const noexcept;
     /// The integer values' unit is 1 / cost_scale(): 1 for unit costs, a power of ten for real costs

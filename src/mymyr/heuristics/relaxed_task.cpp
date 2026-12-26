@@ -871,4 +871,22 @@ u32 RelaxedTask::find_ground_action(const ActionLabel& a) const noexcept
             return v - 1;
     }
 }
+
+u32 uniform_cost(const RelaxedTask& R, bool real) noexcept
+{
+    const u32 O = R.num_ops();
+    if (O == 0 || (real && !R.real_costs_available()))
+        return 0;
+    u32 c = 0;
+    for (u32 op = 0; op < O; ++op)
+    {
+        if (R.is_axiom(op))
+            return 0;
+        const u32 oc = real ? R.real_cost(R.ground_action(op)) : 1;
+        if (oc == 0 || (c != 0 && oc != c))
+            return 0;
+        c = oc;
+    }
+    return u64{c} * R.num_props() < ~u32{0} ? c : 0;
+}
 }  // namespace mymyr::heuristics

@@ -110,10 +110,7 @@ struct DeviceHeuristic::Impl
     u64 out_cap = 0, status_cap = 0, rows_cap = 0;
     PinnedBuffer pinned{64};
     f64 scale = 1;  // the integer values are in units of 1 / scale
-    std::unique_ptr<heuristics::Heuristic> cpu;  // fallback and reference (h_max, h_add)
-    // reference scratch
-    std::vector<u32> r_cost, r_init, r_cnt, r_acc, r_lvl, r_cand, r_supp, r_touched, r_avail, r_next;
-    std::vector<u8> r_settled, r_pmark, r_gmark, r_is_goal;
+    std::unique_ptr<heuristics::Heuristic> cpu;  // fallback for states outside the grounding
 
     heuristics::Heuristic& cpu_heuristic()
     {
@@ -134,9 +131,6 @@ struct DeviceHeuristic::Impl
     void refresh_slots(cudaStream_t s);
     void configure();
     void run(const u64* rows, u64 stride, u32 words, u64 n, u32* out, cudaStream_t s);
-    /// The device's view of a state (propositions; false if an atom lies outside the grounding).
-    bool convert(StateView s, std::vector<u32>& init) const;
-    f64 reference_supporters(StateView s);
 };
 
 DeviceHeuristic::DeviceHeuristic(ContextPtr ctx, TaskPtr task, const DeviceHeuristicOptions& options) : m(std::make_unique<Impl>())
@@ -265,10 +259,7 @@ void DeviceHeuristic::Impl::upload(cudaStream_t s)
             for (u32 j = eff_begin[op]; j < eff_begin[op + 1]; ++j)
                 ach[fill[eff[j]]++] = op;
     }
-    u32 uniform = O ? opcost[0] : 0;
-    for (u32 op = 0; op < O && uniform; ++op)
-        if (axiom[op] || opcost[op] != uniform)
-            uniform = 0;
+    const u32 uniform = heuristics::uniform_cost(X, real);
     std::vector<u32> zero(X.zero_ops().begin(), X.zero_ops().end()), goal(X.goal().begin(), X.goal().end());
     for (u32 g : goal)
         is_goal[g] = 1;
@@ -588,187 +579,5 @@ std::vector<f64> DeviceHeuristic::evaluate(std::span<const State> states)
     values.copy(out.data(), vals.data(), n * sizeof(f64), cudaMemcpyDeviceToHost, s);
     values.stream(s);
     return out;
-}
-
-// ================================================================================================= the CPU reference
-
-bool DeviceHeuristic::Impl::convert(StateView s, std::vector<u32>& init) const
-{
-    const heuristics::RelaxedTask& X = *R;
-    const AtomIndex& A = task->atoms();
-    const u32 P = X.num_props();
-    init.assign(P, k_inf);
-    for (u32 p = 0; p < P; ++p)
-        if (X.negative(p))
-            init[p] = 0;
-    bool ok = true;
-    bits::for_each(s.w, s.nw,
-                   [&](u64 slot)
-                   {
-                       const auto [pp, np] = X.fluent_props(A.canonical(AtomKind::Fluent, static_cast<u32>(slot)));
-                       if (pp == heuristics::RelaxedTask::k_none)
-                       {
-                           ok = false;
-                           return;
-                       }
-                       init[pp] = 0;
-                       if (np != k_none)
-                           init[np] = k_inf;
-                   });
-    return ok;
-}
-
-f64 DeviceHeuristic::reference(StateView s)
-{
-    if (m->o.kind != heuristics::Kind::FF && m->o.kind != heuristics::Kind::SetAdditive)
-        return m->cpu_heuristic().evaluate(s);
-    return m->reference_supporters(s);
-}
-
-f64 DeviceHeuristic::Impl::reference_supporters(StateView s)
-{
-    const heuristics::RelaxedTask& X = *R;
-    const u32 P = X.num_props(), O = X.num_ops();
-    if (!convert(s, r_init))
-        return cpu_heuristic().evaluate(s);
-    if (X.goal_unreachable())
-        return heuristics::k_dead_end;
-    auto opcost = [&](u32 op) -> u64
-    { return X.is_axiom(op) ? 0 : (o.costs == heuristics::Costs::Real ? X.real_cost(X.ground_action(op)) : 1); };
-    auto free0 = [&](u32 q) { return X.negative(q) && r_init[q] == 0; };
-
-    // h_max costs: a generalized Dijkstra with counters (the values do not depend on its order)
-    r_cost = r_init;
-    r_cnt.assign(O, 0);
-    r_acc.assign(O, 0);
-    r_settled.assign(P, 0);
-    for (u32 op = 0; op < O; ++op)
-        for (u32 q : X.pre(op))
-            r_cnt[op] += free0(q) ? 0 : 1;
-    using Item = std::pair<u32, u32>;
-    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> q;
-    for (u32 p = 0; p < P; ++p)
-        if (!X.negative(p) && r_init[p] == 0)
-            q.push({0, p});
-    auto fire = [&](u32 op)
-    {
-        const u32 v = sat_add(r_acc[op], opcost(op));
-        for (u32 e : X.eff(op))
-            if (v < r_cost[e])
-            {
-                r_cost[e] = v;
-                q.push({v, e});
-            }
-    };
-    for (u32 op = 0; op < O; ++op)
-        if (r_cnt[op] == 0)
-            fire(op);
-    while (!q.empty())
-    {
-        const auto [c, p] = q.top();
-        q.pop();
-        if (c != r_cost[p] || r_settled[p])
-            continue;
-        r_settled[p] = 1;
-        for (u32 op : X.pre_of(p))
-        {
-            r_acc[op] = std::max(r_acc[op], c);
-            if (--r_cnt[op] == 0)
-                fire(op);
-        }
-    }
-    for (u32 g : X.goal())
-        if (r_cost[g] == k_inf)
-            return heuristics::k_dead_end;
-
-    // supporters: BFS levels over the tight achievers, the smallest operator id per level
-    r_lvl.assign(P, k_inf);
-    r_supp.assign(P, k_none);
-    r_cand.assign(P, k_none);
-    for (u32 p = 0; p < P; ++p)
-        if (r_init[p] == 0)
-            r_lvl[p] = 0;
-    r_cnt.assign(O, 0);
-    r_avail.clear();
-    for (u32 op = 0; op < O; ++op)
-    {
-        for (u32 x : X.pre(op))
-            r_cnt[op] += r_lvl[x] == k_inf ? 1 : 0;
-        if (r_cnt[op] == 0)
-            r_avail.push_back(op);
-    }
-    u32 left = 0;
-    r_is_goal.assign(P, 0);
-    for (u32 g : X.goal())
-    {
-        r_is_goal[g] = 1;
-        left += r_lvl[g] == k_inf ? 1 : 0;
-    }
-    for (u32 lv = 1; left > 0 && !r_avail.empty(); ++lv)
-    {
-        r_touched.clear();
-        for (u32 op : r_avail)
-        {
-            u32 cm = 0;
-            for (u32 x : X.pre(op))
-                cm = std::max(cm, r_cost[x]);
-            const u32 v = sat_add(cm, opcost(op));
-            for (u32 e : X.eff(op))
-                if (r_lvl[e] == k_inf && r_cost[e] == v)
-                {
-                    if (r_cand[e] == k_none)
-                        r_touched.push_back(e);
-                    r_cand[e] = std::min(r_cand[e], op);
-                }
-        }
-        r_next.clear();
-        for (u32 e : r_touched)
-            r_lvl[e] = lv;  // first all levels of the round (an axiom's preconditions are of lower levels anyway)
-        for (u32 e : r_touched)
-        {
-            const u32 op = r_cand[e];
-            u32 sup = op;
-            if (o.kind == heuristics::Kind::FF && X.is_axiom(op))
-            {
-                u32 best = k_none;
-                for (u32 x : X.pre(op))
-                    if (r_lvl[x] + 1 == lv)
-                        best = std::min(best, x);
-                sup = best == k_none ? k_none : r_supp[best];
-            }
-            r_supp[e] = sup;
-            left -= r_is_goal[e];
-            for (u32 op2 : X.pre_of(e))
-                if (--r_cnt[op2] == 0)
-                    r_next.push_back(op2);
-        }
-        r_avail.swap(r_next);
-    }
-
-    // The goal closure under x -> pre(supp(x)): FF counts ground actions, set-additive supported propositions.
-    r_pmark.assign(P, 0);
-    r_gmark.assign(X.num_ground_actions(), 0);
-    std::vector<u32> stack(X.goal().begin(), X.goal().end());
-    u64 h = 0;
-    while (!stack.empty())
-    {
-        const u32 x = stack.back();
-        stack.pop_back();
-        if (r_pmark[x])
-            continue;
-        r_pmark[x] = 1;
-        const u32 op = r_supp[x];
-        if (op == k_none)
-            continue;
-        const u32 ga = X.ground_action(op);
-        if (!X.is_axiom(op) && (o.kind == heuristics::Kind::SetAdditive || !r_gmark[ga]))
-        {
-            r_gmark[ga] = 1;
-            h += o.costs == heuristics::Costs::Real ? X.real_cost(ga) : 1;
-        }
-        for (u32 y : X.pre(op))
-            stack.push_back(y);
-    }
-    return static_cast<f64>(std::min<u64>(h, k_inf - 1)) / scale;  // a sum beyond the cost range is large, not a dead end
 }
 }  // namespace mymyr::cuda

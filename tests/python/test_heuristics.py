@@ -32,7 +32,7 @@ def test_kind_names_and_aliases(depot):
             search.Heuristic(depot, other)
     hmax, hadd, hff = (search.Heuristic(depot, k)(s) for k in ("max", "add", "ff"))
     sa, h2 = search.Heuristic(depot, "set_additive")(s), search.Heuristic(depot, "h2")(s)
-    assert hmax <= h2 and hff <= sa <= hadd
+    assert hmax <= h2 and hmax <= hadd and hff <= sa  # set-additive may exceed h_add: its supporters come from h_max
     with pytest.raises(ValueError, match="perfect"):
         search.Heuristic(depot, "perfect")
     with pytest.raises(ValueError):

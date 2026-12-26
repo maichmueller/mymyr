@@ -337,15 +337,12 @@ print(result.counters)  # per-phase device times and counters
 Set `CUDA_VISIBLE_DEVICES=0` to select the device exposed to the process. `cuda.available()` reports whether the build
 can see a CUDA device. `mymyr.cuda` cannot be imported from a CPU-only build.
 
-`"max"`, `"add"` and `"h2"` equal the CPU heuristics, including dead ends. `"ff"` and `"set_additive"` choose
-equally cheap supporters by the lowest BFS level through tight h-max achievers, then the smallest operator id.
-`Heuristic.reference(state)` implements that rule on the CPU. Set-additive keeps axiom supporters and unions all
+`"max"`, `"add"`, `"h2"`, `"ff"` and `"set_additive"` equal the CPU heuristics (`mymyr.search.Heuristic`), including dead
+ends. `"ff"` and `"set_additive"` choose among the operators that reach a proposition at its final cost the one of
+lowest level (1 + the largest level of its preconditions; propositions that cost 0 from the start have level 0), then
+the smallest operator id, on every backend. Set-additive keeps axiom supporters and unions all
 their preconditions' achiever sets; each action contributes one `(operator, proposition)` member, weighted by its
 cost, and axioms contribute no member. An action supporting several propositions can contribute several members.
-The CPU heuristic picks supporters by its queue order, so its value can differ when a tie decides the result.
-On the 21 fitting heuristic-suite tasks, four seeded walks of up to 15 steps in each fixed-slot and lazy configuration
-produce 2630 unit-cost samples: 968 (36.8%) differ from the CPU set-additive value, with zero mismatches against
-`reference()`. The remaining organic-synthesis task exceeds the grounding budget.
 
 h² accepts at most **8191 propositions**, matching the CPU limit. Every resident state group has two triangular
 global cost tables plus proposition and operator scratch: `4 * P * (P + 1) + 4 * P + 4 * O` bytes, rounded up to
@@ -370,7 +367,7 @@ ctx = cuda.Context(0, max_bytes=1 << 30)
 for kind in ("h2", "set_additive"):
     heuristic = cuda.Heuristic(task, kind, ctx=ctx, max_scratch_bytes=64 << 20)
     values = heuristic.evaluate([task.initial_state])
-    assert values[0] == heuristic.reference(task.initial_state)
+    assert values[0] == mymyr.search.Heuristic(task, kind)(task.initial_state)
 result = cuda.astar(task, heuristic="h2", ctx=ctx, batch=64)
 assert result.solved
 state = task.initial_state

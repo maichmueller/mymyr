@@ -195,6 +195,12 @@ arrays are.
   states and find other plans for tasks with such goals than before.
 - `max`, `add`, `ff`, `set_additive`, `h2`, `lmcut` and `lmcount` are infinite for a goal that is statically false, and
   `heuristic="perfect"` ends with `UNSOLVABLE` there in place of an error.
+- `ff` and `set_additive` choose among the operators that reach a proposition at its final cost by the lowest level and
+  then the smallest operator id, as the CUDA heuristics did, in place of the order of the search queue. Values, relaxed
+  plans, preferred operators and the plans and node counts of searches that use them can differ from before where a tie
+  decides: in random relaxed tasks 8 to 10 % of the unit-cost values and 1 to 2 % of the others. `max`, `add`, `h2` and
+  `lmcut` keep their values. The lifted evaluation of states outside the grounding keeps its own order.
+  `mymyr.cuda.Heuristic.reference` is gone: its values equal `search.Heuristic`'s.
 - `rl.goal_masks` and the `goal_masks()` of a task, a table and a suite raise `ValueError` for every goal that masks
   over the fluent atoms do not decide: also for numeric constraints, a statically false part and a positive literal over
   an atom that no reachable state has, not for derived literals alone. Environments with `goals=True` refuse those goals

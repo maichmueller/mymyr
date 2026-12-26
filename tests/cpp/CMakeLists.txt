@@ -281,6 +281,10 @@ if(TARGET mymyr_frontend)
     add_executable(mymyr_landmark_heuristics_tests heuristics/test_landmark_heuristics_pddl.cpp)
     target_link_libraries(mymyr_landmark_heuristics_tests PRIVATE mymyr::frontend mymyr_warnings GTest::gtest_main)
     gtest_discover_tests(mymyr_landmark_heuristics_tests DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 1800)
+    # the supporters of h_FF and set-additive against the rule written out as rounds, on random tasks
+    add_executable(mymyr_supporter_rule_tests heuristics/test_supporter_rule.cpp)
+    target_link_libraries(mymyr_supporter_rule_tests PRIVATE mymyr::frontend mymyr_warnings GTest::gtest_main)
+    gtest_discover_tests(mymyr_supporter_rule_tests DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 1800)
 endif()
 
 # ------------------------------------------------------------------------------------------------ relaxed reachability and landmarks

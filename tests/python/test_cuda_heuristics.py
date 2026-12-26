@@ -1,5 +1,5 @@
 """mymyr.cuda: batched device heuristics, device A* and GBFS. Heuristic.evaluate against mymyr.search.Heuristic
-(h_max, h_add, h²) and against Heuristic.reference (the h_FF/set-additive supporter rule) on walk states, from host states and from torch
+on walk states, from host states and from torch
 CUDA rows read in place (uint32 values on the caller's stream); astar / gbfs at batch 1 against mymyr.search.astar /
 gbfs (statistics and plan), larger batches against the optimal cost with replayed plans; refusals.
 
@@ -49,11 +49,9 @@ def test_heuristic_equals_cpu(ctx, name, kind):
     h = mc.Heuristic(task, kind, ctx=ctx)
     values = h.evaluate(states)
     assert isinstance(values, np.ndarray) and values.dtype == np.float64 and values.shape == (len(states),)
-    ref = [h.reference(s) for s in states]
+    cpu = mymyr.search.Heuristic(task, kind)
+    ref = [cpu(s) for s in states]
     assert list(values) == ref
-    if kind not in ("ff", "set_additive"):
-        cpu = mymyr.search.Heuristic(task, kind)
-        assert ref == [cpu(s) for s in states]
     assert h.kind == kind
     assert h.counters["evaluations"] >= len(states) and h.counters["operators"] > 0
     # the launch configuration changes no value
@@ -66,7 +64,7 @@ def test_heuristic_real_costs_and_one_state(ctx):
     s = walk(task, steps=10, seed=2, walks=1)[-1]
     for kind in ("max", "add", "h2", "set_additive"):
         h = mc.Heuristic(task, kind, ctx=ctx, costs="real")
-        assert list(h.evaluate(s)) == [h.reference(s)]
+        assert list(h.evaluate(s)) == [mymyr.search.Heuristic(task, kind, costs="real")(s)]
 
 
 @pytest.mark.parametrize("kind", ["ff", "h2", "set_additive"])
@@ -112,7 +110,7 @@ def test_a_goal_that_no_state_can_have_is_a_dead_end(ctx, problem):
     for kind in ("max", "add", "ff", "h2", "set_additive"):
         h = mc.Heuristic(task, kind, ctx=ctx)
         cpu = mymyr.search.Heuristic(task, kind)
-        assert list(h.evaluate(states)) == [h.reference(s) for s in states] == [cpu(s) for s in states]
+        assert list(h.evaluate(states)) == [cpu(s) for s in states]
         assert set(h.evaluate(states)) == {math.inf}, kind
     dev, cpu = mc.astar(task, heuristic="max", ctx=ctx), mymyr.search.astar(task, heuristic="max")
     assert not dev.solved and (dev.status, dev.stats.expanded) == (cpu.status, cpu.stats.expanded)
@@ -200,8 +198,6 @@ def test_errors(ctx):
         mc.astar(task, ctx=ctx, batch=0)
     with pytest.raises(ValueError, match="another task"):
         mc.astar(task, ctx=ctx, start=other.initial_state)
-    with pytest.raises(ValueError, match="another task"):
-        mc.Heuristic(task, "max", ctx=ctx).reference(other.initial_state)
     with pytest.raises(ValueError):
         mc.Heuristic(task, "ff", ctx=ctx, max_operators=10)
     assert mc.Heuristic(task, "max", ctx=ctx).evaluate([]).shape == (0,)
