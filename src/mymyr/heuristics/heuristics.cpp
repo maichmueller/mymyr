@@ -82,6 +82,7 @@ namespace
 {
 using detail::k_inf;
 using detail::k_none;
+using detail::LeveledQueue;
 using detail::RelaxedQueue;
 using detail::sat_add;
 using detail::to_value;
@@ -162,7 +163,7 @@ using detail::GoalLit;
 using detail::LiftedRelaxation;
 
 // ================================================================================================ h_max / h_add / h_FF
-class RelaxationHeuristic final : public Heuristic
+class RelaxationHeuristic final : public Heuristic, public GroundedEvaluator
 {
 public:
     RelaxationHeuristic(const Task& task, const Options& o)
@@ -220,6 +221,42 @@ public:
         }
         m_stats.dead_ends += v == k_dead_end;
         return v;
+    }
+
+    std::optional<u32> evaluate_grounded(StateView s, const SlotGoal* goal) override
+    {
+        m_plan_valid = false;
+        if (!convert(s))
+            return std::nullopt;
+        u64 h;
+        if (!goal)
+        {
+            if (m_R->goal_unreachable())
+                return k_dead_end_cost;
+            h = single_cost(m_R->goal());
+        }
+        else
+        {
+            m_goal_props.clear();
+            bool dead = false;
+            if (!detail::slot_goal_props(m_task, *m_R, s, *goal, false, m_goal_props, dead))
+                return std::nullopt;
+            if (dead)
+                return k_dead_end_cost;
+            if (m_goal_props.empty())
+                return 0;
+            h = single_cost(m_goal_props);
+        }
+        return h >= k_inf ? k_dead_end_cost : static_cast<u32>(h);
+    }
+
+    [[nodiscard]] f64 scale() const noexcept override { return m_scale; }
+    [[nodiscard]] u64 bytes() const noexcept override
+    {
+        return sizeof(*this) + m_q.bytes() + m_lq.bytes() +
+               detail::bytes_of(m_cost_init, m_cost, m_supp, m_gmark, m_pmark, m_cnt, m_acc, m_npos, m_opcost, m_key_init,
+                                m_key, m_lops_init, m_lops, m_axiom, m_stack, m_plan, m_ga_mark, m_goal_props,
+                                m_goal_begin, m_union, m_goal_dead);
     }
 
     Value evaluate(StateView s, std::span<const search::GoalSpec::AtomGoal> goals) override
@@ -298,7 +335,6 @@ private:
         m_pmark.assign(P, 0);
         m_cnt.resize(O);
         m_acc.resize(O);
-        m_last.assign(O, k_none);
         m_npos.resize(O);
         m_opcost.resize(O);
         m_axiom.resize(O);
@@ -309,25 +345,74 @@ private:
             m_opcost[o] = m_axiom[o] ? 0 : (m_real ? R.real_cost(R.ground_action(o)) : 1);
         }
         m_ga_mark.assign(R.num_ground_actions(), 0);
+        m_mode = m_kind != Kind::FF && m_kind != Kind::SetAdditive ? Mode::Values
+                 : uniform_cost(R, m_real) != 0                      ? Mode::Uniform
+                                                                     : Mode::Levels;
+        if (m_mode == Mode::Levels)
+        {
+            m_key_init.assign(P, key_of(k_inf, k_inf));
+            for (u32 p = 0; p < P; ++p)
+                if (R.negative(p))
+                    m_key_init[p] = 0;
+            m_key.resize(P);
+            m_lops_init.resize(O);
+            for (u32 o = 0; o < O; ++o)
+                m_lops_init[o] = {m_npos[o], 0};
+            m_lops.resize(O);
+        }
     }
 
     bool convert(StateView s) { return m_props.convert(m_task, *m_R, s); }
 
     /// Generalized Dijkstra from the converted state until every proposition of `targets` is settled. A proposition of
-    /// cost 0 is settled from the start (costs never drop below 0).
+    /// cost 0 is settled from the start (costs never drop below 0), for the supporting kinds a proposition of level 0.
+    /// The supporters of h_FF and set-additive follow one rule that names no queue order: among the operators that
+    /// reach a proposition at its final cost, those with the lowest level (1 + the largest level of the preconditions),
+    /// and of these the smallest operator id.
     void explore(std::span<const u32> targets)
     {
+        switch (m_mode)
+        {
+            case Mode::Values: explore_costs<false>(targets); break;
+            case Mode::Uniform: explore_costs<true>(targets); break;
+            case Mode::Levels: explore_levels(targets); break;
+        }
+    }
+
+    /// The state's propositions into the cost arrays and the operators' counters to their start.
+    void start_costs()
+    {
         const RelaxedTask& R = *m_R;
-        const bool add = m_kind == Kind::Add, ff = m_kind == Kind::FF, sa = m_kind == Kind::SetAdditive;
-        const bool track = ff || sa;  // best supporters
         const u32 P = R.num_props(), O = R.num_ops();
         // copy_n / fill_n, not memcpy / memset: the buffers are empty for a task without propositions or operators,
         // and memcpy must not receive their null data() even for a zero size
         std::copy_n(m_cost_init.data(), P, m_cost.data());
         std::copy_n(m_npos.data(), O, m_cnt.data());
         std::fill_n(m_acc.data(), O, u32{0});
-        if (track)
+        if (m_kind == Kind::FF || m_kind == Kind::SetAdditive)
             std::fill(m_supp.begin(), m_supp.end(), k_none);
+    }
+
+    void count_targets(std::span<const u32> targets, u32& left, bool by_level)
+    {
+        ++m_stamp;
+        left = 0;
+        for (u32 g : targets)
+            if ((by_level ? level_of(g) : m_cost[g]) != 0 && m_gmark[g] != m_stamp)
+            {
+                m_gmark[g] = m_stamp;
+                ++left;
+            }
+    }
+
+    /// Values only (max, add) or uniform costs: the supporter of a proposition is its smallest tight achiever, and all
+    /// of them fire before the proposition is settled, since their preconditions cost at least one action less.
+    template <bool Uniform>
+    void explore_costs(std::span<const u32> targets)
+    {
+        const RelaxedTask& R = *m_R;
+        const bool add = m_kind == Kind::Add;
+        start_costs();
         m_q.clear();
         for (u32 p : m_props.pos)
         {
@@ -340,31 +425,28 @@ private:
             for (u32 o : R.pre_of(np))
                 ++m_cnt[o];
         }
-        auto fire = [&](u32 o, u32 base, u32 sup)
+        auto fire = [&](u32 o, u32 base)
         {
             const u32 val = sat_add(base, m_opcost[o]);
             for (u32 q : R.eff(o))
                 if (val < m_cost[q])
                 {
                     m_cost[q] = val;
-                    if (track)
-                        m_supp[q] = sup;
+                    if constexpr (Uniform)
+                        m_supp[q] = o;
                     m_q.push(val, q);
                 }
+                else if constexpr (Uniform)
+                {
+                    if (val == m_cost[q] && o < m_supp[q])
+                        m_supp[q] = o;
+                }
         };
-        // h_FF: an axiom forwards the supporter of its last settled precondition; set-additive: every
-        // operator supports what it reaches, so that the achiever sets pass through axioms
         for (u32 o : R.zero_ops())
             if (m_cnt[o] == 0)
-                fire(o, 0, m_axiom[o] && !sa ? k_none : o);
-        ++m_stamp;
-        u32 left = 0;
-        for (u32 g : targets)
-            if (m_cost[g] != 0 && m_gmark[g] != m_stamp)
-            {
-                m_gmark[g] = m_stamp;
-                ++left;
-            }
+                fire(o, 0);
+        u32 left;
+        count_targets(targets, left, false);
         u32 c, p;
         while (left && m_q.pop(c, p))
         {
@@ -383,10 +465,80 @@ private:
                     m_acc[o] = sat_add(m_acc[o], c);
                 else if (c > m_acc[o])
                     m_acc[o] = c;
-                if (ff && m_axiom[o])
-                    m_last[o] = m_supp[p];
                 if (--m_cnt[o] == 0)
-                    fire(o, m_acc[o], m_axiom[o] && !sa ? (ff ? m_last[o] : k_none) : o);
+                    fire(o, m_acc[o]);
+            }
+        }
+    }
+
+    /// Any costs: Dijkstra over (cost, level). h_FF: an axiom passes on the supporter of its precondition of level
+    /// (own level - 1) with the smallest proposition id; set-additive: an axiom stays the supporter.
+    void explore_levels(std::span<const u32> targets)
+    {
+        const RelaxedTask& R = *m_R;
+        const bool ff = m_kind == Kind::FF;
+        std::copy_n(m_key_init.data(), m_key.size(), m_key.data());
+        std::copy_n(m_lops_init.data(), m_lops.size(), m_lops.data());
+        std::fill(m_supp.begin(), m_supp.end(), k_none);
+        m_lq.clear();
+        for (u32 p : m_props.pos)
+        {
+            m_key[p] = 0;
+            m_lq.push(0, 0, p);
+        }
+        for (u32 np : m_props.neg)
+        {
+            m_key[np] = key_of(k_inf, k_inf);
+            for (u32 o : R.pre_of(np))
+                ++m_lops[o].cnt;
+        }
+        // propositions are popped in ascending cost, so the largest precondition cost of an operator that fires is the
+        // cost of the one just popped
+        auto fire = [&](u32 o, u32 base) __attribute__((always_inline))
+        {
+            const u32 val = sat_add(base, m_opcost[o]), lvl = m_lops[o].level + 1;
+            const u64 key = key_of(val, lvl);
+            for (u32 q : R.eff(o))
+                if (key < m_key[q])
+                {
+                    m_key[q] = key;
+                    m_supp[q] = o;
+                    m_lq.push(val, lvl, q);
+                }
+                else if (key == m_key[q] && o < m_supp[q])
+                    m_supp[q] = o;
+        };
+        for (u32 o : R.zero_ops())
+            if (m_lops[o].cnt == 0)
+                fire(o, 0);
+        u32 left;
+        count_targets(targets, left, true);
+        u32 c, l, p;
+        while (left && m_lq.pop(c, l, p))
+        {
+            if ((++m_pops & 4095) == 0 && m_interrupt && m_interrupt())
+                throw Interrupted();
+            if (key_of(c, l) != m_key[p])
+                continue;
+            if (ff && l > 0 && m_axiom[m_supp[p]])
+            {
+                u32 x = k_none;
+                for (u32 q : R.pre(m_supp[p]))
+                    if (level_of(q) + 1 == l && q < x)
+                        x = q;
+                m_supp[p] = x == k_none ? k_none : m_supp[x];
+            }
+            if (m_gmark[p] == m_stamp)
+            {
+                m_gmark[p] = 0;
+                --left;
+            }
+            for (u32 o : R.pre_of(p))
+            {
+                LevelOp& op = m_lops[o];
+                op.level = std::max(op.level, l);
+                if (--op.cnt == 0)
+                    fire(o, c);
             }
         }
     }
@@ -399,7 +551,7 @@ private:
         u64 h = 0;
         for (u32 g : goal)
         {
-            const u32 c = m_cost[g];
+            const u32 c = cost_of(g);
             if (c == k_inf)
                 return k_inf;
             h = m_kind == Kind::Add ? h + c : std::max<u64>(h, c);
@@ -443,14 +595,16 @@ private:
         return std::min<u64>(hc, k_inf - 1);
     }
 
-    Value single(std::span<const u32> goal)
+    u64 single_cost(std::span<const u32> goal)
     {
         explore(goal);
         const u64 h = fold(goal);
         if (h >= k_inf)
             m_plan_valid = false;
-        return to_value(h, m_scale);
+        return h;
     }
+
+    Value single(std::span<const u32> goal) { return to_value(single_cost(goal), m_scale); }
 
     /// The "true" propositions of an atom goal's positive derived atoms into out (negated derived atoms are left out,
     /// as in the task's goal); false when one is outside the relaxation (never reachable).
@@ -562,7 +716,18 @@ private:
     f64 m_scale = 1;  // real costs: the unit of the integer costs is 1 / m_scale
     std::shared_ptr<const RelaxedTask> m_R;
     // grounded scratch
-    std::vector<u32> m_cost_init, m_cost, m_supp, m_gmark, m_pmark, m_cnt, m_acc, m_last, m_npos, m_opcost;
+    std::vector<u32> m_cost_init, m_cost, m_supp, m_gmark, m_pmark, m_cnt, m_acc, m_npos, m_opcost;
+    // Mode::Levels: the level of each proposition, and per operator the unsettled preconditions and the largest level
+    // of the settled ones
+    struct LevelOp
+    {
+        u32 cnt, level;
+    };
+    std::vector<u64> m_key_init, m_key;  // (cost, level) of a proposition as cost << 32 | level
+    [[nodiscard]] static u64 key_of(u32 cost, u32 level) noexcept { return (u64{cost} << 32) | level; }
+    [[nodiscard]] u32 level_of(u32 p) const noexcept { return static_cast<u32>(m_key[p]); }
+    [[nodiscard]] u32 cost_of(u32 p) const noexcept { return m_mode == Mode::Levels ? static_cast<u32>(m_key[p] >> 32) : m_cost[p]; }
+    std::vector<LevelOp> m_lops_init, m_lops;
     std::vector<u8> m_axiom;
     detail::StateProps m_props;
     std::vector<u32> m_stack, m_plan, m_ga_mark;
@@ -572,6 +737,9 @@ private:
     u64 m_pops = 0;  // explore's pops, for the interrupt polls
     bool m_plan_valid = false;
     RelaxedQueue m_q;
+    LeveledQueue m_lq;
+    enum class Mode : u8 { Values, Uniform, Levels };
+    Mode m_mode = Mode::Values;
     // lifted fallback
     std::unique_ptr<LiftedRelaxation> m_lifted;
     std::vector<std::vector<GoalLit>> m_task_goal;

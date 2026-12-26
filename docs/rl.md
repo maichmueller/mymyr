@@ -78,6 +78,118 @@ than 16 parameters or with numeric constraints, nor those of an instance with mo
 table with such a goal go to the host and back, which waits, and a CUDA graph capture refuses the call. Tests of
 `goals=` masks and `rl.row_status` never do.
 
+For a potential from a delete-relaxation heuristic, `rl.RowHeuristic(table, "ff")` values the rows of many instances at
+once, with the values of `search.Heuristic` and the same row rules (task id -1 is padding, a status says why a row has no
+value). It takes the framework of the rows, values CUDA rows on the device, and traces in compiled functions:
+
+```python
+heuristic = rl.RowHeuristic(task, "ff")
+potential = -heuristic(states).value  # float32; NaN where a row has no value
+assert (potential[goals] == 0).all() and (potential <= 0).all()
+```
+
+### Heuristic values as potentials and features
+
+**Reward shaping with a potential.** `gamma * potential(reached) - potential(before)` added to the reward leaves the
+optimal policies as they are if the potential of a terminal state is 0. The reached state of a step is in `final_states`,
+before an autoreset, and its instance in `final_task_ids`: `task_ids` of the environment are those of the next episode
+where the step reset a row. The state after an autoreset is the initial state of its instance, so the potentials of all
+initial states are computed once and a step values one batch:
+
+```python needs-torch
+import torch
+
+from mymyr.rl.torch import BatchedEnv
+
+data = Path("tests/data/pddl/gripper")
+train = rl.TaskTable([mymyr.Task.from_pddl(data / "domain.pddl", data / name) for name in ("p01.pddl", "p02.pddl")])
+env = BatchedEnv(train, 8, device="cpu", max_steps=20)
+h = rl.RowHeuristic(train, "ff")
+gamma, bound = 0.99, 100.0
+
+
+def potential(states, task_ids):
+    return -h(states, task_ids).value.clamp(max=bound)  # +inf, a dead end of the relaxation, is `bound` away
+
+
+every = torch.arange(len(train), dtype=torch.int32)
+start = potential(rl.initial_states(train, every), every)  # [I], once
+env.reset()
+before = potential(env.states, env.task_ids)
+for _ in range(30):
+    result = env.step()
+    after = potential(result.final_states, result.final_task_ids)
+    shaped = result.reward + gamma * after * ~result.terminated - before
+    done = result.terminated | result.truncated
+    before = torch.where(done, start[env.task_ids.long()], after)
+    assert torch.equal(before, potential(env.states, env.task_ids))
+```
+
+A truncated step is not terminal and keeps its potential. With goals per environment (`goals=True`), clone the masks
+before the step, pass them as `goals=`, and value the reset rows with a second call under the new masks instead of
+`start`. The loop body waits for nothing on a device after one call there, so it works in a CUDA graph capture and under
+`torch.compile`. In JAX it is the same inside `lax.scan`:
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+
+from mymyr.rl.jax import Env
+
+jax_env = Env(train, device="cpu", max_steps=20)
+
+
+def jax_potential(states, task_ids):
+    return -jnp.minimum(h(states, task_ids).value, bound)
+
+
+jax_every = jnp.arange(len(train), dtype=jnp.int32)
+jax_start = jax_potential(rl.initial_states(train, jax_every), jax_every)
+
+
+def shaped_step(carry, key):
+    state, before = carry
+    state, _, reward, terminated, truncated, info = jax_env.step(key, state, jnp.full(8, -1, jnp.int32))
+    after = jax_potential(info["final_states"], info["final_task_ids"])
+    shaped = reward + gamma * after * ~terminated - before
+    before = jnp.where(terminated | truncated, jax_start[state.task_ids], after)
+    return (state, before), shaped
+
+
+jax_state, _ = jax_env.reset(0, 8)
+first = jax_potential(jax_state.states, jax_state.task_ids)
+(jax_state, last), shaped = jax.jit(lambda c: jax.lax.scan(shaped_step, c, jnp.arange(30)))((jax_state, first))
+assert shaped.shape == (30, 8) and jnp.array_equal(last, jax_potential(jax_state.states, jax_state.task_ids))
+```
+
+**A feature or a target of a value network.** `h(states, task_ids).value` is a column of the rows;
+`torch.log1p(value.clamp(max=bound))` keeps its scale small and `status == 0` is the mask of a loss. A rollout stacks its
+steps, `[K, N, row words]`: flatten the first two axes, or map the call with `torch.func.vmap` or `jax.vmap`.
+
+**Values of successors.** The successors of an expansion are rows of the instance of their parent. A padding row has the
+parent -1, and `task_ids[-1]` would be the last row's id, so it needs an id of -1 of its own:
+
+```python needs-torch
+x = rl.expand(train, env.states, env.task_ids)
+q = h(x.succ, env.task_ids[x.parent.long()]).value  # every row of this expansion is a successor
+assert q.shape == x.parent.shape and not torch.isnan(q).any()
+
+padded = torch.cat([x.parent, x.parent.new_full((3,), -1)])  # as a fixed-capacity expansion pads its rows
+rows = torch.cat([x.succ, x.succ.new_zeros((3, x.succ.shape[1]))])
+ids = torch.where(padded >= 0, env.task_ids[padded.clamp(min=0).long()], -1)
+q = h(rows, ids).value  # NaN in the padding rows
+assert torch.isnan(q[-3:]).all() and not torch.isnan(q[:-3]).any()
+```
+
+```python needs-jax
+flat = jax_env.expand_flat(jax_state.states, 256, jax_state.task_ids)
+ids = jnp.where(flat.parent >= 0, jax_state.task_ids[jnp.clip(flat.parent, 0)], -1)
+q = h(flat.succ, ids).value
+assert jnp.array_equal(jnp.isnan(q), flat.parent < 0)
+```
+
+With goals per row, take the masks of the parents, `goals=(goal_pos[parent], goal_neg[parent])`, with the same clamp.
+
 `rl.initial_states(table, task_ids)` gathers the initial states of the rows' instances (`table.initial_states()` has
 those of all instances, `[I, W + NN]`), `rl.goal_masks(table, task_ids)` their goals as masks, `rl.object_offsets` the
 offsets of their objects and `rl.task_domains` their domains. These arrays and

@@ -257,13 +257,11 @@ def test_numeric_cuda_labels_heuristics_and_table_starts(name):
         assert np.array_equal(successors[j], expected)
     assert dt.goal(device_rows, derived=derived).cpu().tolist() == [task.is_goal(s) for s in states]
     for kind in ("max", "add", "ff"):
-        h = mc.Heuristic(task, kind, ctx=ctx)
-        expected = [h.reference(s) for s in states]
-        assert h.evaluate(states).tolist() == expected
-        assert h.evaluate(device_rows).cpu().tolist() == expected
-        if kind != "ff":
-            cpu = search.Heuristic(task, kind)
-            assert expected == [cpu(s) for s in states]
+        h = rl.RowHeuristic(task, kind)
+        cpu = search.Heuristic(task, kind)
+        expected = [float(np.float32(cpu(s))) for s in states]
+        assert h(states).value.tolist() == expected
+        assert h(device_rows).value.cpu().tolist() == expected
     table = rl.TaskTable([task, task])
     ids = [0, 1, 0, 1]
     starts = states[:4]

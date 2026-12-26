@@ -119,8 +119,8 @@ endif()
 if(TARGET mymyr_frontend)
     # Task tables on the host: mixed-instance expand, environments and the CPU pool on the instance sets of
     # tests/cpp/rl/table_instance_sets.hpp; task suites (instances of several domains, rl/test_suite.cpp); goals of
-    # states (rl/test_row_goals.cpp)
-    add_executable(mymyr_table_tests rl/test_table.cpp rl/test_suite.cpp rl/test_row_goals.cpp)
+    # states (rl/test_row_goals.cpp); heuristics of states (rl/test_row_heuristic.cpp)
+    add_executable(mymyr_table_tests rl/test_table.cpp rl/test_suite.cpp rl/test_row_goals.cpp rl/test_row_heuristic.cpp)
     target_link_libraries(mymyr_table_tests PRIVATE mymyr::frontend mymyr_warnings GTest::gtest_main)
     target_compile_definitions(mymyr_table_tests PRIVATE
         MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -191,6 +191,14 @@ if(TARGET mymyr_cuda)
     endif()
     gtest_discover_tests(mymyr_device_heuristics_tests DISCOVERY_TIMEOUT 60
         PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+    # the batched device heuristics of state rows against rl::RowHeuristic on the host, over mixed tables
+    if(TARGET mymyr_frontend)
+        add_executable(mymyr_device_row_heuristics_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_row_heuristics.cpp)
+        target_link_libraries(mymyr_device_row_heuristics_tests PRIVATE mymyr::cuda mymyr::frontend mymyr_warnings GTest::gtest_main)
+        target_compile_definitions(mymyr_device_row_heuristics_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+        gtest_discover_tests(mymyr_device_row_heuristics_tests DISCOVERY_TIMEOUT 60
+            PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+    endif()
     # conditional effects and axiom strata on the device, on the suite's and further tasks with them (PDDL
     # through the front end; tasks whose PDDL is missing are skipped)
     if(TARGET mymyr_frontend)
@@ -281,6 +289,10 @@ if(TARGET mymyr_frontend)
     add_executable(mymyr_landmark_heuristics_tests heuristics/test_landmark_heuristics_pddl.cpp)
     target_link_libraries(mymyr_landmark_heuristics_tests PRIVATE mymyr::frontend mymyr_warnings GTest::gtest_main)
     gtest_discover_tests(mymyr_landmark_heuristics_tests DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 1800)
+    # the supporters of h_FF and set-additive against the rule written out as rounds, on random tasks
+    add_executable(mymyr_supporter_rule_tests heuristics/test_supporter_rule.cpp)
+    target_link_libraries(mymyr_supporter_rule_tests PRIVATE mymyr::frontend mymyr_warnings GTest::gtest_main)
+    gtest_discover_tests(mymyr_supporter_rule_tests DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 1800)
 endif()
 
 # ------------------------------------------------------------------------------------------------ relaxed reachability and landmarks

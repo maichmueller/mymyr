@@ -24,16 +24,19 @@
 // goals to the call's device once, and the execute stage enqueues kernels alone.
 
 #include "ffi_registry.hpp"
+#include "py_row_heuristic.hpp"
 #include "py_table.hpp"
 #include "typing.hpp"
 
 #include "mymyr/rl/row_goals.hpp"
+#include "mymyr/rl/row_heuristic.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
 #include "capture_scope.hpp"
 #include "completed_release.hpp"
 #include "deferred_release.hpp"
 #include "mymyr/cuda/row_goals.hpp"
+#include "mymyr/cuda/row_heuristics.hpp"
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/waits.hpp"
 #endif
@@ -65,6 +68,104 @@ using namespace nb::literals;
 
 namespace
 {
+#if defined(MYMYR_HAS_CUDA)
+/// The tables of a registration on one CUDA device, which XLA's streams read.
+template<class Tables>
+struct DeviceTables
+{
+    cuda::ContextPtr ctx;
+    std::shared_ptr<const Tables> tables;
+    std::mutex mutex;
+    std::vector<std::unique_ptr<cuda::Event>> last_uses;  // the ends of the calls outside captures
+    std::atomic<bool> failed{false};
+
+    DeviceTables() = default;
+    DeviceTables(const DeviceTables&) = delete;
+    DeviceTables& operator=(const DeviceTables&) = delete;
+
+    /// The end of a call on `s`: XLA may destroy the stream before the tables go.
+    void record(cudaStream_t s) noexcept
+    {
+        try
+        {
+            std::lock_guard lock(mutex);
+            const cuda::detail::RelaxedCaptureScope capture_mode;
+            std::erase_if(last_uses, [](const auto& e) { return e->done(); });
+            auto end = std::make_unique<cuda::Event>();
+            end->record(s);
+            last_uses.push_back(std::move(end));
+        }
+        catch (...)
+        {
+            failed.store(true);
+        }
+    }
+
+    /// The tables on their way to the worker that frees them.
+    struct Retiring
+    {
+        cuda::ContextPtr ctx;
+        std::shared_ptr<const Tables> tables;
+
+        Retiring() = default;
+        Retiring(const Retiring&) = delete;
+        Retiring& operator=(const Retiring&) = delete;
+        void keep() noexcept { (void)new std::shared_ptr<const Tables>(std::move(tables)); }
+        ~Retiring()
+        {
+            try
+            {
+                cuda::detail::release_completed(ctx, tables);
+            }
+            catch (...)
+            {
+                keep();
+            }
+        }
+    };
+
+    /// Gives the tables up without waiting: a worker frees them after the recorded calls. (Command buffers that
+    /// captured them have ended: XLA keeps an executable until its runs are complete.) On a device that has failed,
+    /// or that is gone at the end of the process, their memory stays allocated.
+    ~DeviceTables()
+    {
+        if (!tables)
+            return;
+        const Detached detached;
+        const cuda::detail::RelaxedCaptureScope capture_mode;
+        const auto retiring = std::make_shared<Retiring>();
+        retiring->ctx = ctx;
+        retiring->tables = std::move(tables);
+        try
+        {
+            if (failed.load())
+                throw std::runtime_error("mymyr: a call of a row target failed on the device");
+            const cuda::DeviceGuard guard(ctx->device());
+            for (const auto& end : last_uses)
+                end->wait_on(ctx->stream());
+            cuda::detail::release_after(ctx, retiring);
+        }
+        catch (...)
+        {
+            retiring->keep();
+        }
+    }
+};
+
+/// Records the end of an execute on its stream, outside captures.
+template<class Tables>
+struct EndOfCall
+{
+    DeviceTables<Tables>* device;
+    cudaStream_t s;
+    ~EndOfCall()
+    {
+        if (device)
+            device->record(s);
+    }
+};
+#endif
+
 /// A registered suite, and its goals on each CUDA device that a call ran on.
 struct RowsEntry : FfiEntry
 {
@@ -74,86 +175,7 @@ struct RowsEntry : FfiEntry
     std::string host_axioms;          // cuda::RowGoals::unsupported
     cuda::RowGoals::Scratch scratch;  // of a call under the goals of instances
 
-    struct Device
-    {
-        cuda::ContextPtr ctx;
-        std::shared_ptr<const cuda::RowGoals> goals;
-        std::mutex mutex;
-        std::vector<std::unique_ptr<cuda::Event>> last_uses;  // the ends of the calls outside captures
-        std::atomic<bool> failed{false};
-
-        Device() = default;
-        Device(const Device&) = delete;
-        Device& operator=(const Device&) = delete;
-
-        /// The end of a call on `s`: XLA may destroy the stream before the tables go.
-        void record(cudaStream_t s) noexcept
-        {
-            try
-            {
-                std::lock_guard lock(mutex);
-                const cuda::detail::RelaxedCaptureScope capture_mode;
-                std::erase_if(last_uses, [](const auto& e) { return e->done(); });
-                auto end = std::make_unique<cuda::Event>();
-                end->record(s);
-                last_uses.push_back(std::move(end));
-            }
-            catch (...)
-            {
-                failed.store(true);
-            }
-        }
-
-        /// The tables on their way to the worker that frees them.
-        struct Retiring
-        {
-            cuda::ContextPtr ctx;
-            std::shared_ptr<const cuda::RowGoals> goals;
-
-            Retiring() = default;
-            Retiring(const Retiring&) = delete;
-            Retiring& operator=(const Retiring&) = delete;
-            void keep() noexcept { (void)new std::shared_ptr<const cuda::RowGoals>(std::move(goals)); }
-            ~Retiring()
-            {
-                try
-                {
-                    cuda::detail::release_completed(ctx, goals);
-                }
-                catch (...)
-                {
-                    keep();
-                }
-            }
-        };
-
-        /// Gives the tables up without waiting: a worker frees them after the recorded calls. (Command buffers that
-        /// captured them have ended: XLA keeps an executable until its runs are complete.) On a device that has failed,
-        /// or that is gone at the end of the process, their memory stays allocated.
-        ~Device()
-        {
-            if (!goals)
-                return;
-            const Detached detached;
-            const cuda::detail::RelaxedCaptureScope capture_mode;
-            const auto retiring = std::make_shared<Retiring>();
-            retiring->ctx = ctx;
-            retiring->goals = std::move(goals);
-            try
-            {
-                if (failed.load())
-                    throw std::runtime_error("mymyr: row goals: a call failed on the device");
-                const cuda::DeviceGuard guard(ctx->device());
-                for (const auto& end : last_uses)
-                    end->wait_on(ctx->stream());
-                cuda::detail::release_after(ctx, retiring);
-            }
-            catch (...)
-            {
-                retiring->keep();
-            }
-        }
-    };
+    using Device = DeviceTables<cuda::RowGoals>;
     std::mutex devices_mutex;
     std::map<int, std::shared_ptr<Device>> devices;
 
@@ -169,7 +191,7 @@ struct RowsEntry : FfiEntry
         const cuda::detail::RelaxedCaptureScope capture_mode;
         auto made = std::make_shared<Device>();
         made->ctx = cuda::DeviceContext::create(ordinal);
-        made->goals = std::make_shared<const cuda::RowGoals>(made->ctx, suite);
+        made->tables = std::make_shared<const cuda::RowGoals>(made->ctx, suite);
         devices.emplace(ordinal, made);
         return made;
     }
@@ -202,6 +224,63 @@ public:
 
 private:
     EntryPtr m_entry;
+    i64 m_handle = 0;
+};
+
+/// A registered RowHeuristic: the registry holds the heuristic while the registration lives.
+struct HeuristicEntry : FfiEntry
+{
+    std::shared_ptr<const rl::RowHeuristic> heuristic;
+    std::shared_ptr<RowHeuristicDevices> counters;  // of the RowHeuristic: what its uploads add to
+    std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
+#if defined(MYMYR_HAS_CUDA)
+    using Device = DeviceTables<cuda::RowHeuristics>;
+    std::mutex devices_mutex;
+    std::map<int, std::shared_ptr<Device>> devices;
+
+    /// The tables on device `ordinal`, as RowsEntry::device gives its goals.
+    std::shared_ptr<Device> device(int ordinal, bool create)
+    {
+        std::lock_guard lock(devices_mutex);
+        const auto it = devices.find(ordinal);
+        if (it != devices.end() || !create)
+            return it == devices.end() ? nullptr : it->second;
+        const cuda::PassiveWaits constructing;
+        const cuda::detail::RelaxedCaptureScope capture_mode;
+        auto made = std::make_shared<Device>();
+        made->ctx = cuda::DeviceContext::create(ordinal);
+        made->tables = std::make_shared<const cuda::RowHeuristics>(made->ctx, heuristic);
+        {
+            std::lock_guard count(counters->mutex);
+            counters->device_bytes += made->tables->device_bytes();
+            counters->launch_classes = made->tables->launch_classes();
+        }
+        devices.emplace(ordinal, made);
+        return made;
+    }
+#endif
+};
+using HeuristicEntryPtr = std::shared_ptr<HeuristicEntry>;
+
+/// The registration of a RowHeuristic for the target mymyr_row_heuristic (Python).
+class PyRowHeuristicFfi
+{
+public:
+    explicit PyRowHeuristicFfi(const PyRowHeuristic& h) : m_entry(std::make_shared<HeuristicEntry>())
+    {
+        m_entry->heuristic = h.h;
+        m_entry->counters = h.devices;
+        m_handle = ffi_registry().add(m_entry);
+    }
+    ~PyRowHeuristicFfi() { ffi_registry().remove(m_handle); }
+    PyRowHeuristicFfi(const PyRowHeuristicFfi&) = delete;
+    PyRowHeuristicFfi& operator=(const PyRowHeuristicFfi&) = delete;
+
+    [[nodiscard]] i64 handle() const noexcept { return m_handle; }
+    [[nodiscard]] HeuristicEntry& entry() const noexcept { return *m_entry; }
+
+private:
+    HeuristicEntryPtr m_entry;
     i64 m_handle = 0;
 };
 
@@ -345,6 +424,120 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_instantiate_cpu, instantiate<C
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_cpu, row_goals_cpu,
                               ffi::Ffi::Bind().Ctx<ffi::State<CpuCall>>() MYMYR_ROW_GOALS_BINDING);
 
+/// The state of one call site of mymyr_row_heuristic.
+template<int Platform>
+struct HeuristicCall
+{
+    static ffi::TypeId id;
+    HeuristicEntryPtr entry;
+};
+template<int Platform>
+ffi::TypeId HeuristicCall<Platform>::id = {};
+template<int Platform>
+constexpr ffi::TypeInfo k_heuristic_call_info = ffi::MakeTypeInfo<HeuristicCall<Platform>>();
+using CpuHeuristicCall = HeuristicCall<0>;
+using CudaHeuristicCall = HeuristicCall<1>;
+
+template<class Call>
+ffi::ErrorOr<std::unique_ptr<Call>> instantiate_heuristic(ffi::Dictionary attrs)
+{
+    const auto handle = attrs.get<i64>("handle");
+    if (!handle.has_value())
+        return ffi::Error::InvalidArgument("mymyr: row heuristic: a call needs its 'handle'");
+    auto call = std::make_unique<Call>();
+    call->entry = ffi_registry().find_as<HeuristicEntry>(handle.value());
+    if (!call->entry)
+        return ffi::Error::InvalidArgument(
+            "mymyr: row heuristic: no heuristic is registered under handle " + std::to_string(handle.value()) +
+            " (it was collected; keep the RowHeuristic alive until its functions are compiled)");
+    return call;
+}
+
+/// The arrays of a call of mymyr_row_heuristic; `states.words` are the atom words of a row.
+struct HeuristicArrays
+{
+    rl::StateBatchView states, pos, neg;
+    const i32* ids = nullptr;
+    f32* value = nullptr;
+    u8* status = nullptr;
+    void* scratch = nullptr;
+    u64 scratch_bytes = 0;
+};
+
+HeuristicArrays heuristic_arrays(const rl::RowHeuristic& h, const ffi::RemainingArgs& ops,
+                                 const ffi::RemainingRets& rets)
+{
+    const auto refuse = [](const std::string& why) { throw std::invalid_argument("mymyr: row heuristic: " + why); };
+    if (ops.size() != 4 || rets.size() < 2 || rets.size() > 3)
+        refuse("a call has 4 operands and 2 results, or 3 with a scratch");
+    const auto rows = [&](usize i, const char* name)
+    {
+        const auto b = ops.get<ffi::AnyBuffer>(i);
+        if (!b.has_value() || b->element_type() != ffi::DataType::U32 || b->dimensions().size() != 2 ||
+            b->dimensions()[1] % 2 != 0)
+            refuse(std::string("'") + name + "' must be uint32 [rows, 2 words]");
+        if (b->element_count() && reinterpret_cast<std::uintptr_t>(b->untyped_data()) % alignof(u64) != 0)
+            refuse(std::string("'") + name + "' is not 8-byte aligned");
+        return rl::StateBatchView{static_cast<const u64*>(b->untyped_data()), static_cast<u64>(b->dimensions()[0]),
+                                  static_cast<u32>(b->dimensions()[1] / 2), 0, 0};
+    };
+    HeuristicArrays a;
+    a.states = rows(0, "states");
+    const u32 numbers = h.suite()->numeric_words();
+    if (a.states.words < numbers)
+        refuse("'states' must have two uint32 columns per word of a row");
+    a.states.words -= numbers;
+    a.states.numeric_words = numbers;
+    const auto ids = ops.get<ffi::AnyBuffer>(1);
+    if (!ids.has_value() || ids->element_type() != ffi::DataType::S32 ||
+        (ids->element_count() && ids->element_count() != a.states.rows))
+        refuse("'task_ids' must be int32 [rows] or empty");
+    a.ids = ids->element_count() ? static_cast<const i32*>(ids->untyped_data()) : nullptr;
+    a.pos = rows(2, "goal_pos");
+    a.neg = rows(3, "goal_neg");
+    if (a.pos.rows != a.neg.rows || a.pos.words != a.neg.words)
+        refuse("the goal masks have different shapes");
+    const auto value = rets.get<ffi::AnyBuffer>(0), status = rets.get<ffi::AnyBuffer>(1);
+    if (!value.has_value() || (**value).element_type() != ffi::DataType::F32 ||
+        (**value).element_count() != a.states.rows || !status.has_value() ||
+        (**status).element_type() != ffi::DataType::U8 || (**status).element_count() != a.states.rows)
+        refuse("the results must be float32 [rows] and uint8 [rows]");
+    a.value = static_cast<f32*>((**value).untyped_data());
+    a.status = static_cast<u8*>((**status).untyped_data());
+    if (rets.size() == 3)
+    {
+        const auto b = rets.get<ffi::AnyBuffer>(2);
+        if (!b.has_value() || (**b).element_type() != ffi::DataType::U8)
+            refuse("the result 'scratch' must be uint8");
+        a.scratch = (**b).untyped_data();
+        a.scratch_bytes = (**b).element_count();
+    }
+    return a;
+}
+
+/// Operands states uint32 [N, 2 RW], task_ids int32 [N] or [0], goal_pos and goal_neg uint32 [M, 2 GW] (M = N, 1 or 0:
+/// the goals of the instances); results value float32 [N], status uint8 [N] and on CUDA a uint8 scratch (the CPU
+/// ignores it). An invalid row is marked.
+ffi::Error row_heuristic_cpu(CpuHeuristicCall* call, ffi::Dictionary, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            HeuristicEntry& e = *call->entry;
+            const HeuristicArrays a = heuristic_arrays(*e.heuristic, ops, rets);
+            ++e.cpu_calls;
+            if (a.states.rows == 0)
+                return;
+            const rl::RowGoalMasks masks{a.pos, a.neg};
+            e.heuristic->evaluate(a.states, a.ids, a.pos.rows ? &masks : nullptr, a.value, a.status, rl::Invalid::Mark,
+                                  "row heuristic");
+        });
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_instantiate_cpu, instantiate_heuristic<CpuHeuristicCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_cpu, row_heuristic_cpu,
+                              ffi::Ffi::Bind().Ctx<ffi::State<CpuHeuristicCall>>().Attrs().RemainingArgs().RemainingRets());
+
 #if defined(MYMYR_HAS_CUDA)
 /// Uploads the goals to the call's device before XLA runs a call, or traces it into a command buffer.
 ffi::Error row_goals_initialize_cuda(i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs,
@@ -377,17 +570,8 @@ ffi::Error row_goals_on_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, const 
             const auto d = e.device(ordinal, !capturing);
             if (!d)
                 fail("the goals are not on cuda:" + std::to_string(ordinal) + " (the initialize stage uploads them)");
-            struct End
-            {
-                RowsEntry::Device* device;
-                cudaStream_t s;
-                ~End()
-                {
-                    if (device)
-                        device->record(s);
-                }
-            } const end{capturing ? nullptr : d.get(), s};
-            const cuda::RowGoals& goals = *d->goals;
+            const EndOfCall<cuda::RowGoals> end{capturing ? nullptr : d.get(), s};
+            const cuda::RowGoals& goals = *d->tables;
             const cuda::RowGoals::Batch batch{a.states.data, a.states.rows,
                                               a.states.words - e.suite->numeric_words(), a.states.words, a.ids};
             const bool values = !a.masks && call->what != What::Status;
@@ -417,11 +601,69 @@ ffi::Error row_goals_sync_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, ffi:
     return row_goals_on_cuda(s, ordinal, call, ops, rets, true);
 }
 
+/// Uploads the tables to the call's device before XLA runs a call, or traces it into a command buffer.
+ffi::Error row_heuristic_initialize_cuda(i32 ordinal, CudaHeuristicCall* call, ffi::Dictionary, ffi::RemainingArgs,
+                                         ffi::RemainingRets)
+{
+    return guarded([&] { (void)call->entry->device(ordinal, true); });
+}
+
+ffi::Error row_heuristic_cuda(cudaStream_t s, i32 ordinal, CudaHeuristicCall* call, ffi::Dictionary,
+                              ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            const cuda::CallScope scope("RowHeuristic");
+            HeuristicEntry& e = *call->entry;
+            HeuristicArrays a = heuristic_arrays(*e.heuristic, ops, rets);
+            const cuda::DeviceGuard guard(ordinal);
+            cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+            cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
+            const bool capturing = status != cudaStreamCaptureStatusNone;
+            ++e.cuda_calls;
+            if (capturing)
+                ++e.captured_calls;
+            if (a.states.rows == 0)
+                return;
+            const auto d = e.device(ordinal, !capturing);
+            if (!d)
+                throw std::invalid_argument("mymyr: row heuristic: the tables are not on cuda:" +
+                                            std::to_string(ordinal) + " (the initialize stage uploads them)");
+            const EndOfCall<cuda::RowHeuristics> end{capturing ? nullptr : d.get(), s};
+            // XLA's scratch has 255 bytes to spare for this alignment
+            const u64 skip = (256 - reinterpret_cast<std::uintptr_t>(a.scratch) % 256) % 256;
+            if (!a.scratch || a.scratch_bytes < skip)
+                throw std::invalid_argument("mymyr: row heuristic: a call on CUDA needs a scratch result");
+            const u32 numbers = a.states.numeric_words;
+            const cuda::RowGoals::Batch batch{a.states.data, a.states.rows, a.states.words, a.states.words + numbers,
+                                              a.ids};
+            const cuda::RowGoals::Masks masks{a.pos.data, a.neg.data, a.pos.rows, a.pos.words};
+            d->tables->run(batch, a.pos.rows ? &masks : nullptr, a.value, a.status,
+                           static_cast<std::byte*>(a.scratch) + skip, a.scratch_bytes - skip, s);
+        });
+}
+
 #define MYMYR_ROW_GOALS_CUDA                                                                                           \
     ffi::Ffi::Bind()                                                                                                   \
         .Ctx<ffi::PlatformStream<cudaStream_t>>()                                                                      \
         .Ctx<ffi::DeviceOrdinal>()                                                                                     \
         .Ctx<ffi::State<CudaCall>>() MYMYR_ROW_GOALS_BINDING
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_instantiate_cuda, instantiate_heuristic<CudaHeuristicCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_initialize_cuda, row_heuristic_initialize_cuda,
+                              ffi::Ffi::BindInitialize().Ctx<ffi::DeviceOrdinal>().Ctx<ffi::State<CudaHeuristicCall>>()
+                                  .Attrs().RemainingArgs().RemainingRets());
+// Kernels on XLA's stream, with XLA's scratch: compatible with command buffers.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_cuda, row_heuristic_cuda,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                                  .Ctx<ffi::DeviceOrdinal>()
+                                  .Ctx<ffi::State<CudaHeuristicCall>>()
+                                  .Attrs()
+                                  .RemainingArgs()
+                                  .RemainingRets(),
+                              {ffi::Traits::kCmdBufferCompatible});
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_instantiate_cuda, instantiate<CudaCall>,
                               ffi::Ffi::BindInstantiate().Attrs());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_initialize_cuda, row_goals_initialize_cuda,
@@ -456,11 +698,15 @@ std::vector<Target> ffi_targets()
     };
     for (const char* name : {"mymyr_row_goals", "mymyr_row_goals_sync"})
         add(name, "cpu", mymyr_ffi_row_goals_instantiate_cpu, nullptr, mymyr_ffi_row_goals_cpu, false);
+    add("mymyr_row_heuristic", "cpu", mymyr_ffi_row_heuristic_instantiate_cpu, nullptr, mymyr_ffi_row_heuristic_cpu,
+        false);
 #if defined(MYMYR_HAS_CUDA)
     add("mymyr_row_goals", "CUDA", mymyr_ffi_row_goals_instantiate_cuda, mymyr_ffi_row_goals_initialize_cuda,
         mymyr_ffi_row_goals_cuda, true);
     add("mymyr_row_goals_sync", "CUDA", mymyr_ffi_row_goals_instantiate_cuda, mymyr_ffi_row_goals_initialize_cuda,
         mymyr_ffi_row_goals_sync_cuda, false);
+    add("mymyr_row_heuristic", "CUDA", mymyr_ffi_row_heuristic_instantiate_cuda,
+        mymyr_ffi_row_heuristic_initialize_cuda, mymyr_ffi_row_heuristic_cuda, true);
 #endif
 #endif
     return out;
@@ -473,16 +719,19 @@ std::vector<TypeRegistration> ffi_types()
 {
     std::vector<TypeRegistration> out;
 #if defined(MYMYR_HAS_XLA_FFI)
-    const auto add = [&](const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info)
+    const auto add = [&](const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info,
+                         const char* name = "mymyr_row_goals_call")
     {
         std::map<std::string, nb::capsule> reg;
         reg.emplace("type_id", nb::capsule(static_cast<void*>(id)));
         reg.emplace("type_info", nb::capsule(const_cast<void*>(static_cast<const void*>(info))));
-        out.emplace_back("mymyr_row_goals_call", platform, std::move(reg));
+        out.emplace_back(name, platform, std::move(reg));
     };
     add("cpu", &CpuCall::id, &k_call_info<0>);
+    add("cpu", &CpuHeuristicCall::id, &k_heuristic_call_info<0>, "mymyr_row_heuristic_call");
 #if defined(MYMYR_HAS_CUDA)
     add("CUDA", &CudaCall::id, &k_call_info<1>);
+    add("CUDA", &CudaHeuristicCall::id, &k_heuristic_call_info<1>, "mymyr_row_heuristic_call");
 #endif
 #endif
     return out;
@@ -545,6 +794,31 @@ void bind_rl_rows_jax(nb::module_& parent)
                 return out;
             },
             "The CUDA devices that hold the goals.");
+    nb::class_<PyRowHeuristicFfi>(m, "RowHeuristicFfi",
+                                  "A RowHeuristic registered for the XLA FFI target mymyr_row_heuristic: its calls carry "
+                                  "`handle`.")
+        .def("__init__", [](PyRowHeuristicFfi* self, nb::handle heuristic)
+             { new (self) PyRowHeuristicFfi(row_heuristic_object(heuristic)); }, "heuristic"_a)
+        .def_prop_ro("handle", &PyRowHeuristicFfi::handle, "The FFI attribute `handle` of this heuristic's calls.")
+        .def_prop_ro("cpu_calls", [](const PyRowHeuristicFfi& r) { return r.entry().cpu_calls.load(); },
+                     "The calls run on the CPU so far.")
+        .def_prop_ro("cuda_calls", [](const PyRowHeuristicFfi& r) { return r.entry().cuda_calls.load(); },
+                     "The calls enqueued on CUDA devices so far (a replay of a command buffer enqueues none).")
+        .def_prop_ro("captured_calls", [](const PyRowHeuristicFfi& r) { return r.entry().captured_calls.load(); },
+                     "Those of cuda_calls that XLA traced into command buffers.")
+        .def(
+            "scratch_bytes",
+            [](const PyRowHeuristicFfi& r, u64 rows, bool goals, int ordinal) -> u64
+            {
+#if defined(MYMYR_HAS_CUDA)
+                return cuda::row_heuristic_scratch(*r.entry().heuristic, ordinal, rows, goals);
+#else
+                (void)r, (void)rows, (void)goals, (void)ordinal;
+                return 0;
+#endif
+            },
+            "rows"_a, "goals"_a, "ordinal"_a,
+            "The bytes of scratch that a call of `rows` rows takes on a CUDA device (goals: given as masks).");
     m.def("ffi_targets", &ffi_targets,
           "The XLA FFI handlers as (target name, platform, {stage: capsule}, command-buffer compatible) for "
           "jax.ffi.register_ffi_target; empty without the XLA FFI headers.");

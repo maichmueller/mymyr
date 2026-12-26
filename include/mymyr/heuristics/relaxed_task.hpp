@@ -181,4 +181,10 @@ private:
     std::vector<u32> m_goal;
     bool m_goal_unreachable = false;
 };
+
+/// The cost c > 0 of every operator of `R` when they are all actions of the same cost (unit costs: 1; real costs: the
+/// ground actions' relaxed cost) and no sum of costs along a chain of propositions saturates (c * propositions <
+/// 2^32 - 1): the cost of a proposition then determines its level (cost / c) and the supporters of h_FF and the
+/// set-additive heuristic are the smallest tight achievers. 0: no such cost.
+[[nodiscard]] u32 uniform_cost(const RelaxedTask& R, bool real) noexcept;
 }  // namespace mymyr::heuristics

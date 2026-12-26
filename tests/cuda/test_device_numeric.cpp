@@ -278,8 +278,11 @@ void compare_cost_programs(const cuda::ContextPtr& ctx, TaskPtr task)
         cuda::DeviceHeuristicOptions options; options.kind = kind;
         cuda::DeviceHeuristic h(ctx, task, options);
         const auto values = h.evaluate(states);
+        heuristics::Options cpu_options;
+        cpu_options.kind = kind;
+        const auto cpu = heuristics::make_heuristic(*task, cpu_options);
         for (u32 i = 0; i < states.size(); ++i)
-            EXPECT_EQ(values[i], h.reference(states[i].view()));
+            EXPECT_EQ(values[i], cpu->evaluate(states[i].view()));
     }
     if (!task->numeric_slots()) return;
     cuda::ChunkGenerator gen(ctx, task);

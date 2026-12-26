@@ -524,8 +524,6 @@ WAITING = {
     "rollouts": (None, lambda c, _: with_cuda("rollouts")(c, c.task, [1, 2], ctx=c.ctx, max_width=1)),
     "astar": (None, lambda c, _: with_cuda("astar")(c, c.task, ctx=c.ctx, max_states=500)),
     "gbfs": (None, lambda c, _: with_cuda("gbfs")(c, c.task, ctx=c.ctx, max_states=500)),
-    "Heuristic.evaluate": (lambda c: with_cuda("Heuristic")(c, c.task, "max", ctx=c.ctx),
-                           lambda c, h: h.evaluate(c.states)),
     "state_space": (None, lambda c, _: with_cuda("state_space")(c, c.task, ctx=c.ctx)),
     "state_spaces": (None, lambda c, _: with_cuda("state_spaces")(c, c.table, ctx=c.ctx)),
     "DeviceStateSpace.to_host": (lambda c: with_cuda("state_space")(c, c.task, ctx=c.ctx), lambda c, s: s.to_host()),
@@ -1022,7 +1020,8 @@ def test_construction_and_destruction_are_counted_not_refused(case):
         ctx = cuda.Context(0, max_bytes=1 << 30)
         task = cuda.DeviceTask(case.task, ctx=ctx)
         env = BatchedEnv(case.table, 4, device=case.device, ctx=ctx, task_ids=[0] * 4)
-        heuristic = cuda.Heuristic(case.task, "max", ctx=ctx)
+        heuristic = rl.RowHeuristic(case.table, "max")
+        heuristic(case.rows, case.ids)  # the first use uploads the groundings
         encoder(case).encode(case.rows, case.ids, capacities=BATCH_CAPS)  # the first use uploads the encoder
         del task, env, heuristic, ctx
     assert cuda.sync_count() > before

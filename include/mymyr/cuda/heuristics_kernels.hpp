@@ -27,8 +27,7 @@
 //      axiom passes on the supporter of its precondition of level r - 1 with the smallest proposition id (a derived
 //      atom takes over the supporter of its axiom's last settled precondition). The relaxed plan is the
 //      closure of the goal under x -> pre(supp(x)), counted once per ground action; the closure is a set, so the order
-//      of the frontier does not matter. heuristics::make_heuristic breaks the ties among supporters by its queue order
-//      instead, so h_FF equals the CPU's where no ties decide; heuristics.hpp has the CPU reference of this rule.
+//      of the frontier does not matter. heuristics::make_heuristic follows the same rule (heuristics/heuristic.hpp), so h_FF equals the CPU's.
 //      Uniform costs (Relaxed::uniform_cost: every operator an action of the same cost c > 0) skip the levels:
 //      there the level of a proposition is its cost / c (by induction over the costs: the preconditions of a tight
 //      achiever of e cost at most cost(e) - c, one of them exactly), so every tight achiever of e becomes ready in the

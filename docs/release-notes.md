@@ -195,6 +195,29 @@ arrays are.
   states and find other plans for tasks with such goals than before.
 - `max`, `add`, `ff`, `set_additive`, `h2`, `lmcut` and `lmcount` are infinite for a goal that is statically false, and
   `heuristic="perfect"` ends with `UNSOLVABLE` there in place of an error.
+- `ff` and `set_additive` choose among the operators that reach a proposition at its final cost by the lowest level and
+  then the smallest operator id, as the CUDA heuristics did, in place of the order of the search queue. Values, relaxed
+  plans, preferred operators and the plans and node counts of searches that use them can differ from before where a tie
+  decides: in random relaxed tasks 8 to 10 % of the unit-cost values and 1 to 2 % of the others. `max`, `add`, `h2` and
+  `lmcut` keep their values. The lifted evaluation of states outside the grounding keeps its own order.
+- `rl.RowHeuristic(table, kind)` values rows of many instances at once with `max`, `add`, `ff`, `set_additive`, `h2`,
+  `goal_count` or `blind`, as float32 and a status, on NumPy arrays, torch tensors on the CPU and on CUDA (eager,
+  `torch.compile`, `vmap`, CUDA graph capture) and JAX arrays on the CPU and on a GPU (`jax.jit`, `vmap`, `lax.scan`,
+  inside XLA's command buffers), without a wait after the first use. Its values
+  equal `search.Heuristic`'s. `rl.row_status` and the other functions of rows keep their bits; the heuristic adds 64 for
+  a state outside the relaxed grounding.
+- `mymyr.cuda.Heuristic` is removed. `rl.RowHeuristic(task, kind)` takes its place:
+
+  | `mymyr.cuda.Heuristic` | `rl.RowHeuristic` |
+  |---|---|
+  | `Heuristic(task, kind, costs=, max_operators=, max_scratch_bytes=)` | `RowHeuristic(task, kind, ...)`; a table or suite in place of the task |
+  | `h.evaluate(cuda_words)`: uint32, `DEAD_END` for a dead end | `h(rows).value`: float32, `+inf` for a dead end |
+  | `h.evaluate(states)`: NumPy float64, waits | `h(states).value`: float32 on the host, or give device rows |
+  | `evaluate(..., stream=)` | the current torch stream, or XLA's |
+  | `ctx=` | the default context of the rows' device |
+  | `variant=`, `block_threads=`, `warp_groups=`, `max_blocks=`, `force_global=` | gone: none changed a value |
+
+  `cuda.astar` and `cuda.gbfs` keep their options.
 - `rl.goal_masks` and the `goal_masks()` of a task, a table and a suite raise `ValueError` for every goal that masks
   over the fluent atoms do not decide: also for numeric constraints, a statically false part and a positive literal over
   an atom that no reachable state has, not for derived literals alone. Environments with `goals=True` refuse those goals

@@ -5,6 +5,7 @@
 namespace mymyr::cuda
 {
 class RowGoals;
+class RowHeuristics;
 class SuiteExpander;
 
 namespace detail
@@ -15,6 +16,8 @@ void release_completed(std::unique_ptr<SuiteExpander>& expander, const Event& re
 /// Destroys the goals of rows after all of their calls have completed; the streams of the calls may be gone by then.
 /// `goals` is their last reference. On failure it keeps them.
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowGoals>& goals);
+/// The same for the heuristics of rows.
+void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowHeuristics>& heuristics);
 
 /// Whether buffer destruction on this thread can bypass the original allocation streams.
 [[nodiscard]] bool completed_release_active() noexcept;

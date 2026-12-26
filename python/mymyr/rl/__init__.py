@@ -144,6 +144,11 @@ Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its insta
 row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none
 of them waits, except for goals over axioms that only the host can evaluate.
 
+Heuristics of rows: :class:`RowHeuristic` values the rows of many instances at once with the delete-relaxation
+heuristics of :class:`mymyr.search.Heuristic` (``max``, ``add``, ``ff``, ``set_additive``, ``h2``), ``goal_count`` or
+``blind``, as float32 with a status like :func:`row_status`; NumPy arrays, torch tensors and JAX arrays on the CPU and
+on a GPU (valued on the device), and their traces.
+
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
 :func:`initial_states`, ``task.device_arrays()``, :func:`decode` (table rows to States) and
@@ -188,6 +193,7 @@ from mymyr.rl._inputs import (
 )
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
+from mymyr.rl._heuristic import HeuristicValues, RowHeuristic
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
@@ -262,6 +268,7 @@ __all__ = [
     "her_relabel_lifted",
     "initial_states",
     "HerLiftedBatch",
+    "HeuristicValues",
     "is_goal",
     "lifted_goal_templates",
     "novelty_update",
@@ -271,6 +278,7 @@ __all__ = [
     "popcount",
     "prefix_masks",
     "random_walks",
+    "RowHeuristic",
     "row_status",
     "schema_masks",
     "segment_argmax",

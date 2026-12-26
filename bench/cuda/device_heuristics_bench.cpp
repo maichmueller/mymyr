@@ -13,8 +13,7 @@
 // median of R timed runs after one warm-up (the grounding and upload are not included; the wall time includes the
 // launch and the synchronization). CPU: heuristics::make_heuristic (grounded, sharing the grounding) on the first S
 // distinct states on one core, and on T threads (0: every core) each evaluating the S states with its own heuristic.
-// The device values of the sampled states are checked against the CPU's (h_max, h_add, h²) or DeviceHeuristic::reference
-// (h_FF, set-additive): "equal" in the output. The load average and the core count are reported.
+// The device values of the sampled states are checked against the CPU's: "equal" in the output. The load average and the core count are reported.
 //
 // astar / gbfs: search::astar_eager / gbfs_eager on one core (max_expanded --budget, max_seconds --seconds), then the
 // device search (cuda::astar / cuda::gbfs) with the same budgets for each batch size B. Reported: status, expansions,
@@ -399,23 +398,19 @@ int main(int argc, char** argv)
             th.join();
         const double cpuT = since(t0) / (static_cast<double>(sample) * T);
 
-        // device values of the sample against the CPU / the reference
+        // device values of the sample against the CPU's
         bool equal = true;
         {
             dh.evaluate(dr, W, W, sample, dout);
             std::vector<u32> got(sample);
             cuda::check(cudaMemcpyAsync(got.data(), dout, sample * sizeof(u32), cudaMemcpyDeviceToHost, st), "D2H");
             cuda::check(cudaStreamSynchronize(st), "sync");
-            u64 ff_equal_cpu = 0;
             for (u32 i = 0; i < sample; ++i)
             {
-                const f64 want = (kind == heuristics::Kind::FF || kind == heuristics::Kind::SetAdditive) ? dh.reference(states[i].view()) : cpu_vals[i];
+                const f64 want = cpu_vals[i];
                 const u32 w = want == heuristics::k_dead_end ? cuda::DeviceHeuristic::k_dead_end : static_cast<u32>(want);
                 equal = equal && got[i] == w;
-                ff_equal_cpu += cpu_vals[i] == want ? 1 : 0;
             }
-            if (kind == heuristics::Kind::FF || kind == heuristics::Kind::SetAdditive)
-                std::fprintf(stderr, "%s equal to the CPU's on %llu of %u states\n", hname.c_str(), static_cast<unsigned long long>(ff_equal_cpu), sample);
         }
         const cuda::DeviceHeuristicStats& S = dh.stats();
         for (u64 B : batch_sizes)
