@@ -309,7 +309,7 @@ def test_cuda_stubs_are_typed():
     # device heuristics, A*, GBFS
     assert "kind: Literal['max', 'add', 'ff', 'h2', 'set_additive'] = 'ff', *, costs: Literal['auto', 'unit', 'real'] = 'auto', ctx: Context | None = None" in cuda
     assert f"def evaluate(self, states: mymyr._core.State | Sequence[mymyr._core.State] | mymyr._typing.SupportsDLPack, *, {stream}) -> Any" in cuda
-    assert "def reference(self, state: mymyr._core.State) -> float" in cuda
+    assert "def reference(" not in cuda
     assert "max_scratch_bytes: int | None = None" in cuda
     assert "heuristic: Literal['blind', 'max', 'add', 'ff', 'h2', 'set_additive'] = 'max', costs: Literal['auto', 'unit', 'real'] = 'auto'" in cuda
     assert "variant: Literal['auto', 'sweep', 'frontier'] = 'auto') -> DeviceSearchResult" in cuda
