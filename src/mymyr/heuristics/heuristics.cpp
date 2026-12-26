@@ -163,7 +163,7 @@ using detail::GoalLit;
 using detail::LiftedRelaxation;
 
 // ================================================================================================ h_max / h_add / h_FF
-class RelaxationHeuristic final : public Heuristic
+class RelaxationHeuristic final : public Heuristic, public GroundedEvaluator
 {
 public:
     RelaxationHeuristic(const Task& task, const Options& o)
@@ -222,6 +222,35 @@ public:
         m_stats.dead_ends += v == k_dead_end;
         return v;
     }
+
+    std::optional<u32> evaluate_grounded(StateView s, const SlotGoal* goal) override
+    {
+        m_plan_valid = false;
+        if (!convert(s))
+            return std::nullopt;
+        u64 h;
+        if (!goal)
+        {
+            if (m_R->goal_unreachable())
+                return k_dead_end_cost;
+            h = single_cost(m_R->goal());
+        }
+        else
+        {
+            m_goal_props.clear();
+            bool dead = false;
+            if (!detail::slot_goal_props(m_task, *m_R, s, *goal, false, m_goal_props, dead))
+                return std::nullopt;
+            if (dead)
+                return k_dead_end_cost;
+            if (m_goal_props.empty())
+                return 0;
+            h = single_cost(m_goal_props);
+        }
+        return h >= k_inf ? k_dead_end_cost : static_cast<u32>(h);
+    }
+
+    [[nodiscard]] f64 scale() const noexcept override { return m_scale; }
 
     Value evaluate(StateView s, std::span<const search::GoalSpec::AtomGoal> goals) override
     {
@@ -559,14 +588,16 @@ private:
         return std::min<u64>(hc, k_inf - 1);
     }
 
-    Value single(std::span<const u32> goal)
+    u64 single_cost(std::span<const u32> goal)
     {
         explore(goal);
         const u64 h = fold(goal);
         if (h >= k_inf)
             m_plan_valid = false;
-        return to_value(h, m_scale);
+        return h;
     }
+
+    Value single(std::span<const u32> goal) { return to_value(single_cost(goal), m_scale); }
 
     /// The "true" propositions of an atom goal's positive derived atoms into out (negated derived atoms are left out,
     /// as in the task's goal); false when one is outside the relaxation (never reachable).

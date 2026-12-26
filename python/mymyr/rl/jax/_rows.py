@@ -14,13 +14,14 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _rl_rows, _rl_rows_jax
+from mymyr._waits import on_device
 
 from .._ops import host_array
 from .._rows import COUNT, DOMAINS, GOAL_NEG, GOAL_POS, NUMERIC_SLOTS, STATUS, WORDS
 from . import _ffi
 from ._expand import _device_of, where_its_arrays_are
 
-__all__ = ["goal_masks", "goals", "instance_rows", "numeric_values"]
+__all__ = ["goal_masks", "goals", "heuristic", "instance_rows", "numeric_values"]
 
 _uploaded: "weakref.WeakKeyDictionary[Any, dict[tuple, jax.Array]]" = weakref.WeakKeyDictionary()
 _lock = threading.Lock()
@@ -266,3 +267,76 @@ def goals(what: int, table: Any, states: Any, task_ids: Optional[Any], goal_pos:
     run = goals_of(table).call(what, goal_pos is not None)
     value, status = run(states, _NO_IDS if ids is None else ids, pos, neg)
     return status if what == STATUS else value
+
+
+def _heuristic_call(native: Any) -> Callable[..., Any]:
+    """The call of the FFI target ``mymyr_row_heuristic`` over a RowHeuristic: (value, status) of the rows ``states``
+    (uint32 [N, 2 RW]) with the task ids ``ids`` (int32 [N], or [0]: a table of one) under the masks ``pos`` and ``neg``
+    (uint32 [M, 2 GW], or [0, 0]: the goals of their instances). A mapped axis becomes more rows of one call."""
+    attributes = {"handle": np.int64(native.handle)}
+
+    def call(states: Any, ids: Any, pos: Any, neg: Any) -> tuple[Any, Any]:
+        rows = states.shape[0]
+        results = [jax.ShapeDtypeStruct((rows,), jnp.float32), jax.ShapeDtypeStruct((rows,), jnp.uint8)]
+        arrays = (states, ids, pos, neg)
+        out = jax.ffi.ffi_call("mymyr_row_heuristic", results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
+                               output_layouts=[(0,)] * 2)(*arrays, **attributes)
+        return out[0], out[1]
+
+    @jax.custom_batching.custom_vmap
+    def run(states: Any, ids: Any, pos: Any, neg: Any) -> tuple[Any, Any]:
+        return call(states, ids, pos, neg)
+
+    @run.def_vmap
+    def _(size: int, mapped: Any, states: Any, ids: Any, pos: Any, neg: Any) -> tuple[Any, Any]:
+        rows = states.shape[1 if mapped[0] else 0]
+
+        def flat(x: Any, is_mapped: bool, repeat: Optional[int] = None) -> Any:
+            x = x if is_mapped else x[None]
+            shape = (size, x.shape[1] if repeat is None or x.shape[1] != 1 else repeat, *x.shape[2:])
+            return jnp.broadcast_to(x, shape).reshape(shape[0] * shape[1], *shape[2:])
+
+        if mapped[1] or ids.shape[0]:
+            ids = flat(ids, mapped[1])
+        if mapped[2] or mapped[3] or pos.shape[0] > 1:
+            pos, neg = flat(pos, mapped[2], rows), flat(neg, mapped[3], rows)
+        value, status = run(flat(states, mapped[0]), ids, pos, neg)
+        return (value.reshape(size, rows), status.reshape(size, rows)), (True, True)
+
+    return jax.jit(run, inline=True)
+
+
+_heuristics: "weakref.WeakKeyDictionary[Any, tuple[Any, Callable[..., Any]]]" = weakref.WeakKeyDictionary()
+
+
+@where_its_arrays_are
+def heuristic(owner: Any, native: Any, states: Any, task_ids: Optional[Any], goal_pos: Optional[Any],
+              goal_neg: Optional[Any]) -> tuple[Any, Any]:
+    """:meth:`mymyr.rl.RowHeuristic.__call__` of rows ``states`` (uint32 [N, 2 (W + NN)]) in JAX: the values (float32
+    [N]) and the status (uint8 [N]). ``owner`` is the RowHeuristic, which keeps the registration of ``native`` alive as
+    long as it lives."""
+    call, info = "RowHeuristic", _rl_rows.row_info(native.table)
+    for array in (states, task_ids, goal_pos, goal_neg):
+        if isinstance(array, jax.Array) and not isinstance(array, jax.core.Tracer) and on_device(array):
+            raise ValueError("mymyr: RowHeuristic: arrays on a CUDA device are not valued yet; move them to the CPU")
+    states, ids = _rows_and_ids(call, info, states, task_ids)
+    rows = states.shape[0]
+    if goal_pos is None or goal_neg is None:
+        pos = neg = _NO_MASK
+    else:
+        pos, neg = _halves(call, goal_pos, "goal_pos"), _halves(call, goal_neg, "goal_neg")
+        if pos.shape != neg.shape:
+            raise ValueError(f"mymyr: {call}: the goal masks have different shapes, {list(pos.shape)} and "
+                             f"{list(neg.shape)}")
+        if pos.shape[0] not in (1, rows):
+            raise ValueError(f"mymyr: {call}: the goal masks have {pos.shape[0]} rows for {rows} states; they need one "
+                             "row, or one per state")
+    if not rows:
+        return jnp.zeros((0,), jnp.float32), jnp.zeros((0,), jnp.uint8)
+    _ffi.register()
+    with _lock:
+        held = _heuristics.get(owner)
+        if held is None:
+            registration = _rl_rows_jax.RowHeuristicFfi(native)
+            held = _heuristics[owner] = (registration, _heuristic_call(registration))
+    return held[1](states, _NO_IDS if ids is None else ids, pos, neg)

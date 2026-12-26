@@ -36,8 +36,8 @@ inline u32 visited_capacity_arg(nanobind::handle value, u32 max_steps)
 
 struct PyPool
 {
-    explicit PyPool(u32 threads) : pool(std::make_unique<ThreadPool>(threads)) {}
-    std::unique_ptr<ThreadPool> pool;
+    explicit PyPool(u32 threads) : pool(std::make_shared<ThreadPool>(threads)) {}
+    std::shared_ptr<ThreadPool> pool;
     rl::ExpandScratch scratch;
     std::mutex mutex;  // one batch at a time (the scratch is shared by the pool's members)
 };

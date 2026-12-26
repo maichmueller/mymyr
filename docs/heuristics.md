@@ -52,3 +52,39 @@ The perfect heuristic stores goal distances from a complete `mymyr.datasets.Stat
 `search.Heuristic.perfect(space)` (the task's objective; `costs="unit"` or `"real"` to override) to reuse a space, or
 pass `heuristic="perfect"` to A* or GBFS to have search generate it within the supplied state and time budgets. A state
 outside the space is rejected.
+
+## Batches of rows
+
+`mymyr.rl.RowHeuristic(table, kind)` values the rows of many instances at once: row i is a state of instance
+`task_ids[i]` of a [table or suite](rl.md), and its value is `max`, `add`, `ff`, `set_additive` or `h2` of that state
+under that instance's goal. The values equal `search.Heuristic`'s, rounded to float32, whatever the framework of the
+rows is. `"goal_count"` and `"blind"` are kinds of it too; `"lmcut"` and `"lmcount"` depend on the path to a state and
+stay with `search.Heuristic`. The object grounds every instance when it is made, in parallel on `pool=` (a
+`mymyr.rl.ThreadPool`, which the calls use as well), and shares what it grounded with others that value the same task.
+
+```python
+import numpy as np
+
+from mymyr import rl
+
+suite = rl.TaskSuite.group([task])
+rows = np.stack([np.asarray(task.encode([state]))[0]] * 3)
+h = rl.RowHeuristic(suite, "ff", pool=rl.ThreadPool(2))
+value, status = h(rows, np.array([0, -1, 0], np.int32))
+assert value[0] == value[2] == search.Heuristic(task, "ff")(state)
+assert np.isnan(value[1]) and status.tolist() == [0, 1, 0]
+assert rl.RowHeuristic(suite, "goal_count")(rows, np.zeros(3, np.int32)).value.tolist() == [1.0] * 3
+```
+
+A call gives `(value, status)`, both of length N. A row has a value (float32, +inf for a dead end of the relaxation) or
+else NaN and a [status](conventions.md#rows-of-states): the bits of `rl.row_status`, and 64 for a state or a goal that
+lies outside the relaxed grounding of its instance, which this heuristic does not value by a lifted fallback. A row with
+task id -1 is padding. In host memory another invalid row raises `ValueError`. `goals=(goal_pos, goal_neg)` values the
+rows under masks over the fluent atoms in place of the instances' goals, as in `rl.is_goal`. A negative literal needs a
+"false" proposition of its atom to be valued; the `h2` value also counts the negative literals that do not hold. The
+call takes NumPy arrays, `State` objects, torch tensors and JAX arrays on the CPU, and traces under `torch.compile`,
+`torch.func.vmap`, `jax.jit` and `jax.vmap`. An object can be called from several threads at once.
+
+`ff` and `set_additive` choose among the supporters of a proposition as `search.Heuristic` does: of the operators that
+reach it at its final cost, the lowest level and then the smallest operator id.
+

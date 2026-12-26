@@ -111,6 +111,7 @@ add_library(mymyr_core STATIC
     src/mymyr/rl/masks.cpp
     src/mymyr/rl/row_goals.cpp
     src/mymyr/rl/row_goal_arrays.cpp
+    src/mymyr/rl/row_heuristic.cpp
     src/mymyr/rl/task_arrays.cpp
     src/mymyr/rl/device_search.cpp
     # task tables (many instances of one domain) and the CPU env pool
@@ -134,6 +135,7 @@ add_library(mymyr_core STATIC
     src/mymyr/heuristics/relaxed_task.cpp
     src/mymyr/heuristics/heuristics.cpp
     src/mymyr/heuristics/h2.cpp
+    src/mymyr/heuristics/grounded.cpp
     src/mymyr/heuristics/lm_cut.cpp
     src/mymyr/heuristics/landmark_count.cpp
     src/mymyr/heuristics/lifted_relaxation.cpp

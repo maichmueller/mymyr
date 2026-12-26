@@ -3,12 +3,14 @@
 // monotone priority queue of the explorations and the mapping of a state to the propositions of a RelaxedTask.
 
 #include "mymyr/core/bitset.hpp"
+#include "mymyr/heuristics/grounded.hpp"
 #include "mymyr/heuristics/heuristic.hpp"
 #include "mymyr/heuristics/relaxed_task.hpp"
 #include "mymyr/search/control.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <tuple>
 #include <utility>
@@ -304,5 +306,40 @@ inline bool derived_goal_props(const RelaxedTask& R, const search::GoalSpec::Ato
             out.push_back(pp);
     }
     return reachable;
+}
+
+/// The propositions of a goal given as slot masks (SlotGoal) into out. `dead` is set when a positive atom is outside
+/// the relaxation (never reachable). A negative literal that holds in `s` needs its atom's "false" proposition; false
+/// when there is none (the goal lies outside the grounding). A negative literal that does not hold is skipped, or with
+/// `pairs` (h2, which values pairs with it) given its proposition where there is one.
+inline bool slot_goal_props(const Task& task, const RelaxedTask& R, StateView s, const SlotGoal& goal, bool pairs,
+                            std::vector<u32>& out, bool& dead)
+{
+    const AtomIndex& A = task.atoms();
+    dead = false;
+    for (u32 w = 0; w < goal.words; ++w)
+        for (u64 bits = goal.pos[w]; bits; bits &= bits - 1)
+        {
+            const u32 slot = w * 64 + static_cast<u32>(std::countr_zero(bits));
+            const u32 pp = R.fluent_props(A.canonical(AtomKind::Fluent, slot)).first;
+            if (pp == RelaxedTask::k_none)
+                dead = true;
+            else
+                out.push_back(pp);
+        }
+    for (u32 w = 0; w < goal.words; ++w)
+        for (u64 bits = goal.neg[w]; bits; bits &= bits - 1)
+        {
+            const u32 slot = w * 64 + static_cast<u32>(std::countr_zero(bits));
+            const bool holds = s.contains(SlotId{slot});
+            if (!holds && !pairs)
+                continue;
+            const u32 np = R.fluent_props(A.canonical(AtomKind::Fluent, slot)).second;
+            if (np != RelaxedTask::k_none)
+                out.push_back(np);
+            else if (holds)
+                return false;
+        }
+    return true;
 }
 }  // namespace mymyr::heuristics::detail

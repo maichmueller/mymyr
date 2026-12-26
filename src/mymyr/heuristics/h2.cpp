@@ -60,7 +60,7 @@ struct Lists
     void close() { begin.push_back(static_cast<u32>(items.size())); }
 };
 
-class H2Heuristic final : public Heuristic
+class H2Heuristic final : public Heuristic, public GroundedEvaluator
 {
 public:
     H2Heuristic(const Task& task, const Options& o)
@@ -110,6 +110,39 @@ public:
         m_stats.dead_ends += v == k_dead_end;
         return v;
     }
+
+    std::optional<u32> evaluate_grounded(StateView s, const SlotGoal* goal) override
+    {
+        if (!m_props.convert(m_task, *m_R, s))
+            return std::nullopt;
+        m_goal_props.clear();
+        m_goal_begin.assign(1, 0);
+        m_goal_dead.clear();
+        if (!goal)
+        {
+            if (m_R->goal_unreachable())
+                return k_dead_end_cost;
+            m_goal_props.assign(m_R->goal().begin(), m_R->goal().end());
+        }
+        else
+        {
+            bool dead = false;
+            if (!slot_goal_props(m_task, *m_R, s, *goal, true, m_goal_props, dead))
+                return std::nullopt;
+            if (dead)
+                return k_dead_end_cost;
+            if (m_goal_props.empty())
+                return 0;
+            std::sort(m_goal_props.begin(), m_goal_props.end());
+            m_goal_props.erase(std::unique(m_goal_props.begin(), m_goal_props.end()), m_goal_props.end());
+        }
+        m_goal_begin.push_back(static_cast<u32>(m_goal_props.size()));
+        m_goal_dead.assign(1, 0);
+        const u64 h = run_h();
+        return h >= k_inf ? k_dead_end_cost : static_cast<u32>(h);
+    }
+
+    [[nodiscard]] f64 scale() const noexcept override { return m_scale; }
 
     Value evaluate(StateView s, std::span<const search::GoalSpec::AtomGoal> goals) override
     {
@@ -347,7 +380,9 @@ private:
                 fire_persist(o, x, c);
     }
 
-    Value run()
+    Value run() { return to_value(run_h(), m_scale); }
+
+    u64 run_h()
     {
         const RelaxedTask& R = *m_R;
         const u32 P = m_P;
@@ -418,7 +453,7 @@ private:
                     h = std::max<u64>(h, m_cost[pair_of(m_goal_props[a], m_goal_props[b])]);
             best = std::min(best, h);
         }
-        return to_value(best, m_scale);
+        return best;
     }
 
     void clear_targets()

@@ -3,14 +3,18 @@
 
 #include "arrays.hpp"
 #include "py_pool.hpp"
+#include "py_row_heuristic.hpp"
 #include "py_rows.hpp"
 #include "py_table.hpp"
 #include "py_task.hpp"
 
 #include "mymyr/rl/row_goals.hpp"
+#include "mymyr/rl/row_heuristic.hpp"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
@@ -165,6 +169,38 @@ nb::object instance_rows(const rl::TaskSuite& s, InstanceArray what, nb::handle 
     return export_array(std::move(a), fw, default_words(fw));
 }
 
+heuristics::Costs parse_row_costs(const std::string& s)
+{
+    if (s == "auto")
+        return heuristics::Costs::Auto;
+    if (s == "unit")
+        return heuristics::Costs::Unit;
+    if (s == "real")
+        return heuristics::Costs::Real;
+    throw nb::value_error("mymyr: RowHeuristic: costs must be 'auto', 'unit' or 'real'");
+}
+
+/// (value, status) of host rows.
+std::tuple<ArrayOut, ArrayOut> row_heuristic(const PyRowHeuristic& self, nb::handle states, nb::handle task_ids,
+                                             nb::handle goals_in, bool mark)
+{
+    const rl::RowHeuristic& h = *self.h;
+    const StateBatch in = import_table_states(states, *h.suite());
+    const TaskIds ids(task_ids, in, *h.suite(), mark ? TaskIdRange::Any : TaskIdRange::Padded);
+    const Goals goals(goals_in);
+    const u64 N = in.view.rows;
+    auto values = Block::make(std::max<u64>(N, 1) * sizeof(f32));
+    auto status = Block::make(std::max<u64>(N, 1));
+    {
+        nb::gil_scoped_release release;
+        h.evaluate(in.view, ids.ptr, goals.ptr(), reinterpret_cast<f32*>(values->data()),
+                   reinterpret_cast<u8*>(status->data()), mark ? rl::Invalid::Mark : rl::Invalid::Throw,
+                   "RowHeuristic");
+    }
+    return {row_array(std::move(values), rl::DType::F32, {static_cast<i64>(N)}, in),
+            row_array(std::move(status), rl::DType::U8, {static_cast<i64>(N)}, in)};
+}
+
 /// The shapes of the rows of a source.
 struct RowInfo
 {
@@ -224,6 +260,59 @@ void bind_rl_rows(nb::module_& parent)
         "The array `what` of instance task_ids[i] as row i (None: of every instance): 0 initial states, 1 and 2 the "
         "positive and negative goal masks, 3 object counts, 4 domains, 5 numeric slots, 6 atom words. Rows with id -1 "
         "hold 0 (-1 for a domain).");
+    nb::class_<PyRowHeuristic>(m, "RowHeuristic",
+                               "The delete-relaxation heuristic of rows over a table or suite (mymyr.rl.RowHeuristic).")
+        .def(
+            "__init__",
+            [](PyRowHeuristic* self, SuiteArg table_obj, const std::string& kind, const std::string& costs,
+               IntArg max_operators, IntArg max_bindings, IntArg max_scratch_bytes, nb::handle pool)
+            {
+                rl::RowHeuristicOptions o;
+                try
+                {
+                    o.kind = heuristics::parse_kind(kind);
+                }
+                catch (const std::invalid_argument& e)
+                {
+                    throw nb::value_error(e.what());
+                }
+                o.costs = parse_row_costs(costs);
+                if (!max_operators.is_none())
+                    o.budget.max_operators = int_arg<u64>(max_operators, "max_operators", 1);
+                if (!max_bindings.is_none())
+                    o.budget.max_bindings = int_arg<u64>(max_bindings, "max_bindings", 1);
+                if (!max_scratch_bytes.is_none())
+                    o.max_scratch_bytes = int_arg<u64>(max_scratch_bytes, "max_scratch_bytes", 0);
+                PyPool* p = pool_arg(pool);
+                const SuiteRef ref = suite_of(table_obj);
+                std::shared_ptr<const rl::RowHeuristic> made;
+                try
+                {
+                    nb::gil_scoped_release release;
+                    made = rl::RowHeuristic::create(ref.suite, o, p ? p->pool : nullptr);
+                }
+                catch (const std::invalid_argument& e)
+                {
+                    throw nb::value_error(e.what());
+                }
+                new (self) PyRowHeuristic{std::move(made), nb::borrow(pool), nb::borrow(table_obj)};
+            },
+            "table"_a, "kind"_a = "ff", nb::kw_only(), "costs"_a = "auto", "max_operators"_a.none() = nb::none(),
+            "max_bindings"_a.none() = nb::none(), "max_scratch_bytes"_a.none() = nb::none(),
+            "pool"_a.none() = nb::none())
+        .def(
+            "__call__",
+            [](const PyRowHeuristic& self, StatesLike states, TaskIdsArg task_ids, GoalsArg goals, bool mark)
+            { return row_heuristic(self, states, task_ids, goals, mark); },
+            "states"_a, "task_ids"_a.none() = nb::none(), "goals"_a.none() = nb::none(), "mark"_a = false)
+        .def_prop_ro("table", [](const PyRowHeuristic& s) { return s.table; })
+        .def_prop_ro("kind", [](const PyRowHeuristic& s) { return std::string(heuristics::to_string(s.h->options().kind)); })
+        .def_prop_ro("instances", [](const PyRowHeuristic& s) { return s.h->suite()->size(); })
+        .def_prop_ro("propositions", [](const PyRowHeuristic& s) { return s.h->counters().propositions; })
+        .def_prop_ro("operators", [](const PyRowHeuristic& s) { return s.h->counters().operators; })
+        .def_prop_ro("ground_actions", [](const PyRowHeuristic& s) { return s.h->counters().ground_actions; })
+        .def_prop_ro("grounding_seconds", [](const PyRowHeuristic& s) { return s.h->counters().grounding_seconds; })
+        .def_prop_ro("scale", [](const PyRowHeuristic& s) { return s.h->scale(0); });
     nb::class_<RowInfo>(m, "RowInfo", "The shapes of the rows of a table, a suite or a task (row_info).")
         .def_ro("instances", &RowInfo::instances, "The number of instances.")
         .def_ro("words", &RowInfo::words, "The atom words of the widest instance.")

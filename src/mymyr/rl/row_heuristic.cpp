@@ -1,0 +1,272 @@
+#include "mymyr/rl/row_heuristic.hpp"
+
+#include "mymyr/heuristics/action_costs.hpp"
+#include "mymyr/heuristics/grounded.hpp"
+#include "mymyr/rl/task_suite.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace mymyr::rl
+{
+namespace
+{
+constexpr u32 k_chunk = 64;  // rows of one instance that a member evaluates at a time
+
+using Evaluator = std::unique_ptr<heuristics::GroundedEvaluator>;
+}  // namespace
+
+struct RowHeuristic::Impl
+{
+    TaskSuitePtr suite;
+    RowHeuristicOptions options;
+    std::shared_ptr<ThreadPool> pool;
+    std::vector<std::shared_ptr<const heuristics::RelaxedTask>> relaxed;  // [I]
+    std::vector<f64> scale;                                               // [I]
+    Counters counters;
+
+    // evaluators that are not in use, by instance; at most max_idle of them stay
+    mutable std::mutex lock;
+    mutable std::vector<std::vector<Evaluator>> idle;
+    mutable u64 idle_total = 0;
+    u64 max_idle = 1;
+
+    [[nodiscard]] heuristics::Options heuristic_options(u32 g) const
+    {
+        heuristics::Options o;
+        o.kind = options.kind;
+        o.costs = options.costs;
+        o.evaluation = heuristics::Evaluation::Grounded;
+        o.budget = options.budget;
+        o.relaxed = relaxed[g];
+        return o;
+    }
+
+    /// Runs f(k) for k in [0, count) on the pool's members, or on the calling thread.
+    template<class F>
+    void each(u64 count, F&& f) const
+    {
+        if (!pool || pool->size() == 1 || count <= 1)
+        {
+            for (u64 k = 0; k < count; ++k)
+                f(k);
+            return;
+        }
+        std::atomic<u64> next{0};
+        pool->run(
+            [&](u32)
+            {
+                for (u64 k; (k = next.fetch_add(1, std::memory_order_relaxed)) < count;)
+                    f(k);
+            });
+    }
+
+    /// An evaluator of instance g in use: an idle one, else a new one over the shared grounding.
+    class Lease
+    {
+    public:
+        Lease(const Impl& impl, u32 g) : m_impl(impl), m_g(g)
+        {
+            {
+                std::lock_guard guard(impl.lock);
+                auto& list = impl.idle[g];
+                if (!list.empty())
+                {
+                    m_e = std::move(list.back());
+                    list.pop_back();
+                    --impl.idle_total;
+                }
+            }
+            if (!m_e)
+                m_e = heuristics::make_grounded_evaluator(*impl.suite->task(g), impl.heuristic_options(g));
+        }
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        ~Lease()
+        {
+            std::lock_guard guard(m_impl.lock);
+            if (m_impl.idle_total < m_impl.max_idle)
+            {
+                m_impl.idle[m_g].push_back(std::move(m_e));
+                ++m_impl.idle_total;
+            }
+        }
+        heuristics::GroundedEvaluator& operator*() const noexcept { return *m_e; }
+
+    private:
+        const Impl& m_impl;
+        u32 m_g;
+        Evaluator m_e;
+    };
+};
+
+RowHeuristic::RowHeuristic(std::unique_ptr<Impl> impl) : m(std::move(impl)) {}
+RowHeuristic::~RowHeuristic() = default;
+
+std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, const RowHeuristicOptions& options,
+                                                         std::shared_ptr<ThreadPool> pool)
+{
+    using heuristics::Kind;
+    if (!suite)
+        throw std::invalid_argument("mymyr: RowHeuristic: null table");
+    const Kind k = options.kind;
+    if (k != Kind::Max && k != Kind::Add && k != Kind::FF && k != Kind::SetAdditive && k != Kind::H2)
+        throw std::invalid_argument(std::string("mymyr: RowHeuristic: kind '") + heuristics::to_string(k) +
+                                    "' has no values of rows; use search.Heuristic for it");
+    const auto t0 = std::chrono::steady_clock::now();
+    auto impl = std::make_unique<Impl>();
+    impl->suite = std::move(suite);
+    impl->options = options;
+    impl->pool = std::move(pool);
+    const u32 I = impl->suite->size();
+    impl->relaxed.resize(I);
+    impl->scale.assign(I, 1);
+    impl->idle.resize(I);
+    impl->max_idle = impl->pool ? impl->pool->size() : 1;
+    std::vector<std::string> errors(I);
+    std::vector<u8> invalid(I, 0);
+    impl->each(I,
+               [&](u64 k0)
+               {
+                   const u32 g = static_cast<u32>(k0);
+                   try
+                   {
+                       const TaskPtr& task = impl->suite->task(g);
+                       heuristics::GroundingStats stats;
+                       auto R = heuristics::shared_grounding(task, options.budget, &stats);
+                       if (!R)
+                           throw std::runtime_error("the grounding of the relaxation exceeds the budget (" + stats.reason +
+                                                    "); raise max_operators");
+                       impl->relaxed[g] = std::move(R);
+                       if (heuristics::resolve_costs(*task, options.costs) == heuristics::Costs::Real)
+                           impl->scale[g] = heuristics::ActionCosts(*task).relaxed_scale();
+                       // one evaluator checks that the kind runs on the grounding (costs, h2's size) and stays idle
+                       auto e = heuristics::make_grounded_evaluator(*task, impl->heuristic_options(g));
+                       std::lock_guard guard(impl->lock);
+                       if (impl->idle_total < impl->max_idle)
+                       {
+                           impl->idle[g].push_back(std::move(e));
+                           ++impl->idle_total;
+                       }
+                   }
+                   catch (const std::invalid_argument& e)
+                   {
+                       errors[g] = e.what();
+                       invalid[g] = 1;
+                   }
+                   catch (const std::exception& e)
+                   {
+                       errors[g] = e.what();
+                   }
+               });
+    for (u32 g = 0; g < I; ++g)
+        if (!errors[g].empty())
+        {
+            std::string text = errors[g];
+            if (text.rfind("mymyr: ", 0) == 0)
+                text.erase(0, 7);
+            text = "mymyr: RowHeuristic: instance " + std::to_string(g) + ": " + text;
+            if (invalid[g])
+                throw std::invalid_argument(text);
+            throw std::runtime_error(text);
+        }
+    for (u32 g = 0; g < I; ++g)
+    {
+        const heuristics::RelaxedTask& R = *impl->relaxed[g];
+        impl->counters.propositions += R.num_props();
+        impl->counters.operators += R.num_ops();
+        impl->counters.ground_actions += R.num_ground_actions();
+    }
+    impl->counters.grounding_seconds = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
+    return std::shared_ptr<const RowHeuristic>(new RowHeuristic(std::move(impl)));
+}
+
+const TaskSuitePtr& RowHeuristic::suite() const noexcept { return m->suite; }
+const RowHeuristicOptions& RowHeuristic::options() const noexcept { return m->options; }
+const std::shared_ptr<ThreadPool>& RowHeuristic::pool() const noexcept { return m->pool; }
+const heuristics::RelaxedTask& RowHeuristic::grounding(u32 instance) const noexcept { return *m->relaxed[instance]; }
+f64 RowHeuristic::scale(u32 instance) const noexcept { return m->scale[instance]; }
+const RowHeuristic::Counters& RowHeuristic::counters() const noexcept { return m->counters; }
+
+void RowHeuristic::evaluate(StateBatchView in, const i32* task_ids, const RowGoalMasks* goals, f32* value, u8* status,
+                            Invalid invalid, const char* what) const
+{
+    const Impl& I = *m;
+    if (in.rows > std::numeric_limits<u32>::max())
+        throw std::invalid_argument(std::string("mymyr: ") + what + ": more than 2^32 - 1 rows in one call");
+    std::vector<u8> own;
+    if (!status)
+    {
+        own.resize(in.rows);
+        status = own.data();
+    }
+    // the status of every row, and the refusal of invalid ones
+    row_goals(*I.suite, in, task_ids, goals, {.status = status}, invalid, I.pool.get(), what);
+    const u32 rows = static_cast<u32>(in.rows), instances = I.suite->size();
+    // the valid rows by instance: a counting sort
+    std::vector<u32> begin(u64{instances} + 1, 0), order;
+    const auto id = [&](u32 i) { return task_ids ? static_cast<u32>(task_ids[i]) : 0u; };
+    for (u32 i = 0; i < rows; ++i)
+        if (!status[i])
+            ++begin[id(i) + 1];
+        else
+            value[i] = row_nan();
+    for (u32 g = 0; g < instances; ++g)
+        begin[g + 1] += begin[g];
+    order.resize(begin[instances]);
+    {
+        std::vector<u32> fill(begin.begin(), begin.end() - 1);
+        for (u32 i = 0; i < rows; ++i)
+            if (!status[i])
+                order[fill[id(i)]++] = i;
+    }
+    // chunks of at most k_chunk rows of one instance
+    std::vector<std::pair<u32, u32>> chunks;  // [first, last) in `order`
+    std::vector<u32> chunk_instance;
+    for (u32 g = 0; g < instances; ++g)
+        for (u32 first = begin[g]; first < begin[g + 1]; first += k_chunk)
+        {
+            chunks.emplace_back(first, std::min(begin[g + 1], first + k_chunk));
+            chunk_instance.push_back(g);
+        }
+    I.each(chunks.size(),
+           [&](u64 c)
+           {
+               const u32 g = chunk_instance[c];
+               const TaskPtr& task = I.suite->task(g);
+               const u32 words = task->words(), numeric = task->numeric_words();
+               const f64 scale = I.scale[g];
+               Impl::Lease lease(I, g);
+               heuristics::GroundedEvaluator& e = *lease;
+               for (u32 k = chunks[c].first; k < chunks[c].second; ++k)
+               {
+                   const u32 i = order[k];
+                   const u64* row = in.row(i);
+                   const StateView s{row, words, in.numeric_words ? row + in.words : nullptr, numeric};
+                   std::optional<u32> h;
+                   if (goals)
+                   {
+                       const u64 r = goals->pos.rows == 1 ? 0 : i;
+                       const heuristics::SlotGoal goal{goals->pos.row(r), goals->neg.row(r), goals->pos.words};
+                       h = e.evaluate_grounded(s, &goal);
+                   }
+                   else
+                       h = e.evaluate_grounded(s, nullptr);
+                   if (h)
+                       value[i] = row_value(*h, scale);
+                   else
+                   {
+                       value[i] = row_nan();
+                       status[i] = k_row_outside;
+                   }
+               }
+           });
+}
+}  // namespace mymyr::rl

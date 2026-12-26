@@ -97,6 +97,7 @@ of each row. The functions of `mymyr.rl` that make a value of each row follow th
 | `rl.goal_masks` | zeros, the empty goal, which every state satisfies |
 | `rl.object_offsets` | no objects |
 | `rl.task_domains` | -1 |
+| `rl.RowHeuristic` | NaN (and the status) |
 
 `rl.row_status` gives 0 for a row that has a value, else the sum of the bits that say why it has none:
 
@@ -106,6 +107,7 @@ of each row. The functions of `mymyr.rl` that make a value of each row follow th
 | 2 | the row sets an atom slot that its instance does not have |
 | 4 | the rows have fewer atom words than the instance |
 | 32 | a goal mask sets a bit outside the fluent slots of the instance |
+| 64 | `rl.RowHeuristic` only: the state or the goal lies outside the relaxed grounding of its instance |
 
 ## Results
 

@@ -43,6 +43,7 @@ TARGETS = (
     "mymyr_expand_flat_sync",
     "mymyr_row_goals",
     "mymyr_row_goals_sync",
+    "mymyr_row_heuristic",
     "mymyr_encode_flat",
     "mymyr_encode_flat_v2",
     "mymyr_wl_refine",

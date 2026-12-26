@@ -201,6 +201,10 @@ arrays are.
   decides: in random relaxed tasks 8 to 10 % of the unit-cost values and 1 to 2 % of the others. `max`, `add`, `h2` and
   `lmcut` keep their values. The lifted evaluation of states outside the grounding keeps its own order.
   `mymyr.cuda.Heuristic.reference` is gone: its values equal `search.Heuristic`'s.
+- `rl.RowHeuristic(table, kind)` values rows of many instances at once with `max`, `add`, `ff`, `set_additive`, `h2`,
+  `goal_count` or `blind`, as float32 and a status, on NumPy arrays, CPU tensors of torch and JAX arrays, and in their
+  traces. Its values equal `search.Heuristic`'s. `rl.row_status` and the other functions of rows keep their bits; the
+  heuristic adds 64 for a state outside the relaxed grounding.
 - `rl.goal_masks` and the `goal_masks()` of a task, a table and a suite raise `ValueError` for every goal that masks
   over the fluent atoms do not decide: also for numeric constraints, a statically false part and a positive literal over
   an atom that no reachable state has, not for derived literals alone. Environments with `goals=True` refuse those goals

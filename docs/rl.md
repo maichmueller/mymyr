@@ -78,6 +78,16 @@ than 16 parameters or with numeric constraints, nor those of an instance with mo
 table with such a goal go to the host and back, which waits, and a CUDA graph capture refuses the call. Tests of
 `goals=` masks and `rl.row_status` never do.
 
+For a potential from a delete-relaxation heuristic, `rl.RowHeuristic(table, "ff")` values the rows of many instances at
+once, with the values of `search.Heuristic` and the same row rules (task id -1 is padding, a status says why a row has no
+value). It takes the framework of the rows and traces in compiled functions on the CPU:
+
+```python
+heuristic = rl.RowHeuristic(task, "ff")
+potential = -heuristic(states).value  # float32; NaN where a row has no value
+assert (potential[goals] == 0).all() and (potential <= 0).all()
+```
+
 `rl.initial_states(table, task_ids)` gathers the initial states of the rows' instances (`table.initial_states()` has
 those of all instances, `[I, W + NN]`), `rl.goal_masks(table, task_ids)` their goals as masks, `rl.object_offsets` the
 offsets of their objects and `rl.task_domains` their domains. These arrays and

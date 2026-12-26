@@ -24,10 +24,12 @@
 // goals to the call's device once, and the execute stage enqueues kernels alone.
 
 #include "ffi_registry.hpp"
+#include "py_row_heuristic.hpp"
 #include "py_table.hpp"
 #include "typing.hpp"
 
 #include "mymyr/rl/row_goals.hpp"
+#include "mymyr/rl/row_heuristic.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
 #include "capture_scope.hpp"
@@ -205,6 +207,36 @@ private:
     i64 m_handle = 0;
 };
 
+/// A registered RowHeuristic: the registry holds the heuristic while the registration lives.
+struct HeuristicEntry : FfiEntry
+{
+    std::shared_ptr<const rl::RowHeuristic> heuristic;
+    std::atomic<u64> cpu_calls{0};
+};
+using HeuristicEntryPtr = std::shared_ptr<HeuristicEntry>;
+
+/// The registration of a RowHeuristic for the target mymyr_row_heuristic (Python).
+class PyRowHeuristicFfi
+{
+public:
+    explicit PyRowHeuristicFfi(std::shared_ptr<const rl::RowHeuristic> h)
+        : m_entry(std::make_shared<HeuristicEntry>())
+    {
+        m_entry->heuristic = std::move(h);
+        m_handle = ffi_registry().add(m_entry);
+    }
+    ~PyRowHeuristicFfi() { ffi_registry().remove(m_handle); }
+    PyRowHeuristicFfi(const PyRowHeuristicFfi&) = delete;
+    PyRowHeuristicFfi& operator=(const PyRowHeuristicFfi&) = delete;
+
+    [[nodiscard]] i64 handle() const noexcept { return m_handle; }
+    [[nodiscard]] HeuristicEntry& entry() const noexcept { return *m_entry; }
+
+private:
+    HeuristicEntryPtr m_entry;
+    i64 m_handle = 0;
+};
+
 #if defined(MYMYR_HAS_XLA_FFI)
 namespace ffi = xla::ffi;
 
@@ -345,6 +377,84 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_instantiate_cpu, instantiate<C
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_cpu, row_goals_cpu,
                               ffi::Ffi::Bind().Ctx<ffi::State<CpuCall>>() MYMYR_ROW_GOALS_BINDING);
 
+/// The state of one call site of mymyr_row_heuristic.
+struct HeuristicCall
+{
+    static ffi::TypeId id;
+    HeuristicEntryPtr entry;
+};
+ffi::TypeId HeuristicCall::id = {};
+constexpr ffi::TypeInfo k_heuristic_call_info = ffi::MakeTypeInfo<HeuristicCall>();
+
+ffi::ErrorOr<std::unique_ptr<HeuristicCall>> instantiate_heuristic(ffi::Dictionary attrs)
+{
+    const auto handle = attrs.get<i64>("handle");
+    if (!handle.has_value())
+        return ffi::Error::InvalidArgument("mymyr: row heuristic: a call needs its 'handle'");
+    auto call = std::make_unique<HeuristicCall>();
+    call->entry = ffi_registry().find_as<HeuristicEntry>(handle.value());
+    if (!call->entry)
+        return ffi::Error::InvalidArgument(
+            "mymyr: row heuristic: no heuristic is registered under handle " + std::to_string(handle.value()) +
+            " (it was collected; keep the RowHeuristic alive until its functions are compiled)");
+    return call;
+}
+
+/// Operands states uint32 [N, 2 RW], task_ids int32 [N] or [0], goal_pos and goal_neg uint32 [M, 2 GW] (M = N, 1 or 0:
+/// the goals of the instances); results value float32 [N] and status uint8 [N]. An invalid row is marked.
+ffi::Error row_heuristic_cpu(HeuristicCall* call, ffi::Dictionary, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            HeuristicEntry& e = *call->entry;
+            const rl::RowHeuristic& h = *e.heuristic;
+            if (ops.size() != 4 || rets.size() != 2)
+                throw std::invalid_argument("mymyr: row heuristic: a call has 4 operands and 2 results");
+            const auto rows = [&](usize i, const char* name)
+            {
+                const auto b = ops.get<ffi::AnyBuffer>(i);
+                if (!b.has_value() || b->element_type() != ffi::DataType::U32 || b->dimensions().size() != 2 ||
+                    b->dimensions()[1] % 2 != 0)
+                    throw std::invalid_argument(std::string("mymyr: row heuristic: '") + name +
+                                                "' must be uint32 [rows, 2 words]");
+                if (b->element_count() && reinterpret_cast<std::uintptr_t>(b->untyped_data()) % alignof(u64) != 0)
+                    throw std::invalid_argument(std::string("mymyr: row heuristic: '") + name + "' is not 8-byte aligned");
+                return rl::StateBatchView{static_cast<const u64*>(b->untyped_data()), static_cast<u64>(b->dimensions()[0]),
+                                          static_cast<u32>(b->dimensions()[1] / 2), 0, 0};
+            };
+            rl::StateBatchView states = rows(0, "states");
+            const u32 numbers = h.suite()->numeric_words();
+            if (states.words < numbers)
+                throw std::invalid_argument("mymyr: row heuristic: 'states' must have two uint32 columns per word of a row");
+            states.words -= numbers;
+            states.numeric_words = numbers;
+            const auto ids = ops.get<ffi::AnyBuffer>(1);
+            if (!ids.has_value() || ids->element_type() != ffi::DataType::S32 ||
+                (ids->element_count() && ids->element_count() != states.rows))
+                throw std::invalid_argument("mymyr: row heuristic: 'task_ids' must be int32 [rows] or empty");
+            const rl::StateBatchView pos = rows(2, "goal_pos"), neg = rows(3, "goal_neg");
+            if (pos.rows != neg.rows || pos.words != neg.words)
+                throw std::invalid_argument("mymyr: row heuristic: the goal masks have different shapes");
+            const rl::RowGoalMasks masks{pos, neg};
+            const auto value = rets.get<ffi::AnyBuffer>(0), status = rets.get<ffi::AnyBuffer>(1);
+            if (!value.has_value() || (**value).element_type() != ffi::DataType::F32 ||
+                (**value).element_count() != states.rows || !status.has_value() ||
+                (**status).element_type() != ffi::DataType::U8 || (**status).element_count() != states.rows)
+                throw std::invalid_argument("mymyr: row heuristic: the results must be float32 [rows] and uint8 [rows]");
+            ++e.cpu_calls;
+            if (states.rows == 0)
+                return;
+            h.evaluate(states, ids->element_count() ? static_cast<const i32*>(ids->untyped_data()) : nullptr,
+                       pos.rows ? &masks : nullptr, static_cast<f32*>((**value).untyped_data()),
+                       static_cast<u8*>((**status).untyped_data()), rl::Invalid::Mark, "row heuristic");
+        });
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_instantiate, instantiate_heuristic,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_cpu, row_heuristic_cpu,
+                              ffi::Ffi::Bind().Ctx<ffi::State<HeuristicCall>>().Attrs().RemainingArgs().RemainingRets());
+
 #if defined(MYMYR_HAS_CUDA)
 /// Uploads the goals to the call's device before XLA runs a call, or traces it into a command buffer.
 ffi::Error row_goals_initialize_cuda(i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs,
@@ -456,6 +566,7 @@ std::vector<Target> ffi_targets()
     };
     for (const char* name : {"mymyr_row_goals", "mymyr_row_goals_sync"})
         add(name, "cpu", mymyr_ffi_row_goals_instantiate_cpu, nullptr, mymyr_ffi_row_goals_cpu, false);
+    add("mymyr_row_heuristic", "cpu", mymyr_ffi_row_heuristic_instantiate, nullptr, mymyr_ffi_row_heuristic_cpu, false);
 #if defined(MYMYR_HAS_CUDA)
     add("mymyr_row_goals", "CUDA", mymyr_ffi_row_goals_instantiate_cuda, mymyr_ffi_row_goals_initialize_cuda,
         mymyr_ffi_row_goals_cuda, true);
@@ -473,14 +584,16 @@ std::vector<TypeRegistration> ffi_types()
 {
     std::vector<TypeRegistration> out;
 #if defined(MYMYR_HAS_XLA_FFI)
-    const auto add = [&](const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info)
+    const auto add = [&](const char* platform, ffi::TypeId* id, const ffi::TypeInfo* info,
+                         const char* name = "mymyr_row_goals_call")
     {
         std::map<std::string, nb::capsule> reg;
         reg.emplace("type_id", nb::capsule(static_cast<void*>(id)));
         reg.emplace("type_info", nb::capsule(const_cast<void*>(static_cast<const void*>(info))));
-        out.emplace_back("mymyr_row_goals_call", platform, std::move(reg));
+        out.emplace_back(name, platform, std::move(reg));
     };
     add("cpu", &CpuCall::id, &k_call_info<0>);
+    add("cpu", &HeuristicCall::id, &k_heuristic_call_info, "mymyr_row_heuristic_call");
 #if defined(MYMYR_HAS_CUDA)
     add("CUDA", &CudaCall::id, &k_call_info<1>);
 #endif
@@ -545,6 +658,14 @@ void bind_rl_rows_jax(nb::module_& parent)
                 return out;
             },
             "The CUDA devices that hold the goals.");
+    nb::class_<PyRowHeuristicFfi>(m, "RowHeuristicFfi",
+                                  "A RowHeuristic registered for the XLA FFI target mymyr_row_heuristic: its calls carry "
+                                  "`handle`.")
+        .def("__init__", [](PyRowHeuristicFfi* self, nb::handle heuristic)
+             { new (self) PyRowHeuristicFfi(row_heuristic_of(heuristic)); }, "heuristic"_a)
+        .def_prop_ro("handle", &PyRowHeuristicFfi::handle, "The FFI attribute `handle` of this heuristic's calls.")
+        .def_prop_ro("cpu_calls", [](const PyRowHeuristicFfi& r) { return r.entry().cpu_calls.load(); },
+                     "The calls run on the CPU so far.");
     m.def("ffi_targets", &ffi_targets,
           "The XLA FFI handlers as (target name, platform, {stage: capsule}, command-buffer compatible) for "
           "jax.ffi.register_ffi_target; empty without the XLA FFI headers.");

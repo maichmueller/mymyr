@@ -11,6 +11,9 @@ functions of :mod:`mymyr.rl` run on CUDA tensors and in compiled code.
   its status (uint8 [N], the bits of :func:`mymyr.rl.row_status`); ``mymyr::num_unsatisfied_goals``, with the same
   arguments, its goal count (int32 [N]) and status; ``mymyr::row_status`` the status alone. The goals are those of the
   rows' instances, or the masks ``goal_pos`` and ``goal_neg`` (int64 [N, Wg] or [1, Wg], both or neither).
+- ``mymyr::row_heuristic(heuristic, states, task_ids, goal_pos, goal_neg)``: the values of the rows under a
+  :class:`mymyr.rl.RowHeuristic` (float32 [N], NaN for a row without a value) and their status (uint8 [N]), with the
+  arguments of the goal ops; ``heuristic`` is the handle (:func:`register`) of the heuristic's native object.
 
 ``task_ids`` is int32 or int64 [N] on the device of the result. On the CPU the ops are the host functions: a task id -1
 is a padding row, whose values are 0 (-1 for a domain and for a goal count, NaN for numeric values), and other invalid
@@ -33,7 +36,7 @@ from .._rows import (COUNT, DOMAINS, GOAL_NEG, GOAL_POS, HOLDS, INITIAL_STATES, 
                      WORDS)
 from ._ops import _op, _ordinary_state, _ordinary_tensors, _stream, lookup, register
 
-__all__ = ["instance_rows", "is_goal", "num_unsatisfied_goals", "numeric_values", "row_status"]
+__all__ = ["instance_rows", "is_goal", "num_unsatisfied_goals", "numeric_values", "row_heuristic", "row_status"]
 
 # what a call over the goals of rows gives (HOLDS, COUNT, STATUS)
 _GOAL_CALLS = ("is_goal", "num_unsatisfied_goals", "row_status")
@@ -56,6 +59,13 @@ def handle(table: Any) -> int:
     return register(table)
 
 
+def heuristic_handle(heuristic: Any) -> int:
+    """The op handle of a :class:`mymyr.rl.RowHeuristic`, a constant of a traced function."""
+    return heuristic._handle("torch")
+
+
+heuristic_handle._dynamo_marked_constant = True  # type: ignore[attr-defined]
+
 # what torch._dynamo.assume_constant_result(handle) does, without the import of torch._dynamo (_batched._mark_static)
 handle._dynamo_marked_constant = True  # type: ignore[attr-defined]
 
@@ -77,9 +87,9 @@ def _task_ids(task_ids: Tensor, rows: Optional[int], device: torch.device) -> No
 
 
 def _check_goals(what: int, table: Any, states: Tensor, task_ids: Optional[Tensor], goal_pos: Optional[Tensor],
-                 goal_neg: Optional[Tensor]) -> None:
+                 goal_neg: Optional[Tensor], name: Optional[str] = None) -> None:
     """Raises for arguments of a call over the goals of rows with the wrong types, shapes and devices."""
-    call, info = f"mymyr: {_GOAL_CALLS[what]}", _rl_rows.row_info(table)
+    call, info = f"mymyr: {name or _GOAL_CALLS[what]}", _rl_rows.row_info(table)
     if states.dtype != torch.int64 or states.ndim != 2 or states.shape[1] < info.numeric_words:
         numbers = f" + {info.numeric_words}] of atom words and the table's numeric words" if info.numeric_words else "]"
         raise ValueError(f"{call}: the states must be an int64 tensor [N, W{numbers}, not {states.dtype} "
@@ -238,6 +248,19 @@ def _(table: int, states: Tensor, task_ids: Optional[Tensor] = None) -> Tensor:
     return states.new_empty((states.shape[0], info.numeric_slots), dtype=torch.float64)
 
 
+def _mapped_masks(info: Any, n: int, goal_pos: Optional[Tensor], pos_dim: Optional[int], goal_neg: Optional[Tensor],
+                  neg_dim: Optional[int]) -> list[tuple[Tensor, None]]:
+    """The goal masks of a mapped call over `n` rows per mapped index, as the masks of one call: none, one row for the
+    rows of every call, or the masks of all rows."""
+    masks = [(m, dim) for m, dim in ((goal_pos, pos_dim), (goal_neg, neg_dim)) if m is not None]
+    if any(dim is not None or m.shape[0] != 1 for m, dim in masks):  # else one row for the rows of every call
+        maps = [m.unsqueeze(0) if dim is None else m.movedim(dim, 0) for m, dim in masks]
+        if all(m.shape[1] == 1 for m in maps):  # else masks of different shapes are refused
+            maps = [m.expand(-1, n, -1) for m in maps]
+        masks = [(m.expand(info.batch_size, -1, -1).flatten(0, 1), None) for m in maps]
+    return masks  # type: ignore[return-value]
+
+
 def _flat(info: Any, tensor: Optional[Tensor], dim: Optional[int]) -> Optional[Tensor]:
     """A tensor of a mapped call with the mapped axis as more rows; one that is not mapped is repeated for each."""
     if tensor is None:
@@ -280,6 +303,32 @@ def row_status(table: int, states: Tensor, task_ids: Optional[Tensor] = None, go
 GOAL_OPS = (is_goal, num_unsatisfied_goals, row_status)
 
 
+@_op("mymyr::row_heuristic", mutates_args=())
+def row_heuristic(heuristic: int, states: Tensor, task_ids: Optional[Tensor] = None, goal_pos: Optional[Tensor] = None,
+                  goal_neg: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
+    """The heuristic values of rows, and their status (see the module docstring)."""
+    masks = None if goal_pos is None and goal_neg is None else (goal_pos, goal_neg)
+    return lookup(heuristic)(states, task_ids, masks, False)
+
+
+@row_heuristic.register_fake
+def _(heuristic: int, states: Tensor, task_ids: Optional[Tensor] = None, goal_pos: Optional[Tensor] = None,
+      goal_neg: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
+    _check_goals(HOLDS, lookup(heuristic).table, states, task_ids, goal_pos, goal_neg, "RowHeuristic")
+    n = states.shape[0]
+    return states.new_empty((n,), dtype=torch.float32), states.new_empty((n,), dtype=torch.uint8)
+
+
+@row_heuristic.register_vmap
+def _(info: Any, in_dims: tuple, heuristic: int, states: Tensor, task_ids: Optional[Tensor] = None,
+      goal_pos: Optional[Tensor] = None, goal_neg: Optional[Tensor] = None) -> tuple[Any, Any]:
+    dims = (*in_dims, *(None,) * 5)
+    n = states.shape[1 if dims[1] == 0 else 0]
+    masks = _mapped_masks(info, n, goal_pos, dims[3], goal_neg, dims[4])
+    out = row_heuristic(heuristic, _flat(info, states, dims[1]), _flat(info, task_ids, dims[2]), *(m for m, _ in masks))
+    return tuple(t.reshape(info.batch_size, n) for t in out), (0, 0)
+
+
 def _register_goals(what: int) -> None:
     """The fake implementation and the vmap rule of a goal op."""
     op = GOAL_OPS[what]
@@ -296,12 +345,7 @@ def _register_goals(what: int) -> None:
           goal_pos: Optional[Tensor] = None, goal_neg: Optional[Tensor] = None) -> tuple[Any, Any]:
         dims = (*in_dims, *(None,) * 5)
         n = states.shape[1 if dims[1] == 0 else 0]
-        masks = [(m, dim) for m, dim in ((goal_pos, dims[3]), (goal_neg, dims[4])) if m is not None]
-        if any(dim is not None or m.shape[0] != 1 for m, dim in masks):  # else one row for the rows of every call
-            maps = [m.unsqueeze(0) if dim is None else m.movedim(dim, 0) for m, dim in masks]
-            if all(m.shape[1] == 1 for m in maps):  # else masks of different shapes are refused
-                maps = [m.expand(-1, n, -1) for m in maps]
-            masks = [(m.expand(info.batch_size, -1, -1).flatten(0, 1), None) for m in maps]
+        masks = _mapped_masks(info, n, goal_pos, dims[3], goal_neg, dims[4])
         out = op(table, _flat(info, states, dims[1]), _flat(info, task_ids, dims[2]), *(m for m, _ in masks))
         if what == STATUS:
             return out.reshape(info.batch_size, n), 0
