@@ -183,6 +183,9 @@ public:
     [[nodiscard]] u32 max_arity() const noexcept { return m_max_arity; }
     /// The most derived words any instance that needs them has (0 if none does).
     [[nodiscard]] u32 max_derived_words() const noexcept { return m_max_derived_words; }
+    /// Whether an axiom of an instance reads a numeric value, so that derived words cannot be evaluated from atom words
+    /// alone.
+    [[nodiscard]] bool numeric_axioms() const noexcept { return m_numeric_axioms; }
     /// Whether the graphs of the instance read the derived atoms of the state (detail::reads_derived).
     [[nodiscard]] bool needs_derived(u32 instance, bool row_goals = false, bool row_derived_goals = false,
                                      bool layer_derived_goals = false) const noexcept
@@ -206,6 +209,7 @@ private:
     rl::ArrayBundle m_arrays;
     u32 m_max_arity = 1;
     u32 m_max_derived_words = 0;
+    bool m_numeric_axioms = false;
     u32 m_num_virtual = 0;
     bool m_omits_derived = false;  // detail::ContextView::omits_derived
     std::shared_ptr<const SpecProgram> m_program;

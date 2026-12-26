@@ -2659,7 +2659,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Numeric relations and values | Yes | Yes; `numeric_dtype='float64'` needs `jax_enable_x64` |
 | Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Refused |
 | Shared static blocks | Yes, including streams and collation | Refused |
-| Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output on classical tables; the rows of an expansion also in device row streams | Yes, for the same tables |
+| Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output; on numeric tables `actions=True` waits for the host and takes no capacities; the rows of an expansion also in device row streams | Yes, for the same tables |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Yes, as the [definitions](#rows-that-refer-to-each-other) of their options over padded trees; predicate virtual nodes and `repeated_literals` other than `"every"` with subgoal levels refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
 | Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2` |

@@ -201,6 +201,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
     facts.derived_words = host.max_derived_words();
     facts.label_width = host.table().label_width();
     facts.numeric_table = host.table().numeric();
+    facts.numeric_axioms = host.numeric_axioms();
     GraphBounds& bounds = facts.bounds;
     const bool levels = schema.has_subgoals();
     const bool history = schema.has_history();
@@ -2471,11 +2472,10 @@ void DeviceEncoder::run(Phase phase, const detail::EncodingExecution& execution,
             return out_words;
         };
         // the device evaluates the derived atoms of these states from their atom words alone, which is exact unless an
-        // axiom of the table reads a numeric value (the matcher refuses such axioms): their derived words are given
+        // axiom of the table reads a numeric value: then their derived words are given
         const auto refuse_numeric = [&](const std::string& what)
         {
-            if (facts.numeric_table &&
-                std::ranges::any_of(facts.axioms, [](const detail::EncodingFacts::Axioms& a) { return !a.refusal.empty(); }))
+            if (facts.numeric_axioms)
                 invalid(what + " have no numeric values, which the derived atoms of this table depend on: give their "
                                "derived words");
         };

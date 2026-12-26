@@ -120,6 +120,7 @@ struct EncodingFacts
     u32 derived_words = 0;
     u32 label_width = 0;
     bool numeric_table = false;
+    bool numeric_axioms = false;  // EncodingContext::numeric_axioms
     u64 axiom_view_words = 0;  // the widest view of an evaluated instance
     std::vector<Axioms> axioms;  // [instances], or empty when no graph reads derived atoms
     /// Uploaded with the generation: the instances' lifted::EncodingAxiomInstance records and their reads, and per goal

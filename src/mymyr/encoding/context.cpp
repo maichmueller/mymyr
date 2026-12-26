@@ -1897,6 +1897,10 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
         inst.insert(inst.end(), std::begin(columns), std::end(columns));
         if (rows.needs != 0)
             context->m_max_derived_words = std::max(context->m_max_derived_words, static_cast<u32>(rows.derived_words));
+        for (const auto& stratum : table->instance(i).task->compiled().strata)
+            for (const auto& axiom : stratum.axioms)
+                context->m_numeric_axioms =
+                    context->m_numeric_axioms || !axiom.body.npre.empty() || !axiom.body.nchecks.empty();
         slot_args.insert(slot_args.end(), rows.slot_args.begin(), rows.slot_args.end());
         derived_args.insert(derived_args.end(), rows.derived_args.begin(), rows.derived_args.end());
         static_args.insert(static_args.end(), rows.static_args.begin(), rows.static_args.end());

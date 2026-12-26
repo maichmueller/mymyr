@@ -786,3 +786,72 @@ def test_row_count_read_at_replay(kind):
     del result
     graph.reset()
     torch.cuda.synchronize(device)
+
+
+def column_definition():
+    """A definition over the derived atoms of a column of states: the encoder's spec and its rows input."""
+    spec = encoding.EncodingSpec()
+    seen = spec.input.rows("seen")
+    state, row = seen.states("state"), spec.entities("row", seen)
+    held = state.facts(spec.each_domain_predicate(static=False))
+    spec.relation("held_" + spec.each_domain_predicate(static=False).name, held, row[held] + held.objects)
+    return spec
+
+
+@pytest.mark.parametrize("where", ["cpu", "cuda"])
+def test_the_derived_atoms_of_a_column_of_states_need_derived_words_only_where_an_axiom_reads_a_number(where):
+    """The CPU and the device evaluate the same columns of states of a numeric table and refuse the same ones."""
+    import numeric_axiom_task as mix
+
+    move = (lambda a: tensor(a, gpu())) if where == "cuda" else (lambda a: a)
+    table = mix.table()
+    rows, ids = mix.rows()
+    x = rl.expand(table, rows, ids, derived=True)
+    succ, ids = np.ascontiguousarray(np.asarray(x.succ)), np.ascontiguousarray(ids[np.asarray(x.parent)])
+    derived = np.ascontiguousarray(np.asarray(x.derived))
+    assert derived.any()
+    n = len(succ)
+    count, atoms = np.ones(n, np.int32), np.ascontiguousarray(succ[:, None, : table.words])
+    encoder = encoding.FlatRelationEncoder(table, spec=column_definition())
+    given = {"count": count, "state": atoms, "state.derived": np.ascontiguousarray(derived[:, None])}
+    expected = encoder.encode(succ, ids, inputs={"seen": given})
+    bare = {"count": move(count), "state": move(atoms)}
+    same(expected, encoder.encode(move(succ), move(ids), inputs={"seen": bare}))
+
+    task = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-block-grouping.txt"))
+    assert task.derived_words
+    rows, _ = numeric_rows(task)
+    atoms = np.ascontiguousarray(rows[:, None, : rl.as_table(task).words])
+    encoder = encoding.FlatRelationEncoder(task, spec=column_definition())
+    with pytest.raises(ValueError, match="the states of the column 'state' of the input 'seen' have no numeric values, "
+                                         "which the derived atoms of this table depend on: give their derived words"):
+        encoder.encode(move(rows), inputs={"seen": {"count": move(np.ones(len(rows), np.int32)), "state": move(atoms)}})
+
+
+@pytest.mark.parametrize("where", ["cpu", "cuda"])
+def test_the_padding_of_numeric_rows_is_not_read_when_their_actions_are_encoded(where):
+    """The atom words past the width of a row's instance are no part of the row; its numeric words, which follow the
+    atom words of the table, are."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    device = gpu() if where == "cuda" else torch.device("cpu")
+    import numeric_axiom_task as mix
+
+    def problem(n):
+        atoms = " ".join(f"(p a{i}) (= (f a{i}) {i})" for i in range(n))
+        return (f"(define (problem p{n}) (:domain mixax) (:objects {' '.join(f'a{i}' for i in range(n))} - a b1 - b)"
+                f" (:init {atoms} (= (g b1) 0) (= (h) 0)) (:goal (and (q))))")
+
+    # p is fluent here, so that the instances have different numbers of atom words
+    domain = mymyr.Domain.from_string(mix.DOMAIN.replace("(and (q) (increase (f ?x) 1))",
+                                                         "(and (q) (not (p ?x)) (increase (f ?x) 1))"))
+    table = rl.TaskTable([mymyr.Task(domain.instantiate_string(problem(n))) for n in (2, 150)])
+    ids = np.array([0, 1, 0], np.int32)
+    rows = rl.initial_states(table, ids)
+    narrow = min(table.instance_words)
+    assert narrow < table.words and table.numeric_words
+    padded = rows.copy()
+    padded[[0, 2], narrow : table.words] = np.uint64(5)
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",), goal_derivations=())
+    expected = encoder.encode(rows, ids, actions=rl.expand(table, rows, ids))
+    same(expected, encoder.encode(tensor(padded, device), tensor(ids, device), actions=True))

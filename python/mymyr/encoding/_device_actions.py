@@ -37,15 +37,18 @@ def _narrowest_instance(encoder: Any, table: Any) -> int:
 
 
 def action_states(encoder: Any, states: Any, ids: Any) -> Any:
-    """The rows with the words beyond each instance's atom width cleared, which the expansion requires of its padded
-    input. Rows that no instance is narrower than have no padding and are returned as they are."""
+    """The rows with the atom words beyond each instance's width cleared, which the expansion requires of its padded
+    input (the numeric words of a numeric table, which follow the atom words, stay). Rows that no instance is narrower
+    than have no padding and are returned as they are."""
     torch = d._torch()
     table, device = table_of(encoder), states.device
-    if table.numeric or not len(table) or states.shape[1] <= _narrowest_instance(encoder, table):
+    atoms = min(states.shape[1], table.words)
+    if not len(table) or atoms <= _narrowest_instance(encoder, table):
         return states.contiguous()
     if device.type == "cpu":
-        return torch.where(torch.arange(states.shape[1]) < _own_words(torch.tensor(table.instance_words), ids,
-                                                                      states.shape[0]), states, 0)
+        column = torch.arange(states.shape[1])
+        own = column < _own_words(torch.tensor(table.instance_words), ids, states.shape[0])
+        return torch.where(own | (column >= table.words), states, 0)
     stream = torch.cuda.current_stream(device)
     capturing = torch.cuda.is_current_stream_capturing()
     with _lock:
@@ -64,8 +67,9 @@ def action_states(encoder: Any, states: Any, ids: Any) -> Any:
         else:
             stream.wait_event(ready)
             streams.add(stream.cuda_stream)
-    own = torch.arange(states.shape[1], device=device) < _own_words(words, ids, states.shape[0])
-    return torch.where(own, states, 0)
+    column = torch.arange(states.shape[1], device=device)
+    own = column < _own_words(words, ids, states.shape[0])
+    return torch.where(own | (column >= table.words), states, 0)
 
 
 def _own_words(words: Any, ids: Any, rows: int) -> Any:

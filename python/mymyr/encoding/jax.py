@@ -17,10 +17,11 @@ Tables with numeric functions: the rows end with the table's numeric words (``[N
 Capacities: shapes are static under ``jax.jit``, so a traced call needs ``capacities=dict(graphs=, entities=, args=,
 targets=, history=, numeric=)`` (``targets`` only for a schema with targets, ``history`` only with history steps,
 ``numeric`` only for a schema with numeric values): the variable-size arrays have the capacities' sizes, the true sizes
-and the overflow flags are in ``batch.device_sizes``, and a batch that does not fit is all zero with its flag set. An eager call without capacities waits once for the batch's
-sizes: it encodes at the capacities held for the encoder and the number of rows (the first call counts the batch to find
-them, rounded up to powers of two), encodes again at larger ones if the batch did not fit, and cuts the arrays to the
-batch. The held capacities only grow, so batches of similar sizes share one compiled call.
+and the overflow flags are in ``batch.device_sizes``, and a batch that does not fit is all zero with its flag set. An
+eager call without capacities waits once for the batch's sizes: it encodes at the capacities held for the encoder and the
+number of rows (the first call counts the batch to find them, rounded up to powers of two), encodes again at larger ones
+if the batch did not fit, and cuts the arrays to the batch. The held capacities only grow, so batches of similar sizes
+share one compiled call.
 
 Handles: the target finds the encoder through the FFI handle registry. :func:`register` enters an encoder (``encode``
 does so on first use) for as long as the encoder lives: the registry does not keep it alive, and collecting the encoder

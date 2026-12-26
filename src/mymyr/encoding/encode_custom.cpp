@@ -173,8 +173,9 @@ void bind_links(const EncodingContext& context, const EncodeInput& in, EncodeScr
     s.evaluate_after = false;
     const auto refuse_numeric = [&](const std::string& what)
     {
-        if (context.table().numeric_words() != 0)
-            invalid(what + " have no numeric values, which derived atoms may depend on: give their derived words");
+        if (context.numeric_axioms())
+            invalid(what + " have no numeric values, which the derived atoms of this table depend on: give their derived "
+                           "words");
     };
     s.state_columns.assign(program.inputs.size(), {});
     for (u32 k = 0; k < s.inputs.size(); ++k)
