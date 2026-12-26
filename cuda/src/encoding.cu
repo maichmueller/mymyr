@@ -1,14 +1,18 @@
-// The kernels of the relational encoder (include/mymyr/cuda/encoding.hpp, encoding_kernels.hpp): the count and fill
-// kernels of the contexts without goal nodes that relations share (encoding_lanes.cuh), and the kernels and launches
+// The kernels of the relational encoder (include/mymyr/cuda/encoding.hpp, encoding_kernels.hpp): the launches and count
+// kernels of the contexts without goal nodes that relations share (encoding_launch.cuh), and the kernels and launches
 // that every context has. Compiled by nvcc as C++23.
 
-#include "encoding_lanes.cuh"
+#include "encoding_launch.cuh"
 
 namespace mymyr::cuda::detail
 {
 template struct EncodeKernels<KernelFamily::Cells>;
-extern template struct EncodeKernels<KernelFamily::Nodes>;     // encoding_goal_nodes.cu
-extern template struct EncodeKernels<KernelFamily::Previous>;  // encoding_previous.cu
+extern template struct EncodeKernels<KernelFamily::Nodes>;         // encoding_goal_nodes.cu
+extern template struct EncodeKernels<KernelFamily::Previous>;      // encoding_previous.cu
+extern template struct EncodeKernels<KernelFamily::Sets>;          // encoding_sets.cu
+extern template struct EncodeKernels<KernelFamily::PreviousSets>;  // encoding_previous_sets.cu
+extern template struct EncodeKernels<KernelFamily::Links>;         // encoding_links.cu
+extern template struct EncodeKernels<KernelFamily::HorizonNodes>;  // encoding_horizon_nodes.cu
 
 namespace
 {

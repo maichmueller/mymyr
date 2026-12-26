@@ -1,6 +1,6 @@
 // The kernels of encoding_sets.cu for rows that bring a previous state. Compiled by nvcc as C++23.
 
-#include "encoding_lanes.cuh"
+#include "encoding_launch.cuh"
 
 namespace mymyr::cuda::detail
 {

@@ -1,8 +1,8 @@
-// The count and fill kernels of the definitions with node sets over literals, atoms and actions and of their relations
-// (encoding/detail/node_sets.hpp): the custom kernels of encoding_lanes.cuh alone, since a preset has no such sets.
+// The launches and count kernels of the definitions with node sets over literals, atoms and actions and of their relations
+// (encoding/detail/node_sets.hpp): the custom kernels of encoding_launch.cuh alone, since a preset has no such sets.
 // Compiled by nvcc as C++23.
 
-#include "encoding_lanes.cuh"
+#include "encoding_launch.cuh"
 
 namespace mymyr::cuda::detail
 {

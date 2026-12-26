@@ -36,7 +36,8 @@ cudaError_t launch_space_horizons(const DeviceHorizonSpace& space, const DeviceS
                                 cudaStream_t stream);
 
 /// The sets the count and fill kernels are compiled in, by the contexts they encode, so that none has code that its
-/// contexts do not need.
+/// contexts do not need. The files named here have the launches and the count kernels; encoding_units.cmake generates
+/// those of the fill kernels.
 enum class KernelFamily : u32
 {
     Cells = 0,     // no goal nodes that relations share (encoding.cu)
@@ -346,7 +347,6 @@ struct LaunchShape
 {
     u32 lanes = 4;            // lanes per graph of the count kernel: 4, 8 or 32
     u32 fill_mask = 1;         // the fill classes: bit 0 a thread per graph, bit 1 eight lanes, bit 2 a warp
-    u32 fill_lanes = 1;        // the lanes per graph of one fill launch: 1, 8 or 32
     u32 custom_lanes = 1;      // the lanes that write a graph of a custom launch: 1 or k_custom_lanes (custom_fill_lanes)
     u64 scan_length = 0;      // entries of the scanned array
     void* scan_temp = nullptr;
@@ -421,6 +421,34 @@ __host__ __device__ inline u32 fill_class_of(u32 lanes) { return lanes == 1 ? 0u
 [[nodiscard]] u64 count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family);
 [[nodiscard]] u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
                                        KernelFamily family);
+
+/// The block of the launches of a definition by the kernels of `Family`.
+template<KernelFamily Family>
+using BlockOf = std::conditional_t<Family == KernelFamily::Links, LinkBlock, CustomBlock>;
+
+/// The fill kernels of a family for one index type of the outputs: those of the lanes (`lanes` per graph: 1, 8 or 32),
+/// the structured one and those of definitions (`lanes`: 1, k_custom_lanes or 32), each with the static shared memory
+/// of its kernels. The generated translation units of encoding_units.cmake instantiate them; a family has the ones that
+/// has_lane_kernels, writes_node_sets and has_custom_kernels say.
+template<KernelFamily Family, class I>
+struct LaneFills
+{
+    static cudaError_t launch(const EncodeParams& params, u32 lanes, bool live, cudaStream_t stream);
+    static u64 static_bytes(u32 lanes, bool relation_major);
+};
+template<KernelFamily Family, class I>
+struct StructuredFill
+{
+    static cudaError_t launch(const EncodeParams& params, u32 blocks, u64 shared, cudaStream_t stream);
+    static u64 static_bytes();
+};
+template<KernelFamily Family, class I>
+struct CustomFill
+{
+    static cudaError_t launch(const EncodeParams& params, const BlockOf<Family>& block, u32 lanes, u32 blocks, u64 shared,
+                              cudaStream_t stream);
+    static u64 static_bytes();
+};
 
 /// The count and fill kernels of a family of contexts. A family with node sets has the custom ones only.
 template<KernelFamily Family>

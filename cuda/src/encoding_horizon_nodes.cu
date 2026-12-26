@@ -1,7 +1,7 @@
-// The structured count and fill kernels of the relational encoder for horizons whose goal relations have goal nodes
-// (KernelFamily::HorizonNodes): encoding_lanes.cuh with them. Compiled by nvcc as C++23.
+// The launches and the structured count kernel of the relational encoder for horizons whose goal relations have goal nodes
+// (KernelFamily::HorizonNodes): encoding_launch.cuh with them. Compiled by nvcc as C++23.
 
-#include "encoding_lanes.cuh"
+#include "encoding_launch.cuh"
 
 namespace mymyr::cuda::detail
 {

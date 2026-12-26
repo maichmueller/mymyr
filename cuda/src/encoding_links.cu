@@ -1,10 +1,10 @@
-// The count and fill kernels of the definitions whose rows refer to each other, and of any definition over ragged rows
-// (encoding/detail/row_links.hpp): the custom kernels of encoding_lanes.cuh over a LinkBlock, one lane per graph, since
+// The launches and count kernels of the definitions whose rows refer to each other, and of any definition over ragged rows
+// (encoding/detail/row_links.hpp): the custom kernels of encoding_launch.cuh over a LinkBlock, one lane per graph, since
 // a graph's tables are filled in order. Beside them the kernels that such a launch needs before its count: the check of
 // the offsets that place the tables, and the instances of the rows whose derived words are evaluated. Compiled by nvcc
 // as C++23.
 
-#include "encoding_lanes.cuh"
+#include "encoding_launch.cuh"
 
 namespace mymyr::cuda::detail
 {

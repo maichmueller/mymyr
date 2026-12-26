@@ -88,10 +88,6 @@ __device__ bool structured_row(const EncodeParams& p, u64 g, RowView& r, ed::Hor
     return !(ed::has_row_constants<true>(r.in) && ed::has_bad_constants<true>(r.v, r.in));
 }
 
-/// The block of the launches of a definition by the kernels of `Family`.
-template<KernelFamily Family>
-using BlockOf = std::conditional_t<Family == KernelFamily::Links, LinkBlock, CustomBlock>;
-
 /// The views of a custom launch's inputs and collections (a SpecCall and the collections' outputs), which thread 0 of a
 /// block builds in the block's shared memory (custom_shared_bytes of it) from the launch's fixed parameters and
 /// address block (CustomBlock): every thread of the block takes part, and none reads them before the block's barrier.
