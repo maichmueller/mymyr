@@ -4,6 +4,7 @@
 
 #include "capture_scope.hpp"
 #include "heuristic_shape.hpp"
+#include "heuristic_tables.hpp"
 #include "mymyr/cuda/heuristics.hpp"
 #include "mymyr/cuda/waits.hpp"
 
@@ -16,9 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <functional>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <utility>
 
@@ -42,34 +41,7 @@ u32 kind_code(heuristics::Kind k)
     }
 }
 
-[[nodiscard]] inline u32 sat_add(u64 a, u64 b) { return a + b >= k_inf ? k_inf - 1 : static_cast<u32>(a + b); }
 
-/// A device copy of host vectors appended one after the other (each section 16-byte aligned).
-template<class T>
-class Packed
-{
-public:
-    /// Appends v; returns its offset in elements.
-    u64 add(const std::vector<T>& v)
-    {
-        const u64 at = m_host.size();
-        m_host.insert(m_host.end(), v.begin(), v.end());
-        while (m_host.size() * sizeof(T) % 16)
-            m_host.push_back(T{});
-        return at;
-    }
-    void upload(const ContextPtr& ctx, cudaStream_t s)
-    {
-        m_buf = DeviceBuffer(ctx, std::max<u64>(m_host.size() * sizeof(T), 16), s);
-        enqueue_upload(m_buf.data(), m_host.data(), m_host.size() * sizeof(T), s);
-    }
-    [[nodiscard]] const T* at(u64 offset) const noexcept { return static_cast<const T*>(m_buf.data()) + offset; }
-    void release_host() { m_host = {}; }
-
-private:
-    std::vector<T> m_host;
-    DeviceBuffer m_buf;
-};
 }  // namespace
 
 const char* to_string(HeuristicVariant v) noexcept
@@ -101,8 +73,7 @@ struct DeviceHeuristic::Impl
     DeviceHeuristicStats st;
     hk::Relaxed view{};
     hk::Launch launch{};
-    Packed<u32> words32;
-    Packed<u8> bytes8;
+    DeviceBuffer words32, bytes8;  // the grounding's arrays (heuristic_tables.hpp)
     DeviceBuffer slot_tables;  // slot_pos then slot_neg
     u32 slots = 0;
     std::vector<u32> h_slot_pos, h_slot_neg;
@@ -199,173 +170,23 @@ const DeviceHeuristicStats& DeviceHeuristic::stats() const noexcept { return m->
 const ContextPtr& DeviceHeuristic::context() const noexcept { return m->ctx; }
 const TaskPtr& DeviceHeuristic::task() const noexcept { return m->task; }
 
-namespace
-{
-/// Lanes per list of a CSR (begin[0..n]): the mean length of the list an entry is in (the sum of the squared lengths
-/// over the entries), rounded up to a power of two, at most 32.
-u32 mean_lanes(const std::vector<u32>& begin)
-{
-    u64 sq = 0;
-    for (u64 p = 0; p + 1 < begin.size(); ++p)
-    {
-        const u64 len = begin[p + 1] - begin[p];
-        sq += len * len;
-    }
-    u32 lanes = 1;
-    while (lanes < 32 && u64{lanes} * begin.back() < sq)
-        lanes *= 2;
-    return lanes;
-}
-}  // namespace
-
 void DeviceHeuristic::Impl::upload(cudaStream_t s)
 {
     const heuristics::RelaxedTask& X = *R;
-    const bool real = o.costs == heuristics::Costs::Real;
-    const u32 P = X.num_props(), O = X.num_ops(), GA = X.num_ground_actions();
-    std::vector<u32> pre_begin{0}, pre, eff_begin{0}, eff, opcost(O), op_ga(O), ga_cost(GA), pre_of_begin{0}, pre_of;
-    std::vector<u8> axiom(O), negative(P), is_goal(P, 0);
-    for (u32 op = 0; op < O; ++op)
-    {
-        for (u32 q : X.pre(op))
-            pre.push_back(q);
-        pre_begin.push_back(static_cast<u32>(pre.size()));
-        for (u32 q : X.eff(op))
-            eff.push_back(q);
-        eff_begin.push_back(static_cast<u32>(eff.size()));
-        axiom[op] = X.is_axiom(op) ? 1 : 0;
-        op_ga[op] = X.ground_action(op);
-        opcost[op] = axiom[op] ? 0 : (real ? X.real_cost(op_ga[op]) : 1);
-    }
-    for (u32 ga = 0; ga < GA; ++ga)
-        ga_cost[ga] = real ? X.real_cost(ga) : 1;
-    for (u32 p = 0; p < P; ++p)
-    {
-        for (u32 op : X.pre_of(p))
-            pre_of.push_back(op);
-        pre_of_begin.push_back(static_cast<u32>(pre_of.size()));
-        negative[p] = X.negative(p) ? 1 : 0;
-    }
-    // the achievers (ascending), and the uniform cost: every operator an action of one positive cost
-    std::vector<u32> ach_begin(P + 1, 0), ach;
-    for (u32 op = 0; op < O; ++op)
-        for (u32 j = eff_begin[op]; j < eff_begin[op + 1]; ++j)
-            ++ach_begin[eff[j] + 1];
-    for (u32 p = 0; p < P; ++p)
-        ach_begin[p + 1] += ach_begin[p];
-    {
-        ach.resize(ach_begin[P]);
-        std::vector<u32> fill(ach_begin.begin(), ach_begin.end() - 1);
-        for (u32 op = 0; op < O; ++op)
-            for (u32 j = eff_begin[op]; j < eff_begin[op + 1]; ++j)
-                ach[fill[eff[j]]++] = op;
-    }
-    const u32 uniform = heuristics::uniform_cost(X, real);
-    std::vector<u32> zero(X.zero_ops().begin(), X.zero_ops().end()), goal(X.goal().begin(), X.goal().end());
-    for (u32 g : goal)
-        is_goal[g] = 1;
-    const u64 o_pre_begin = words32.add(pre_begin), o_pre = words32.add(pre), o_eff_begin = words32.add(eff_begin),
-              o_eff = words32.add(eff), o_opcost = words32.add(opcost), o_op_ga = words32.add(op_ga),
-              o_ga_cost = words32.add(ga_cost), o_pre_of_begin = words32.add(pre_of_begin), o_pre_of = words32.add(pre_of),
-              o_zero = words32.add(zero), o_goal = words32.add(goal), o_ach_begin = words32.add(ach_begin),
-              o_ach = words32.add(ach);
-    const u64 o_axiom = bytes8.add(axiom), o_negative = bytes8.add(negative), o_is_goal = bytes8.add(is_goal);
-    u64 o_comp = 0, o_excl_begin = 0, o_excl = 0, o_ga_begin = 0, o_ga_ops = 0;
-    if (o.kind == heuristics::Kind::H2)
-    {
-        std::vector<u32> comp(P, k_none), ga_begin(GA + 1, 0), ga_ops;
-        for (u32 p = 0; p < P; ++p)
-            if (X.negative(p))
-            {
-                const u32 pos = X.fluent_props(X.prop_atom(p)).first;
-                comp[p] = pos;
-                if (pos != k_none)
-                    comp[pos] = p;
-            }
-        for (u32 op = 0; op < O; ++op)
-            if (!X.is_axiom(op))
-                ++ga_begin[X.ground_action(op) + 1];
-        for (u32 ga = 0; ga < GA; ++ga)
-            ga_begin[ga + 1] += ga_begin[ga];
-        ga_ops.resize(ga_begin[GA]);
-        std::vector<u32> fill = ga_begin;
-        for (u32 op = 0; op < O; ++op)
-            if (!X.is_axiom(op))
-                ga_ops[fill[X.ground_action(op)]++] = op;
-        std::vector<u32> excl_begin{0}, excl, tmp;
-        auto falsified = [&](u32 op)
-        {
-            tmp.insert(tmp.end(), X.del(op).begin(), X.del(op).end());
-            for (u32 p : X.eff(op))
-                if (comp[p] != k_none)
-                    tmp.push_back(comp[p]);
-        };
-        for (u32 op = 0; op < O; ++op)
-        {
-            tmp.assign(X.eff(op).begin(), X.eff(op).end());
-            falsified(op);
-            if (!X.is_axiom(op))
-            {
-                const u32 ga = X.ground_action(op);
-                for (u32 j = ga_begin[ga]; j < ga_begin[ga + 1]; ++j)
-                    if (ga_ops[j] != op && X.unconditional(ga_ops[j]))
-                        falsified(ga_ops[j]);
-            }
-            std::sort(tmp.begin(), tmp.end());
-            tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
-            excl.insert(excl.end(), tmp.begin(), tmp.end());
-            excl_begin.push_back(static_cast<u32>(excl.size()));
-        }
-        o_comp = words32.add(comp);
-        o_excl_begin = words32.add(excl_begin);
-        o_excl = words32.add(excl);
-        o_ga_begin = words32.add(ga_begin);
-        o_ga_ops = words32.add(ga_ops);
-    }
-    words32.upload(ctx, s);
-    bytes8.upload(ctx, s);
-    if (o.kind == heuristics::Kind::H2)
-    {
-        view.complement = words32.at(o_comp);
-        view.excl_begin = words32.at(o_excl_begin);
-        view.excl = words32.at(o_excl);
-        view.ga_ops_begin = words32.at(o_ga_begin);
-        view.ga_ops = words32.at(o_ga_ops);
-    }
-    view.P = P;
-    view.O = O;
-    view.G = static_cast<u32>(goal.size());
-    view.GA = GA;
-    view.pre_begin = words32.at(o_pre_begin);
-    view.pre = words32.at(o_pre);
-    view.eff_begin = words32.at(o_eff_begin);
-    view.eff = words32.at(o_eff);
-    view.opcost = words32.at(o_opcost);
-    view.op_ga = words32.at(o_op_ga);
-    view.ga_cost = words32.at(o_ga_cost);
-    view.pre_of_begin = words32.at(o_pre_of_begin);
-    view.pre_of = words32.at(o_pre_of);
-    // the frontier reads a settled proposition's pre_of list with this many lanes (folding: thousands of entries per
-    // list; most groundings: a few, with some long ones), the relaxed plan its achievers (uniform costs)
-    view.pre_of_lanes = mean_lanes(pre_of_begin);
-    view.ach_begin = words32.at(o_ach_begin);
-    view.ach = words32.at(o_ach);
-    view.uniform_cost = uniform;
-    view.ach_lanes = mean_lanes(ach_begin);
-    view.zero_ops = words32.at(o_zero);
-    view.num_zero = static_cast<u32>(zero.size());
-    view.goal = words32.at(o_goal);
-    view.axiom = bytes8.at(o_axiom);
-    view.negative = bytes8.at(o_negative);
-    view.is_goal = bytes8.at(o_is_goal);
-    view.goal_unreachable = X.goal_unreachable() ? 1 : 0;
-    st.propositions = P;
-    st.operators = O;
-    st.ground_actions = GA;
+    std::vector<u32> host32;
+    std::vector<u8> host8;
+    const hk::PackedRelaxed t =
+        hk::pack_relaxed(X, o.costs == heuristics::Costs::Real, o.kind == heuristics::Kind::H2, host32, host8);
+    words32 = DeviceBuffer(ctx, std::max<u64>(host32.size() * sizeof(u32), 16), s);
+    bytes8 = DeviceBuffer(ctx, std::max<u64>(host8.size(), 16), s);
+    enqueue_upload(words32.data(), host32.data(), host32.size() * sizeof(u32), s);
+    enqueue_upload(bytes8.data(), host8.data(), host8.size(), s);
+    view = t.view(static_cast<const u32*>(words32.data()), static_cast<const u8*>(bytes8.data()));
+    st.propositions = view.P;
+    st.operators = view.O;
+    st.ground_actions = view.GA;
     refresh_slots(s);
     wait(s, "the heuristic's upload");  // the host vectors go
-    words32.release_host();
-    bytes8.release_host();
 }
 
 void DeviceHeuristic::Impl::refresh_slots(cudaStream_t s)

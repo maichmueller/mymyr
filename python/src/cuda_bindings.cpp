@@ -18,6 +18,7 @@
 #include "device_hooks.hpp"
 #include "dlpack.hpp"
 #include "py_table.hpp"
+#include "py_row_heuristic.hpp"
 #include "py_task.hpp"
 #include "translate_bindings.hpp"
 
@@ -31,6 +32,7 @@
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/masks.hpp"
 #include "mymyr/cuda/row_goals.hpp"
+#include "mymyr/cuda/row_heuristics.hpp"
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/translate.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
@@ -1657,6 +1659,29 @@ std::shared_ptr<const cuda::RowGoals> table_goals(const SuiteRef& ref, int devic
     return g;
 }
 
+/// The device object of a RowHeuristic in its table's default context on a device, which the RowHeuristic keeps. The
+/// first use makes both: ValueError while s is capturing.
+std::shared_ptr<const cuda::RowHeuristics> row_heuristics_on(const PyRowHeuristic& self, int device, cudaStream_t s)
+{
+    RowHeuristicDevices& d = *self.devices;
+    std::lock_guard lock(d.mutex);
+    if (const auto it = d.objects.find(device); it != d.objects.end())
+        return std::static_pointer_cast<const cuda::RowHeuristics>(it->second);
+    cuda::DeviceGuard guard(device);
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    cuda::check(cudaStreamIsCapturing(s, &capture), "cudaStreamIsCapturing");
+    if (capture != cudaStreamCaptureStatusNone)
+        throw std::invalid_argument("mymyr: RowHeuristic: the first call on a device uploads tables: make one before "
+                                    "the CUDA graph capture");
+    const SuiteRef ref = suite_of(self.table);
+    const PyContextPtr c = table_context(ref, nb::none(), device);
+    auto made = std::make_shared<const cuda::RowHeuristics>(c->ctx, self.h);
+    d.objects.emplace(device, made);
+    d.device_bytes += made->device_bytes();
+    d.launch_classes = made->launch_classes();
+    return made;
+}
+
 /// What a call over the goals of rows writes besides the status.
 enum class RowGoalValue : int
 {
@@ -2559,6 +2584,43 @@ void bind_cuda(nb::module_& parent)
         "The mask ops' native entry on device pointers (kind 0 for schemas, 1 for objects, 2 for applicable), on "
         "`stream`: status bits instead of errors on the device; the host functions (waiting, raising) for tables the "
         "kernels do not run.");
+    m.def(
+        "_row_heuristic_scratch",
+        [](Arg<PyRowHeuristic> heuristic, int device, std::intptr_t stream, u64 rows, bool goals) {
+            const cuda::CallScope scope("RowHeuristic");
+            const auto h = row_heuristics_on(row_heuristic_object(heuristic), device, cuda_stream(stream));
+            cuda::DeviceGuard g(device);
+            return h->scratch_bytes(rows, goals);
+        },
+        "heuristic"_a, "device"_a, "stream"_a, "rows"_a, "goals"_a,
+        "The bytes of scratch that _row_heuristic_ptrs takes for `rows` rows (goals: given as masks). The first call on "
+        "a device uploads the groundings: ValueError while `stream` is capturing.");
+    m.def(
+        "_row_heuristic_ptrs",
+        [](Arg<PyRowHeuristic> heuristic, int device, std::intptr_t stream, u64 rows, u32 row_words, std::uintptr_t states,
+           std::uintptr_t task_ids, std::uintptr_t goal_pos, std::uintptr_t goal_neg, u64 goal_rows, i64 goal_words,
+           std::uintptr_t value, std::uintptr_t status, std::uintptr_t scratch, u64 scratch_bytes) {
+            const cuda::CallScope scope("RowHeuristic");
+            const PyRowHeuristic& self = row_heuristic_object(heuristic);
+            const u32 NN = self.h->suite()->numeric_words();
+            if (row_words < NN)
+                throw nb::value_error("mymyr: numeric states have no numeric block");
+            const cuda::RowGoals::Batch b{reinterpret_cast<const u64*>(states), rows, row_words - NN, row_words,
+                                          reinterpret_cast<const i32*>(task_ids)};
+            const cuda::RowGoals::Masks masks{reinterpret_cast<const u64*>(goal_pos),
+                                              reinterpret_cast<const u64*>(goal_neg), goal_rows,
+                                              static_cast<u32>(std::max<i64>(goal_words, 0))};
+            const cudaStream_t s = cuda_stream(stream);
+            const auto h = row_heuristics_on(self, device, s);
+            nb::gil_scoped_release release;
+            cuda::DeviceGuard g(device);
+            h->run(b, goal_words >= 0 ? &masks : nullptr, reinterpret_cast<f32*>(value),
+                   reinterpret_cast<u8*>(status), reinterpret_cast<void*>(scratch), scratch_bytes, s);
+        },
+        "heuristic"_a, "device"_a, "stream"_a, "rows"_a, "row_words"_a, "states"_a, "task_ids"_a, "goal_pos"_a,
+        "goal_neg"_a, "goal_rows"_a, "goal_words"_a, "value"_a, "status"_a, "scratch"_a, "scratch_bytes"_a,
+        "The values of a RowHeuristic's rows on device pointers, on `stream` (goal_words -1: the goals of the rows' "
+        "instances). Invalid rows get NaN and status bits, and nothing waits.");
     m.def(
         "_row_goals_scratch",
         [](SuiteArg table, int value, int device, std::intptr_t stream, u64 rows) {

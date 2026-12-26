@@ -312,6 +312,18 @@ void bind_rl_rows(nb::module_& parent)
         .def_prop_ro("operators", [](const PyRowHeuristic& s) { return s.h->counters().operators; })
         .def_prop_ro("ground_actions", [](const PyRowHeuristic& s) { return s.h->counters().ground_actions; })
         .def_prop_ro("grounding_seconds", [](const PyRowHeuristic& s) { return s.h->counters().grounding_seconds; })
+        .def_prop_ro("launch_classes",
+                     [](const PyRowHeuristic& s)
+                     {
+                         std::lock_guard lock(s.devices->mutex);
+                         return s.devices->launch_classes;
+                     })
+        .def_prop_ro("device_bytes",
+                     [](const PyRowHeuristic& s)
+                     {
+                         std::lock_guard lock(s.devices->mutex);
+                         return s.devices->device_bytes;
+                     })
         .def_prop_ro("scale", [](const PyRowHeuristic& s) { return s.h->scale(0); });
     nb::class_<RowInfo>(m, "RowInfo", "The shapes of the rows of a table, a suite or a task (row_info).")
         .def_ro("instances", &RowInfo::instances, "The number of instances.")

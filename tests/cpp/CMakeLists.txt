@@ -191,6 +191,14 @@ if(TARGET mymyr_cuda)
     endif()
     gtest_discover_tests(mymyr_device_heuristics_tests DISCOVERY_TIMEOUT 60
         PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+    # the batched device heuristics of state rows against rl::RowHeuristic on the host, over mixed tables
+    if(TARGET mymyr_frontend)
+        add_executable(mymyr_device_row_heuristics_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_row_heuristics.cpp)
+        target_link_libraries(mymyr_device_row_heuristics_tests PRIVATE mymyr::cuda mymyr::frontend mymyr_warnings GTest::gtest_main)
+        target_compile_definitions(mymyr_device_row_heuristics_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+        gtest_discover_tests(mymyr_device_row_heuristics_tests DISCOVERY_TIMEOUT 60
+            PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+    endif()
     # conditional effects and axiom strata on the device, on the suite's and further tasks with them (PDDL
     # through the front end; tasks whose PDDL is missing are skipped)
     if(TARGET mymyr_frontend)

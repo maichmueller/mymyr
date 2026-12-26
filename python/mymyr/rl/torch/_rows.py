@@ -303,10 +303,40 @@ def row_status(table: int, states: Tensor, task_ids: Optional[Tensor] = None, go
 GOAL_OPS = (is_goal, num_unsatisfied_goals, row_status)
 
 
+def heuristic_on_device(native: Any, states: Tensor, task_ids: Optional[Tensor], goal_pos: Optional[Tensor],
+                        goal_neg: Optional[Tensor]) -> tuple[Tensor, Tensor]:
+    """(value, status) of ``mymyr::row_heuristic`` on CUDA tensors, of the native heuristic itself."""
+    from mymyr._core import _cuda
+
+    table = native.table
+    _check_goals(HOLDS, table, states, task_ids, goal_pos, goal_neg, "RowHeuristic")
+    n, device = states.shape[0], states.device
+    value = torch.empty((n,), dtype=torch.float32, device=device)
+    status = torch.empty((n,), dtype=torch.uint8, device=device)
+    if not n:
+        return value, status
+    states = states.contiguous()
+    if task_ids is not None:
+        if task_ids.dtype == torch.int64:
+            task_ids = task_ids.clamp(-1, _rl_rows.row_info(table).instances)
+        task_ids = task_ids.to(torch.int32).contiguous()
+    pos, neg = (None if m is None else m.contiguous() for m in (goal_pos, goal_neg))
+    stream = _stream(states)
+    need = _cuda._row_heuristic_scratch(native, device.index, stream, n, pos is not None)
+    scratch = torch.empty(((need + 7) // 8,), dtype=torch.int64, device=device)
+    given = (0 if t is None else t.data_ptr() for t in (states, task_ids, pos, neg))
+    mask_rows, mask_words = (1, -1) if pos is None else pos.shape  # -1: the goals of the instances
+    _cuda._row_heuristic_ptrs(native, device.index, stream, n, states.shape[1], *given, mask_rows, mask_words,
+                              value.data_ptr(), status.data_ptr(), scratch.data_ptr(), need)
+    return value, status
+
+
 @_op("mymyr::row_heuristic", mutates_args=())
 def row_heuristic(heuristic: int, states: Tensor, task_ids: Optional[Tensor] = None, goal_pos: Optional[Tensor] = None,
                   goal_neg: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
     """The heuristic values of rows, and their status (see the module docstring)."""
+    if states.is_cuda:
+        return heuristic_on_device(lookup(heuristic), states, task_ids, goal_pos, goal_neg)
     masks = None if goal_pos is None and goal_neg is None else (goal_pos, goal_neg)
     return lookup(heuristic)(states, task_ids, masks, False)
 

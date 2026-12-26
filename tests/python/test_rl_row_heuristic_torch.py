@@ -76,14 +76,6 @@ def test_fake_tensors_have_the_shape_of_the_values():
             h(mode.from_tensor(words))
 
 
-def test_cuda_tensors_are_refused_without_a_device_version():
-    if not torch.cuda.is_available():
-        pytest.skip("no visible CUDA device")
-    c, words, ids = rows()
-    with pytest.raises(ValueError, match="CUDA"):
-        rl.RowHeuristic(c.suite, "ff")(words.cuda(), ids.cuda())
-
-
 def test_handles_are_released_with_the_heuristic():
     import gc
 

@@ -44,10 +44,12 @@ class RowHeuristic:
     kinds that the relaxation cannot count; the message names the instance. ``max_scratch_bytes`` bounds the global
     memory that a call on a device uses.
 
-    A call takes the rows of ``states`` as :func:`mymyr.rl.is_goal` does and values them on the CPU: NumPy arrays, CPU
-    tensors of torch and JAX arrays, States, and traced torch and JAX calls (``torch.compile``, ``vmap``,
-    ``jax.jit``). Where an invalid row raises ValueError in host memory, in a trace its value is NaN and its status
-    says why. An object may be called from several threads at once. ``counters`` tells what was grounded.
+    A call takes the rows of ``states`` as :func:`mymyr.rl.is_goal` does: NumPy arrays, States, torch tensors on the
+    CPU and on CUDA, JAX arrays on the CPU, and traced torch and JAX calls (``torch.compile``, ``vmap``, ``jax.jit``).
+    Rows on a CUDA device are valued there with the host's values: the first call uploads the groundings and waits,
+    later calls wait for nothing and capture into CUDA graphs. Where an invalid row raises ValueError in host memory,
+    on a device and in a trace its value is NaN and its status says why. An object may be called from several threads
+    at once. ``counters`` tells what was grounded.
 
     An object pickles by its arguments without ``pool``: unpickling grounds again, on the calling thread."""
 
@@ -84,7 +86,9 @@ class RowHeuristic:
     @property
     def counters(self) -> dict[str, float]:
         """What the grounding built, summed over the instances: ``instances``, ``propositions``, ``operators``,
-        ``ground_actions`` and ``grounding_seconds`` (all 0 for ``goal_count`` and ``blind``)."""
+        ``ground_actions``, ``grounding_seconds``, and what the first use on a CUDA device made: ``launch_classes``
+        and ``device_bytes``, the bytes of its tables on all devices (all but ``instances`` 0 for ``goal_count`` and
+        ``blind``)."""
         n = self._native
         return {
             "instances": _rl_rows.row_info(self._table).instances,
@@ -92,6 +96,8 @@ class RowHeuristic:
             "operators": 0 if n is None else n.operators,
             "ground_actions": 0 if n is None else n.ground_actions,
             "grounding_seconds": 0.0 if n is None else n.grounding_seconds,
+            "launch_classes": 0 if n is None else n.launch_classes,
+            "device_bytes": 0 if n is None else n.device_bytes,
         }
 
     def __reduce__(self) -> Any:
@@ -111,12 +117,11 @@ class RowHeuristic:
         if _framework_of(states) == "torch":
             from mymyr.rl.torch import _rows as ops
 
-            if states.is_cuda:
-                raise ValueError("mymyr: RowHeuristic: tensors on a CUDA device are not valued yet; move them to the "
-                                 "CPU")
             if not ops.plain(states, task_ids, *masks):
                 pos, neg = _goal_pair(goals)
                 return HeuristicValues(*ops.row_heuristic(ops.heuristic_handle(self), states, task_ids, pos, neg))
+            if states.is_cuda:
+                return HeuristicValues(*ops.heuristic_on_device(self._native, states, task_ids, *_goal_pair(goals)))
         elif _in_jax(states, task_ids, *masks):
             from mymyr.rl.jax import _rows
 

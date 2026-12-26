@@ -84,8 +84,19 @@ lies outside the relaxed grounding of its instance, which this heuristic does no
 task id -1 is padding. In host memory another invalid row raises `ValueError`. `goals=(goal_pos, goal_neg)` values the
 rows under masks over the fluent atoms in place of the instances' goals, as in `rl.is_goal`. A negative literal needs a
 "false" proposition of its atom to be valued; the `h2` value also counts the negative literals that do not hold. The
-call takes NumPy arrays, `State` objects, torch tensors and JAX arrays on the CPU, and traces under `torch.compile`,
-`torch.func.vmap`, `jax.jit` and `jax.vmap`. An object can be called from several threads at once.
+call takes NumPy arrays, `State` objects, torch tensors on the CPU and on CUDA, and JAX arrays on the CPU, and traces
+under `torch.compile`, `torch.func.vmap`, `jax.jit` and `jax.vmap`. An object can be called from several threads at
+once.
+
+**On CUDA** the rows are valued on the device, with the host's values and status bit for bit, on torch's current stream.
+The first call on a device uploads the groundings and waits for the upload; later calls wait for nothing and capture
+into CUDA graphs (the first use inside a capture raises `ValueError`, and the object must live as long as the graph).
+There an invalid row never raises: it gets NaN and its status. Instances of different size are launched in different
+forms (a warp or a block of threads per row, scratch in shared or in global memory); `counters` reports the number of
+these launch classes and the bytes of the uploaded tables. `max_scratch_bytes` (default 512 MiB) bounds the global
+memory that one call uses for its searches, which only large groundings and `h2` need; with less room than every
+resident block would take, fewer run at a time, and an instance that does not fit one block raises `ValueError` at the
+first use on the device. The call takes the scratch from torch's allocator.
 
 `ff` and `set_additive` choose among the supporters of a proposition as `search.Heuristic` does: of the operators that
 reach it at its final cost, the lowest level and then the smallest operator id.

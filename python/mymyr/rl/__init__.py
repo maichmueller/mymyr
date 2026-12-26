@@ -146,8 +146,8 @@ of them waits, except for goals over axioms that only the host can evaluate.
 
 Heuristics of rows: :class:`RowHeuristic` values the rows of many instances at once with the delete-relaxation
 heuristics of :class:`mymyr.search.Heuristic` (``max``, ``add``, ``ff``, ``set_additive``, ``h2``), ``goal_count`` or
-``blind``, as float32 with a status like :func:`row_status`; NumPy arrays, CPU tensors of torch and JAX arrays, and
-their traces.
+``blind``, as float32 with a status like :func:`row_status`; NumPy arrays, torch tensors on the CPU and on CUDA
+(valued on the device), JAX arrays on the CPU, and their traces.
 
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
