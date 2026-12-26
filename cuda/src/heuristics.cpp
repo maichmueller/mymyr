@@ -3,6 +3,7 @@
 // h_FF and set-additive tie-breaking.
 
 #include "capture_scope.hpp"
+#include "heuristic_shape.hpp"
 #include "mymyr/cuda/heuristics.hpp"
 #include "mymyr/cuda/waits.hpp"
 
@@ -395,25 +396,18 @@ void DeviceHeuristic::Impl::configure()
 {
     const u32 P = view.P, O = view.O;
     launch.kind = kind_code(o.kind);
-    // Auto: the frontier wins on the large groundings and on those of many propositions with few operators each,
-    // the sweeps elsewhere (their rounds are cheap when they sweep a few hundred operators); a warp per state wins
-    // on the smallest groundings, wider blocks on the largest.
-    HeuristicVariant v = o.variant;
-    if (v == HeuristicVariant::Auto)
-        v = O >= 2048 || (P >= 128 && O <= 2 * P) ? HeuristicVariant::Frontier : HeuristicVariant::Sweep;
     const bool h2 = launch.kind == hk::k_h2;
-    if (h2)
-        v = HeuristicVariant::Sweep;
-    st.variant = v;
-    launch.variant = v == HeuristicVariant::Frontier ? hk::k_frontier : hk::k_sweep;
-    launch.group_bytes = hk::scratch_bytes(P, O, view.GA, launch.kind, launch.variant, view.uniform_cost != 0);
-    const bool warp = !h2 && (o.warp_groups >= 0 ? o.warp_groups == 1 : (P <= 56 && O <= 200));
+    const hk::Shape shape = hk::shape_of(P, O, view.GA, view.uniform_cost != 0, launch.kind, o.variant, o.warp_groups);
+    st.variant = shape.variant;
+    launch.variant = shape.variant == HeuristicVariant::Frontier ? hk::k_frontier : hk::k_sweep;
+    launch.group_bytes = shape.group_bytes;
+    const bool warp = shape.warp;
     launch.warp = warp ? 1 : 0;
-    launch.threads = o.threads ? o.threads : (warp ? 128 : (O >= 2048 ? 512 : O >= 1024 ? 256 : 128));
+    launch.threads = o.threads ? o.threads : shape.threads;
     if (launch.threads % 32 != 0 || launch.threads > 1024)
         throw std::invalid_argument("mymyr: DeviceHeuristic: threads must be a multiple of 32, at most 1024");
     const u64 groups_per_block = warp ? launch.threads / 32 : 1;
-    const u64 shared_limit = o.shared_bytes ? o.shared_bytes : u64{48} << 10;
+    const u64 shared_limit = o.shared_bytes ? o.shared_bytes : hk::k_shared_bytes;
     if (h2 && launch.group_bytes > o.max_scratch_bytes)
         throw std::invalid_argument("mymyr: CUDA h2 grounding has " + std::to_string(P) + " propositions and needs " +
                                     std::to_string(launch.group_bytes) + " scratch bytes per state; limit is " +
