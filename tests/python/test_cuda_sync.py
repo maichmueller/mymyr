@@ -703,6 +703,7 @@ def test_the_host_values_of_a_call_change_nothing_when_they_are_refused(case):
         rl.InstanceSampler(3).sample(7, ids, 0)
 
 
+@pytest.mark.needs_gil
 def test_the_first_step_of_a_planning_environment_captures_it(case):
     pytest.importorskip("torchrl")
     import torch
@@ -1123,6 +1124,7 @@ def table_reads(table, ids):
     }
 
 
+@pytest.mark.needs_gil
 def test_tables_are_uploaded_by_their_first_use(case):
     """It is counted and not refused; the later uses read the uploaded tables, on every stream and in a capture, and
     they are the ones of the host."""

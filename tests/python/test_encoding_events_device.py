@@ -131,6 +131,7 @@ def same_arrays(host, results):
             assert np.ascontiguousarray(got[key]).tobytes() == np.ascontiguousarray(value).tobytes(), key
 
 
+@pytest.mark.needs_gil
 @pytest.mark.parametrize("layout,index", [("graph", "int32"), ("relation", "int64")])
 def test_the_prepared_operator_of_the_events_equals_the_eager_encode_and_the_host_and_replays_captured(layout, index):
     """The torch operator runs the prepared encode of the events' masks and bindings as operands of its call: its

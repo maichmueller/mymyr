@@ -501,6 +501,7 @@ def test_a_network_computes_its_recorded_outputs_again_for_the_update(make, case
     torch.testing.assert_close(value.detach(), out.extras["value"].flatten())
 
 
+@pytest.mark.needs_gil
 def test_a_graph_reads_the_parameters_that_an_optimizer_updates(make):
     (a, policy, bootstrap), (b, other, other_bootstrap) = make("relations", gpu_device(), 2)
     graph = a.capture(K, policy, bootstrap=bootstrap)
