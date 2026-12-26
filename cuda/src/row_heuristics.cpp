@@ -107,7 +107,7 @@ Plan plan_of(const rl::RowHeuristic& h, bool goals, const RowHeuristics::Force& 
             found.try_emplace({variant, warp, shared, threads, bucket}, static_cast<u32>(found.size()));
         if (added)
             plan.classes.push_back({{.kind = kind, .variant = variant, .warp = warp, .shared = shared,
-                                     .threads = threads, .blocks = 0, .group_bytes = 0},
+                                     .goals = goals, .threads = threads, .blocks = 0, .group_bytes = 0},
                                     g});
         Class& c = plan.classes[it->second];
         if (bytes > c.form.group_bytes)

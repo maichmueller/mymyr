@@ -45,6 +45,7 @@ struct Form
     u32 variant = hk::k_sweep;
     bool warp = false;    // a warp per row, else a block
     bool shared = true;   // scratch in dynamic shared memory, else in global memory
+    bool goals = false;   // the call gives goal masks
     u32 threads = 128;    // per block
     u32 blocks = 1;
     u64 group_bytes = 0;  // scratch of a group

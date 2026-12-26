@@ -14,7 +14,7 @@ namespace
 {
 using hk::Relaxed;
 constexpr unsigned k_begin_block = 256;
-constexpr u32 k_groups_per_block = 32;  // at most: a warp per group
+constexpr u32 k_groups_per_block = 4;  // at most: the warps of a block of 128 threads
 /// Bits of a group's goal flags.
 constexpr u32 k_goal_dead = 1, k_goal_outside = 2;
 
@@ -92,10 +92,14 @@ __device__ bool given_goal(const Call& c, u64 i, u32 words, Relaxed& r, u32* lis
         }
     }
     sync();
-    r.goal = list;
-    r.G = count;
-    r.is_goal = flags;
-    r.goal_unreachable = bits & k_goal_dead;
+    if (tid == 0)
+    {
+        r.goal = list;
+        r.G = count;
+        r.is_goal = flags;
+        r.goal_unreachable = bits & k_goal_dead;
+    }
+    sync();
     return !(bits & k_goal_outside);
 }
 
@@ -113,7 +117,9 @@ __device__ __forceinline__ void write_row(const Call& c, u64 i, u32 id, u32 h, b
         c.value[i] = rl::row_value(h, c.scale[id]);
 }
 
-template<u32 KIND, u32 VARIANT, bool SHARED, bool WARP>
+// GOALS: the rows are valued under given masks. The record of the row's instance lies in shared memory, and the kernel
+// of the instances' goals has no code for masks: both keep registers low, and so the number of resident groups high.
+template<u32 KIND, u32 VARIANT, bool SHARED, bool WARP, bool GOALS>
 __global__ void k_row_heuristic(Call c, u64 group_bytes, void* gscratch, const u32* list, const u32* count,
                                 u32* cursor)
 {
@@ -129,7 +135,8 @@ __global__ void k_row_heuristic(Call c, u64 group_bytes, void* gscratch, const u
     unsigned char* const base = SHARED ? smem + local * group_bytes
                                        : static_cast<unsigned char*>(gscratch) + group * group_bytes;
     hk::GroupState& gs = states[local];
-    Relaxed r{};
+    __shared__ __align__(alignof(Relaxed)) unsigned char records[(WARP ? k_groups_per_block : 1) * sizeof(Relaxed)];
+    Relaxed& r = reinterpret_cast<Relaxed*>(records)[local];
     hk::Arrays a{};
     u32 last = hk::k_none;
     for (;;)
@@ -148,14 +155,16 @@ __global__ void k_row_heuristic(Call c, u64 group_bytes, void* gscratch, const u
         }
         const u32 id = c.task_ids ? static_cast<u32>(c.task_ids[i]) : 0u;
         const u32 words = c.instance_words[id];
-        if (id != last || c.has_goals)
+        if (id != last || GOALS)
         {
-            r = c.relaxed[id];
+            if (g.tid == 0)
+                r = c.relaxed[id];
+            g.sync();
             a = hk::carve<KIND, VARIANT>(reinterpret_cast<u32*>(base), r);
             last = id;
         }
         bool outside = false;
-        if (c.has_goals)
+        if constexpr (GOALS)
         {
             unsigned char* const goal = base + hk::scratch_bytes(r.P, r.O, r.GA, KIND, VARIANT, r.uniform_cost != 0);
             outside = !given_goal<KIND>(c, i, words, r, reinterpret_cast<u32*>(goal),
@@ -179,6 +188,8 @@ __global__ void k_row_h2(Call c, u64 group_bytes, void* gscratch, const u32* lis
 {
     __shared__ hk::H2State st;
     __shared__ u32 next, goal_count, goal_bits;
+    __shared__ __align__(alignof(Relaxed)) unsigned char record[sizeof(Relaxed)];
+    Relaxed& r = *reinterpret_cast<Relaxed*>(record);
     const u32 tid = threadIdx.x;
     unsigned char* const base = static_cast<unsigned char*>(gscratch) + u64{blockIdx.x} * group_bytes;
     for (;;)
@@ -197,7 +208,9 @@ __global__ void k_row_h2(Call c, u64 group_bytes, void* gscratch, const u32* lis
         }
         const u32 id = c.task_ids ? static_cast<u32>(c.task_ids[i]) : 0u;
         const u32 words = c.instance_words[id];
-        Relaxed r = c.relaxed[id];
+        if (tid == 0)
+            r = c.relaxed[id];
+        __syncthreads();
         bool outside = false;
         if (c.has_goals)
         {
@@ -220,30 +233,30 @@ __global__ void k_row_h2(Call c, u64 group_bytes, void* gscratch, const u32* lis
 
 using Kernel = void (*)(Call, u64, void*, const u32*, const u32*, u32*);
 
-template<u32 KIND>
+template<u32 KIND, bool GOALS>
 Kernel pick(const Form& f)
 {
     if (f.variant == hk::k_sweep)
     {
         if (f.warp)
-            return f.shared ? k_row_heuristic<KIND, hk::k_sweep, true, true> : nullptr;
-        return f.shared ? k_row_heuristic<KIND, hk::k_sweep, true, false>
-                        : k_row_heuristic<KIND, hk::k_sweep, false, false>;
+            return f.shared ? k_row_heuristic<KIND, hk::k_sweep, true, true, GOALS> : nullptr;
+        return f.shared ? k_row_heuristic<KIND, hk::k_sweep, true, false, GOALS>
+                        : k_row_heuristic<KIND, hk::k_sweep, false, false, GOALS>;
     }
     if (f.warp)
         return nullptr;  // a frontier takes a block
-    return f.shared ? k_row_heuristic<KIND, hk::k_frontier, true, false>
-                    : k_row_heuristic<KIND, hk::k_frontier, false, false>;
+    return f.shared ? k_row_heuristic<KIND, hk::k_frontier, true, false, GOALS>
+                    : k_row_heuristic<KIND, hk::k_frontier, false, false, GOALS>;
 }
 
 Kernel kernel(const Form& f)
 {
     switch (f.kind)
     {
-        case hk::k_max: return pick<hk::k_max>(f);
-        case hk::k_add: return pick<hk::k_add>(f);
-        case hk::k_ff: return pick<hk::k_ff>(f);
-        case hk::k_set_additive: return pick<hk::k_set_additive>(f);
+        case hk::k_max: return f.goals ? pick<hk::k_max, true>(f) : pick<hk::k_max, false>(f);
+        case hk::k_add: return f.goals ? pick<hk::k_add, true>(f) : pick<hk::k_add, false>(f);
+        case hk::k_ff: return f.goals ? pick<hk::k_ff, true>(f) : pick<hk::k_ff, false>(f);
+        case hk::k_set_additive: return f.goals ? pick<hk::k_set_additive, true>(f) : pick<hk::k_set_additive, false>(f);
         case hk::k_h2: return f.warp || f.shared ? nullptr : k_row_h2;
         default: return nullptr;
     }
