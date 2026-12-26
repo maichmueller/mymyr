@@ -27,6 +27,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <format>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -579,6 +581,98 @@ TEST_P(DeviceNumericPddl, ExpandBrfsAndIwEqualCpu)
 
 INSTANTIATE_TEST_SUITE_P(Tasks, DeviceNumericPddl, testing::ValuesIn(numeric_tasks()),
     [](const auto& info) { std::string name = info.param; std::replace(name.begin(), name.end(), '-', '_'); return name; });
+
+// A search step expands the next open nodes with the one that the search takes: no batch or budget may show it.
+TEST(DeviceNumericRules, BestFirstEqualsCpuForEveryBatchAndBudget)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    for (const char* name : {"cs-counters", "cs-sailing", "m-refuel-adl"})
+    {
+        const auto task = task_of(name);
+        for (const auto h : {heuristics::Kind::Blind, heuristics::Kind::Max})
+            for (const bool greedy : {false, true})
+                for (const auto& [states, expanded, depth] : std::vector<std::array<u64, 3>>{
+                         {2, 1000, 1000}, {7, 1000, 1000}, {60, 1000, 1000}, {20000, 1, 1000}, {20000, 37, 1000}, {20000, 60, 2}})
+                {
+                    cuda::DeviceBestFirstOptions options;
+                    options.search.heuristic.kind = h;
+                    options.search.control.budget.max_states = states;
+                    options.search.control.budget.max_expanded = expanded;
+                    options.search.control.budget.max_depth = static_cast<u32>(depth);
+                    const auto want = greedy ? search::gbfs_eager(*task, options.search) : search::astar_eager(*task, options.search);
+                    for (const u32 batch : {1u, 3u, 64u})
+                    {
+                        SCOPED_TRACE(std::format("{} {} batch {} states {} expanded {} depth {}", name, greedy ? "gbfs" : "astar",
+                                                 batch, states, expanded, depth));
+                        options.batch = batch;
+                        const auto run = greedy ? cuda::gbfs(ctx, task, options) : cuda::astar(ctx, task, options);
+                        const auto& got = run.result;
+                        EXPECT_EQ(got.status, want.status);
+                        EXPECT_EQ(got.cost, want.cost);
+                        EXPECT_EQ(got.plan, want.plan);
+                        EXPECT_EQ(got.stats.states, want.stats.states);
+                        EXPECT_EQ(got.stats.expanded, want.stats.expanded);
+                        EXPECT_EQ(got.stats.generated, want.stats.generated);
+                        EXPECT_EQ(got.evaluations, want.evaluations);
+                        EXPECT_EQ(got.reopened, want.reopened);
+                        EXPECT_LE(run.device.max_batch, batch);
+                    }
+                }
+    }
+}
+
+// Errors of a node that a step expands ahead of the search are not the search's, until it takes the node.
+TEST(DeviceNumericRules, ErrorsAheadOfTheSearchDoNotShow)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    const auto domain = frontend::Domain::from_string(R"(
+(define (domain ahead)
+ (:requirements :strips :numeric-fluents)
+ (:predicates (s0) (s1) (s2) (goal) (wide) (zero) (never))
+ (:functions (x) (c) (d))
+ (:action a0 :parameters () :precondition (s0) :effect (and (not (s0)) (s1) (increase (c) 1)))
+ (:action a1 :parameters () :precondition (s1) :effect (and (not (s1)) (s2) (increase (c) 1)))
+ (:action a2 :parameters () :precondition (s2) :effect (and (not (s2)) (goal) (increase (c) 1)))
+ (:action widen :parameters () :precondition (s0) :effect (and (not (s0)) (wide) (assign (x) 2147483647) (increase (c) 5)))
+ (:action past :parameters () :precondition (wide) :effect (and (never) (increase (x) 1)))
+ (:action undo :parameters () :precondition (s0) :effect (and (not (s0)) (zero) (increase (c) 6)))
+ (:action nothing :parameters () :precondition (zero) :effect (and (never) (assign (d) 0) (assign (c) 0))))
+)", "ahead.pddl");
+    const auto task_for = [&](const char* start, const char* goal, i32 x = 0)
+    {
+        return Task::create(*domain->instantiate_string(std::format(R"(
+(define (problem p) (:domain ahead) (:init {} (= (x) {}) (= (c) 0) (= (d) 1)) (:goal ({})) (:metric minimize (/ (c) (d))))
+)", start, x, goal), "ahead1.pddl"));
+    };
+    for (const u32 batch : {1u, 64u})
+    {
+        SCOPED_TRACE(batch);
+        cuda::DeviceBestFirstOptions options;
+        options.search.heuristic.kind = heuristics::Kind::Blind;
+        options.batch = batch;
+        const auto near = task_for("(s0)", "goal");
+        const auto want = search::astar_eager(*near, options.search);
+        const auto run = cuda::astar(ctx, near, options);
+        ASSERT_EQ(want.status, search::SearchStatus::Solved);
+        EXPECT_EQ(run.result.status, want.status);
+        EXPECT_EQ(run.result.cost, 3.0);
+        EXPECT_EQ(run.result.plan, want.plan);
+        EXPECT_EQ(run.result.stats.states, want.stats.states);
+        if (batch > 1)
+        {
+            EXPECT_GT(run.device.max_batch, 1u);
+        }
+        // the nodes that the search takes tell: by an exception here, by the status on the CPU
+        const auto wide = task_for("(wide)", "never", 2147483647);
+        EXPECT_EQ(search::astar_eager(*wide, options.search).status, search::SearchStatus::Failed);
+        EXPECT_THROW((void)cuda::astar(ctx, wide, options), std::overflow_error);
+        const auto zero = task_for("(zero)", "never");
+        EXPECT_EQ(search::astar_eager(*zero, options.search).status, search::SearchStatus::Failed);
+        EXPECT_THROW((void)cuda::astar(ctx, zero, options), std::domain_error);
+    }
+}
 
 TEST(DeviceNumericRules, Int32OverflowIsReportedBeforeWriting)
 {
