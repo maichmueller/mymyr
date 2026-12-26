@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _rl_rows, _rl_rows_jax
-from mymyr._waits import on_device
+from mymyr.encoding.jax import _cuda_device, _ordinal
 
 from .._ops import host_array
 from .._rows import COUNT, DOMAINS, GOAL_NEG, GOAL_POS, NUMERIC_SLOTS, STATUS, WORDS
@@ -275,17 +275,24 @@ def _heuristic_call(native: Any) -> Callable[..., Any]:
     (uint32 [M, 2 GW], or [0, 0]: the goals of their instances). A mapped axis becomes more rows of one call."""
     attributes = {"handle": np.int64(native.handle)}
 
-    def call(states: Any, ids: Any, pos: Any, neg: Any) -> tuple[Any, Any]:
-        rows = states.shape[0]
+    def call(scratch: int, *arrays: Any) -> tuple[Any, Any]:
+        rows = arrays[0].shape[0]
         results = [jax.ShapeDtypeStruct((rows,), jnp.float32), jax.ShapeDtypeStruct((rows,), jnp.uint8)]
-        arrays = (states, ids, pos, neg)
+        if scratch:
+            results.append(jax.ShapeDtypeStruct((scratch,), jnp.uint8))
         out = jax.ffi.ffi_call("mymyr_row_heuristic", results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
-                               output_layouts=[(0,)] * 2)(*arrays, **attributes)
+                               output_layouts=[(0,)] * len(results))(*arrays, **attributes)
         return out[0], out[1]
 
     @jax.custom_batching.custom_vmap
     def run(states: Any, ids: Any, pos: Any, neg: Any) -> tuple[Any, Any]:
-        return call(states, ids, pos, neg)
+        arrays = (states, ids, pos, neg)
+        if not _ffi.on_cuda():
+            return call(0, *arrays)
+        # for JAX's first GPU, with 255 bytes to spare for the alignment; asking uploads nothing
+        scratch = native.scratch_bytes(states.shape[0], pos.shape[0] != 0, _ordinal(_cuda_device())) + 255
+        return jax.lax.platform_dependent(*arrays, cpu=functools.partial(call, 0),
+                                          cuda=functools.partial(call, scratch))
 
     @run.def_vmap
     def _(size: int, mapped: Any, states: Any, ids: Any, pos: Any, neg: Any) -> tuple[Any, Any]:
@@ -316,9 +323,6 @@ def heuristic(owner: Any, native: Any, states: Any, task_ids: Optional[Any], goa
     [N]) and the status (uint8 [N]). ``owner`` is the RowHeuristic, which keeps the registration of ``native`` alive as
     long as it lives."""
     call, info = "RowHeuristic", _rl_rows.row_info(native.table)
-    for array in (states, task_ids, goal_pos, goal_neg):
-        if isinstance(array, jax.Array) and not isinstance(array, jax.core.Tracer) and on_device(array):
-            raise ValueError("mymyr: RowHeuristic: arrays on a CUDA device are not valued yet; move them to the CPU")
     states, ids = _rows_and_ids(call, info, states, task_ids)
     rows = states.shape[0]
     if goal_pos is None or goal_neg is None:

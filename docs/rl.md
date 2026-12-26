@@ -80,7 +80,7 @@ table with such a goal go to the host and back, which waits, and a CUDA graph ca
 
 For a potential from a delete-relaxation heuristic, `rl.RowHeuristic(table, "ff")` values the rows of many instances at
 once, with the values of `search.Heuristic` and the same row rules (task id -1 is padding, a status says why a row has no
-value). It takes the framework of the rows, values torch CUDA rows on the device, and traces in compiled functions:
+value). It takes the framework of the rows, values CUDA rows on the device, and traces in compiled functions:
 
 ```python
 heuristic = rl.RowHeuristic(task, "ff")

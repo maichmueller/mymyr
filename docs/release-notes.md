@@ -203,8 +203,8 @@ arrays are.
   `mymyr.cuda.Heuristic.reference` is gone: its values equal `search.Heuristic`'s.
 - `rl.RowHeuristic(table, kind)` values rows of many instances at once with `max`, `add`, `ff`, `set_additive`, `h2`,
   `goal_count` or `blind`, as float32 and a status, on NumPy arrays, torch tensors on the CPU and on CUDA (eager,
-  `torch.compile`, `vmap`, CUDA graph capture, without a wait after the first use), JAX arrays on the CPU, and in
-  their traces. Its values equal `search.Heuristic`'s. `rl.row_status` and the other functions of rows keep their bits; the
+  `torch.compile`, `vmap`, CUDA graph capture) and JAX arrays on the CPU and on a GPU (`jax.jit`, `vmap`, `lax.scan`,
+  inside XLA's command buffers), without a wait after the first use. Its values equal `search.Heuristic`'s. `rl.row_status` and the other functions of rows keep their bits; the
   heuristic adds 64 for a state outside the relaxed grounding.
 - `rl.goal_masks` and the `goal_masks()` of a task, a table and a suite raise `ValueError` for every goal that masks
   over the fluent atoms do not decide: also for numeric constraints, a statically false part and a positive literal over

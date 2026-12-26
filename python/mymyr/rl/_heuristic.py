@@ -45,11 +45,11 @@ class RowHeuristic:
     memory that a call on a device uses.
 
     A call takes the rows of ``states`` as :func:`mymyr.rl.is_goal` does: NumPy arrays, States, torch tensors on the
-    CPU and on CUDA, JAX arrays on the CPU, and traced torch and JAX calls (``torch.compile``, ``vmap``, ``jax.jit``).
-    Rows on a CUDA device are valued there with the host's values: the first call uploads the groundings and waits,
-    later calls wait for nothing and capture into CUDA graphs. Where an invalid row raises ValueError in host memory,
-    on a device and in a trace its value is NaN and its status says why. An object may be called from several threads
-    at once. ``counters`` tells what was grounded.
+    CPU and on CUDA, JAX arrays on the CPU and on a GPU, and traced torch and JAX calls (``torch.compile``, ``vmap``,
+    ``jax.jit``, ``lax.scan``). Rows on a CUDA device are valued there with the host's values: the first call uploads
+    the groundings and waits, later calls wait for nothing and capture into CUDA graphs and XLA's command buffers.
+    Where an invalid row raises ValueError in host memory, on a device and in a trace its value is NaN and its status
+    says why. An object may be called from several threads at once. ``counters`` tells what was grounded.
 
     An object pickles by its arguments without ``pool``: unpickling grounds again, on the calling thread."""
 

@@ -321,7 +321,10 @@ u64 row_heuristic_scratch(const rl::RowHeuristic& h, int device, u64 rows, bool 
     if (rows == 0)
         return 0;
     DeviceGuard guard(device);
-    return scratch_of(plan_of(h, goals, {}, device), rows);
+    const Plan plan = plan_of(h, goals, {}, device);
+    if (!plan.refusal.empty())
+        throw std::invalid_argument(plan.refusal);
+    return scratch_of(plan, rows);
 }
 
 void RowHeuristics::run(const RowGoals::Batch& b, const RowGoals::Masks* goals, f32* value, u8* status, void* scratch,
