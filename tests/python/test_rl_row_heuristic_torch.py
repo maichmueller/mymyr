@@ -32,6 +32,8 @@ def test_eager_calls_equal_the_host(kind):
     assert same(value, wanted(c, kind)) and not status.any()
 
 
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
 def test_a_compiled_call_marks_an_invalid_row():
     c, words, ids = rows()
     h = rl.RowHeuristic(c.suite, "ff")
@@ -48,6 +50,7 @@ def test_a_compiled_call_marks_an_invalid_row():
         run(words, bad)
 
 
+@pytest.mark.needs_gil
 def test_vmap_maps_the_rows():
     c, words, ids = rows()
     h = rl.RowHeuristic(c.suite, "set_additive")
@@ -63,6 +66,7 @@ def test_vmap_maps_the_rows():
     assert one.shape == i.shape
 
 
+@pytest.mark.needs_gil
 def test_fake_tensors_have_the_shape_of_the_values():
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -76,6 +80,8 @@ def test_fake_tensors_have_the_shape_of_the_values():
             h(mode.from_tensor(words))
 
 
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
 def test_handles_are_released_with_the_heuristic():
     import gc
 

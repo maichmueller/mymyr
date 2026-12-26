@@ -386,9 +386,13 @@ def _gil_stays_disabled():
     if ISOLATED_REPORT in os.environ or not hasattr(sys, "_is_gil_enabled") or sys._is_gil_enabled():
         yield
         return
+    compiler = "torch._dynamo" in sys.modules
     yield
     if sys._is_gil_enabled():
         pytest.fail("this test enabled the GIL (it loaded a module that needs it); mark it @pytest.mark.needs_gil")
+    # the GIL stays off here only because triton is not installed
+    if not compiler and "torch._dynamo" in sys.modules:
+        pytest.fail("this test loaded torch._dynamo, which enables the GIL with triton; mark it @pytest.mark.needs_gil")
 
 
 # Tests that call torch.compile or torch._dynamo are marked ``torch_compile``: they skip where torch cannot compile on

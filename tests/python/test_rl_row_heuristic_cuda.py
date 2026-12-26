@@ -93,6 +93,8 @@ def test_wrong_arguments_raise():
         big(words, ids)
 
 
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
 def test_compiled_and_mapped_calls():
     c, words, ids = rows()
     h = rl.RowHeuristic(c.suite, "set_additive")
@@ -111,6 +113,8 @@ def test_compiled_and_mapped_calls():
     assert same(value.reshape(-1), want[:n]) and value.shape == i.shape and status.shape == i.shape
 
 
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
 def test_opcheck():
     from mymyr.rl.torch import _rows as ops
 
