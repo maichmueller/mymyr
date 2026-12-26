@@ -61,6 +61,8 @@ under that instance's goal. The values equal `search.Heuristic`'s, rounded to fl
 rows is. `"goal_count"` and `"blind"` are kinds of it too; `"lmcut"` and `"lmcount"` depend on the path to a state and
 stay with `search.Heuristic`. The object grounds every instance when it is made, in parallel on `pool=` (a
 `mymyr.rl.ThreadPool`, which the calls use as well), and shares what it grounded with others that value the same task.
+An instance whose grounding exceeds `max_operators` raises `ValueError` with its number. The object pickles by its
+arguments without `pool=`, so unpickling grounds again.
 
 ```python
 import numpy as np

@@ -128,7 +128,12 @@ public:
         ++m_size;
         if (m_leveled && cost == m_cur)
         {
-            add_to_list(level, x);
+            // above the level being popped: m_lcur stays
+            if (level >= m_lists.size()) [[unlikely]]
+                m_lists.resize(level + 1);
+            m_lists[level].push_back(x);
+            m_ltop = std::max(m_ltop, level);
+            ++m_lcount;
             return;
         }
         auto& b = m_b[cost];
@@ -154,7 +159,7 @@ public:
                 while (m_b[m_cur].empty())
                     ++m_cur;
                 auto& b = m_b[m_cur];
-                if (m_mixed[m_cur])
+                if (m_mixed[m_cur]) [[unlikely]]
                 {
                     begin_levels(b);
                     b.clear();

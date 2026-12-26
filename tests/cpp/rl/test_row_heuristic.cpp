@@ -341,7 +341,7 @@ TEST(RowHeuristic, RefusalsNameTheInstance)
                 threads ? std::make_shared<ThreadPool>(threads) : std::shared_ptr<ThreadPool>());
             FAIL() << "accepted a grounding beyond the budget";
         }
-        catch (const std::runtime_error& e)
+        catch (const std::invalid_argument& e)
         {
             EXPECT_NE(std::string(e.what()).find("instance 0"), std::string::npos) << e.what();
         }

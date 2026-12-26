@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -32,11 +33,50 @@ struct RowHeuristic::Impl
     std::vector<f64> scale;                                               // [I]
     Counters counters;
 
-    // evaluators that are not in use, by instance; at most max_idle of them stay
+    /// An evaluator that no call uses, a node of `idle` and of its instance's chain from the most recently used down.
+    struct Idle
+    {
+        u32 g = 0;
+        Evaluator e;
+        std::list<Idle>::iterator newer, older;  // of the same instance; idle.end(): none
+    };
+
+    // the evaluators that are not in use, the most recently used first; at most max_idle of them stay
     mutable std::mutex lock;
-    mutable std::vector<std::vector<Evaluator>> idle;
-    mutable u64 idle_total = 0;
+    mutable std::list<Idle> idle;
+    mutable std::vector<std::list<Idle>::iterator> newest;  // [I]; idle.end(): none of the instance
     u64 max_idle = 1;
+
+    /// Moves the node out of its instance's chain (under the lock).
+    void unchain(std::list<Idle>::iterator it) const noexcept
+    {
+        if (it->newer != idle.end())
+            it->newer->older = it->older;
+        else
+            newest[it->g] = it->older;
+        if (it->older != idle.end())
+            it->older->newer = it->newer;
+    }
+
+    /// Takes over the node, the only one of `node`, as the most recently used one. When that makes more than max_idle,
+    /// the least recently used one moves to `evicted`, for the caller to destroy without the lock. Allocates nothing.
+    void keep(std::list<Idle>& node, std::list<Idle>& evicted) const noexcept
+    {
+        std::lock_guard guard(lock);
+        const auto it = node.begin();
+        idle.splice(idle.begin(), node);
+        it->newer = idle.end();
+        it->older = newest[it->g];
+        if (it->older != idle.end())
+            it->older->newer = it;
+        newest[it->g] = it;
+        if (idle.size() > max_idle)
+        {
+            const auto last = std::prev(idle.end());
+            unchain(last);
+            evicted.splice(evicted.begin(), idle, last);
+        }
+    }
 
     [[nodiscard]] heuristics::Options heuristic_options(u32 g) const
     {
@@ -68,42 +108,36 @@ struct RowHeuristic::Impl
             });
     }
 
-    /// An evaluator of instance g in use: an idle one, else a new one over the shared grounding.
+    /// An evaluator of instance g in use: the most recently used idle one, else a new one over the shared grounding.
     class Lease
     {
     public:
-        Lease(const Impl& impl, u32 g) : m_impl(impl), m_g(g)
+        Lease(const Impl& impl, u32 g) : m_impl(impl)
         {
             {
                 std::lock_guard guard(impl.lock);
-                auto& list = impl.idle[g];
-                if (!list.empty())
+                if (const auto it = impl.newest[g]; it != impl.idle.end())
                 {
-                    m_e = std::move(list.back());
-                    list.pop_back();
-                    --impl.idle_total;
+                    impl.unchain(it);
+                    m_node.splice(m_node.begin(), impl.idle, it);
                 }
             }
-            if (!m_e)
-                m_e = heuristics::make_grounded_evaluator(*impl.suite->task(g), impl.heuristic_options(g));
+            if (m_node.empty())
+                m_node.push_back({g, heuristics::make_grounded_evaluator(*impl.suite->task(g), impl.heuristic_options(g)),
+                                  {}, {}});
         }
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
         ~Lease()
         {
-            std::lock_guard guard(m_impl.lock);
-            if (m_impl.idle_total < m_impl.max_idle)
-            {
-                m_impl.idle[m_g].push_back(std::move(m_e));
-                ++m_impl.idle_total;
-            }
+            std::list<Idle> evicted;
+            m_impl.keep(m_node, evicted);
         }
-        heuristics::GroundedEvaluator& operator*() const noexcept { return *m_e; }
+        heuristics::GroundedEvaluator& operator*() const noexcept { return *m_node.front().e; }
 
     private:
         const Impl& m_impl;
-        u32 m_g;
-        Evaluator m_e;
+        std::list<Idle> m_node;  // the leased evaluator
     };
 };
 
@@ -128,7 +162,7 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, con
     const u32 I = impl->suite->size();
     impl->relaxed.resize(I);
     impl->scale.assign(I, 1);
-    impl->idle.resize(I);
+    impl->newest.assign(I, impl->idle.end());
     impl->max_idle = impl->pool ? impl->pool->size() : 1;
     std::vector<std::string> errors(I);
     std::vector<u8> invalid(I, 0);
@@ -142,19 +176,16 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, con
                        heuristics::GroundingStats stats;
                        auto R = heuristics::shared_grounding(task, options.budget, &stats);
                        if (!R)
-                           throw std::runtime_error("the grounding of the relaxation exceeds the budget (" + stats.reason +
-                                                    "); raise max_operators");
+                           throw std::invalid_argument("the grounding of the relaxation exceeds the budget (" +
+                                                       stats.reason + "); raise max_operators");
                        impl->relaxed[g] = std::move(R);
                        if (heuristics::resolve_costs(*task, options.costs) == heuristics::Costs::Real)
                            impl->scale[g] = heuristics::ActionCosts(*task).relaxed_scale();
                        // one evaluator checks that the kind runs on the grounding (costs, h2's size) and stays idle
-                       auto e = heuristics::make_grounded_evaluator(*task, impl->heuristic_options(g));
-                       std::lock_guard guard(impl->lock);
-                       if (impl->idle_total < impl->max_idle)
-                       {
-                           impl->idle[g].push_back(std::move(e));
-                           ++impl->idle_total;
-                       }
+                       std::list<Impl::Idle> node, evicted;
+                       node.push_back(
+                           {g, heuristics::make_grounded_evaluator(*task, impl->heuristic_options(g)), {}, {}});
+                       impl->keep(node, evicted);
                    }
                    catch (const std::invalid_argument& e)
                    {

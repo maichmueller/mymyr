@@ -32,9 +32,9 @@ class RowHeuristic
 public:
     /// Grounds every instance of `suite` (in parallel on `pool`, which the object keeps and also uses for its calls;
     /// null: the calling thread) and checks that its kind runs on it. Throws std::invalid_argument for a kind that is
-    /// not one of the five, for costs that the relaxation cannot count and for h² over more than 8191 propositions,
-    /// and std::runtime_error for a grounding beyond the budget; the message names the instance, and the error of the
-    /// lowest instance is the one thrown, whatever the number of threads.
+    /// not one of the five, for costs that the relaxation cannot count, for h² over more than 8191 propositions and
+    /// for a grounding beyond the budget; the message names the instance, and the error of the lowest instance is the
+    /// one thrown, whatever the number of threads.
     static std::shared_ptr<const RowHeuristic> create(TaskSuitePtr suite, const RowHeuristicOptions& options,
                                                       std::shared_ptr<ThreadPool> pool);
     ~RowHeuristic();

@@ -111,8 +111,22 @@ def test_counters_and_refusals():
         rl.RowHeuristic(c.suite, "perfect")
     with pytest.raises(ValueError, match="costs"):
         rl.RowHeuristic(c.suite, "ff", costs="cheap")
-    with pytest.raises(RuntimeError, match="instance 0"):
+    with pytest.raises(ValueError, match="instance 0.*max_operators"):
         rl.RowHeuristic(c.suite, "ff", max_operators=3)
-    with pytest.raises(TypeError, match="pickled"):
-        pickle.dumps(rl.RowHeuristic(c.suite, "ff"))
     assert repr(rl.RowHeuristic(c.suite, "h2")).startswith("RowHeuristic('h2'")
+
+
+@pytest.mark.parametrize("kind", ["ff", "h2", "goal_count"])
+def test_pickles_by_its_arguments(kind):
+    c = heuristic_rows()
+    h = rl.RowHeuristic(c.suite, kind, costs="unit", pool=rl.ThreadPool(2))
+    got = pickle.loads(pickle.dumps(h))
+    assert got.kind == kind and got.counters["instances"] == len(c.suite)
+    assert same(got(c.words, c.ids).value, h(c.words, c.ids).value)
+    task = text_task("depot__p02")
+    for source in (task, rl.TaskTable([task, task])):
+        h = rl.RowHeuristic(source, kind)
+        got = pickle.loads(pickle.dumps(h))
+        rows = np.asarray(task.encode([task.initial_state]))[0]
+        ids = np.zeros(1, np.int32)
+        assert same(got(rows, ids).value, h(rows, ids).value) and got(rows, ids).status.tolist() == [0]

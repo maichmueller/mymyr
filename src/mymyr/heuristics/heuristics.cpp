@@ -350,7 +350,7 @@ private:
             m_key.resize(P);
             m_lops_init.resize(O);
             for (u32 o = 0; o < O; ++o)
-                m_lops_init[o] = {m_npos[o], 0, 0};
+                m_lops_init[o] = {m_npos[o], 0};
             m_lops.resize(O);
         }
     }
@@ -485,10 +485,11 @@ private:
             for (u32 o : R.pre_of(np))
                 ++m_lops[o].cnt;
         }
-        auto fire = [&](u32 o) __attribute__((always_inline))
+        // propositions are popped in ascending cost, so the largest precondition cost of an operator that fires is the
+        // cost of the one just popped
+        auto fire = [&](u32 o, u32 base) __attribute__((always_inline))
         {
-            const LevelOp& op = m_lops[o];
-            const u32 val = sat_add(op.acc, m_opcost[o]), lvl = op.level + 1;
+            const u32 val = sat_add(base, m_opcost[o]), lvl = m_lops[o].level + 1;
             const u64 key = key_of(val, lvl);
             for (u32 q : R.eff(o))
                 if (key < m_key[q])
@@ -502,7 +503,7 @@ private:
         };
         for (u32 o : R.zero_ops())
             if (m_lops[o].cnt == 0)
-                fire(o);
+                fire(o, 0);
         u32 left;
         count_targets(targets, left, true);
         u32 c, l, p;
@@ -528,10 +529,9 @@ private:
             for (u32 o : R.pre_of(p))
             {
                 LevelOp& op = m_lops[o];
-                op.acc = std::max(op.acc, c);
                 op.level = std::max(op.level, l);
                 if (--op.cnt == 0)
-                    fire(o);
+                    fire(o, c);
             }
         }
     }
@@ -710,11 +710,11 @@ private:
     std::shared_ptr<const RelaxedTask> m_R;
     // grounded scratch
     std::vector<u32> m_cost_init, m_cost, m_supp, m_gmark, m_pmark, m_cnt, m_acc, m_npos, m_opcost;
-    // Mode::Levels: the level of each proposition, and per operator the unsettled preconditions, the largest cost and the
-    // largest level of the settled ones
+    // Mode::Levels: the level of each proposition, and per operator the unsettled preconditions and the largest level
+    // of the settled ones
     struct LevelOp
     {
-        u32 cnt, acc, level;
+        u32 cnt, level;
     };
     std::vector<u64> m_key_init, m_key;  // (cost, level) of a proposition as cost << 32 | level
     [[nodiscard]] static u64 key_of(u32 cost, u32 level) noexcept { return (u64{cost} << 32) | level; }

@@ -40,14 +40,16 @@ class RowHeuristic:
     Row i is valued under the goal of instance ``task_ids[i]`` (a source of one instance needs no ids), or under goal
     masks given to the call. A row with task id -1 is padding. The grounding of every instance happens here, in
     parallel on ``pool`` (a :class:`mymyr.rl.ThreadPool`, which the calls use too; None: the calling thread), and
-    raises RuntimeError beyond ``max_operators`` relaxed operators (default 5 000 000) and ValueError for costs or
+    raises ValueError for an instance beyond ``max_operators`` relaxed operators (default 5 000 000) and for costs or
     kinds that the relaxation cannot count; the message names the instance. ``max_scratch_bytes`` bounds the global
     memory that a call on a device uses.
 
     A call takes the rows of ``states`` as :func:`mymyr.rl.is_goal` does and values them on the CPU: NumPy arrays, CPU
     tensors of torch and JAX arrays, States, and traced torch and JAX calls (``torch.compile``, ``vmap``,
     ``jax.jit``). Where an invalid row raises ValueError in host memory, in a trace its value is NaN and its status
-    says why. An object may be called from several threads at once. ``counters`` tells what was grounded."""
+    says why. An object may be called from several threads at once. ``counters`` tells what was grounded.
+
+    An object pickles by its arguments without ``pool``: unpickling grounds again, on the calling thread."""
 
     def __init__(self, table: TableLike, kind: str = "ff", *, costs: str = "auto", pool: Optional[ThreadPool] = None,
                  max_operators: Optional[int] = None, max_scratch_bytes: int = 512 << 20) -> None:
@@ -58,6 +60,7 @@ class RowHeuristic:
             raise ValueError(f"mymyr: RowHeuristic: unknown heuristic {kind!r} (one of "
                              f"{', '.join(_RELAXATION + _COUNTING)})")
         self._table, self._kind = table, kind
+        self._options = {"costs": costs, "max_operators": max_operators, "max_scratch_bytes": max_scratch_bytes}
         self._native = None
         if kind in _RELAXATION:
             self._native = _rl_rows.RowHeuristic(table, kind, costs=costs, max_operators=max_operators,
@@ -92,7 +95,7 @@ class RowHeuristic:
         }
 
     def __reduce__(self) -> Any:
-        raise TypeError("mymyr: a RowHeuristic holds groundings and cannot be pickled; make one where it is used")
+        return (_remake, (type(self), self._table, self._kind, self._options))
 
     def __repr__(self) -> str:
         return f"RowHeuristic({self._kind!r}, instances={self.counters['instances']})"
@@ -136,6 +139,11 @@ class RowHeuristic:
         if self._kind == "goal_count":
             count = num_unsatisfied_goals(self._table, states, task_ids, goals=goals)
         return HeuristicValues(*_float_values(count, status == 0, status))
+
+
+def _remake(cls: type, table: TableLike, kind: str, options: dict[str, Any]) -> "RowHeuristic":
+    """The RowHeuristic that a pickle names."""
+    return cls(table, kind, **options)
 
 
 def _float_values(count: Any, valid: Any, status: Any) -> tuple[Any, Any]:
