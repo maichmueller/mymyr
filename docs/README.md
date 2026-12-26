@@ -11,17 +11,18 @@ These pages describe the Python package, optional CUDA backend, plain-C API and 
 - [Formula values](formulas.md): atoms, literals, conditions, state checks, pickling and search goals.
 - [Search](search.md): breadth-first search, the IW family, best-first search, heuristics, goals, budgets, observers,
   negative action costs and plan validation.
-- [Heuristics](heuristics.md): relaxation heuristics, h², set-additive and perfect heuristics.
+- [Heuristics](heuristics.md): relaxation heuristics, h², set-additive and perfect heuristics, and batches of rows.
 - [Datasets](datasets.md): state spaces, generalized state spaces, samplers, knowledge bases, tuple graphs and training rows (also from plans, for behaviour cloning).
-- [Reinforcement learning](rl.md): batched expansion, CPU environments, JAX/PyTorch interop, policy helpers over
-  action sets and Gymnasium environments.
+- [Reinforcement learning](rl.md): batched expansion, environments on the CPU and on CUDA, captured rollouts, JAX and
+  PyTorch, policy helpers over action sets and Gymnasium environments.
 - [Native encoding](encoding.md): relational graphs of states as flat arrays, and the relation catalog.
 - [The Weisfeiler-Leman hierarchy of an encoding](wl.md): which states, actions and facts an encoding lets a network
   tell apart, after how many layers, and at which level.
 - [CUDA](cuda.md): device requirements, supported operations and current task limits.
 - [C API](c-api.md): the versioned `mymyr/ext.h` function table and a C consumer.
 - [C++ package](cpp-package.md): install layout, CMake targets and a downstream consumer.
-- [Release notes](release-notes.md): changed defaults and options, and what they mean for stored models.
+- [Release notes](release-notes.md): what a release adds, changed defaults and options, and what they mean for stored
+  models.
 
 The executable Python scripts are in [`examples/`](../examples/). They use PDDL fixtures from `tests/data/` so they can
 run from the repository root.

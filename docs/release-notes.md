@@ -1,9 +1,66 @@
 # Release notes
 
-What changes for code and stored data that worked with an earlier release. The other pages describe the library as it
-is.
+What a release adds, and what changes for code and stored data that worked with an earlier one. The other pages describe
+the library as it is.
 
-## After 0.4.2
+## 0.5.0
+
+### What is new
+
+**Training on the GPU**
+
+- [`BatchedEnv.rollout` and `capture`](rl.md#rollouts-with-a-policy) take a policy that reads the encoded observations
+  and stack what it returns; a captured rollout runs the forward passes, steps and encodings of all its steps as one
+  CUDA graph. `mymyr.rl.jax.Env.rollout` is the same loop as a `lax.scan`.
+- [Policy helpers](rl.md#policy-helpers-over-action-sets) over the ragged action sets of a batch: softmax, entropy,
+  sampling, top-k, padding and `gae`, for NumPy, torch and JAX, without a wait for the device.
+- [Episode records](rl.md#episode-records) in every step, [action costs](rl.md#action-costs) (`costs=True`), a step
+  limit per instance and [statistics per instance](rl.md#statistics-per-instance).
+- [`snapshot`, `restore` and `state_dict`](rl.md#saving-restoring-and-branching) of environments, to save a run or to
+  branch from a state, and [instance weights](rl.md#instance-sampling-and-curricula) that change while they run.
+- [`mymyr.cuda.sync_debug_mode`](cuda.md#host-waits) warns of host waits or refuses them, and `sync_count` counts them.
+
+**Encodings**
+
+- [Goals split](encoding.md#goals) into satisfied and unsatisfied ones by default, and into newly and still satisfied
+  or unsatisfied ones by [the state before](encoding.md#goals-newly-reached-and-undone).
+- [`nodes=` and `targets=`](encoding.md#nodes-and-targets) choose which items have an entity of their own beside the
+  objects: goals, subgoals, actions and history items, in any combination. Goals and subgoals can be nodes of
+  [horizons](encoding.md#goal-nodes-of-a-horizon), too.
+- [Relation definitions](encoding.md#relation-definitions) with nodes over facts, goals, actions and rows, any number of
+  them in one relation, [rows that refer to each other](encoding.md#rows-that-refer-to-each-other),
+  [trees](encoding.md#trees) and [the states after the actions](encoding.md#the-states-after-the-actions).
+- [`encode(actions=True)`](encoding.md#expanding-and-encoding-in-one-call) expands and encodes in one call, and
+  [functions between targets, actions and rows](encoding.md#targets-actions-and-rows) translate what a policy chose, up
+  to [a chosen goal as the goal of another encoder](encoding.md#goals-a-policy-chooses).
+- [`mymyr.encoding.wl`](wl.md): the Weisfeiler-Leman hierarchy of any encoding, folklore and oblivious, at the levels 1
+  to 3, on the CPU, on CUDA and in JAX. It says which states, actions or facts a network can tell apart, and after how
+  many layers.
+
+**JAX, numeric tasks and heuristics**
+
+- [Expansions](rl.md#jax-expansions), observations with actions, and [horizon and transition
+  encoders](encoding.md#horizons-and-transitions-inside-jax) inside `jax.jit`.
+- Numeric tasks in the [JAX encoder](#numeric-tasks-in-jax) and [their action
+  rows](#action-rows-of-numeric-tables-on-cuda-and-in-jax) on CUDA and in JAX. Numeric A* and GBFS on CUDA expand
+  several states per device step, with the plans and counts that they had.
+- [`rl.RowHeuristic`](heuristics.md#batches-of-rows) values the rows of many instances at once with `max`, `add`, `ff`,
+  `set_additive`, `h2`, `goal_count` or `blind`, on the CPU, on CUDA and in JAX.
+- The [functions of state rows](conventions.md#rows-of-states) (goal tests, goal counts, numeric values, initial states)
+  run where their arrays are, in every framework.
+
+### Before you upgrade
+
+- **Trained models**: the default relations of the encoders are others, and old weights load without an error. Name the
+  old default or [store the schema beside the weights](#the-encoders-split-the-goal).
+- **Capacities** that were measured with the old default have to be [measured again](#sizes).
+- **Searches with `ff` or `set_additive`** can find [other plans and expand other numbers of states](#heuristics).
+- **Removed names**: [`mymyr.cuda.Heuristic`](#heuristics), [`rl.goal_test` and
+  `rl.goal_count`](#goals-and-values-of-state-rows), `target_sources=` ([nodes and targets](#nodes-and-targets)), the
+  input and item classes of [relation definitions](#relation-definitions), and [fields of the
+  environments](#names-and-fields-of-the-environments).
+- **Stored tasks and encoders**: what 0.4.2 wrote loads as before, but 0.4.2 reads neither [the task
+  texts](#the-text-format) nor the pickled encoders of this release.
 
 ### The encoders split the goal
 
@@ -120,7 +177,23 @@ of a definition can no longer have one of these two names.
 | `source_index` as a field | the `entity_ref` of the nodes |
 | `spec.predicate_slots(...)`, `spec.binding_slots(...)` | `facts.objects`, `actions.objects`; `objects_as("arity0")` for another nullary policy |
 | `relation.prepend_tuple_target(group)` | `event_relations(..., targets=True)` for an event log; else `spec.targets(group, nodes)` |
-| `ItemFacts`, `ItemBindings`, `Collection`, `EntityRef` | `Facts`, `BindingItems`, `NodeSet`, `NodeRef` |
+| the classes `ObjectRows` and `SequenceInput`, `SequenceField` | `Rows`, `Field` |
+| `ItemFacts`, `SignedMasks` | `Facts`, `LiteralSource` |
+| `ItemBindings`, `TaggedBindings` | `BindingItems`, `Bindings` |
+| `Pairs`, `PositionRef` | `Ends`, `RowRef` |
+| `Collection`, `CollectionView` | `NodeSet`, `NodeSetView` |
+| `EntityRef`, `spec.entities(..., ref=)` | gone: a node refers to the item that it is made for |
+
+### The text format
+
+`task.to_text()` writes the constants of the domain as a [section of their own](parsing-and-tasks.md#the-text-format),
+so a task that is saved and loaded again keeps them. mymyr 0.4.2 refuses such a text ("unexpected section K"): write
+`task.formalism.to_text(constants=False)` for it. It reads the pickled tasks, tables and states of this release, but not
+the pickled encoders. A text without the section loads as before; it does not say which objects are constants, so
+`constant_labels=True` refuses its task.
+
+`constant_labels=True` also refuses a table whose instances have different constants, where the labels of 0.4.2 were
+those of the first instance, and a relation definition, whose batches never had these labels.
 
 ### Sizes
 
@@ -166,6 +239,10 @@ same reason the torch operators `mymyr::reset`, `mymyr::step` and `mymyr::step_s
   torch's own functions are.
 - An `InstanceSampler` with weights draws from one table of 32-bit integers on every backend. With the same seed about
   `num_instances` in 2^32 of the weighted draws give another instance than before; uniform draws are the same.
+- With `obs_actions=True` and `witness_pruning=True` the observed actions are the ones that `step` takes. They were the
+  full expansion, so that an index could name another action. `obs_actions=True` refuses `canonical_order=False`.
+- `mymyr.rl.jax` on the CPU computes with denormal numbers as the host does. XLA's threads take them for zero, where a
+  numeric condition or effect could have another value and a state other successors.
 - An action whose `total-cost` effect has no value in a state is [not
   applicable](parsing-and-tasks.md#semantics) there, in environments, expansions and searches alike.
 - Every `when` of an action counts for its cost, also when several have the same condition: the cost of
@@ -193,6 +270,16 @@ arrays are.
 - The [goal count](conventions.md#names) has one meaning: a repeated literal counts once, and numeric constraints and a
   statically false goal count too. The heuristic `"goal_count"`, `layer_order="goal_count"` and SIW can expand other
   states and find other plans for tasks with such goals than before.
+- `rl.goal_masks` and the `goal_masks()` of a task, a table and a suite raise `ValueError` for every goal that masks
+  over the fluent atoms do not decide: also for numeric constraints, a statically false part and a positive literal over
+  an atom that no reachable state has, not for derived literals alone. Environments with `goals=True` refuse those goals
+  in the same way. `rl.is_goal` decides every goal, and `encoding.goal_masks` makes the goal inputs of encoders.
+- Task id -1 is a padding row for the functions of rows, also in host memory: it does not raise there.
+- State rows and goal masks that repeat one row in memory (`np.broadcast_to`, `torch.expand`) are read as what they show
+  in host memory. On a device calls such as `rl.expand` raise `TypeError` for them: pass a contiguous copy.
+
+### Heuristics
+
 - `max`, `add`, `ff`, `set_additive`, `h2`, `lmcut` and `lmcount` are infinite for a goal that is statically false, and
   `heuristic="perfect"` ends with `UNSOLVABLE` there in place of an error.
 - `ff` and `set_additive` choose among the operators that reach a proposition at its final cost by the lowest level and
@@ -200,12 +287,6 @@ arrays are.
   plans, preferred operators and the plans and node counts of searches that use them can differ from before where a tie
   decides: in random relaxed tasks 8 to 10 % of the unit-cost values and 1 to 2 % of the others. `max`, `add`, `h2` and
   `lmcut` keep their values. The lifted evaluation of states outside the grounding keeps its own order.
-- `rl.RowHeuristic(table, kind)` values rows of many instances at once with `max`, `add`, `ff`, `set_additive`, `h2`,
-  `goal_count` or `blind`, as float32 and a status, on NumPy arrays, torch tensors on the CPU and on CUDA (eager,
-  `torch.compile`, `vmap`, CUDA graph capture) and JAX arrays on the CPU and on a GPU (`jax.jit`, `vmap`, `lax.scan`,
-  inside XLA's command buffers), without a wait after the first use. Its values
-  equal `search.Heuristic`'s. `rl.row_status` and the other functions of rows keep their bits; the heuristic adds 64 for
-  a state outside the relaxed grounding.
 - `mymyr.cuda.Heuristic` is removed. `rl.RowHeuristic(task, kind)` takes its place:
 
   | `mymyr.cuda.Heuristic` | `rl.RowHeuristic` |
@@ -218,13 +299,6 @@ arrays are.
   | `variant=`, `block_threads=`, `warp_groups=`, `max_blocks=`, `force_global=` | gone: none changed a value |
 
   `cuda.astar` and `cuda.gbfs` keep their options.
-- `rl.goal_masks` and the `goal_masks()` of a task, a table and a suite raise `ValueError` for every goal that masks
-  over the fluent atoms do not decide: also for numeric constraints, a statically false part and a positive literal over
-  an atom that no reachable state has, not for derived literals alone. Environments with `goals=True` refuse those goals
-  in the same way. `rl.is_goal` decides every goal, and `encoding.goal_masks` makes the goal inputs of encoders.
-- Task id -1 is a padding row for the functions of rows, also in host memory: it does not raise there.
-- State rows and goal masks that repeat one row in memory (`np.broadcast_to`, `torch.expand`) are read as what they show
-  in host memory. On a device calls such as `rl.expand` raise `TypeError` for them: pass a contiguous copy.
 
 ### Numeric tasks in JAX
 
