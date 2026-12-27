@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from mymyr import encoding
-from conftest import cuda_graph, no_host_waits
+from conftest import cuda_graph, no_garbage_collection, no_host_waits
 from test_encoding_cuda import (  # noqa: F401 (cases is a fixture)
     cases,
     device_encode,
@@ -63,12 +63,12 @@ def view_with_one_wait(batch):
     """The view of a device batch, for whose creation mymyr and torch each see one wait (the same one)."""
     from mymyr import cuda
 
-    before = cuda.sync_count()
-    with warnings.catch_warnings(record=True) as caught:
+    with warnings.catch_warnings(record=True) as caught, no_garbage_collection():
+        before = cuda.sync_count()
         warnings.simplefilter("always")
         with cuda.sync_debug_mode("warn", torch=True):
             view = encoding.hgraph(batch)
-    assert cuda.sync_count() == before + 1
+        assert cuda.sync_count() == before + 1
     messages = [str(w.message) for w in caught]
     assert len(messages) == 2 and "synchronizing CUDA operation" in messages[1], messages
     assert messages[0] == "mymyr: DeviceHGraphView waits for the device (the batch's sizes)"

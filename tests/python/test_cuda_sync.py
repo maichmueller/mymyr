@@ -29,7 +29,7 @@ import pytest
 
 import mymyr
 from mymyr import datasets, encoding, rl
-from conftest import ROOT, cuda_graph, jax_operands, no_host_waits, text_task
+from conftest import ROOT, cuda_graph, jax_operands, no_garbage_collection, no_host_waits, text_task
 from mymyr.encoding import wl
 
 GRIPPER = ROOT / "tests/data/pddl/gripper"
@@ -292,6 +292,12 @@ class Case:
 def case():
     gpu()
     return Case()
+
+
+@pytest.fixture(autouse=True)
+def no_waits_of_collected_objects():
+    with no_garbage_collection():
+        yield
 
 
 def general_env(c):

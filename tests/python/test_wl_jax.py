@@ -21,7 +21,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
-from conftest import ROOT, no_host_waits, text_task  # noqa: E402
+from conftest import ROOT, no_garbage_collection, no_host_waits, text_task  # noqa: E402
 from mymyr import encoding, rl  # noqa: E402
 from mymyr._core import _encoding_wl as core  # noqa: E402
 from mymyr._core import _rl_jax  # noqa: E402
@@ -467,9 +467,10 @@ def test_which_calls_wait_for_the_device(arena, cuda):
             wl.stable(roomy, max_entities=5, **how)
         for call in calls_of(how, max_entities=6):
             call(exact)
-            before = sync_count()
-            call(exact)
-            assert sync_count() == before + 1
+            with no_garbage_collection():
+                before = sync_count()
+                call(exact)
+                assert sync_count() == before + 1
 
 
 def test_the_calls_of_a_rule_run_where_the_batch_is(arena, device):

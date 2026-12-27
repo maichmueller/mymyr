@@ -18,7 +18,7 @@ import pytest
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
 
-from conftest import cuda_graph, no_host_waits, text_task  # noqa: E402
+from conftest import cuda_graph, no_garbage_collection, no_host_waits, text_task  # noqa: E402
 from mymyr import encoding  # noqa: E402
 from mymyr.encoding import _wl_call, _wl_torch, wl  # noqa: E402
 from mymyr.encoding._device import DeviceFlatBatch, layout_of  # noqa: E402
@@ -395,9 +395,10 @@ def test_which_calls_wait_for_the_device(arena, cuda):
                 continue
             wl.stable(roomy, max_entities=5, **how)
         for call in calls_of(how, max_entities=6):
-            before = sync_count()
-            call(exact)
-            assert sync_count() == before + 1
+            with no_garbage_collection():
+                before = sync_count()
+                call(exact)
+                assert sync_count() == before + 1
     arities = {**ARITIES, "q": 2}
     first = tensors_of(arena.encoder(arities), arena.encode([SETTLED], arities), cuda, spare=1)
     with no_host_waits(first=True):
