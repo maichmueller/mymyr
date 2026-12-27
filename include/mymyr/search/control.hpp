@@ -8,6 +8,7 @@
 
 #include "mymyr/core/ids.hpp"
 #include "mymyr/core/types.hpp"
+#include "mymyr/search/status.hpp"
 #include "mymyr/state/state.hpp"
 #include "mymyr/successor/action.hpp"
 
@@ -25,34 +26,6 @@ struct GroundCondition;
 
 namespace mymyr::search
 {
-enum class SearchStatus : u8
-{
-    Solved,       // a goal state was reached; the result carries the plan
-    Exhausted,    // every reachable (non-blocked, non-pruned) state was expanded without reaching the goal
-    OutOfStates,  // Budget::max_states or max_expanded hit
-    OutOfTime,    // Budget::max_seconds hit
-    Cancelled,    // CancelToken requested, or an observer asked to stop
-    Failed,       // the search cannot run on this task (e.g. an unsupported feature); see the result's message
-    Unsolvable,   // the goal can never hold: it contains a static literal that is false
-    OutOfMemory,  // Budget::max_bytes hit
-};
-
-[[nodiscard]] constexpr const char* to_string(SearchStatus s) noexcept
-{
-    switch (s)
-    {
-        case SearchStatus::Solved: return "solved";
-        case SearchStatus::Exhausted: return "exhausted";
-        case SearchStatus::OutOfStates: return "out_of_states";
-        case SearchStatus::OutOfTime: return "out_of_time";
-        case SearchStatus::Cancelled: return "cancelled";
-        case SearchStatus::Failed: return "failed";
-        case SearchStatus::Unsolvable: return "unsolvable";
-        case SearchStatus::OutOfMemory: return "out_of_memory";
-    }
-    return "?";
-}
-
 /// Transitions between two checks of the deadline and the cancellation inside one expansion: a state with many
 /// successors does not delay a stop by more than this many transitions.
 inline constexpr u32 k_check_transitions = 1024;

@@ -140,7 +140,9 @@ if(TARGET mymyr_cuda)
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_translate.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_brfs.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_iw.cpp
-                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_deep_matchers.cpp)
+                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_deep_matchers.cpp
+                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_batch_search_layout.cpp
+                                    ${PROJECT_SOURCE_DIR}/tests/cuda/batch_search_layout.cu)
     target_link_libraries(mymyr_cuda_tests PRIVATE mymyr::cuda mymyr_warnings GTest::gtest_main)
     target_include_directories(mymyr_cuda_tests PRIVATE ${PROJECT_SOURCE_DIR}/cuda/src)
     target_compile_definitions(mymyr_cuda_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
