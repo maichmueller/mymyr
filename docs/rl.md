@@ -2143,6 +2143,100 @@ for update in range(3):
 assert not overflow  # every observation fitted, the policy's and the update's
 ```
 
+## Evaluating a policy
+
+`mymyr.rl.evaluate(table, policy, max_steps=...)` says how good a policy is on a set of instances: a Task, a TaskTable
+or a TaskSuite. It runs **every pair (instance, episode) exactly once**, `episodes` of them per instance, in `num_envs`
+environments (None: one per pair, at most 1024); pairs wait for a free environment. Sampling instances and stopping
+after a number of finished episodes would instead count short episodes more often than long ones, and so give a success
+rate that is off. A policy without randomness gets the same result whatever `num_envs` is.
+
+```python
+from pathlib import Path
+
+import numpy as np
+from mymyr import rl
+
+test_set = Path("tests/data/pddl/blocks")
+test_table = rl.TaskTable.from_pddl(test_set / "domain.pddl", [test_set / "smedium.pddl", test_set / "probBLOCKS-8-0.pddl"])
+
+
+def last_action(pool, obs):
+    return np.maximum(obs.count.astype(np.int64) - 1, 0)
+
+
+report = rl.evaluate(test_table, last_action, max_steps=50, episodes=2)
+print(report)
+report.validate()  # replays the plans of the solved pairs
+assert report.outcome.shape == report.steps.shape == report.cost.shape == (2, 2)
+assert report.coverage == (report.outcome == rl.Outcome.GOAL).mean()
+first_plan = report.plan(0)  # the actions of pair (0, 0)
+scores = report.score(np.array([20.0, np.nan]))  # per instance, against known plan costs
+assert scores.shape == (2,) and set(report.as_dict()) >= {"coverage", "mean_cost_solved", "seconds"}
+```
+
+**The policy** is that of the framework's rollout, and the environment options that change what it sees pass through:
+
+| Call | Policy | Environments, their options |
+|---|---|---|
+| `mymyr.rl.evaluate` | `policy(pool, obs)`, `obs` a `PoolObservation` | `CpuEnvPool` |
+| `mymyr.rl.torch.evaluate` | `policy(env, obs)`, as [`BatchedEnv.rollout`](#rollouts-with-a-policy) | `BatchedEnv` (`device=`) |
+| `mymyr.rl.jax.evaluate` | `policy(obs, key)`, as `Env.rollout` | `Env` (`device=`) |
+
+It returns the actions, indices into the successors, or `(actions, extras)`, whose extras are ignored; `None` is the
+random policy of `seed`. With `actions="label"`, which only `mymyr.rl.torch.evaluate` takes, it returns the labels
+`(schema, binding)`. `observation` and `obs_actions` give the policy encodings; the NumPy observation has the
+exact sizes, so `obs_capacities` is for torch and JAX. In JAX, encoded observations need `obs_capacities`. An
+observation that exceeds them raises ValueError. The options that `evaluate` chooses itself (`autoreset`, `sampler`,
+`task_ids`) are refused.
+
+**The result**, an `Evaluation`, holds NumPy arrays `[instances, episodes]`: `outcome` ([`rl.Outcome`](#episode-records)),
+`steps`, `returns` and `cost` (the [action costs](#action-costs) of the episode; `costs=False` for an objective that
+environments refuse, which leaves NaN). A pair that starts in a goal is solved with an empty plan; dead ends and the
+step limit `max_steps`, one or one per instance, end an episode as in the [episode records](#episode-records).
+
+- `plan(instance, episode=0)`: the actions of the episode that moved. `validate()` replays the plan of every solved pair
+  with [`search.validate_plan`](search.md#validating-plans) and raises if one is not valid or costs something else than
+  `cost` says, to float32 precision.
+- `coverage`, the fraction of solved pairs; `solved`, per instance whether any episode solved it.
+- `score(reference)`: the IPC satisficing score per instance. `reference` holds the cost of a known plan per instance,
+  NaN where none is known. The best cost of an instance is the smallest of the reference and its solved episodes; a
+  solved episode scores the best cost divided by its own (1 if both are 0), an unsolved one 0, and an instance the mean
+  over its episodes. `score(reference).sum()` is the score of the set.
+- `seconds`, `env_steps` (the steps of all episodes together), `str(result)` for a summary, `as_dict()` for logging;
+  the result pickles.
+
+**Waits.** `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` take `chunk` steps at a time (32) without a
+[host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
+pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, compiled once per
+call. Encodings without `obs_capacities` (torch) and tables whose steps wait anyway still wait in every step.
+
+```python needs-torch
+from pathlib import Path
+
+from mymyr import rl
+from mymyr.rl.torch import evaluate
+
+test_set = Path("tests/data/pddl/blocks")
+test_table = rl.TaskTable.from_pddl(test_set / "domain.pddl", [test_set / "smedium.pddl"])
+report = evaluate(test_table, lambda env, obs: (obs.count - 1).clamp(min=0).long(), max_steps=20, chunk=8)
+assert report.outcome.shape == (1, 1)
+```
+
+```python needs-jax
+from pathlib import Path
+
+import jax.numpy as jnp
+from mymyr import rl
+from mymyr.rl.jax import evaluate
+
+test_set = Path("tests/data/pddl/blocks")
+test_table = rl.TaskTable.from_pddl(test_set / "domain.pddl", [test_set / "smedium.pddl"])
+report = evaluate(test_table, lambda obs, key: jnp.maximum(obs.count.astype(jnp.int32) - 1, 0), max_steps=20,
+                  device="cpu")
+assert report.outcome.shape == (1, 1)
+```
+
 ## Policy helpers over action sets
 
 The states of a batch have different numbers of actions, so a policy's scores are one flat array with CSR offsets, as

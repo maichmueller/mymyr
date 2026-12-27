@@ -629,12 +629,13 @@ class BatchedEnv:
             return self._step(action, next_task_ids, final, copy)
 
     def _step(self, action: Tensor | tuple[Tensor, Tensor] | None, next_task_ids: Optional[Tensor], final: bool,
-              copy: bool) -> StepResult:
+              copy: bool, encode: bool = True) -> StepResult:
+        """:meth:`step`; ``encode=False`` leaves out the encoding of the next observation."""
         args = self._step_args(action, next_task_ids, final)
         before = self._before_step(final)
         r = (_ops.step if self.capturable else _ops.step_sync)(*args)
         final_obs, final_inputs = self._after_step(before, r, final, owned=copy)
-        observation = self.observation(copy=copy)
+        observation = self._observation(copy, encode)
         if final and not self._autoreset:  # without autoreset the reached states are the next observation
             final_obs, final_inputs = observation.encoding, observation.inputs
         priced = r[12:] if self.costs else (None, None)

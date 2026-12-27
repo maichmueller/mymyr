@@ -3,6 +3,12 @@
 What a release adds, and what changes for code and stored data that worked with an earlier one. The other pages describe
 the library as it is.
 
+## After 0.5.0
+
+- [`mymyr.rl.evaluate`](rl.md#evaluating-a-policy), with `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate`: a
+  policy on every instance of a table or suite, each pair (instance, episode) exactly once, with outcomes, costs,
+  validated plans, coverage and the IPC satisficing score.
+
 ## 0.5.0
 
 ### What is new
