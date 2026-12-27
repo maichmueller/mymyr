@@ -86,6 +86,27 @@ struct BatchSearchArray
     Scope scope;
 };
 
+/// What a search starts with (HostBatchSearch::starts).
+struct BatchSearchStart
+{
+    u64 hash = 0;       // of the start row (batch_search::row_hash)
+    f64 g = 0;          // g of the start state (policy: 0)
+    f64 path_cost = 0;  // its real cost
+    u32 status = 0;     // the control word k_status: 0 runs
+    i32 goal_node = -1;
+    u32 pending = 0;    // the control word k_pending
+    u32 flags = 0;      // the node's flags
+};
+
+/// The searches that init starts, computed on the host.
+struct BatchSearchStarts
+{
+    std::vector<BatchSearchStart> searches;  // [n]
+    std::vector<u64> rows;                   // [n, R]: the start rows
+    std::vector<u64> goal_pos, goal_neg;     // [n, W]: the goal masks given (zeros without)
+    bool has_goals = false;
+};
+
 class HostBatchSearch
 {
 public:
@@ -110,6 +131,9 @@ public:
     /// arrays are zero before the first call; later calls may reuse them. Throws std::invalid_argument for an invalid
     /// task id, state row or goal before anything is written.
     void init(const BatchSearchArrays& a, const i32* task_ids, StateBatchView starts, const RowGoalMasks* goals);
+    /// What init writes for each of n searches, with its checks and exceptions.
+    [[nodiscard]] BatchSearchStarts starts(u32 n, const i32* task_ids, StateBatchView starts,
+                                           const RowGoalMasks* goals, u32 pad_instance) const;
     /// Closes the finished rounds, expands the next parents, removes duplicates and collects the batch. Does nothing
     /// while batch_control[k_halted] is set.
     void advance(const BatchSearchArrays& a);
@@ -124,6 +148,10 @@ public:
     /// The plan to the goal node of search b: the recorded actions, and in beam and GBFS searches each replaced by the
     /// cheapest action between its two states, as the host searches report plans. Empty without a goal node.
     [[nodiscard]] std::vector<Action> plan(const BatchSearchArrays& a, u32 b) const;
+    /// plan() from the recorded actions to a goal (`actions`, from the start) of a search of `instance` whose start row
+    /// is `start` [R] and whose start state costs `start_cost` (the path_cost of node 0).
+    [[nodiscard]] std::vector<Action> finish_plan(u32 instance, const u64* start, f64 start_cost,
+                                                  std::vector<Action> actions) const;
 
 private:
     struct Impl;

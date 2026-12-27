@@ -695,15 +695,15 @@ void HostBatchSearch::assign(BatchSearchArrays& a, std::string_view name, void* 
     refuse("there is no array '" + std::string(name) + "'");
 }
 
-void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, StateBatchView starts,
-                           const RowGoalMasks* goals)
+BatchSearchStarts HostBatchSearch::starts(u32 n, const i32* task_ids, StateBatchView starts,
+                                          const RowGoalMasks* goals, u32 pad_instance) const
 {
     const TaskSuite& suite = *m->suite;
     const BatchSearchConfig& c = m->c;
-    const u32 n = a.searches, W = m->W, NN = m->NN, R = m->R, L = m->L;
+    const u32 W = m->W, NN = m->NN, R = m->R;
     if (n > c.searches)
         refuse("more searches than the arrays hold");
-    if (a.pad_instance >= suite.size())
+    if (pad_instance >= suite.size())
         refuse("pad_instance is not an instance of the table");
     if (starts.rows != n)
         refuse("one start state per search is needed");
@@ -715,6 +715,65 @@ void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, Stat
     for (u32 b = 0; b < n; ++b)
         if (task_ids[b] < 0)
             refuse("task id -1 names no instance");
+
+    BatchSearchStarts out;
+    out.searches.resize(n);
+    out.rows.assign(usize{n} * R, 0);
+    out.goal_pos.assign(usize{n} * W, 0);
+    out.goal_neg.assign(usize{n} * W, 0);
+    out.has_goals = goals != nullptr;
+    m->each(
+        n,
+        [&](u32 b, u32)
+        {
+            BatchSearchStart& s = out.searches[b];
+            const u32 instance = static_cast<u32>(task_ids[b]);
+            auto mask = [&](const StateBatchView& from, u64* to)
+            { std::copy_n(from.row(b), std::min(from.words, W), to); };
+            if (goals)
+            {
+                mask(goals->pos, out.goal_pos.data() + usize{b} * W);
+                mask(goals->neg, out.goal_neg.data() + usize{b} * W);
+            }
+
+            u64* row = out.rows.data() + usize{b} * R;
+            std::copy_n(starts.row(b), std::min(starts.words, W), row);
+            std::copy_n(starts.row(b) + starts.words, std::min(starts.numeric_words, NN), row + W);
+            const Task& task = *suite.task(instance);
+            const f64 g0 = m->costs ? m->costs->of(instance).initial(
+                                          StateView{row, W, task.numeric_words() ? row + W : nullptr,
+                                                    task.numeric_words()})
+                                    : 0.0;
+            s.g = c.scores == Scores::Policy ? 0.0 : g0;
+            s.path_cost = g0;
+            s.hash = row_hash(row, R);
+            s.flags = c.algorithm == Algorithm::Beam ? u8{k_new | k_candidate} : k_open;
+            if (!goals && task.compiled().goal.unsatisfiable)
+            {
+                s.flags = k_new;
+                s.status = status_code(SearchStatus::Unsolvable);
+            }
+            else if (holds[b])
+            {
+                s.flags = k_goal_flag;
+                s.status = status_code(SearchStatus::Solved);
+                s.goal_node = 0;
+            }
+            else if (c.scores != Scores::State)
+            {
+                s.flags |= k_evaluated;
+                s.pending = 1;
+            }
+        });
+    return out;
+}
+
+void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, StateBatchView starts,
+                           const RowGoalMasks* goals)
+{
+    const BatchSearchConfig& c = m->c;
+    const u32 n = a.searches, W = m->W, R = m->R, L = m->L;
+    const BatchSearchStarts from = this->starts(n, task_ids, starts, goals, a.pad_instance);
 
     m->each(
         n,
@@ -753,63 +812,26 @@ void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, Stat
             std::memset(a.frontier_g + s.slot(0), 0, usize{c.width} * sizeof(f64));
             std::memset(a.frontier_depth + s.slot(0), 0, usize{c.width} * sizeof(i32));
 
-            const u32 instance = static_cast<u32>(task_ids[b]);
+            const BatchSearchStart& start = from.searches[b];
             a.task_ids[b] = task_ids[b];
-            a.has_goals[b] = goals != nullptr;
-            auto mask = [&](const StateBatchView& from, u64* to)
-            {
-                std::fill_n(to, W, u64{0});
-                std::copy_n(from.row(b), std::min(from.words, W), to);
-            };
-            if (goals)
-            {
-                mask(goals->pos, a.goal_pos + usize{b} * W);
-                mask(goals->neg, a.goal_neg + usize{b} * W);
-            }
-            else
-            {
-                std::fill_n(a.goal_pos + usize{b} * W, W, u64{0});
-                std::fill_n(a.goal_neg + usize{b} * W, W, u64{0});
-            }
-
-            u64* row = s.row(0);
-            std::fill_n(row, R, u64{0});
-            std::copy_n(starts.row(b), std::min(starts.words, W), row);
-            std::copy_n(starts.row(b) + starts.words, std::min(starts.numeric_words, NN), row + W);
-            const Task& task = *suite.task(instance);
-            const f64 g0 = m->costs ? m->costs->of(instance).initial(
-                                          StateView{row, W, task.numeric_words() ? row + W : nullptr,
-                                                    task.numeric_words()})
-                                    : 0.0;
+            a.has_goals[b] = from.has_goals;
+            std::copy_n(from.goal_pos.data() + usize{b} * W, W, a.goal_pos + usize{b} * W);
+            std::copy_n(from.goal_neg.data() + usize{b} * W, W, a.goal_neg + usize{b} * W);
+            std::copy_n(from.rows.data() + usize{b} * R, R, s.row(0));
             a.parent[first] = a.index[first] = a.schema[first] = -1;
             std::fill_n(a.binding + first * L, L, -1);
             a.depth[first] = 0;
-            a.g[first] = c.scores == Scores::Policy ? 0.0 : g0;
+            a.g[first] = start.g;
             if (a.path_cost)
-                a.path_cost[first] = g0;
+                a.path_cost[first] = start.path_cost;
             a.h[first] = 0;
             a.seq[first] = 0;
-            const u64 h = row_hash(row, R);
-            a.table[usize{b} * m->H + (h & (m->H - 1))] = table_slot(h, 0);
+            a.table[usize{b} * m->H + (start.hash & (m->H - 1))] = table_slot(start.hash, 0);
+            a.flags[first] = static_cast<u8>(start.flags);
             s.word(k_nodes) = 1;
-            s.word(k_goal_node) = static_cast<u32>(-1);
-            const u8 in_order = c.algorithm == Algorithm::Beam ? u8{k_new | k_candidate} : k_open;
-            a.flags[first] = in_order;
-            if (!goals && task.compiled().goal.unsatisfiable)
-            {
-                a.flags[first] = k_new;
-                s.finish(SearchStatus::Unsolvable);
-            }
-            else if (holds[b])
-            {
-                a.flags[first] = k_goal_flag;
-                s.solve(0);
-            }
-            else if (c.scores != Scores::State)
-            {
-                a.flags[first] |= k_evaluated;
-                s.word(k_pending) = 1;
-            }
+            s.word(k_goal_node) = static_cast<u32>(start.goal_node);
+            s.word(k_status) = start.status;
+            s.word(k_pending) = start.pending;
         });
     std::memset(a.batch_control, 0, k_batch_words * sizeof(u32));
     a.count[0] = 0;
@@ -1104,7 +1126,6 @@ std::vector<Action> HostBatchSearch::plan(const BatchSearchArrays& a, u32 b) con
     if (goal < 0)
         return out;
     const u32 instance = s.instance();
-    const Task& task = *m->suite->task(instance);
     const std::vector<u32>& arities = m->suite->table_of(instance).schema_arities();
     const u32 L = m->L;
     for (i32 v = goal; a.parent[s.at(static_cast<u32>(v))] >= 0; v = a.parent[s.at(static_cast<u32>(v))])
@@ -1115,13 +1136,19 @@ std::vector<Action> HostBatchSearch::plan(const BatchSearchArrays& a, u32 b) con
         out.emplace_back(SchemaId{schema}, std::vector<ObjectId>(binding, binding + arities[schema]));
     }
     std::reverse(out.begin(), out.end());
+    return finish_plan(instance, s.row(0), a.path_cost ? a.path_cost[s.at(0)] : 0.0, std::move(out));
+}
+
+std::vector<Action> HostBatchSearch::finish_plan(u32 instance, const u64* row, f64 start_cost,
+                                                 std::vector<Action> out) const
+{
+    const Task& task = *m->suite->task(instance);
     if (m->c.algorithm != Algorithm::Astar && m->costs && !m->costs->of(instance).unit())
     {
         // the plan of a beam search or GBFS takes the cheapest action between its states, as the host searches do
-        const u64* row = s.row(0);
         const State start(row, m->W, task.numeric_words() ? row + m->W : nullptr, task.numeric_words());
         const WorkspaceLease lease = task.workspace();
-        (void)heuristics::plan_metric(lease->successors(), m->costs->of(instance), start, a.path_cost[s.at(0)], out);
+        (void)heuristics::plan_metric(lease->successors(), m->costs->of(instance), start, start_cost, out);
     }
     return out;
 }
