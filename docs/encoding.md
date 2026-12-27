@@ -808,7 +808,9 @@ action tuples and no action entities.
 `actions=` also takes the labels alone, as int32 arrays where the rows are: the `mymyr.rl.ActionRows` of another batch
 (`batch.action_rows`) or of an environment's observation, or `(schema, binding, offsets)`. Rows past `offsets[-1]` are
 padding. Labels do not name the table they were expanded over: the call checks that they are actions of its rows'
-instances, in canonical order. A `status` that is not 0 says that they are not complete. With `capacities` the batch of
+instances, in canonical order. A definition that reads the states after the actions (`actions.after`) needs them beside
+the labels: an object with `offsets`, `schema`, `binding` and `succ`, the successor state words `[M, W]` of the rows (and
+`derived`, their derived words, where they are at hand). A `status` that is not 0 says that they are not complete. With `capacities` the batch of
 an expansion that overflowed (bit 0) is all zero with `sizes['capacity_overflow']`; host calls without them and host
 streams raise `ValueError`, and so does every host call with rows of an invalid expansion (bit 1).
 

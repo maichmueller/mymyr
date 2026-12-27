@@ -1867,10 +1867,11 @@ const i32* import_state_rows(ImportedRows& rows, const rl::TaskTable& table, Sta
 }
 
 /// The rows of an expansion given as arrays: an object with `offsets`, `schema` and `binding` (a mymyr.rl.ActionRows)
-/// or the tuple (schema, binding, offsets). Null handles: `actions` is neither.
+/// or the tuple (schema, binding, offsets). Null handles: `actions` is neither. An object with offsets may also have
+/// `succ` and `derived`, the successor states of the rows and their derived words, for a definition that reads them.
 struct GivenActionRows
 {
-    nb::object offsets, schema, binding, parent, index, status;
+    nb::object offsets, schema, binding, parent, index, status, succ, derived;
 };
 
 GivenActionRows given_action_rows(nb::handle actions)
@@ -1884,20 +1885,23 @@ GivenActionRows given_action_rows(nb::handle actions)
         out.parent = nb::getattr(actions, "parent", nb::none());
         out.index = nb::getattr(actions, "index", nb::none());
         out.status = nb::getattr(actions, "status", nb::none());
+        out.succ = nb::getattr(actions, "succ", nb::none());
+        out.derived = nb::getattr(actions, "derived", nb::none());
     }
     else if ((nb::isinstance<nb::tuple>(actions) || nb::isinstance<nb::list>(actions)) && nb::len(actions) == 3)
     {
         out.schema = actions[0];
         out.binding = actions[1];
         out.offsets = actions[2];
-        out.parent = out.index = out.status = nb::none();
+        out.parent = out.index = out.status = out.succ = out.derived = nb::none();
     }
     return out;
 }
 
 /// The rows `given` of an expansion of `states` rows; the encoder checks their labels against the instances of its
-/// table. Rows whose status word says that they did not fit their expansion set rows.actions_overflowed.
-void import_action_rows(ImportedRows& rows, const GivenActionRows& given, u64 states)
+/// table. Rows whose status word says that they did not fit their expansion set rows.actions_overflowed. With
+/// `reads_after` the successor states are taken where they are given, `numeric` words of each its numeric ones.
+void import_action_rows(ImportedRows& rows, const GivenActionRows& given, u64 states, bool reads_after, u32 numeric)
 {
     const auto optional = [&](nb::handle array, const char* name, usize k, std::initializer_list<i64> shape,
                               std::vector<i64>* extents = nullptr) -> i32*
@@ -1923,6 +1927,20 @@ void import_action_rows(ImportedRows& rows, const GivenActionRows& given, u64 st
     x.label_width = static_cast<u32>(extents[1]);
     x.parent = optional(given.parent, "actions.parent", 3, {count});
     x.index = optional(given.index, "actions.index", 4, {count});
+    if (reads_after && !given.succ.is_none())
+    {
+        std::vector<i64> lead;
+        u32 words = 0;
+        x.succ = rows.imports.words_nd(given.succ, "actions.succ", {count}, false, lead, words);
+        if (words < numeric)
+            throw nb::value_error(("mymyr: encoding: 'actions.succ' has " + std::to_string(words) +
+                                   " words, fewer than the " + std::to_string(numeric) + " numeric words of the table")
+                                      .c_str());
+        x.words = words - numeric;
+        x.numeric_words = numeric;
+        if (!given.derived.is_none())
+            x.derived = rows.imports.words_nd(given.derived, "actions.derived", {count}, false, lead, x.derived_words);
+    }
     const i32* status = optional(given.status, "actions.status", 5, {1});
     if (status && (*status & ~1) != 0)
         throw nb::value_error("mymyr: encoding: the actions are those of an expansion with an invalid row: a task id "
@@ -2045,7 +2063,7 @@ void import_rows(ImportedRows& rows, const encoding::FlatEncoder& encoder, State
         const GivenActionRows given =
             is_host_expansion(actions_arg) ? GivenActionRows{} : given_action_rows(actions_arg);
         if (given.offsets.is_valid())
-            import_action_rows(rows, given, states.view.rows);
+            import_action_rows(rows, given, states.view.rows, encoder.schema().reads_after(), table.numeric_words());
         else
             import_expansion(rows, actions_arg, table, states.view.rows, ids);
         if (!rows.actions_overflowed)
