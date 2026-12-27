@@ -1,0 +1,394 @@
+// The host side of the searches of a batch on the device (include/mymyr/cuda/batch_search.hpp).
+
+#include "mymyr/cuda/batch_search.hpp"
+
+#include "cost_program_build.hpp"
+#include "mymyr/cuda/expand.hpp"
+#include "mymyr/cuda/waits.hpp"
+
+#include "mymyr/rl/step_costs.hpp"
+#include "mymyr/task/task.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace mymyr::cuda
+{
+namespace bs = rl::batch_search;
+
+struct DeviceBatchSearch::Impl
+{
+    ContextPtr ctx;
+    rl::TaskSuitePtr suite;
+    u32 domain = 0;
+    std::unique_ptr<rl::HostBatchSearch> host;
+    std::unique_ptr<DeviceExpander> expander;
+    costs::Programs programs;
+    DeviceBuffer initial_rows, local_ids;
+    searchk::Config c;
+    u32 words = 0, numeric = 0;  // of the domain's table
+
+    [[nodiscard]] searchk::Args args(const rl::BatchSearchArrays& a, const BatchSearchScratch& d) const
+    {
+        searchk::Args x;
+        x.c = c;
+        x.t.initial_rows = static_cast<const u64*>(initial_rows.data());
+        x.t.local_ids = static_cast<const i32*>(local_ids.data());
+        x.t.program = programs.view;
+        x.t.instances = suite->size();
+        x.a = a;
+        x.d = d.d;
+        x.d.scan_bytes = scan_size;
+        return x;
+    }
+    u64 scan_size = 0;
+
+    static void ran(cudaError_t e) { check(e, "BatchSearch"); }
+
+    /// The expansion of the gathered parents into the successor arrays.
+    [[nodiscard]] rl::Expansion successors(const searchk::Args& x, const BatchSearchScratch& d, bool goals) const
+    {
+        const bool widened = numeric != 0 && numeric < c.NN;
+        rl::Expansion out;
+        out.capacity = c.M;
+        out.words = numeric ? c.W : c.R;
+        out.numeric_words = numeric;
+        out.label_width = c.L;
+        out.succ = widened ? d.wide : x.a.succ;
+        out.parent = x.a.succ_parent;
+        out.schema = x.a.succ_schema;
+        out.binding = c.L ? x.a.succ_binding : nullptr;
+        out.goal = goals ? nullptr : x.a.succ_goal;
+        out.offsets = x.a.offsets;
+        return out;
+    }
+    [[nodiscard]] rl::StateBatchView parents(const searchk::Args& x, u64 rows) const
+    {
+        return {x.a.parent_states, rows, c.W, c.R, numeric};
+    }
+    static constexpr rl::ExpandOptions k_options{.canonical_order = true, .witness_pruning = false, .validate = false};
+
+    void before(const searchk::Args& x, cudaStream_t s) const
+    {
+        ran(searchk::launch_begin(x, s));
+        ran(searchk::launch_select(x, s));
+        if (c.stale)
+            ran(searchk::launch_compact_stale(x, s));
+        ran(searchk::launch_gather(x, s));
+    }
+
+    void after(const searchk::Args& x, const BatchSearchScratch& d, cudaStream_t s) const
+    {
+        if (numeric != 0 && numeric < c.NN)
+            ran(searchk::launch_widen(x, d.wide, words, numeric, s));
+        ran(searchk::launch_accept(x, s));
+        if (c.scores != static_cast<u32>(bs::Scores::State))
+            ran(searchk::launch_action_batch(x, s));
+        else
+        {
+            ran(searchk::launch_apply(x, nullptr, s));
+            ran(searchk::launch_collect(x, s));
+        }
+        ran(searchk::launch_count_running(x, s));
+    }
+};
+
+DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32 domain,
+                                     const rl::BatchSearchConfig& config)
+    : m(std::make_unique<Impl>())
+{
+    if (!ctx || !suite)
+        throw std::invalid_argument("mymyr: BatchSearch: null context or table");
+    Impl& I = *m;
+    I.ctx = std::move(ctx);
+    I.suite = std::move(suite);
+    I.domain = domain;
+    if (domain >= I.suite->num_domains())
+        throw std::invalid_argument("mymyr: BatchSearch: no such domain");
+    I.host = std::make_unique<rl::HostBatchSearch>(I.suite, config, nullptr);
+    DeviceGuard guard(I.ctx->device());
+    const PassiveWaits constructing;
+    const cudaStream_t s = I.ctx->stream();
+    const rl::TaskSuite& t = *I.suite;
+
+    searchk::Config& c = I.c;
+    const bool astar = config.algorithm == bs::Algorithm::Astar;
+    c.K = config.width;
+    c.N = config.max_states;
+    c.P = config.parents;
+    c.M = config.successors;
+    c.E = config.evaluations;
+    c.W = t.words();
+    c.NN = t.numeric_words();
+    c.R = c.W + c.NN;
+    c.L = t.label_width();
+    c.algorithm = static_cast<u32>(config.algorithm);
+    c.scores = static_cast<u32>(config.scores);
+    c.reopen = config.reopen;
+    c.stale = astar && config.max_expanded != ~u64{0};
+    c.path_costs = config.scores == bs::Scores::Policy || (!astar && !config.unit_costs);
+    c.unit_costs = config.unit_costs;
+    c.max_depth = config.max_depth;
+    c.max_expanded = config.max_expanded;
+    c.weight = config.weight;
+    c.H = bs::table_capacity(c.N);
+
+    const rl::TaskTablePtr table = t.table(domain);
+    I.words = table->words();
+    I.numeric = table->numeric_words();
+    I.expander = std::make_unique<DeviceExpander>(I.ctx, table, s);
+
+    std::vector<u64> rows(usize{t.size()} * c.R, 0);
+    std::vector<i32> local(t.size());
+    std::vector<const Task*> tasks(table->size());
+    for (u32 g = 0; g < t.size(); ++g)
+    {
+        t.initial_row(g, rows.data() + usize{g} * c.R, c.W, c.NN);
+        local[g] = static_cast<i32>(t.local_id(g));
+        if (t.domain_of(g) == domain)
+            tasks[t.local_id(g)] = t.task(g).get();
+    }
+    const HostWait wait("the upload of the searches' tables");  // (pageable sources)
+    I.initial_rows = DeviceBuffer(I.ctx, rows.size() * sizeof(u64), s);
+    wait.copy(I.initial_rows.data(), rows.data(), rows.size() * sizeof(u64), cudaMemcpyHostToDevice, s);
+    I.local_ids = DeviceBuffer(I.ctx, local.size() * sizeof(i32), s);
+    wait.copy(I.local_ids.data(), local.data(), local.size() * sizeof(i32), cudaMemcpyHostToDevice, s);
+    if (!config.unit_costs)
+    {
+        const rl::StepCosts costs(I.suite);
+        std::vector<const heuristics::ActionCosts*> priced(table->size());
+        for (u32 g = 0; g < t.size(); ++g)
+            if (t.domain_of(g) == domain)
+                priced[t.local_id(g)] = &costs.of(g);
+        I.programs = costs::build(I.ctx, tasks, priced, s);
+        if (!I.programs.why.empty())
+            throw std::invalid_argument("mymyr: BatchSearch: " + I.programs.why + "; use costs=\"unit\"");
+    }
+    wait.stream(s);
+    I.scan_size = searchk::scan_bytes(std::max<u64>(u64{c.M} + 1, u64{config.searches} + 1));
+    if (!I.scan_size)
+        check(cudaErrorUnknown, "cub::DeviceScan");
+}
+
+DeviceBatchSearch::~DeviceBatchSearch() = default;
+
+const ContextPtr& DeviceBatchSearch::context() const noexcept { return m->ctx; }
+const rl::HostBatchSearch& DeviceBatchSearch::host() const noexcept { return *m->host; }
+u32 DeviceBatchSearch::domain() const noexcept { return m->domain; }
+
+std::vector<rl::BatchSearchArray> DeviceBatchSearch::scratch_layout() const
+{
+    using enum rl::DType;
+    const searchk::Config& c = m->c;
+    const i64 B = m->host->config().searches, N = c.N, M = c.M, P = c.P;
+    const bool astar = c.algorithm == static_cast<u32>(bs::Algorithm::Astar);
+    const bool gbfs = c.algorithm == static_cast<u32>(bs::Algorithm::Gbfs);
+    const bool policy = c.scores == static_cast<u32>(bs::Scores::Policy);
+    const bool reduced = !(c.stale || (astar && c.path_costs)) && (!gbfs || policy);
+    std::vector<rl::BatchSearchArray> out;
+    auto add = [&](const char* name, rl::DType d, std::vector<i64> shape)
+    { out.push_back({name, d, std::move(shape), rl::BatchSearchArray::Scope::Scratch}); };
+    add("dev_words", U32, {searchk::k_words});
+    add("dev_steps", U32, {B, searchk::k_step_words});
+    add("dev_want", U32, {B + 1});
+    add("dev_begins", U32, {B + 1});
+    add("dev_flags", U32, {M + 1});
+    add("dev_rank", U32, {M + 1});
+    add("dev_slot", U32, {M});
+    add("dev_node", U32, {M});
+    add("dev_g", F64, {M});
+    if (c.path_costs)
+        add("dev_cost", F64, {M});
+    add("dev_goal", U8, {M});
+    if (reduced)
+    {
+        add("dev_first", U32, {B, N});
+        add("dev_least", U64, {M});
+        add("dev_arg", U32, {M});
+    }
+    add("dev_ids", I32, {P});
+    add("dev_status", U32, {1});
+    add("dev_scan", U8, {static_cast<i64>(m->scan_size)});
+    if (m->numeric != 0 && m->numeric < c.NN)
+        add("dev_wide", U64, {M, static_cast<i64>(c.W + m->numeric)});
+    return out;
+}
+
+bool DeviceBatchSearch::assign_scratch(BatchSearchScratch& d, std::string_view name, void* data)
+{
+#define MYMYR_SCRATCH(field)                                         \
+    if (name == "dev_" #field)                                       \
+    {                                                                \
+        d.d.field = static_cast<decltype(d.d.field)>(data);          \
+        return true;                                                 \
+    }
+    MYMYR_SCRATCH(words)
+    MYMYR_SCRATCH(steps)
+    MYMYR_SCRATCH(want)
+    MYMYR_SCRATCH(begins)
+    MYMYR_SCRATCH(flags)
+    MYMYR_SCRATCH(rank)
+    MYMYR_SCRATCH(slot)
+    MYMYR_SCRATCH(node)
+    MYMYR_SCRATCH(g)
+    MYMYR_SCRATCH(cost)
+    MYMYR_SCRATCH(goal)
+    MYMYR_SCRATCH(first)
+    MYMYR_SCRATCH(least)
+    MYMYR_SCRATCH(arg)
+    MYMYR_SCRATCH(ids)
+    MYMYR_SCRATCH(status)
+    MYMYR_SCRATCH(scan)
+#undef MYMYR_SCRATCH
+    if (name == "dev_wide")
+    {
+        d.wide = static_cast<u64*>(data);
+        return true;
+    }
+    return false;
+}
+
+std::string DeviceBatchSearch::async_unsupported(u64 rows) const
+{
+    return m->expander->async_unsupported(rows, Impl::k_options);
+}
+
+u32 DeviceBatchSearch::chunk_rows(u32 rows) const
+{
+    // a reason that no number of parents removes leaves `rows`; else the largest number of one chunk of views
+    if (rows <= 1 || async_unsupported(rows).empty() || !async_unsupported(1).empty())
+        return rows;
+    u32 lo = 1, hi = rows;  // lo runs, hi does not
+    while (hi - lo > 1)
+    {
+        const u32 mid = lo + (hi - lo) / 2;
+        (async_unsupported(mid).empty() ? lo : hi) = mid;
+    }
+    return lo;
+}
+
+void DeviceBatchSearch::init(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* task_ids,
+                             rl::StateBatchView starts, const rl::RowGoalMasks* goals, cudaStream_t s)
+{
+    Impl& I = *m;
+    const WaitScope scope("BatchSearch.reset", "the start states");
+    const u32 n = a.searches, W = I.c.W, R = I.c.R;
+    const rl::BatchSearchStarts from = I.host->starts(n, task_ids, starts, goals, a.pad_instance);
+    for (u32 b = 0; b < n; ++b)
+        if (I.suite->domain_of(static_cast<u32>(task_ids[b])) != I.domain)
+            throw std::invalid_argument("mymyr: BatchSearch: an instance of another domain");
+
+    // one upload: the u64 arrays, then the f64, then the 32-bit words
+    std::vector<u64> wide(usize{n} * (R + 2 * usize{W} + 3));
+    std::vector<u32> narrow(usize{n} * 5);
+    u64* rows = wide.data();
+    u64* pos = rows + usize{n} * R;
+    u64* neg = pos + usize{n} * W;
+    u64* hash = neg + usize{n} * W;
+    u64* g = hash + n;
+    u64* path_cost = g + n;
+    std::copy(from.rows.begin(), from.rows.end(), rows);
+    std::copy(from.goal_pos.begin(), from.goal_pos.end(), pos);
+    std::copy(from.goal_neg.begin(), from.goal_neg.end(), neg);
+    for (u32 b = 0; b < n; ++b)
+    {
+        const rl::BatchSearchStart& x = from.searches[b];
+        hash[b] = x.hash;
+        std::memcpy(g + b, &x.g, sizeof(f64));
+        std::memcpy(path_cost + b, &x.path_cost, sizeof(f64));
+        narrow[b] = static_cast<u32>(task_ids[b]);
+        narrow[usize{n} + b] = x.status;
+        narrow[usize{n} * 2 + b] = static_cast<u32>(x.goal_node);
+        narrow[usize{n} * 3 + b] = x.pending;
+        narrow[usize{n} * 4 + b] = x.flags;
+    }
+
+    DeviceGuard guard(I.ctx->device());
+    DeviceBuffer up(I.ctx, wide.size() * sizeof(u64) + narrow.size() * sizeof(u32), s);
+    u64* dwide = static_cast<u64*>(up.data());
+    u32* dnarrow = reinterpret_cast<u32*>(dwide + wide.size());
+    const HostWait wait("the upload of the start states");  // (pageable sources)
+    wait.copy(dwide, wide.data(), wide.size() * sizeof(u64), cudaMemcpyHostToDevice, s);
+    wait.copy(dnarrow, narrow.data(), narrow.size() * sizeof(u32), cudaMemcpyHostToDevice, s);
+    wait.stream(s);
+    searchk::Starts in;
+    in.rows = dwide;
+    in.goal_pos = dwide + (pos - wide.data());
+    in.goal_neg = dwide + (neg - wide.data());
+    in.hash = dwide + (hash - wide.data());
+    in.g = reinterpret_cast<const f64*>(dwide + (g - wide.data()));
+    in.path_cost = reinterpret_cast<const f64*>(dwide + (path_cost - wide.data()));
+    in.task_ids = reinterpret_cast<const i32*>(dnarrow);
+    in.status = dnarrow + n;
+    in.goal_node = reinterpret_cast<const i32*>(dnarrow + usize{n} * 2);
+    in.pending = dnarrow + usize{n} * 3;
+    in.flags = dnarrow + usize{n} * 4;
+    in.has_goals = from.has_goals;
+    Impl::ran(searchk::launch_init(I.args(a, d), in, s));
+}
+
+void DeviceBatchSearch::advance(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, bool goals,
+                                cudaStream_t s)
+{
+    Impl& I = *m;
+    DeviceGuard guard(I.ctx->device());
+    I.expander->set_stream(s);
+    const searchk::Args x = I.args(a, d);
+    I.before(x, s);
+    rl::Expansion out = I.successors(x, d, goals);
+    I.expander->expand_async(I.parents(x, I.c.P), d.d.ids, out, d.d.status, Impl::k_options,
+                             d.d.words + searchk::k_used);
+    I.after(x, d, s);
+}
+
+void DeviceBatchSearch::advance_sync(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, bool goals,
+                                     cudaStream_t s)
+{
+    Impl& I = *m;
+    const WaitScope scope("BatchSearch.step", "the number of successors");
+    DeviceGuard guard(I.ctx->device());
+    I.expander->set_stream(s);
+    const searchk::Args x = I.args(a, d);
+    I.before(x, s);
+    u32 used = 0;
+    {
+        const HostWait wait("the number of parents");
+        wait.copy(&used, d.d.words + searchk::k_used, sizeof(u32), cudaMemcpyDeviceToHost, s);
+        wait.stream(s);
+    }
+    if (used)
+    {
+        rl::Expansion out = I.successors(x, d, goals);
+        I.expander->count(I.parents(x, used), d.d.ids, Impl::k_options);
+        I.expander->write(out);
+    }
+    else
+        Impl::ran(searchk::launch_no_rows(x, s));
+    I.after(x, d, s);
+}
+
+void DeviceBatchSearch::supply(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const f32* values,
+                               const i64* overflow, cudaStream_t s)
+{
+    Impl& I = *m;
+    DeviceGuard guard(I.ctx->device());
+    const searchk::Args x = I.args(a, d);
+    if (overflow)
+        Impl::ran(searchk::launch_halt(x, overflow, s));
+    if (I.c.scores == static_cast<u32>(bs::Scores::State))
+        Impl::ran(searchk::launch_supply_state(x, values, s));
+    else
+        Impl::ran(searchk::launch_apply(x, values, s));
+    Impl::ran(searchk::launch_count_running(x, s));
+}
+
+void DeviceBatchSearch::paths(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* node, u32 steps,
+                              i32* schema, i32* binding, i32* index, i32* length, cudaStream_t s)
+{
+    Impl& I = *m;
+    DeviceGuard guard(I.ctx->device());
+    if (a.searches)
+        Impl::ran(searchk::launch_paths(I.args(a, d), node, steps, schema, binding, index, length, s));
+}
+}  // namespace mymyr::cuda
