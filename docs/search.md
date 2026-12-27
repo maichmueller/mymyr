@@ -872,3 +872,99 @@ for other in (from_space, expanded):
 A horizon's graph lists its edges in a canonical order (by destination node, then action schema and objects), so a view
 that comes from a space, from an expansion or from a search's own bookkeeping gives the same batch whatever order its
 edges are in.
+
+## Searches in a batch
+
+`rl.BatchSearch` runs many searches at once, over the instances of a table or suite, and calls a function of
+yours once per step for the values of all of them: one call of a model sees the states of a thousand searches, and no
+search is a Python object. It runs on the host and takes and returns NumPy arrays.
+
+```python
+import numpy as np
+import mymyr
+from mymyr import rl, search
+
+blocks = "tests/data/pddl/blocks"
+tasks = [mymyr.Task.from_pddl(f"{blocks}/domain.pddl", f"{blocks}/{name}.pddl")
+         for name in ("smedium", "probBLOCKS-8-0")]
+table = rl.TaskTable(tasks)
+goal_count = rl.RowHeuristic(table, "goal_count")
+
+batch = rl.BatchSearch(table, "gbfs", searches=64, width=4, max_states=5000)
+ids = np.arange(64, dtype=np.int32) % len(table)  # the instance of each search
+result = batch.run(lambda b: goal_count(b.states, b.task_ids).value, task_ids=ids)
+result.check()                                    # raises for a search that failed
+assert (result.status == result.SOLVED).all()
+plans = result.plans()                            # one list of actions per search
+
+# a search of the batch is the search of mymyr.search with the same options and evaluator
+alone = search.gbfs(tasks[0], heuristic="goal_count", lazy=False, expansion_batch=4, max_states=5000)
+assert [str(a) for a in plans[0]] == [str(a) for a in alone.plan]
+assert (result.expanded[0], result.generated[0], result.states[0]) == (
+    alone.stats.expanded, alone.stats.generated, alone.stats.states)
+```
+
+The algorithms are `"beam"` (`width` is the beam width), `"gbfs"` and `"astar"` (`width` is the `expansion_batch`;
+`weight=` and `reopen=` as for `search.astar`). `max_states`, `max_expanded` and, for beam search and GBFS, `max_depth`
+bound each search. `states=` of `run` gives other start states and `goals=(goal_pos, goal_neg)` other goals per search,
+as masks over the fluent atoms. The result holds per search the `status` (`result.SOLVED`, `EXHAUSTED`, `OUT_OF_STATES`,
+`UNSOLVABLE`, `FAILED`), `cost`, `expanded`, `generated`, `evaluations`, `reopened`, `states` and `goal_node`;
+`result.plans()` gives the actions of every search (empty where it did not solve its instance), and `result.paths(T)`
+arrays of `T` steps: `schema`, `binding`, `index` (the action's position among the successors) and `length`. The arrays
+hold the actions that the search took, where a plan of beam search or GBFS may name a cheaper action between the same
+two states.
+
+**What the function returns** is chosen by `scores=`:
+
+| `scores=` | the function sees | and returns |
+|---|---|---|
+| `"state"` | the new states that wait for a value | float32 `[E]`: their heuristic values, `inf` for a dead end |
+| `"action"` | the states being expanded, with their successors' actions | float32 `[M]`: the value of the state each action leads to |
+| `"policy"` | the same | float32 `[M]`: a log-probability per action |
+
+With `"action"` a state keeps the value of the action that reached it first. With `"policy"` a search minimizes the sum
+of `-log p` along a path: beam search keeps the `width` most probable paths and `"gbfs"` expands the most probable open
+state first; action costs are only added up for `result.cost`, and `"astar"` is refused. A state value costs one graph
+of the model per new state, an action value one per expanded state: prefer `"action"` when the model is the
+bottleneck.
+
+The function gets an `rl.SearchBatch`. With an `observation` encoder (over a suite one per domain)
+`batch.obs` is the encoding of the rows, with `scores="action"` or `"policy"` together with their actions, which
+`batch.actions` lists as [`rl.ActionRows`](rl.md). `batch.scores_of_targets(values)` turns the values of the target
+slots of a policy head into one value per action row. The arrays have the same shapes on every call; only the first
+`batch.count[0]` rows are live.
+
+```python
+from mymyr import encoding
+
+encoder = encoding.FlatRelationEncoder(table, targets=("action",))
+
+
+def policy(b):
+    """A stand-in for a trained model: the same probability for every action of a state."""
+    logits = b.scores_of_targets(np.zeros(len(b.obs.target_entity), np.float32))
+    logits[logits == -np.inf] = 0.0               # actions without a target of their own
+    return rl.segment_log_softmax(logits, b.actions.offsets)
+
+
+batch = rl.BatchSearch(table, "beam", searches=2, width=64, max_states=2000, scores="policy", observation=encoder)
+result = batch.run(policy, task_ids=[0, 1])
+assert (result.evaluations > 0).all()
+```
+
+**Capacities.** A step expands at most `parents` states and `successors` successor rows and values at most
+`evaluations` states; what does not fit waits for the next step, so they change the number of steps and nothing about
+the results. All arrays are allocated by the constructor (`batch.nbytes`). A state with more than `successors`
+successors fails its search. An observation that does not fit `obs_capacities` (by default the encoder's
+`capacity_bounds`) raises ValueError; set larger capacities and go on with `batch.step`.
+
+**Differences to the searches of `mymyr.search`.** With the values of states, status, plan, cost and counts are those of
+`search.beam`, `search.gbfs(lazy=False)` or `search.astar(lazy=False)` with the same options. The batch has no lazy
+searches, preferred operators, path-dependent heuristics, cost bounds, time or memory limits, observers or goal
+conditions other than masks. A state with more successors than a search's table has room for (at least `max(max_states,
+4096)`) fails the search unless they fill `max_states`. `costs="unit"` counts every action as 1, while `costs=` of the
+searches above chooses the costs of their heuristic only; `costs="auto"`, the default, takes the action costs of the
+task, and refuses costs that depend on the state.
+
+In a training loop that owns the steps, `batch.reset(task_ids)`, `batch.step(fn)` while `batch.running`, and
+`batch.result()` do what `run` does.

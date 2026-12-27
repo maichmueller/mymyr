@@ -2250,6 +2250,13 @@ report = evaluate(test_table, lambda obs, key: jnp.maximum(obs.count.astype(jnp.
 assert report.outcome.shape == (1, 1)
 ```
 
+## Searches in a batch
+
+`rl.BatchSearch(table, "beam" | "gbfs" | "astar", searches=B, ...)` runs B searches at once on the host and calls a
+function once per step for the values of all of them: heuristic values of new states, or action values or
+log-probabilities over the successors of the expanded states, with the encodings of an observation encoder. See
+[`search.md`](search.md#searches-in-a-batch).
+
 ## Policy helpers over action sets
 
 The states of a batch have different numbers of actions, so a policy's scores are one flat array with CSR offsets, as

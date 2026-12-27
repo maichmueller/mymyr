@@ -7,6 +7,9 @@ the library as it is.
 
 ### What is new
 
+- [`rl.BatchSearch`](search.md#searches-in-a-batch): many beam, greedy best-first and weighted A* searches at once on
+  the host, with one call of your function per step for the values of all of them (heuristic values of states, action
+  values or a policy), over the instances of a table or suite, with NumPy arrays.
 - [`rl.RowHeuristic.perfect(table, spaces)`](heuristics.md#goal-distances-of-state-spaces): the goal distance of every
   row's state in the state space of its instance, over host or device state spaces, for NumPy, torch and JAX on the CPU
   and on CUDA.
