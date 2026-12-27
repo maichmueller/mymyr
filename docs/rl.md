@@ -2190,19 +2190,28 @@ exact sizes, so `obs_capacities` is for torch and JAX. In JAX, encoded observati
 observation that exceeds them raises ValueError. The options that `evaluate` chooses itself (`autoreset`, `sampler`,
 `task_ids`) are refused.
 
+The NumPy loop and the other two take [`track_visited`](#revisit-avoidance): with `obs_actions` and an encoder that
+lists targets, `obs.action_visited` marks the actions whose successor the episode has visited. For an
+[external input](#rollout-inputs-of-relation-definitions), NumPy and torch read the arrays of `ExternalInput(value)`;
+`mymyr.rl.jax.evaluate` takes them as `inputs=`, the same in every step, row `i` for environment `i`, whatever pair
+that environment runs.
+
 **The result**, an `Evaluation`, holds NumPy arrays `[instances, episodes]`: `outcome` ([`rl.Outcome`](#episode-records)),
-`steps`, `returns` and `cost` (the [action costs](#action-costs) of the episode; `costs=False` for an objective that
-environments refuse, which leaves NaN). A pair that starts in a goal is solved with an empty plan; dead ends and the
+`steps`, `returns` and `cost` (the sum of the episode's [action costs](#action-costs); `costs=False` for an objective
+that environments refuse, which leaves NaN). The cost that the [searches](search.md) report for a plan also counts the
+value of the metric or of `total-cost` in the initial state: `initial_cost[instance] + cost[instance, episode]`, where
+`initial_cost` is float64 `[instances]`, 0 without such a value. A pair that starts in a goal is solved with an empty plan; dead ends and the
 step limit `max_steps`, one or one per instance, end an episode as in the [episode records](#episode-records).
 
 - `plan(instance, episode=0)`: the actions of the episode that moved. `validate()` replays the plan of every solved pair
   with [`search.validate_plan`](search.md#validating-plans) and raises if one is not valid or costs something else than
-  `cost` says, to float32 precision.
+  `initial_cost + cost` says, to float32 precision.
 - `coverage`, the fraction of solved pairs; `solved`, per instance whether any episode solved it.
-- `score(reference)`: the IPC satisficing score per instance. `reference` holds the cost of a known plan per instance,
-  NaN where none is known. The best cost of an instance is the smallest of the reference and its solved episodes; a
-  solved episode scores the best cost divided by its own (1 if both are 0), an unsolved one 0, and an instance the mean
-  over its episodes. `score(reference).sum()` is the score of the set.
+- `score(reference)`: the IPC satisficing score per instance. `reference` holds the cost of a known plan per instance
+  as the searches report it, NaN where none is known, and the cost of a solved episode is `initial_cost + cost`. The
+  best cost of an instance is the smallest of the reference and its solved episodes; a solved episode scores the best
+  cost divided by its own (1 if its own is no larger to float32 precision, so also if both are 0), an unsolved one 0,
+  and an instance the mean over its episodes. `score(reference).sum()` is the score of the set.
 - `seconds`, `env_steps` (the steps of all episodes together), `str(result)` for a summary, `as_dict()` for logging;
   the result pickles.
 

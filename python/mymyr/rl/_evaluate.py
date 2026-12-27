@@ -44,14 +44,20 @@ class Evaluation:
     """The result of :func:`mymyr.rl.evaluate` and its torch and JAX forms: every pair (instance, episode) once.
 
     ``outcome`` (uint8, :class:`mymyr.rl.Outcome`), ``steps`` (int32), ``returns`` (float32) and ``cost`` (float32, NaN
-    with ``costs=False``) are NumPy arrays ``[instances, episodes]``. A solved pair's ``outcome`` is ``Outcome.GOAL``;
+    with ``costs=False``) are NumPy arrays ``[instances, episodes]``. ``cost`` is the sum of the episode's step costs.
+    The plan cost that :mod:`mymyr.search` reports also has the objective's value in the initial state (the value of the
+    metric or of ``total-cost``; 0 without one): it is ``initial_cost[i] + cost[i, e]``, with ``initial_cost`` float64
+    ``[instances]`` (NaN with ``costs=False``). A solved pair's ``outcome`` is ``Outcome.GOAL``;
     ``steps`` counts the steps of the episode, those of actions that did not move included (:meth:`plan` holds the
     moves). ``seconds`` is the wall time of the evaluation and ``env_steps`` the steps of all episodes together."""
 
     def __init__(self, table: Any, outcome: np.ndarray, steps: np.ndarray, returns: np.ndarray, cost: np.ndarray,
-                 offsets: np.ndarray, schema: np.ndarray, binding: np.ndarray, seconds: float) -> None:
+                 initial_cost: np.ndarray, magnitude: np.ndarray, offsets: np.ndarray, schema: np.ndarray,
+                 binding: np.ndarray, seconds: float) -> None:
         self.table = table
         self.outcome, self.steps, self.returns, self.cost = outcome, steps, returns, cost
+        self.initial_cost = initial_cost
+        self._magnitude = magnitude  # [instances, episodes]: the sum of the absolute step costs
         self._offsets, self._schema, self._binding = offsets, schema, binding
         self.seconds = float(seconds)
 
@@ -90,7 +96,7 @@ class Evaluation:
 
     def validate(self) -> None:
         """Replays the plan of every solved pair with :func:`mymyr.search.validate_plan`; ValueError if one is not valid
-        or costs something else than ``cost`` says (to float32 precision)."""
+        or costs something else than ``initial_cost`` and ``cost`` say (to float32 precision)."""
         from mymyr import search
 
         for i, e in np.argwhere(self.outcome == Outcome.GOAL):
@@ -98,31 +104,36 @@ class Evaluation:
             if not check:
                 raise ValueError(f"mymyr: Evaluation.validate: the plan of pair ({i}, {e}) is not valid: "
                                  f"{check.message}")
-            cost = float(self.cost[i, e])
-            if not np.isnan(cost) and not np.isclose(np.float32(check.cost), np.float32(cost), rtol=1e-5, atol=1e-5):
+            cost = float(self.initial_cost[i]) + float(self.cost[i, e])
+            # the step costs are float32, and so is their sum
+            tolerance = 1e-5 + 1e-6 * abs(check.cost) + 2.0**-23 * float(self._magnitude[i, e])
+            if not np.isnan(cost) and not abs(check.cost - cost) <= tolerance:
                 raise ValueError(f"mymyr: Evaluation.validate: the plan of pair ({i}, {e}) costs {check.cost}, not "
                                  f"{cost}")
 
     def score(self, reference: Any) -> np.ndarray:
         """The IPC satisficing score per instance, float64 [instances], each in [0, 1]; its sum is the score of the set.
 
-        ``reference`` [instances]: the cost of a known plan per instance, NaN where none is known. The best cost of an
+        ``reference`` [instances]: the cost of a known plan per instance, as :mod:`mymyr.search` reports it, NaN where
+        none is known. The cost of a solved episode is that of its plan, ``initial_cost + cost``. The best cost of an
         instance is the smallest of the reference and of the solved episodes. A solved episode scores the best cost
-        divided by its own (1 if both are 0), an unsolved one 0, and an instance the mean over its episodes. ValueError
-        for negative costs, for a reference of another shape and without costs (``costs=False``)."""
+        divided by its own (1 if its cost is no larger to float32 precision, so also if both are 0), an unsolved one 0,
+        and an instance the mean over its episodes. ValueError for negative plan costs, for a reference of another shape
+        and where a solved episode has no cost (``costs=False``, or a metric without a value)."""
         reference = np.asarray(reference, np.float64)
         if reference.shape != (self.num_instances,):
             raise ValueError(f"mymyr: Evaluation.score: reference must have shape [{self.num_instances}], not "
                              f"{list(reference.shape)}")
         solved = self.outcome == Outcome.GOAL
-        cost = np.where(solved, self.cost.astype(np.float64), np.inf)
-        if solved.any() and np.isnan(self.cost[solved]).any():
-            raise ValueError("mymyr: Evaluation.score needs the costs: evaluate with costs=True")
+        cost = np.where(solved, self.initial_cost[:, None] + self.cost.astype(np.float64), np.inf)
+        if np.isnan(cost).any():
+            raise ValueError("mymyr: Evaluation.score needs the costs of the solved episodes: evaluate with costs=True "
+                             "(a metric that divides by 0 has none)")
         if (cost < 0).any() or (reference < 0).any():
             raise ValueError("mymyr: Evaluation.score: costs must not be negative")
         best = np.fmin(np.where(np.isnan(reference), np.inf, reference), cost.min(1))[:, None]
         with np.errstate(invalid="ignore", divide="ignore"):
-            share = np.where(cost <= best, 1.0, best / cost)
+            share = np.where(cost.astype(np.float32) <= best.astype(np.float32), 1.0, best / cost)
         return np.where(solved, share, 0.0).mean(1)
 
     def as_dict(self) -> dict[str, Any]:
@@ -188,7 +199,9 @@ class Pairs:
         self.outcome = np.zeros(self.count, np.uint8)
         self.steps = np.zeros(self.count, np.int32)
         self.returns = np.zeros(self.count, np.float32)
-        self.cost = np.full(self.count, 0.0 if self.costs else np.nan, np.float32)
+        # the step costs, summed here in float64: a float32 running sum drifts over long episodes
+        self.cost = np.full(self.count, 0.0 if self.costs else np.nan, np.float64)
+        self.magnitude = np.zeros(self.count, np.float64)
         self.finished = 0
         self._moves: list[tuple] = []
 
@@ -198,7 +211,7 @@ class Pairs:
 
     def add(self, records: np.ndarray) -> None:
         """Takes the records [K, N, COLUMNS + label_width] of K steps, in step order."""
-        rows = records.reshape(-1, records.shape[-1])
+        rows = np.ascontiguousarray(records.reshape(-1, records.shape[-1]))
         rows = rows[rows[:, PAIR] >= 0]
         if rows[:, OVERFLOW].any():
             raise ValueError("mymyr: evaluate: an observation exceeded obs_capacities and was all zero for the policy; "
@@ -210,8 +223,10 @@ class Pairs:
         self.outcome[pair] = ended[:, OUTCOME]
         self.steps[pair] = ended[:, STEPS]
         self.returns[pair] = ended[:, RETURN].view(np.float32) if len(ended) else 0
-        if self.costs and len(ended):
-            self.cost[pair] = ended[:, COST].view(np.float32)
+        if self.costs and len(rows):
+            step_cost = rows[:, COST].view(np.float32).astype(np.float64)
+            np.add.at(self.cost, rows[:, PAIR], step_cost)
+            np.add.at(self.magnitude, rows[:, PAIR], np.abs(step_cost))
         self.finished += len(ended)
 
     def result(self, label_width: int) -> Evaluation:
@@ -223,9 +238,16 @@ class Pairs:
         offsets = np.zeros(self.count + 1, np.int64)
         np.cumsum(np.bincount(pairs, minlength=self.count), out=offsets[1:])
         shape = (self.instances, self.episodes)
+        initial = np.full(self.instances, np.nan)
+        if self.costs:
+            from mymyr import search
+
+            # the empty plan's cost is the objective's value in the initial state
+            initial[:] = [search.validate_plan(task, []).cost for task in self.table.tasks]
         return Evaluation(self.table, self.outcome.reshape(shape), self.steps.reshape(shape),
-                          self.returns.reshape(shape), self.cost.reshape(shape), offsets, schema[order],
-                          binding[order], time.perf_counter() - self.start)
+                          self.returns.reshape(shape), self.cost.reshape(shape).astype(np.float32), initial,
+                          self.magnitude.reshape(shape), offsets, schema[order], binding[order],
+                          time.perf_counter() - self.start)
 
 
 def _actions(acted: Any, n: int) -> np.ndarray:
@@ -237,6 +259,63 @@ def _actions(acted: Any, n: int) -> np.ndarray:
         raise ValueError(f"mymyr: evaluate: the policy's actions must be integers [{n}], not "
                          f"{actions.dtype} {list(actions.shape)}")
     return actions.astype(np.int64)
+
+
+def _checked_encoders(table: Any, observation: Any, actions: bool) -> list:
+    """The encoders of ``observation``, one per domain, checked as the torch and JAX environments check them."""
+    from mymyr._core._encoding import FlatRelationEncoder
+    from mymyr.rl import TaskSuite
+
+    suite = isinstance(table, TaskSuite) and table.num_domains > 1
+    tables = list(table.tables) if suite else [table.tables[0] if isinstance(table, TaskSuite) else table]
+    encoders = list(getattr(observation, "encoders", None) or [observation])
+    if len(encoders) != len(tables):
+        raise ValueError(f"mymyr: observation needs {len(tables)} encoders, one per domain of the environments' "
+                         f"{'suite' if suite else 'table'}, got {len(encoders)}")
+    for d, (encoder, t) in enumerate(zip(encoders, tables, strict=True)):
+        if not isinstance(encoder, FlatRelationEncoder):
+            raise TypeError(f"mymyr: observation must be a FlatRelationEncoder or a SimpleEncoder (or one per "
+                            f"domain), not {type(encoder).__name__}")
+        if encoder.table_fingerprint != t.fingerprint:
+            where = f"domain {d} of the suite" if suite else "the environments' table"
+            raise ValueError(f"mymyr: observation: encoder {d} encodes another table than {where} (encode the table "
+                             "the environments run on)")
+    if actions and not all(e.reads_actions for e in encoders):
+        raise ValueError("mymyr: obs_actions needs an encoder that reads the actions (include_actions=True)")
+    return encoders
+
+
+def _suite_expansions(observation: Any, states: np.ndarray, task_ids: np.ndarray, options: Mapping[str, Any]) -> dict:
+    """The expansion of each domain's rows over the domain's table, for the domains that have rows."""
+    from mymyr import rl
+    from mymyr._suite import _Split, _take
+
+    suite = observation.suite
+    return {d: rl.expand(suite.tables[d], _take(states, idx, suite.tables[d].words, "states"), local.astype(np.int32),
+                         **options)
+            for d, idx, local in _Split(suite, task_ids, len(states)).parts}
+
+
+def _targets_visited(batch: Any, rows: Any, tables: Any, owner: Optional[np.ndarray]) -> np.ndarray:
+    """Whether the successor of each target of a batch (bool [targets]; False for a target that is not an action) is in
+    the visited table of its environment (``tables``: a snapshot of the pool): graph g is environment ``owner[g]``
+    (None: g)."""
+    from mymyr import rl
+    from mymyr.encoding import action_rows
+
+    if batch.implicit_entities:  # no action entities
+        return np.zeros(0, np.bool_)
+    out = np.zeros(len(batch.target_entity), np.bool_)
+    if not len(rows.parent):
+        return out
+    row = np.asarray(action_rows(batch, rows))
+    listed = np.flatnonzero(row >= 0)
+    env = np.asarray(rows.parent)[row[listed]]
+    if owner is not None:
+        env = np.asarray(owner)[env]
+    out[listed] = rl.visited_mask(np.asarray(tables.arrays["visited"]), np.asarray(tables.arrays["visited_count"]),
+                                  np.asarray(rows.succ_hash)[row[listed]], np.ascontiguousarray(env, np.int32))
+    return out
 
 
 def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation], Any]], *, episodes: int = 1,
@@ -253,14 +332,15 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
     ``max_steps``: the steps of an episode, one limit or one per instance. ``observation``: an encoder of the table
     (``FlatRelationEncoder``; a ``SuiteEncoder`` over a suite), whose encoding of the rows is ``obs.encoding``, with
     the goal relations from the goal masks of ``goals=True``; ``obs_actions`` adds the actions of the states, and
-    ``obs_drop_noops`` leaves out those that change nothing; ``obs_inputs`` attaches input providers. ``costs=False``
+    ``obs_drop_noops`` leaves out those that change nothing (with ``track_visited`` and an encoder that lists targets,
+    ``obs.action_visited`` marks the actions whose successor was visited); ``obs_inputs`` attaches input providers. ``costs=False``
     records no costs, for objectives that environments refuse. Further ``options`` are those of ``CpuEnvPool``.
 
     The results do not depend on ``num_envs`` for a policy without randomness. See
     ``docs/rl.md``, "Evaluating a policy"."""
     from mymyr import rl
 
-    for name in ("actions", "framework", "words", "obs_capacities", "track_visited"):
+    for name in ("actions", "framework", "words", "obs_capacities"):
         if name in options:
             raise ValueError(f"mymyr: evaluate: the NumPy loop does not take {name}; mymyr.rl.torch.evaluate takes the "
                              "options of a BatchedEnv")
@@ -270,7 +350,7 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
     if observation is not None:
         if isinstance(observation, (list, tuple)):
             raise ValueError("mymyr: evaluate: give one encoder, over a suite a mymyr.encoding.SuiteEncoder")
-        encoders = list(getattr(observation, "encoders", None) or [observation])
+        encoders = _checked_encoders(table, observation, obs_actions)
     elif obs_actions or obs_drop_noops or obs_inputs is not None:
         raise ValueError("mymyr: obs_actions, obs_drop_noops and obs_inputs need an observation encoder")
     if obs_drop_noops and not obs_actions:
@@ -293,11 +373,13 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
             provided = rl.HostInputs(attachments, num_envs=n, words=words, label_width=pool.label_width,
                                      autoreset=False, encoders=encoders, numeric_words=table.numeric_words)
             provided.reset(batch)
+    # as in the other environments: the observations list targets (and so carry action_visited with visited tables)
+    mark_visited = obs_actions and pool.visited_capacity and all(e.has_targets for e in encoders)
     goal_relations = goals and encoders is not None and any(e.reads_goals for e in encoders)
 
     def observe() -> PoolObservation:
         obs = {name: current[name].copy() for name in current}
-        encoding = expansion = inputs = None
+        encoding = expansion = inputs = visited = None
         if encoders is not None:
             given: dict[str, Any] = {}
             if provided is not None:
@@ -306,17 +388,26 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
             if goal_relations:
                 given["goals"] = (obs["goal_pos"], obs["goal_neg"])
             if obs_actions:
-                expand_options = dict(drop_noops=obs_drop_noops, witness_pruning=pool.witness_pruning)
+                expand_options = dict(hashes=True, noops=True, drop_noops=obs_drop_noops,
+                                      witness_pruning=pool.witness_pruning)
                 if hasattr(observation, "encoders"):
-                    given.update(actions=True, **expand_options)
+                    given["actions"] = _suite_expansions(observation, obs["states"], obs["task_ids"], expand_options)
                 else:
-                    expansion = rl.expand(table, obs["states"], obs["task_ids"], hashes=True, noops=True,
-                                          **expand_options)
+                    expansion = rl.expand(table, obs["states"], obs["task_ids"], **expand_options)
                     given["actions"] = expansion
             encoding = observation.encode(obs["states"], obs["task_ids"], **given)
             if obs_actions and hasattr(observation, "encoders"):  # one expansion per domain, None without rows
                 expansion = tuple(encoding.expansions.get(d) for d in range(len(encoders)))
-        return PoolObservation(**obs, encoding=encoding, actions=expansion, inputs=inputs)
+            if mark_visited:
+                tables = pool.snapshot()
+                if hasattr(observation, "encoders"):
+                    visited = tuple(
+                        None if d not in encoding.batches else
+                        _targets_visited(encoding.batches[d], expansion[d], tables, encoding.rows[d])
+                        for d in range(len(encoders)))
+                else:
+                    visited = _targets_visited(encoding, expansion, tables, None)
+        return PoolObservation(**obs, encoding=encoding, actions=expansion, action_visited=visited, inputs=inputs)
 
     pair, waiting = pairs.first.copy(), min(n, pairs.count)
     record = np.empty((1, n, COLUMNS + pool.label_width), np.int32)
@@ -334,7 +425,7 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
         row[:, SCHEMA] = step.schema
         row[:, STEPS] = step.final_steps
         row[:, RETURN] = np.asarray(step.final_return, np.float32).view(np.int32)
-        row[:, COST] = np.asarray(step.final_cost, np.float32).view(np.int32) if costs else 0
+        row[:, COST] = np.asarray(step.cost, np.float32).view(np.int32) if costs else 0
         row[:, OVERFLOW] = 0
         row[:, COLUMNS:] = step.binding
         pairs.add(record)

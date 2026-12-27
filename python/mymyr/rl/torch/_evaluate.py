@@ -66,7 +66,7 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
                     record[:, core.STEPS] = step.final_steps
                     record[:, core.RETURN] = step.final_return.view(torch.int32)
                     if costs:
-                        record[:, core.COST] = step.final_cost.view(torch.int32)
+                        record[:, core.COST] = step.cost.view(torch.int32)
                     record[:, core.COLUMNS:] = step.binding
                     # ended environments take the next pairs, in environment order
                     ended = (step.outcome != 0) & (pair >= 0)

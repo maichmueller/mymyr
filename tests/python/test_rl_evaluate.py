@@ -68,6 +68,52 @@ def numeric():
                                   [PDDL / f"counters/{p}.pddl" for p in ("p01", "p02", "p03-half")])
 
 
+@functools.cache
+def priced_domain():
+    return mymyr.Domain.from_string("""(define (domain priced) (:requirements :strips :action-costs)
+      (:predicates (at ?x) (road ?x ?y)) (:functions (total-cost) (len ?x ?y))
+      (:action go :parameters (?x ?y) :precondition (and (at ?x) (road ?x ?y))
+        :effect (and (at ?y) (not (at ?x)) (increase (total-cost) (len ?x ?y)))))""")
+
+
+def priced_task(places, roads, goal, start):
+    """A walk whose roads are ``(from, to, cost)``, with total-cost ``start`` in the initial state."""
+    init = " ".join(f"(road l{a} l{b}) (= (len l{a} l{b}) {c})" for a, b, c in roads)
+    return mymyr.Task(priced_domain().instantiate_string(
+        f"(define (problem p) (:domain priced) (:objects {' '.join(f'l{i}' for i in range(places))})"
+        f" (:init (= (total-cost) {start}) (at l0) {init}) (:goal (at l{goal})) (:metric minimize (total-cost)))"),
+        atoms="dense")
+
+
+@functools.cache
+def priced():
+    """Two solvable lines and one instance whose goal no road reaches."""
+    return rl.TaskTable([priced_task(4, [(0, 1, 2), (1, 2, 5), (2, 3, 3)], 3, 5),
+                         priced_task(3, [(0, 1, 4), (1, 2, 1)], 2, 7),
+                         priced_task(3, [(0, 1, 6), (1, 0, 2)], 2, 1)])
+
+
+@functools.cache
+def metric_domain():
+    return mymyr.Domain.from_string("""(define (domain measured)
+      (:requirements :strips :typing :negative-preconditions :numeric-fluents)
+      (:types v) (:predicates (done ?x - v)) (:functions (x) (y))
+      (:action a :parameters (?v - v) :precondition (not (done ?v)) :effect (and (done ?v) (increase (x) 3)))
+      (:action b :parameters (?v - v) :precondition (not (done ?v)) :effect (and (done ?v) (decrease (y) 2))))""")
+
+
+def metric_task(metric):
+    """Three things to do, under a metric over the numeric fluents that is not 0 at the start."""
+    return mymyr.Task(metric_domain().instantiate_string(
+        "(define (problem p) (:domain measured) (:objects v0 v1 v2 - v) (:init (= (x) 7) (= (y) 100))"
+        f" (:goal (and (done v0) (done v1) (done v2))) (:metric minimize {metric}))"), atoms="dense")
+
+
+def empty_cost(task):
+    """The objective's value in the initial state: what the empty plan costs."""
+    return search.validate_plan(task, []).cost
+
+
 # ------------------------------------------------------------------------------------------------ the policy
 
 
@@ -163,8 +209,9 @@ def check(result, table, max_steps, episodes):
             assert (result.outcome[i, e], result.steps[i, e]) == (outcome, steps), (i, e)
             assert [str(a) for a in result.plan(i, e)] == [str(a) for a in plan], (i, e)
             assert result.returns[i, e] == (1.0 if outcome == rl.Outcome.GOAL and steps else 0.0)
-            if outcome == rl.Outcome.GOAL:
-                assert result.cost[i, e] == np.float32(search.validate_plan(table.tasks[i], plan).cost)
+            start = empty_cost(table.tasks[i])
+            assert result.initial_cost[i] == start
+            assert result.cost[i, e] == np.float32(search.validate_plan(table.tasks[i], plan).cost - start)
     result.validate()
     assert result.env_steps == episodes * sum(s for _, s, _ in expected)
     assert result.coverage == np.mean([o == rl.Outcome.GOAL for o, _, _ in expected])
@@ -205,7 +252,201 @@ def test_suites(backend):
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_numeric_tasks(backend):
     table = numeric()
-    check(run(backend, table, max_steps=10, num_envs=2, episodes=2), table, 10, 2)
+    result = run(backend, table, max_steps=10, num_envs=2, episodes=2)
+    check(result, table, 10, 2)
+    assert (result.cost != result.steps).any()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_action_costs_with_a_start_value(backend):
+    table = priced()
+    result = run(backend, table, max_steps=6, num_envs=2)
+    check(result, table, 6, 1)
+    np.testing.assert_array_equal(result.initial_cost, [5, 7, 1])
+    np.testing.assert_array_equal(result.cost[:, 0], [10, 5, 24])
+    np.testing.assert_array_equal(result.steps[:, 0], [3, 2, 6])
+    # the references are what the searches report, start value included
+    best = [search.astar(table.tasks[i]).cost for i in (0, 1)]
+    assert best == [15, 12]
+    np.testing.assert_allclose(result.score(best + [np.nan]), [1, 1, 0])
+    np.testing.assert_allclose(result.score([12, 6, np.nan]), [12 / 15, 0.5, 0])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("metric", ["(x)", "(+ (x) (y))", "(/ (x) (y))"])
+def test_state_metrics_with_a_start_value(backend, metric):
+    task = metric_task(metric)
+    result = run(backend, task, max_steps=5)
+    check(result, rl.TaskTable([task]), 5, 1)
+    assert result.coverage == 1 and result.initial_cost[0] != 0
+    plan_cost = search.validate_plan(task, result.plan(0)).cost
+    np.testing.assert_allclose(result.score([plan_cost / 2]), [0.5])
+    np.testing.assert_array_equal(result.score([plan_cost]), [1.0])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("price", ["0.1", "1234.567"])
+def test_long_episodes_with_fractional_costs(backend, price):
+    n = 3000
+    task = priced_task(n + 1, [(i, i + 1, price) for i in range(n)], n, 0)
+    result = run(backend, task, max_steps=n + 1, **({} if backend == "numpy" else dict(chunk=256)))
+    assert result.steps[0, 0] == n
+    result.validate()
+    exact = search.validate_plan(task, result.plan(0)).cost
+    np.testing.assert_allclose(result.cost[0, 0], exact, rtol=1e-6)
+    np.testing.assert_array_equal(result.score([exact]), [1.0])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_encoders_of_other_tables_are_refused(backend):
+    from mymyr import encoding
+
+    evaluate, policy, own = backend_of(backend)
+    a, b = walk_task(4, ring(4), 2), walk_task(4, ring(4), 3)
+    table, other = rl.TaskTable([a, b]), rl.TaskTable([b, a])
+    if backend != "numpy":
+        own = own | dict(obs_capacities=CAPACITIES)
+    for observed, encoder, error, message in [
+        (table, encoding.FlatRelationEncoder(other), ValueError, "another table"),
+        (table, encoding.FlatTransitionEncoder(table), TypeError, "FlatRelationEncoder"),
+        (suite(), encoding.FlatRelationEncoder(blocks_table()), ValueError, "needs 2 encoders"),
+    ]:
+        with pytest.raises(error, match=f"mymyr: .*{message}"):
+            evaluate(observed, policy, max_steps=3, observation=encoder, **own)
+    with pytest.raises(ValueError, match="mymyr: .*include_actions"):
+        evaluate(table, policy, max_steps=3, observation=encoding.FlatRelationEncoder(table, include_actions=False),
+                 obs_actions=True, **own)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_action_columns_of_a_suite(backend):
+    from mymyr import encoding
+
+    evaluate, policy, own = backend_of(backend)
+    table = suite()
+    if backend != "numpy":
+        own = own | dict(obs_capacities=CAPACITIES)
+    seen = []
+
+    def watched(*args):
+        obs = args[0] if backend.startswith("jax") else args[1]
+        rows = [rows for rows in obs.actions if rows is not None]
+        seen.append(all(r.succ_hash is not None and r.noop is not None for r in rows) and bool(rows))
+        return policy(*args)
+
+    evaluate(table, watched, max_steps=3, observation=encoding.SuiteEncoder(table, targets=("action",)),
+             obs_actions=True, **own)
+    assert seen and all(seen)
+
+
+def visited_policy(backend, seen):
+    """A policy that reads ``action_visited``; ``seen(obs)`` is called with the observations of a host loop."""
+    def of(obs):
+        batches = obs.action_visited if isinstance(obs.action_visited, tuple) else (obs.action_visited,)
+        return [b for b in batches if b is not None]
+
+    if backend.startswith("jax"):
+        return lambda obs, key: ((jax_choice(obs.states, obs.count).astype("uint32")
+                                  + sum(b.sum(dtype="uint32") for b in of(obs))) % obs.count).astype("int32")
+
+    def policy(env, obs):
+        seen(obs)
+        total = sum(int(b.sum()) for b in of(obs))
+        if backend == "numpy":
+            return (numpy_choice(obs.states, obs.count) + total) % obs.count.astype(np.int64)
+        return (torch_choice(obs.states, obs.count) + total) % obs.count
+
+    return policy
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("over", ["table", "suite"])
+def test_visited_actions(backend, over):
+    from mymyr import encoding
+
+    evaluate, _, own = backend_of(backend)
+    task = walk_task(7, ring(6), 6)  # the goal is unreachable
+    table = rl.TaskTable([task])
+    if over == "suite":
+        table = rl.TaskSuite([table, blocks_table()])
+        encoder = encoding.SuiteEncoder(table, targets=("action",))
+        limits = [12, 6, 6]
+    else:
+        encoder = encoding.FlatRelationEncoder(table, targets=("action",))
+        limits = 12
+    options = dict(max_steps=limits, num_envs=1, observation=encoder, obs_actions=True, track_visited=True)
+    history, hits = {task.initial_state}, []
+
+    def against_the_history(obs):
+        if int(obs.task_ids[0]) != 0:
+            return
+        words = np.asarray(obs.states if backend == "numpy" else obs.states.cpu().numpy()).view(np.uint64)
+        state = rl.decode(task, words)[0]
+        history.add(state)
+        batch, visited = obs.encoding, obs.action_visited
+        if over == "suite":
+            batch, visited = batch.batches[0], visited[0]
+        columns = batch.as_dict("numpy")
+        successors = task.successors(state)
+        want = [columns["entity_role"][t] == 4 and successors[columns["entity_ref"][t]][1] in history
+                for t in columns["target_entity"]]
+        assert list(np.asarray(visited if backend == "numpy" else visited.cpu())[:len(want)]) == want
+        hits.append(sum(want))
+
+    reference_options = dict(options)
+    if backend != "numpy":
+        options["obs_capacities"] = CAPACITIES
+        own = dict(own)
+    result = evaluate(table, visited_policy(backend, against_the_history if not backend.startswith("torch") or
+                                            own["device"] == "cpu" else lambda obs: None), **options, **own)
+    result.validate()
+    if backend == "numpy":
+        assert sum(hits) > 0
+    else:
+        same(result, rl.evaluate(table, visited_policy("numpy", lambda obs: None), **reference_options))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_external_inputs(backend):
+    from mymyr import encoding
+
+    evaluate, _, own = backend_of(backend)
+    table = walks()
+    spec = encoding.EncodingSpec()
+    events = spec.input.rows("events", keep_last=2)
+    spec.entities("moment", events, fields={"dt": events.field("dt")})
+    encoder = encoding.FlatRelationEncoder(table, spec=spec)
+    count, dt = np.array([1, 2], np.int32), np.arange(4, dtype=np.int32).reshape(2, 2)
+    seen = []
+
+    if backend.startswith("jax"):
+        import jax.numpy as jnp
+
+        arrays = {"count": jnp.asarray(count), "dt": jnp.asarray(dt)}
+        given = dict(obs_inputs={events: rl.ExternalInput()}, inputs={events: arrays})
+
+        def policy(obs, key):
+            seen.append("events" in obs.inputs)
+            return jax_choice(obs.states, obs.count).astype(jnp.int32)
+    else:
+        if backend == "numpy":
+            arrays, choose = {"count": count, "dt": dt}, numpy_choice
+        else:
+            import torch
+
+            arrays = {"count": torch.tensor(count, device=own["device"]), "dt": torch.tensor(dt, device=own["device"])}
+            choose = torch_choice
+        given = dict(obs_inputs={events: rl.ExternalInput(arrays)})
+
+        def policy(env, obs):
+            seen.append("events" in obs.inputs)
+            return choose(obs.states, obs.count)
+
+    if backend != "numpy":
+        given["obs_capacities"] = dict(CAPACITIES, collections={"moment": 16})
+    result = evaluate(table, policy, max_steps=9, num_envs=2, observation=encoder, **given, **own)
+    check(result, table, 9, 1)
+    assert seen and all(seen)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -303,7 +544,7 @@ def test_encoded_observations(backend):
 
 
 def test_numpy_refusals():
-    for name in ("actions", "track_visited", "obs_capacities", "framework"):
+    for name in ("actions", "obs_capacities", "framework"):
         with pytest.raises(ValueError, match=f"mymyr: .*{name}"):
             rl.evaluate(walks(), None, max_steps=4, **{name: 1})
     with pytest.raises(ValueError, match="mymyr: .*observation encoder"):
@@ -359,6 +600,7 @@ def test_score_summary_and_pickle():
     nothing = np.full(len(walks()), np.nan)
     np.testing.assert_array_equal(result.score(nothing), solved.mean(1))
     reference = np.where(solved[:, 0], result.cost[:, 0] / 2, 1.0)
+    np.testing.assert_array_equal(result.initial_cost, 0)
     expected = [0.0 if not s else (1.0 if c == 0 else min(r, c) / c)
                 for s, c, r in zip(solved[:, 0], result.cost[:, 0], reference)]
     np.testing.assert_allclose(result.score(reference), expected)
