@@ -810,8 +810,8 @@ action tuples and no action entities.
 padding. Labels do not name the table they were expanded over: the call checks that they are actions of its rows'
 instances, in canonical order. A definition that reads the states after the actions (`actions.after`) needs them beside
 the labels: an object with `offsets`, `schema`, `binding` and `succ`, the successor state words `[M, W]` of the rows (and
-`derived`, their derived words, where they are at hand). A `status` that is not 0 says that they are not complete. With `capacities` the batch of
-an expansion that overflowed (bit 0) is all zero with `sizes['capacity_overflow']`; host calls without them and host
+`derived`, their derived words, where they are at hand). A `status` that is not 0 says that they are not complete. With
+`capacities` the batch of an expansion that overflowed (bit 0) is all zero with `sizes['capacity_overflow']`; host calls without them and host
 streams raise `ValueError`, and so does every host call with rows of an invalid expansion (bit 1).
 
 Device rows accept a CUDA expansion as `actions=`, its labels in these forms as device tensors, or `expand_flat`'s six

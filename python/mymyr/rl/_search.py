@@ -255,8 +255,8 @@ class BatchSearch:
     A step expands at most ``parents`` states (default min(searches * width, 65536)) and ``successors`` successor rows
     (default max(16 * parents, 65536)) and values at most ``evaluations`` states (default min(16 * parents, 65536)); a
     search whose state has more than ``successors`` successors fails. These capacities and the number and order of the
-    searches change how many steps a search takes and nothing about its result, ``evaluations`` included. ``pool`` (a ``rl.ThreadPool``) runs
-    the searches of a step in parallel. An object is used from one thread at a time."""
+    searches change how many steps a search takes and nothing about its result, ``evaluations`` included. ``pool`` (a
+    ``rl.ThreadPool``) runs the searches of a step in parallel. An object is used from one thread at a time."""
 
     def __init__(self, table: Any, algorithm: str, *, searches: int = 1024, width: int = 64, max_states: int = 32768,
                  scores: str = "state", weight: float = 1.0, reopen: bool = True, max_expanded: Optional[int] = None,

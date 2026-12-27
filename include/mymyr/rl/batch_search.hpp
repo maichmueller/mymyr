@@ -30,8 +30,8 @@
 // the sum of -log p along a path. A row with a bad value fails the search when its parent's rows are applied. In beam
 // search and GBFS a goal counts as reached whatever the value of the row that reached it.
 //
-// path_cost (beam and GBFS with action costs; policy) is what the plan to a node costs: path_cost of the parent plus the
-// least cost of the rows of the parent's expansion that lead to the node.
+// path_cost (beam and GBFS with action costs; policy) is what the plan to a node costs: path_cost of the parent plus
+// the least cost of the rows of the parent's expansion that lead to the node.
 //
 // Limit. With max_expanded, A* keeps at most max_states replaced open-list entries (stale_g); with more, it can go on
 // where search::astar_eager ends with OutOfStates.

@@ -959,8 +959,8 @@ assert (result.evaluations > 0).all()
 **Capacities.** A step expands at most `parents` states and `successors` successor rows and values at most
 `evaluations` states; what does not fit waits for the next step, so they change the number of steps and nothing about
 the results. The states of a round are valued once all its parents are expanded, as the searches of `mymyr.search` value
-them, so `evaluations` too depends on the search alone. All arrays are allocated by the constructor (`batch.nbytes`). A state with more than `successors`
-successors fails its search. An observation that does not fit `obs_capacities` (by default the encoder's
+them, so `evaluations` too depends on the search alone. All arrays are allocated by the constructor (`batch.nbytes`). A
+state with more than `successors` successors fails its search. An observation that does not fit `obs_capacities` (by default the encoder's
 `capacity_bounds`) raises ValueError; set larger capacities and go on with `batch.step`.
 
 **Differences to the searches of `mymyr.search`.** With the values of states, status, plan, cost and counts are those of
