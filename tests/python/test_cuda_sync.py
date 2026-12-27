@@ -382,9 +382,10 @@ def on_the_suite(c, name, ids):
 
 
 def jax_batch(c):
+    rows, ids = c.jax(c.host), c.jax(c.ids)  # skips the test without JAX
     import mymyr.encoding.jax as ej
 
-    return ej.encode(encoder(c), c.jax(c.host), c.jax(c.ids), capacities=dict(CAPS, graphs=4))
+    return ej.encode(encoder(c), rows, ids, capacities=dict(CAPS, graphs=4))
 
 
 def numpy_jax_batch(c):
