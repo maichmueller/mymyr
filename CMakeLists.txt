@@ -116,6 +116,7 @@ add_library(mymyr_core STATIC
     src/mymyr/rl/device_search.cpp
     # task tables (many instances of one domain) and the CPU env pool
     src/mymyr/rl/task_table.cpp
+    src/mymyr/rl/batch_search.cpp
     src/mymyr/rl/pool.cpp
     # task suites (instances of several domains)
     src/mymyr/rl/task_suite.cpp
