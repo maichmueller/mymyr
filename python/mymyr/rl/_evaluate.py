@@ -25,7 +25,8 @@ class PoolObservation(NamedTuple):
     """What a NumPy policy sees (the fields of ``mymyr.rl.torch.Observation``): the state words (uint64 [N, row_words]),
     the instances and successor counts [N], the per-env goal masks ([N, words], or [N, 0] without ``goals=True``),
     whether the state is a goal [N], with an ``observation`` encoder the encoding of the rows, with ``obs_actions`` the
-    expansion that its action entities stand for, and the input providers' arrays (``obs_inputs``)."""
+    expansion that its action entities stand for (over a suite one per domain, None for a domain without rows), and the
+    input providers' arrays (``obs_inputs``)."""
 
     states: Any
     task_ids: Any
@@ -92,7 +93,7 @@ class Evaluation:
         or costs something else than ``cost`` says (to float32 precision)."""
         from mymyr import search
 
-        for i, e in zip(*np.nonzero(self.outcome == Outcome.GOAL)):
+        for i, e in np.argwhere(self.outcome == Outcome.GOAL):
             check = search.validate_plan(self.table.tasks[int(i)], self.plan(i, e))
             if not check:
                 raise ValueError(f"mymyr: Evaluation.validate: the plan of pair ({i}, {e}) is not valid: "
@@ -313,6 +314,8 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
                                           **expand_options)
                     given["actions"] = expansion
             encoding = observation.encode(obs["states"], obs["task_ids"], **given)
+            if obs_actions and hasattr(observation, "encoders"):  # one expansion per domain, None without rows
+                expansion = tuple(encoding.expansions.get(d) for d in range(len(encoders)))
         return PoolObservation(**obs, encoding=encoding, actions=expansion, inputs=inputs)
 
     pair, waiting = pairs.first.copy(), min(n, pairs.count)

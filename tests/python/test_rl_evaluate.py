@@ -225,14 +225,17 @@ def test_episodes_of_different_lengths_are_not_favoured_by_their_length(backend)
 
 
 def test_every_backend_gives_one_result():
-    table, results = suite(), []
+    table, results, random = suite(), [], []
     for name in BACKENDS:
         try:
-            results.append(run(name, table, max_steps=15, episodes=2))
+            evaluate, _, own = backend_of(name)
         except pytest.skip.Exception:
             continue
-    for other in results[1:]:
+        results.append(run(name, table, max_steps=15, episodes=2))
+        random.append(evaluate(table, None, max_steps=15, episodes=2, num_envs=4, seed=7, **own))
+    for other, drawn in zip(results[1:], random[1:]):
         same(results[0], other)
+        same(random[0], drawn)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -417,6 +420,7 @@ def test_encoded_suites(backend):
     def watched(*args):
         obs = args[0] if backend.startswith("jax") else args[1]
         seen.append(len(obs.encoding.batches))
+        assert len(obs.actions) == 2
         return policy(*args)
 
     check(evaluate(table, watched, observation=encoders, **options, **own), table, 6, 1)
