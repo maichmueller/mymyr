@@ -45,8 +45,8 @@ public:
 
     /// Uploads the groundings of `h` and settles the launch classes (the perfect heuristic: builds the hash tables over
     /// the rows of the state spaces, on the device; device spaces are not copied through the host); waits for the
-    /// upload. Throws std::invalid_argument for an instance whose scratch for one row exceeds h's max_scratch_bytes (the message names
-    /// it).
+    /// upload. Throws std::invalid_argument for an instance whose scratch for one row exceeds h's max_scratch_bytes
+    /// (the message names it).
     RowHeuristics(ContextPtr ctx, std::shared_ptr<const rl::RowHeuristic> h, const Force& force);
     RowHeuristics(ContextPtr ctx, std::shared_ptr<const rl::RowHeuristic> h);
     ~RowHeuristics();

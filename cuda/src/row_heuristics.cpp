@@ -234,6 +234,7 @@ class DeviceDistanceSpace final : public rl::DistanceSpace
 public:
     explicit DeviceDistanceSpace(DeviceStateSpacePtr space) : m_space(std::move(space)) {}
     [[nodiscard]] const TaskPtr& task() const noexcept override { return m_space->task(); }
+    [[nodiscard]] const void* source() const noexcept override { return m_space.get(); }
     [[nodiscard]] bool unit_costs() const noexcept override { return m_space->unit_costs(); }
     [[nodiscard]] datasets::StateSpacePtr host() const override
     {
@@ -382,7 +383,7 @@ void RowHeuristics::Impl::upload_spaces(cudaStream_t s)
     std::vector<Source> sources;
     std::vector<rowh::Distances> records(I);
     std::vector<u32> words(I), slots(I), source_of(I, ~u32{0});
-    // instances with the same space and distances share its arrays
+    // instances with the same space (one object: rl::RowHeuristic::perfect) and distances share its arrays
     std::map<std::pair<const rl::DistanceSpace*, bool>, u32> first;
     for (u32 g = 0; g < I; ++g)
     {
@@ -460,7 +461,8 @@ void RowHeuristics::Impl::upload_spaces(cudaStream_t s)
             // the rows and distances stay on the device
             stream_wait(s, src.device->stream());
             if (row_bytes)
-                check(cudaMemcpyAsync(base + src.rows, src.device->state_words(), row_bytes, cudaMemcpyDeviceToDevice, s),
+                check(cudaMemcpyAsync(base + src.rows, src.device->state_words(), row_bytes,
+                                      cudaMemcpyDeviceToDevice, s),
                       "cudaMemcpyAsync");
             check(rowh::launch_distance_values(src.real ? nullptr : src.device->unit_goal_distances(),
                                                src.real ? src.device->cost_goal_distances() : nullptr, d.n, value, s),

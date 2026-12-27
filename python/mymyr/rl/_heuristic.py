@@ -99,8 +99,9 @@ class RowHeuristic:
         task. The results of :func:`mymyr.datasets.generate_many` (and of :func:`mymyr.cuda.generate_state_spaces`) are
         taken too: a generation that ran out of states or time raises ValueError, an unsolvable one that left no space
         counts as None. A space must be of its instance's task, or of an equal task with the same atom encoding, and
-        the message of the ValueError names the instances whose spaces are not. Keep the states from which no goal is
-        reachable with ``remove_if_unsolvable=False``. A state that is not in the space gets NaN and status 64.
+        the message of the ValueError names the instances whose spaces are not. An instance whose initial state cannot
+        reach a goal has a space only if it was generated with ``remove_if_unsolvable=False``; the states of a space
+        from which no goal is reachable are in it either way. A state that is not in the space gets NaN and status 64.
 
         ``costs`` chooses the distances: ``"real"`` the cost distances, ``"unit"`` the numbers of actions, ``"auto"``
         (default) the former unless a space has unit costs. The distances are those to the goals of the instances'
@@ -148,8 +149,9 @@ class RowHeuristic:
     def __reduce__(self) -> Any:
         if self._kind == "perfect":
             spaces = self._spaces
-            if isinstance(spaces, list):  # a device space pickles as its host copy
-                spaces = [s.to_host() if hasattr(s, "to_host") else s for s in spaces]
+            if isinstance(spaces, list):  # a device space pickles as its host copy, once for all its instances
+                hosts = {id(s): s.to_host() for s in spaces if hasattr(s, "to_host")}
+                spaces = [hosts.get(id(s), s) for s in spaces]
             return (_remake_perfect, (type(self), self._table, spaces, self._options))
         return (_remake, (type(self), self._table, self._kind, self._options))
 

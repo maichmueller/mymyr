@@ -38,8 +38,29 @@ struct Rows
     [[nodiscard]] u64 size() const { return ids.size(); }
     [[nodiscard]] rl::StateBatchView view() const { return {words.data(), size(), W, stride, NN}; }
 
+    /// The rows with `extra` atom words more, set to `fill`: padding, which changes no value.
+    [[nodiscard]] Rows padded(u32 extra, u64 fill = 0x5A5A5A5A5A5A5A5Au) const
+    {
+        Rows r;
+        r.suite = suite;
+        r.spaces = spaces;
+        r.ids = ids;
+        r.W = W + extra;
+        r.NN = NN;
+        r.stride = r.W + NN;
+        for (u64 i = 0; i < size(); ++i)
+        {
+            const u64* row = words.data() + i * stride;
+            r.words.insert(r.words.end(), row, row + W);
+            r.words.insert(r.words.end(), extra, fill);
+            r.words.insert(r.words.end(), row + W, row + stride);
+        }
+        return r;
+    }
+
     /// (value bits, status) of row i under the spaces `with` (null: none for that instance), real or unit distances.
-    [[nodiscard]] std::pair<u32, u8> expected(u64 i, const std::vector<datasets::StateSpacePtr>& with, int costs = 0) const
+    [[nodiscard]] std::pair<u32, u8> expected(u64 i, const std::vector<datasets::StateSpacePtr>& with,
+                                              int costs = 0) const
     {
         const u32 nan = 0x7FC00000u;
         const i32 g = ids[i];
@@ -50,11 +71,12 @@ struct Rows
         const datasets::StateSpace* space = with[static_cast<usize>(g)].get();
         if (!space)
             return {nan, rl::k_row_outside};
+        const u32 atom_words = std::min(W, t.words());  // the words past the instance's are padding
         for (u32 s = 0; s < space->num_states(); ++s)
         {
             const u64* have = space->state_words().data() + u64{s} * space->row_words();
             bool same = true;
-            for (u32 w = 0; w < W; ++w)
+            for (u32 w = 0; w < atom_words; ++w)
                 same = same && row[w] == (w < space->words() ? have[w] : 0);
             for (u32 w = 0; w < t.numeric_words(); ++w)
                 same = same && row[W + w] == have[space->words() + w];

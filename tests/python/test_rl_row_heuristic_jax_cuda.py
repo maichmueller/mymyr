@@ -12,7 +12,7 @@ import mymyr
 from mymyr import rl
 from conftest import no_host_waits
 from heuristic_rows import heuristic_rows, wanted
-from perfect_rows import perfect_rows
+from perfect_rows import padded_rows, perfect_rows
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
@@ -223,3 +223,5 @@ def test_perfect_eager_jitted_mapped_and_scanned_calls(source):
     masks = rl.goal_masks(c.suite, c.ids)
     with pytest.raises(ValueError, match="takes no goal masks"):
         h(words, ids, goals=(gpu(masks[0]), gpu(masks[1])))
+    wide = gpu(padded_rows(c))  # words past the instances' are padding, whatever they hold
+    assert same(h(wide, ids)[0], c.auto) and same(run(wide, ids)[0], c.auto)

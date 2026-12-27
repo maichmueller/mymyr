@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,7 @@ class HostSpace final : public DistanceSpace
 public:
     explicit HostSpace(datasets::StateSpacePtr space) : m_space(std::move(space)) {}
     [[nodiscard]] const TaskPtr& task() const noexcept override { return m_space->task(); }
+    [[nodiscard]] const void* source() const noexcept override { return m_space.get(); }
     [[nodiscard]] bool unit_costs() const noexcept override { return m_space->unit_costs(); }
     [[nodiscard]] datasets::StateSpacePtr host() const override { return m_space; }
 
@@ -192,8 +194,8 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, con
         throw std::invalid_argument("mymyr: RowHeuristic: null table");
     const Kind k = options.kind;
     if (k == Kind::LmCount)
-        throw std::invalid_argument("mymyr: RowHeuristic: the landmark count depends on the path to a state, so rows have "
-                                    "no value of it; use search.Heuristic for it");
+        throw std::invalid_argument("mymyr: RowHeuristic: the landmark count depends on the path to a state, so rows "
+                                    "have no value of it; use search.Heuristic for it");
     if (k != Kind::Max && k != Kind::Add && k != Kind::FF && k != Kind::SetAdditive && k != Kind::H2 &&
         k != Kind::LmCut)
         throw std::invalid_argument(std::string("mymyr: RowHeuristic: kind '") + heuristics::to_string(k) +
@@ -277,9 +279,14 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::perfect(TaskSuitePtr suite, st
         if (spaces[g] && !same_rows(*suite->task(g), *spaces[g]->task()))
             others += (count++ ? ", " : "") + std::to_string(g);
     if (count)
-        throw std::invalid_argument("mymyr: RowHeuristic: the state space of instance" + std::string(count > 1 ? "s " : " ") +
-                                    others + (count > 1 ? " is each" : " is") +
+        throw std::invalid_argument("mymyr: RowHeuristic: the state space of instance" +
+                                    std::string(count > 1 ? "s " : " ") + others + (count > 1 ? " is each" : " is") +
                                     " of another task, or of another atom encoding of it");
+    // one object per space, which downloads and uploads it once
+    std::unordered_map<const void*, DistanceSpacePtr> kept;
+    for (DistanceSpacePtr& space : spaces)
+        if (space)
+            space = kept.try_emplace(space->source(), space).first->second;
     auto impl = std::make_unique<Impl>();
     impl->suite = std::move(suite);
     impl->options.kind = heuristics::Kind::Perfect;
@@ -381,7 +388,8 @@ void RowHeuristic::evaluate(StateBatchView in, const i32* task_ids, const RowGoa
                        else
                        {
                            const i32 d = S->unit_goal_distances()[static_cast<u64>(found)];
-                           value[i] = d == datasets::k_unsolvable_distance ? __builtin_huge_valf() : static_cast<f32>(d);
+                           value[i] = d == datasets::k_unsolvable_distance ? __builtin_huge_valf()
+                                                                           : static_cast<f32>(d);
                        }
                    }
                });

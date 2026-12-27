@@ -702,3 +702,53 @@ TEST(DeviceRowHeuristics, PerfectValuesAreTheGoalDistancesOfHostAndDeviceSpaces)
     cuda::check(cudaGraphExecDestroy(exec), "destroy");
     cuda::check(cudaGraphDestroy(graph), "destroy");
 }
+
+TEST(DeviceRowHeuristics, PerfectDoesNotReadPaddingWords)
+{
+    SKIP_WITHOUT_GPU();
+    const test::distances::Rows clean = test::distances::rows();
+    for (const u32 extra : {1u, 3u})
+    {
+        SCOPED_TRACE(extra);
+        const test::distances::Rows r = clean.padded(extra);
+        std::vector<rl::DistanceSpacePtr> spaces;
+        for (const auto& s : r.spaces)
+            spaces.push_back(rl::distance_space(s));
+        const auto h = rl::RowHeuristic::perfect(r.suite, spaces, H::Costs::Auto, nullptr);
+        const cuda::RowHeuristics d(context(), h);
+        const Device on(d, {r.words, r.ids, r.W, r.stride, r.NN}, nullptr, 0);
+        on.run(d);
+        const Values got = on.values();
+        u64 found = 0;
+        for (u64 i = 0; i < r.size(); ++i)
+        {
+            const auto [value, status] = clean.expected(i, clean.spaces);
+            ASSERT_EQ(got.value[i], value) << "row " << i << " of instance " << r.ids[i];
+            ASSERT_EQ(got.status[i], status) << "row " << i;
+            found += status == 0;
+        }
+        EXPECT_GE(found, r.size() - 300);  // every state of every space
+    }
+}
+
+TEST(DeviceRowHeuristics, PerfectInstancesOfOneSpaceShareItsArrays)
+{
+    SKIP_WITHOUT_GPU();
+    const TaskPtr task = test::distances::pddl_task("gripper", "p02.pddl");
+    cuda::DeviceStateSpaceOptions o;
+    o.space.remove_if_unsolvable = false;
+    const cuda::DeviceStateSpaceResult made = cuda::state_space(context(), task, o);
+    ASSERT_TRUE(made.space);
+    const auto bytes = [&](u32 instances)
+    {
+        const std::vector<TaskPtr> tasks(instances, task);
+        std::vector<rl::DistanceSpacePtr> spaces;
+        for (u32 g = 0; g < instances; ++g)
+            spaces.push_back(cuda::distance_space(made.space));  // a wrapper per instance
+        const auto h = rl::RowHeuristic::perfect(rl::TaskSuite::group(tasks), spaces, H::Costs::Auto, nullptr);
+        return cuda::RowHeuristics(context(), h).device_bytes();
+    };
+    const u64 rows = u64{made.space->num_states()} * made.space->row_words() * sizeof(u64);
+    EXPECT_GT(bytes(1), rows);
+    EXPECT_LT(bytes(8), bytes(1) + 7 * 128);  // each further instance adds its record, no copy of the arrays
+}

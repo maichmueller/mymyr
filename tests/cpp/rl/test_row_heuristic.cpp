@@ -516,3 +516,32 @@ TEST(PerfectRowHeuristic, SpacesThatDoNotFitAndGoalsAreRefused)
     EXPECT_THROW(h->evaluate(r.view(), r.ids.data(), &goals, v.value.data(), v.status.data(), rl::Invalid::Mark),
                  std::invalid_argument);
 }
+
+TEST(PerfectRowHeuristic, PaddingWordsAreNotReadAndInstancesShareASpace)
+{
+    const test::distances::Rows clean = test::distances::rows();
+    const test::distances::Rows r = clean.padded(2);
+    std::vector<rl::DistanceSpacePtr> spaces;
+    for (const auto& s : r.spaces)
+        spaces.push_back(rl::distance_space(s));
+    const auto h = rl::RowHeuristic::perfect(r.suite, spaces, H::Costs::Auto, nullptr);
+    Values v(r.size());
+    h->evaluate(r.view(), r.ids.data(), nullptr, v.value.data(), v.status.data(), rl::Invalid::Mark);
+    u64 found = 0;
+    for (u64 i = 0; i < r.size(); ++i)
+    {
+        const auto [value, status] = clean.expected(i, clean.spaces);
+        ASSERT_EQ(bits_of(v.value[i]), value) << i;
+        ASSERT_EQ(v.status[i], status) << i;
+        found += status == 0;
+    }
+    EXPECT_GE(found, r.size() - 300);  // every state of every space
+
+    // the instances of one space hold one object, however often it was wrapped
+    const TaskPtr& task = r.suite->task(0);
+    const auto twice = rl::RowHeuristic::perfect(
+        rl::TaskSuite::group({task, task}),
+        {rl::distance_space(r.spaces[0]), rl::distance_space(r.spaces[0])}, H::Costs::Auto, nullptr);
+    EXPECT_EQ(twice->space(0).get(), twice->space(1).get());
+    EXPECT_NE(h->space(0).get(), h->space(2).get());
+}

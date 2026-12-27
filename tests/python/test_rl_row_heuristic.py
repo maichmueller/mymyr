@@ -12,7 +12,7 @@ import mymyr
 from mymyr import datasets, rl, search
 from conftest import text_task
 from heuristic_rows import heuristic_rows, wanted
-from perfect_rows import check_values, outside_rows, perfect_rows, roads_problem, roads_task, rows_of
+from perfect_rows import check_values, outside_rows, padded_rows, perfect_rows, roads_problem, roads_task, rows_of
 
 KINDS = ["max", "add", "ff", "set_additive", "h2", "lmcut"]
 
@@ -65,7 +65,12 @@ def test_goals_given_as_masks(kind):
     given = h(c.words, c.ids, goals=(pos, neg))
     assert same(given.status, own.status)
     if kind == "lmcut":  # its ties among goal literals are broken in ascending order under masks, in the goal's without
-        assert same(h(c.words, c.ids, goals=(pos, neg)).value, given.value) and np.isfinite(given.value).any()
+        # as a search values the same goal passed as goal=, a goal of atoms
+        tasks = c.suite.tasks
+        want = [mymyr.search.astar(tasks[g], start=s, heuristic="lmcut", goal=tasks[g].goal_condition, max_expanded=1).initial_h
+                for g, s in zip(c.ids, c.states)]
+        assert same(given.value, np.array(want, np.float64).astype(np.float32))
+        assert not same(given.value, own.value)  # the orders differ in some states of these tasks
     else:
         assert same(given.value, own.value)
     zero = np.zeros((1, c.suite.words), np.uint64)  # one row of masks for every row: the empty goal
@@ -153,6 +158,12 @@ def test_perfect_values_are_the_goal_distances(costs):
         words = rows_of(c.suite, np.asarray(space.arrays()["state_words"]).reshape(space.num_states, -1), task)
         got = h(words, np.full(space.num_states, g, np.int32))
         assert same(got.value, want) and not got.status.any()
+
+
+def test_perfect_does_not_read_padding_words():
+    c = perfect_rows()
+    h = rl.RowHeuristic.perfect(c.suite, c.spaces)
+    check_values(c, *h(padded_rows(c), c.ids))
 
 
 def test_perfect_states_outside_missing_spaces_and_padding():

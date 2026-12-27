@@ -105,6 +105,13 @@ def outside_rows(c, count=40):
     return np.stack(rows), np.asarray(ids, np.int32)
 
 
+def padded_rows(c, extra=3):
+    """The rows with ``extra`` atom words more, all of their bits set in part: padding, which changes no value."""
+    words = c.suite.words
+    fill = np.full((len(c.ids), extra), 0x5A5A5A5A5A5A5A5A, np.uint64)
+    return np.concatenate([c.words[:, :words], fill, c.words[:, words:]], axis=1)
+
+
 def check_values(c, value, status, costs="auto", order=None):
     """``value`` and ``status`` (NumPy) of the rows ``order`` (default all) are the spaces' distances."""
     order = np.arange(len(c.ids)) if order is None else order

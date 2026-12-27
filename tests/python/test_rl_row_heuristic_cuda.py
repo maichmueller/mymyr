@@ -10,7 +10,7 @@ import pytest
 from mymyr import datasets, rl
 from conftest import no_host_waits, text_task
 from heuristic_rows import heuristic_rows, wanted
-from perfect_rows import outside_rows, perfect_rows
+from perfect_rows import outside_rows, padded_rows, perfect_rows
 from row_tasks import in_framework
 
 torch = pytest.importorskip("torch")
@@ -292,3 +292,40 @@ def test_perfect_compiled_and_mapped_calls():
     w, i = words[:n].reshape(4, -1, words.shape[1]), ids[:n].reshape(4, -1)
     value, status = torch.func.vmap(lambda a, b: h(a, b))(w, i)
     assert same(value.reshape(-1), want[:n]) and value.shape == i.shape and status.shape == i.shape
+
+
+@pytest.mark.parametrize("source", ["host", "device"])
+def test_perfect_does_not_read_padding_words(source):
+    c, words, ids, device = perfect()
+    h = rl.RowHeuristic.perfect(c.suite, c.spaces if source == "host" else device)
+    value, status = h(in_framework(padded_rows(c), "torch").cuda(), ids)
+    assert same(value, torch.from_numpy(c.auto.copy())) and not status.any()
+
+
+def test_perfect_instances_of_one_space_share_it():
+    task = perfect_rows().suite.tasks[3]
+    space = cuda.state_space(task, remove_if_unsolvable=False)
+    row = np.asarray(task.encode([task.initial_state])[0]).view(np.int64).reshape(1, -1)
+
+    def use(h, instances):
+        """(device bytes, host waits of a call on host rows) of a heuristic over ``instances`` instances."""
+        ids = np.arange(instances, dtype=np.int32)
+        rows = np.repeat(row, instances, axis=0)
+        h(torch.from_numpy(rows).cuda(), torch.from_numpy(ids).cuda())
+        before = cuda.sync_count()
+        value, _ = h(rows.view(np.uint64), ids)
+        assert len(set(value.tolist())) == 1 and np.isfinite(value).all()
+        return h.counters["device_bytes"], cuda.sync_count() - before
+
+    def heuristic(instances):
+        return rl.RowHeuristic.perfect(rl.TaskTable([task] * instances), [space] * instances)
+
+    bytes_of_one, waits_of_one = use(heuristic(1), 1)
+    rows_bytes = space.num_states * row.shape[1] * 8
+    assert bytes_of_one > rows_bytes and waits_of_one > 0
+    shared = heuristic(8)
+    bytes_of_eight, waits = use(shared, 8)
+    # each further instance adds its record, no copy of the arrays; and the space is downloaded once
+    assert bytes_of_eight < bytes_of_one + 7 * 128 and waits == waits_of_one
+    copy = pickle.loads(pickle.dumps(shared))  # the host copies of a pickle are shared too
+    assert use(copy, 8)[0] == bytes_of_eight

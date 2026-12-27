@@ -31,9 +31,10 @@ __global__ void k_distance_values(const i32* unit, const f64* cost, u32 n, f32* 
         value[i] = unit ? (unit[i] < 0 ? __builtin_huge_valf() : static_cast<f32>(unit[i])) : static_cast<f32>(cost[i]);
 }
 
-/// Whether state `id` of the space is the row: the atom words with those past the shorter of the two zero, and the
-/// numeric words bit for bit.
-__device__ bool same_state(const Distances& d, u32 id, const u64* row, u32 words)
+/// Whether state `id` of the space is the state of the atom words `row` (`words` of them: the row's instance's) and the
+/// numeric words `numbers`: the atom words with those past the shorter of the two zero, and the numeric words bit for
+/// bit.
+__device__ bool same_state(const Distances& d, u32 id, const u64* row, u32 words, const u64* numbers)
 {
     const u64* state = d.rows + u64{id} * d.stride;
     const u32 m = words < d.words ? words : d.words;
@@ -47,7 +48,7 @@ __device__ bool same_state(const Distances& d, u32 id, const u64* row, u32 words
         if (state[w])
             return false;
     for (u32 w = 0; w < d.numeric; ++w)
-        if (row[words + w] != state[d.words + w])
+        if (numbers[w] != state[d.words + w])
             return false;
     return true;
 }
@@ -68,13 +69,16 @@ __global__ void k_distance_rows(Call c)
             status = rl::k_row_outside;
             if (d.n)
             {
-                u32 j = static_cast<u32>(hash::state(row, c.words, row + c.words, d.numeric)) & d.mask;
+                // the atom words past the instance's are padding, never read; the numeric words follow all of them
+                const u32 words = c.instance_words[id];
+                const u64* numbers = row + c.words;
+                u32 j = static_cast<u32>(hash::state(row, words, numbers, d.numeric)) & d.mask;
                 for (;; j = (j + 1) & d.mask)
                 {
                     const u32 v = d.table[j];
                     if (!v)
                         break;
-                    if (same_state(d, v - 1, row, c.words))
+                    if (same_state(d, v - 1, row, words, numbers))
                     {
                         status = 0;
                         value = d.value[v - 1];

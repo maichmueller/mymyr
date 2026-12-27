@@ -37,6 +37,8 @@ class DistanceSpace
 public:
     virtual ~DistanceSpace() = default;
     [[nodiscard]] virtual const TaskPtr& task() const noexcept = 0;
+    /// The space whose distances these are: two objects with the same one are interchangeable.
+    [[nodiscard]] virtual const void* source() const noexcept = 0;
     /// Whether every transition of the space costs 1.
     [[nodiscard]] virtual bool unit_costs() const noexcept = 0;
     /// The space in host memory; a space that lives on a device downloads itself on the first use. Thread-safe.
@@ -67,8 +69,9 @@ public:
     /// The perfect heuristic: the value of a row is the goal distance of its state in spaces[task id], in the space's
     /// cost distances (Costs::Real; Auto unless the space has unit costs) or unit distances. A null space: the rows of
     /// that instance have no value. A space must be of its instance's task, or of an equal task with the same atom
-    /// encoding. Throws std::invalid_argument, naming the instances, for spaces of other tasks, and for another number
-    /// of spaces than the suite has instances.
+    /// encoding. Instances of one space share it: its host copy and its device tables are made once per object.
+    /// Throws std::invalid_argument, naming the instances, for spaces of other tasks, and for another number of spaces
+    /// than the suite has instances.
     static std::shared_ptr<const RowHeuristic> perfect(TaskSuitePtr suite, std::vector<DistanceSpacePtr> spaces,
                                                        heuristics::Costs costs, std::shared_ptr<ThreadPool> pool);
     /// The perfect heuristic over the state spaces of a knowledge base: instance g takes the first of its spaces that
