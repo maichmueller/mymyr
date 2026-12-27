@@ -52,6 +52,7 @@ void bind_rl_jax(nb::module_& parent);
 void bind_rl_ops(nb::module_& parent);
 void bind_rl_rows(nb::module_& parent);
 void bind_rl_rows_jax(nb::module_& parent);
+void bind_rl_search(nb::module_& parent);
 void bind_encoding(nb::module_& parent);
 void bind_encoding_jax(nb::module_& parent);
 void bind_encoding_wl(nb::module_& parent);
@@ -207,6 +208,7 @@ NB_MODULE(_core, m)
     mymyr::python::bind_rl_ops(m);
     mymyr::python::bind_rl_rows(m);
     mymyr::python::bind_rl_rows_jax(m);
+    mymyr::python::bind_rl_search(m);
     mymyr::python::bind_encoding(m);
     mymyr::python::bind_encoding_jax(m);
     mymyr::python::bind_encoding_wl(m);

@@ -153,6 +153,10 @@ heuristics of :class:`mymyr.search.Heuristic` (``max``, ``add``, ``ff``, ``set_a
 ``blind``, as float32 with a status like :func:`row_status`; NumPy arrays, torch tensors and JAX arrays on the CPU and
 on a GPU (valued on the device), and their traces.
 
+Searches in a batch: :class:`BatchSearch` runs many beam, greedy best-first or weighted A* searches at once, in NumPy on
+the host, and calls a function of yours once per step for the values of all of them (heuristic values of states, or
+action values or a policy over the successors of the expanded states).
+
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
 :func:`initial_states`, ``task.device_arrays()``, :func:`decode` (table rows to States) and
@@ -214,6 +218,7 @@ from mymyr.rl._rows import (
     task_domains,
 )
 from mymyr.rl._sampling import InstanceSampler
+from mymyr.rl._search import BatchPaths, BatchSearch, BatchSearchResult, SearchBatch
 from mymyr.rl._state import EnvSnapshot
 from mymyr.rl._segments import (
     PaddedSegments,
@@ -235,6 +240,9 @@ from mymyr.rl._match import DeviceGoalTemplates, MatchResult, match_first
 __all__ = [
     "ActionRows",
     "Attachment",
+    "BatchPaths",
+    "BatchSearch",
+    "BatchSearchResult",
     "CpuEnvPool",
     "ExternalInput",
     "HostInputs",
@@ -289,6 +297,7 @@ __all__ = [
     "RowHeuristic",
     "row_status",
     "schema_masks",
+    "SearchBatch",
     "segment_argmax",
     "segment_entropy",
     "segment_log_softmax",
