@@ -118,7 +118,8 @@ Environments: :mod:`mymyr.rl.torch` (needs torch) has batched planning environme
 RNG of the random policy; :mod:`mymyr.rl.jax` the functional JAX environment; :class:`CpuEnvPool` EnvPool-style
 asynchronous environments on the CPU (send / recv from any number of Python threads). They continue from saved states:
 ``snapshot`` and ``restore`` branch and go back within a program (:class:`EnvSnapshot` for the pool), ``state_dict`` and
-``load_state_dict`` make checkpoints. An observation encoder reads arrays beside the states, the inputs of a relation
+``load_state_dict`` make checkpoints. ``step_path`` of these environments plays a path of actions that a lookahead chose
+and sums up its steps (:class:`PathStep`). An observation encoder reads arrays beside the states, the inputs of a relation
 definition and the state before each row, which the environments keep (:class:`PreviousObservation`,
 :class:`TransitionRecorder`, :class:`ExternalInput`; :class:`HostInputs` for the pool); :func:`encode_inputs` gives the
 keywords with which ``encode`` takes them for stored rows.
@@ -196,6 +197,7 @@ from mymyr.rl._inputs import (
     encode_inputs,
 )
 from mymyr.rl._actions import ActionRows
+from mymyr.rl._paths import PathStep
 from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
 from mymyr.rl._evaluate import Evaluation, PoolObservation, evaluate
 from mymyr.rl._heuristic import HeuristicValues, RowHeuristic
@@ -255,6 +257,7 @@ __all__ = [
     "InstanceSampler",
     "PaddedExpansion",
     "Outcome",
+    "PathStep",
     "PaddedSegments",
     "PoolBatch",
     "PoolObservation",

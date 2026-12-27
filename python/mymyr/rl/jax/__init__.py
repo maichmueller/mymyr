@@ -19,6 +19,8 @@
       state, rewards = jax.lax.scan(body, state, None, length=200)
 
   ``rollout(key, state, steps, policy)`` is that scan with a policy, its outputs stacked in a :class:`Rollout`.
+  ``step_path(state, schema, binding, index, length)`` plays a path of actions per environment, the ones a lookahead
+  chose, and sums up its steps (:class:`PathStep`).
   ``restore(state, source, index=...)`` continues environments from rows of another state (branches of one state,
   environments that go back), ``state_dict`` and ``load_state_dict`` save a state and load it on another device.
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once
@@ -43,6 +45,7 @@ Numeric tasks use the general device environment path.
 """
 
 from .._actions import ActionRows
+from .._paths import PathStep
 from ._env import Env, EnvState, Observation, SuiteObservation, as_words, key_seed
 from ._episodes import EpisodeStats
 from ._evaluate import evaluate
@@ -65,6 +68,7 @@ __all__ = [
     "InputState",
     "Observation",
     "PaddedExpansion",
+    "PathStep",
     "RingState",
     "Rollout",
     "SuiteObservation",

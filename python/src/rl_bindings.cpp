@@ -1580,6 +1580,52 @@ public:
         return wrap(std::move(b));
     }
 
+    /// CpuEnvPool.step_path: a mymyr.rl.PathStep in the pool's framework.
+    nb::object step_path(nb::handle index, nb::handle length, nb::handle env_ids, nb::handle gamma,
+                         nb::handle next_task_ids, bool final, nb::handle inputs)
+    {
+        PoolArgs a;
+        const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
+        const i32* next = import_task_ids(next_task_ids, a.n, m_ref.suite->size(), a.next_copy, a.next_keep,
+                                          "next_task_ids", m_ref.suite->noun());
+        const nb::module_ paths = nb::module_::import_("mymyr.rl._paths");
+        const nb::tuple given =
+            nb::cast<nb::tuple>(paths.attr("pool_paths")(a.n, index, length, gamma, m_pool->num_envs(), inputs));
+        using Host = nb::ndarray<nb::numpy, const i64, nb::c_contig>;
+        const Host actions = nb::cast<Host>(given[0]);
+        const Host lengths = nb::cast<Host>(given[1]);
+        const double discount = nb::cast<double>(given[2]);
+        std::function<void(rl::PoolBatch&&)> each;
+        if (!inputs.is_none())
+            each = [&](rl::PoolBatch&& b)
+            {
+                const nb::gil_scoped_acquire acquire;
+                inputs.attr("step")(nb::cast(wrap(std::move(b))));
+            };
+        rl::PoolPath r;
+        {
+            nb::gil_scoped_release release;
+            r = m_pool->step_path(envs, a.n, actions.data(), actions.shape(1), lengths.data(), discount, next,
+                                  final, each);
+        }
+        auto made = std::make_shared<const rl::PoolArray<i32>>(std::move(r.steps));
+        ArraySpec steps;
+        steps.data = made->data();
+        steps.shape = {static_cast<i64>(made->size())};
+        steps.dtype = rl::DType::I32;
+        steps.readonly = true;
+        steps.owner = std::move(made);
+        const bool costs = r.path.costs;
+        const nb::object path = nb::cast(wrap(std::move(r.path)));
+        const auto field = [&](const char* name, bool present = true) -> nb::object
+        { return present ? nb::object(path.attr(name)) : nb::none(); };
+        return paths.attr("PathStep")(
+            field("reward"), export_array(std::move(steps), m_fw, default_words(m_fw)), field("terminated"),
+            field("truncated"), field("goal"), field("invalid"), field("final_states", final), field("cost", costs),
+            field("outcome"), field("final_task_ids"), field("final_steps"), field("final_return"),
+            field("final_cost", costs), wrap(std::move(r.observation)));
+    }
+
 private:
     /// A batch whose arrays go back to the pool (rl::CpuEnvPool::recycle) once the last Python reference is dropped.
     PyPoolBatch wrap(rl::PoolBatch&& b) const
@@ -2803,6 +2849,24 @@ void bind_rl(nb::module_& parent)
             },
             "env_ids"_a = nb::none(), "actions"_a = nb::none(), nb::kw_only(), "next_task_ids"_a = nb::none(),
             "send + recv_ticket: one step of envs env_ids (None: every env), its results.")
+        .def(
+            "step_path",
+            [](PyCpuPool& p, ArrayArg, ArrayArg, ArrayArg index, ArrayArg length, TaskIdsArg env_ids, Arg<double> gamma,
+               TaskIdsArg next_task_ids, bool final, Arg<std::optional<ann::HostInputs>> inputs) {
+                return Arg<ann::PathStep>(p.step_path(index, length, env_ids, gamma, next_task_ids, final, inputs));
+            },
+            "schema"_a.none(), "binding"_a.none(), "index"_a, "length"_a, nb::kw_only(), "env_ids"_a = nb::none(),
+            "gamma"_a = 1.0, "next_task_ids"_a = nb::none(), "final"_a = false, "inputs"_a = nb::none(),
+            "Steps envs env_ids [n] (None: every env) along paths of actions and returns a mymyr.rl.PathStep: row i takes "
+            "min(length[i], T) steps with the successor indices index[i, :] ([n, T], as the actions of step; length [n]), "
+            "each a step as step() makes it, and stops after the step that ends its episode or got an inapplicable "
+            "action; autoreset happens in that step. reward is the sum of gamma^k times the reward of step k, steps the "
+            "steps made. next_task_ids [n]: as for step; final: with final_states. schema and binding are the labels of "
+            "the paths, which a pool does not read (None, or those of a lookahead). PathStep.batch is a PoolBatch of the "
+            "observations of these envs after their paths, as reset returns them. inputs: the rl.HostInputs of the pool's "
+            "input providers, which takes the batch of every step. An env without a step keeps its whole state, the "
+            "providers' rows too. Only the envs whose paths go on are stepped. Raises, before any step, for an unknown or repeated env "
+            "id or one with a step in flight; no other call may use these envs while this one runs.")
         .def("__repr__", [](const PyCpuPool& p) {
             return "CpuEnvPool(num_envs=" + std::to_string(p.pool().num_envs()) + ", threads=" +
                    std::to_string(p.pool().threads()) + ")";

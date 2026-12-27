@@ -783,6 +783,106 @@ assert jnp.array_equal(branching.load_state_dict(saved).states, wide_state.state
   observations and infos. The state holds what the next calls depend on: the seeds, the fixed and the next instances and
   the pending resets of the autoreset mode `"next_step"`.
 
+## Stepping along a path
+
+A policy that looks ahead chooses a state several actions away. `step_path(schema, binding, index, length)` plays the
+actions up to it in every environment of a `mymyr.rl.torch.BatchedEnv`, a `CpuEnvPool` or a `mymyr.rl.jax.Env`:
+environment `i` takes `min(length[i], T)` steps with the actions `[i, 0]`, `[i, 1]`, ..., each a step as `step` makes
+it, with its counters, costs, visited table and input providers.
+
+- **The actions** are successor indices `index` `[N, T]`, numbered as for `step`, or, with `actions="label"`, the labels
+  `schema` `[N, T]` and `binding` `[N, T, L]`. The arrays that the environment does not read may be `None`.
+- **Where a path ends.** An environment stops after the step that ends its episode, in which it autoresets, or that got
+  an inapplicable action (`invalid`); the rest of its path is not played. A length of 0 or less makes no step.
+- **An environment whose path is over keeps its whole state**: rows, counters, costs, visited table, random draws and
+  recorded histories.
+
+The result is an `rl.PathStep` with a row per environment:
+
+| Field | Value |
+| --- | --- |
+| `reward` | the sum of `gamma**k` times the reward of step `k` = 0, 1, ... (`gamma=1.0` by default) |
+| `steps` | the steps made, int32: a value of the state reached counts `gamma**steps` times |
+| `terminated`, `truncated`, `goal`, `invalid` | those of the last step made; `False` without a step |
+| `final_states` | with `final=True`, the state reached, before any autoreset (else `None`) |
+| `cost` | with `costs=True`, the sum of the steps' costs (not discounted) |
+| `outcome`, `final_task_ids`, `final_steps`, `final_return`, `final_cost` | the [episode record](#episode-records) of the last step made |
+
+An episode ends at most once along a path, so `EpisodeStats.update(path)` counts it. The observation after the paths is
+`env.observation()` (JAX: `env.observation(state)`).
+
+A loop that looks ahead, chooses a path per environment and steps along it. The lookahead here walks down the successor
+with the fewest unsatisfied goals and chooses the first state on the walk with the lowest count:
+
+```python needs-torch
+import torch
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv
+
+
+def lookahead(env, depth):
+    """Per environment the path of a greedy walk up to its best state: (index [N, depth], length [N])."""
+    states, task_ids, N = env.states, env.task_ids, env.num_envs
+    best = rl.num_unsatisfied_goals(env.table, states, task_ids)
+    index = torch.full((N, depth), -1, dtype=torch.int64, device=env.device)
+    length = torch.ones(N, dtype=torch.int64, device=env.device)
+    for d in range(depth):
+        expansion = rl.expand(env.table, states, task_ids)
+        count = rl.num_unsatisfied_goals(env.table, expansion.succ, task_ids[expansion.parent.long()])
+        choice = rl.segment_argmax(-count.float(), expansion.offsets)  # -1 without successors
+        index[:, d] = choice
+        value = rl.segment_take(count, expansion.offsets, choice, fill=2**30)
+        length = torch.where(value < best, d + 1, length)
+        best = torch.minimum(best, value)
+        succ = rl.segment_take(expansion.succ, expansion.offsets, choice)
+        states = torch.where(choice[:, None] >= 0, succ, states)
+    return index, length
+
+
+grippers = rl.TaskTable.from_pddl("tests/data/pddl/gripper/domain.pddl", ["tests/data/pddl/gripper/p01.pddl"])
+ahead = BatchedEnv(grippers, 8, seed=0, max_steps=50)
+stats = rl.torch.EpisodeStats(ahead.num_instances, device=ahead.device)
+for _ in range(20):
+    index, length = lookahead(ahead, 4)
+    path = ahead.step_path(None, None, index, length, gamma=0.99)
+    discount = 0.99 ** path.steps.float()  # the factor of a value of the states reached now
+    stats.update(path)
+print(stats.totals().episodes)
+```
+
+- **Cost.** `BatchedEnv` and the JAX `Env` make `T` steps of all environments and copy their state before each, whatever
+  the lengths, so the call costs as much as `T` steps and `T` snapshots (on the CPU a `BatchedEnv` stops once no path
+  goes on). Arrays of a larger `T` than needed cost time.
+- **Devices and traces.** It waits for nothing that a step does not wait for. On a device's fast path it captures into a
+  CUDA graph, also together with the lookahead and the encoding, and it traces under `torch.compile`.
+- **JAX** returns `(state, path)` and runs under `jit`, `vmap` and `lax.scan`; `gamma` is a Python number.
+- **`CpuEnvPool`** steps only the environments whose paths go on; `env_ids` selects environments, and `path.batch` is a
+  `PoolBatch` of their observations after the paths, as `reset` returns them. The providers of a pool are an object of
+  their own: `inputs=` takes the pool's `rl.HostInputs`, which then follows every step.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr.rl.jax import Env
+
+planning = Env(grippers, device="cpu", max_steps=50)
+state, _ = planning.reset(0, 8)
+index, length = jnp.zeros((8, 3), jnp.int32), jnp.full(8, 2)
+state, path = jax.jit(lambda s: planning.step_path(s, None, None, index, length, gamma=0.99))(state)
+assert path.steps.tolist() == [2] * 8
+```
+
+```python
+import numpy as np
+import mymyr
+from mymyr import rl
+
+grippers = rl.TaskTable.from_pddl("tests/data/pddl/gripper/domain.pddl", ["tests/data/pddl/gripper/p01.pddl"])
+pool = rl.CpuEnvPool(grippers, num_envs=8, seed=0, max_steps=50)
+path = pool.step_path(None, None, np.zeros((8, 3), np.int64), np.full(8, 2))
+print(path.reward, path.steps, path.batch.states.shape)
+```
+
 ## Revisit avoidance
 
 `CpuEnvPool(..., track_visited=H)` and torch `BatchedEnv(..., track_visited=H)`, on the CPU or a CUDA device, keep one
