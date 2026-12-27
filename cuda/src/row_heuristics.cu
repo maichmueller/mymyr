@@ -275,6 +275,8 @@ cudaError_t launch_rows_begin(const Call& c, u32* count, u32* list, cudaStream_t
 cudaError_t launch_rows(const Form& f, const Call& c, const u32* list, const u32* count, u32* cursor, void* scratch,
                         cudaStream_t s)
 {
+    if (f.kind == hk::k_lm_cut)
+        return launch_lm_cut_rows(f, c, list, count, cursor, scratch, s);
     const Kernel k = kernel(f);
     if (!k || !f.blocks || f.threads % 32 != 0 || (!f.shared && !scratch))
         return cudaErrorInvalidValue;
@@ -283,5 +285,8 @@ cudaError_t launch_rows(const Form& f, const Call& c, const u32* list, const u32
     return cudaGetLastError();
 }
 
-const void* kernel_of(const Form& f) { return reinterpret_cast<const void*>(kernel(f)); }
+const void* kernel_of(const Form& f)
+{
+    return f.kind == hk::k_lm_cut ? lm_cut_rows_kernel() : reinterpret_cast<const void*>(kernel(f));
+}
 }  // namespace mymyr::cuda::rowh

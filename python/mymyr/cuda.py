@@ -35,8 +35,8 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   Goals may be ground conjunctions of fluent/derived literals and numeric constraints, one per start; rollouts share
   one conjunction across their seeds. Callable goals and any-of alternatives within one search require CPU search.
 - :func:`astar`, :func:`gbfs`: A* and GBFS with batched expansion and batched grounded heuristics on the device (a
-  :class:`DeviceSearchResult`: with 'max', 'h2' or 'blind' the plan cost of ``mymyr.search.astar``). Heuristic values of
-  state rows on the device are :class:`mymyr.rl.RowHeuristic`'s.
+  :class:`DeviceSearchResult`: with 'max', 'h2', 'lmcut' or 'blind' the plan cost of ``mymyr.search.astar``).
+  Heuristic values of state rows on the device are :class:`mymyr.rl.RowHeuristic`'s.
 - :func:`state_space`, :func:`state_spaces`, :func:`generate_state_space`, :func:`generate_state_spaces`:
   ``mymyr.datasets``' state spaces generated on the device, for one task or for every instance of a
   ``mymyr.rl.TaskTable`` in one pipeline (waves bound the device memory). A :class:`DeviceStateSpace` holds the

@@ -39,7 +39,8 @@ namespace H = mymyr::heuristics;
 
 namespace
 {
-constexpr H::Kind k_kinds[] = {H::Kind::Max, H::Kind::Add, H::Kind::FF, H::Kind::SetAdditive, H::Kind::H2};
+constexpr H::Kind k_kinds[] = {H::Kind::Max, H::Kind::Add, H::Kind::FF,
+                               H::Kind::SetAdditive, H::Kind::H2, H::Kind::LmCut};
 
 rl::RowHeuristicOptions options(H::Kind kind, H::GroundingBudget budget = {})
 {
@@ -142,6 +143,37 @@ TEST(RowHeuristic, EveryKindEqualsTheHeuristicOfEachState)
             finite += std::isfinite(want);
         }
         EXPECT_GT(finite, mix.size() / 2);
+    }
+}
+
+TEST(RowHeuristic, LmCutUnderConditionalEffectsAxiomsAndCosts)
+{
+    std::vector<TaskPtr> tasks;
+    for (const char* name : {"miconic-simpleadl__s10-2", "openstacks-opt08-adl__p03", "transport-opt08-strips__p23",
+                             "sokoban-opt08-strips__p14", "parcprinter-opt11-strips__p03", "philosophers__p03-phil4"})
+        tasks.push_back(Task::from_text_file(test::task_path(name)));
+    const Mix mix(tasks, 240);
+    for (const H::Costs costs : {H::Costs::Auto, H::Costs::Unit})
+    {
+        rl::RowHeuristicOptions o = options(H::Kind::LmCut);
+        o.costs = costs;
+        const auto h = rl::RowHeuristic::create(mix.suite, o, std::make_shared<ThreadPool>(4));
+        const Values got = run(*h, mix.view(), mix.ids);
+        std::vector<std::unique_ptr<H::Heuristic>> reference;
+        for (u32 g = 0; g < mix.suite->size(); ++g)
+        {
+            H::Options r;
+            r.kind = H::Kind::LmCut;
+            r.costs = costs;
+            reference.push_back(H::make_heuristic(*mix.suite->task(g), r));
+        }
+        for (u64 i = 0; i < mix.size(); ++i)
+        {
+            const u32 g = static_cast<u32>(mix.ids[i]);
+            const f32 want = static_cast<f32>(reference[g]->evaluate(mix.states[g][mix.pick[i]].view()));
+            ASSERT_EQ(bits_of(got.value[i]), bits_of(want)) << i;
+            ASSERT_EQ(got.status[i], 0) << i;
+        }
     }
 }
 
@@ -282,10 +314,36 @@ TEST(RowHeuristic, GoalsGivenAsMasks)
         }
         const rl::RowGoalMasks masks{{pos.data(), mix.size(), W, W, 0}, {neg.data(), mix.size(), W, W, 0}};
         const Values given = run(*h, mix.view(), mix.ids, &masks);
+        // LM-cut takes the literals of a goal of masks in ascending proposition order, as for a goal of atoms, and not
+        // in the order of the instance's goal, which decides among equally expensive literals
+        std::vector<std::unique_ptr<H::Heuristic>> atoms;
+        if (kind == H::Kind::LmCut)
+            for (u32 g = 0; g < mix.suite->size(); ++g)
+            {
+                H::Options o;
+                o.kind = kind;
+                atoms.push_back(H::make_heuristic(*mix.suite->task(g), o));
+            }
         for (u64 i = 0; i < mix.size(); ++i)
         {
             ASSERT_EQ(given.status[i], 0) << i;
-            ASSERT_EQ(bits_of(given.value[i]), bits_of(own.value[i])) << i;
+            if (kind != H::Kind::LmCut)
+            {
+                ASSERT_EQ(bits_of(given.value[i]), bits_of(own.value[i])) << i;
+                continue;
+            }
+            const u32 g = static_cast<u32>(mix.ids[i]);
+            search::GoalSpec::AtomGoal goal;
+            for (u32 slot = 0; slot < W * 64; ++slot)
+            {
+                if (pos[i * W + slot / 64] >> (slot % 64) & 1)
+                    goal.positive.push_back(SlotId{slot});
+                if (neg[i * W + slot / 64] >> (slot % 64) & 1)
+                    goal.negative.push_back(SlotId{slot});
+            }
+            const State& state = mix.states[g][mix.pick[i]];
+            const f32 want = static_cast<f32>(atoms[g]->evaluate(state.view(), std::span(&goal, 1)));
+            ASSERT_EQ(bits_of(given.value[i]), bits_of(want)) << i;
         }
         // the empty goal costs 0 in every state, as one row for all
         const std::vector<u64> none(W, 0);
@@ -385,7 +443,7 @@ TEST(RowHeuristic, RefusalsNameTheInstance)
 {
     const std::vector<TaskPtr> tasks = benchmark_tasks();
     const auto suite = rl::TaskSuite::group(tasks);
-    for (const H::Kind kind : {H::Kind::LmCut, H::Kind::LmCount, H::Kind::Blind, H::Kind::GoalCount})
+    for (const H::Kind kind : {H::Kind::LmCount, H::Kind::Blind, H::Kind::GoalCount})
         EXPECT_THROW((void) rl::RowHeuristic::create(suite, options(kind), nullptr), std::invalid_argument);
     H::GroundingBudget tiny;
     tiny.max_operators = 100;  // depot, instance 0, has 210 operators

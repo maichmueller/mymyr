@@ -16,9 +16,8 @@ from ._rows import TableLike, _framework_of, _goal_pair, _in_jax, num_unsatisfie
 
 __all__ = ["HeuristicValues", "RowHeuristic"]
 
-_RELAXATION = ("max", "add", "ff", "set_additive", "h2")
+_RELAXATION = ("max", "add", "ff", "set_additive", "h2", "lmcut")
 _COUNTING = ("blind", "goal_count")
-_SEARCH_ONLY = ("lmcut", "lmcount")
 
 
 class HeuristicValues(NamedTuple):
@@ -37,14 +36,17 @@ class HeuristicValues(NamedTuple):
 class RowHeuristic:
     """A heuristic over the rows of a table or suite, many instances at once.
 
-    ``kind`` is ``"max"``, ``"add"``, ``"ff"``, ``"set_additive"`` or ``"h2"``, the delete-relaxation heuristics of
-    :class:`mymyr.search.Heuristic` with their values, or ``"goal_count"`` (:func:`mymyr.rl.num_unsatisfied_goals` as
-    float) or ``"blind"`` (0). ``"lmcut"`` and ``"lmcount"`` are single-state heuristics of ``mymyr.search.Heuristic``
-    and raise ValueError here. ``costs`` is ``"auto"``, ``"unit"`` or ``"real"`` as there.
+    ``kind`` is ``"max"``, ``"add"``, ``"ff"``, ``"set_additive"``, ``"h2"`` or ``"lmcut"``, the delete-relaxation
+    heuristics of :class:`mymyr.search.Heuristic` with their values, or ``"goal_count"``
+    (:func:`mymyr.rl.num_unsatisfied_goals` as float) or ``"blind"`` (0). ``"lmcount"``, the landmark count, depends on
+    the path to a state and raises ValueError here. ``costs`` is ``"auto"``, ``"unit"`` or ``"real"`` as there.
     :meth:`RowHeuristic.perfect` makes the heuristic of goal distances in state spaces.
 
     Row i is valued under the goal of instance ``task_ids[i]`` (a source of one instance needs no ids), or under goal
-    masks given to the call. A row with task id -1 is padding. The grounding of every instance happens here, in
+    masks given to the call. LM-cut breaks ties by the order of the goal's atoms: under the instances' own goals a row
+    has the value of :class:`mymyr.search.Heuristic`, under goal masks that of the same goal listed with its atoms in
+    ascending order, so ``goals=`` can give another ``"lmcut"`` value for an instance's own goal. A row with task id -1
+    is padding. The grounding of every instance happens here, in
     parallel on ``pool`` (a :class:`mymyr.rl.ThreadPool`, which the calls use too; None: the calling thread), and
     raises ValueError for an instance beyond ``max_operators`` relaxed operators (default 5 000 000) and for costs or
     kinds that the relaxation cannot count; the message names the instance. ``max_scratch_bytes`` bounds the global
@@ -61,9 +63,9 @@ class RowHeuristic:
 
     def __init__(self, table: TableLike, kind: str = "ff", *, costs: str = "auto", pool: Optional[ThreadPool] = None,
                  max_operators: Optional[int] = None, max_scratch_bytes: int = 512 << 20) -> None:
-        if kind in _SEARCH_ONLY:
-            raise ValueError(f"mymyr: RowHeuristic: '{kind}' is a heuristic of single states; use "
-                             "mymyr.search.Heuristic")
+        if kind == "lmcount":
+            raise ValueError("mymyr: RowHeuristic: the landmark count depends on the path to a state, so rows have no "
+                             "value of it; use mymyr.search.Heuristic")
         if kind == "perfect":
             raise ValueError("mymyr: RowHeuristic: the perfect heuristic needs state spaces; make it with "
                              "RowHeuristic.perfect(table, spaces)")

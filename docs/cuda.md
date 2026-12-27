@@ -190,7 +190,8 @@ values, preconditions, effects, goals and metric costs. Public state rows preser
 numeric rows hold one canonical double per fluent slot. TaskTable/TaskSuite numeric batches use per-instance kernels
 with the shared atom/numeric row boundary. Classical tasks retain their atom-only layout and device kernels.
 
-The device heuristic kinds are `"max"`, `"add"`, `"ff"`, `"h2"` and `"set_additive"`; `"blind"` is also accepted by device A* and GBFS.
+The device heuristic kinds are `"max"`, `"add"`, `"ff"`, `"h2"`, `"set_additive"` and `"lmcut"`; `"blind"` is also
+accepted by device A* and GBFS.
 Relaxation ignores numeric values and constraints as on the CPU, and the heuristic costs are the CPU heuristics'
 (`costs="auto"` by default: the task's objective); real costs must stay below 2^31 units of their cost scale. Numeric
 searches support fractional and state-dependent action costs. Cost-only classical searches require integral,
@@ -340,7 +341,7 @@ print(result.counters)  # per-phase device times and counters
 Set `CUDA_VISIBLE_DEVICES=0` to select the device exposed to the process. `cuda.available()` reports whether the build
 can see a CUDA device. `mymyr.cuda` cannot be imported from a CPU-only build.
 
-The searches' heuristics `"max"`, `"add"`, `"h2"`, `"ff"` and `"set_additive"` equal the CPU heuristics
+The searches' heuristics `"max"`, `"add"`, `"h2"`, `"ff"`, `"set_additive"` and `"lmcut"` equal the CPU heuristics
 (`mymyr.search.Heuristic`), including dead ends. Heuristic values of state rows on the device are those of
 `rl.RowHeuristic` on CUDA arrays, for one task or many at once; its [documentation](heuristics.md) says what the
 heuristics compute and what scratch memory they take, `h2` in particular. The searches' `h2` uses at most 512 MiB of

@@ -7,6 +7,10 @@
 //   h->evaluate(rows, task_ids, nullptr, values, status, rl::Invalid::Throw);
 //   auto perfect = rl::RowHeuristic::perfect(suite, {rl::distance_space(space)}, heuristics::Costs::Auto, pool);
 //
+// LM-cut breaks ties by the order of the goal's atoms: under the instances' own goals a row has the value of
+// search.Heuristic over the task's goal, and under goal masks that of the same goal listed with its atoms in ascending
+// order (the grounding's), so the two can differ for one and the same goal.
+//
 // A row's value is its integer cost divided by the instance's cost scale, in float32 (rl/row_status.hpp: row_value),
 // +inf for a dead end of the relaxation, NaN for a row with a status. The status of a row is that of the row
 // functions (rl/row_goals.hpp) and, for a state or a goal outside the relaxed grounding, k_row_outside. The perfect
@@ -44,7 +48,7 @@ using DistanceSpacePtr = std::shared_ptr<const DistanceSpace>;
 
 struct RowHeuristicOptions
 {
-    heuristics::Kind kind = heuristics::Kind::FF;  // Max, Add, FF, SetAdditive or H2 (perfect(): Perfect)
+    heuristics::Kind kind = heuristics::Kind::FF;  // Max, Add, FF, SetAdditive, H2 or LmCut (perfect(): Perfect)
     heuristics::Costs costs = heuristics::Costs::Auto;
     heuristics::GroundingBudget budget;
     u64 max_scratch_bytes = u64{512} << 20;  // the most global memory a call on a device uses for its searches
@@ -55,7 +59,7 @@ class RowHeuristic
 public:
     /// Grounds every instance of `suite` (in parallel on `pool`, which the object keeps and also uses for its calls;
     /// null: the calling thread) and checks that its kind runs on it. Throws std::invalid_argument for a kind that is
-    /// not one of the five, for costs that the relaxation cannot count, for h² over more than 8191 propositions and
+    /// not one of the six, for costs that the relaxation cannot count, for h² over more than 8191 propositions and
     /// for a grounding beyond the budget; the message names the instance, and the error of the lowest instance is the
     /// one thrown, whatever the number of threads.
     static std::shared_ptr<const RowHeuristic> create(TaskSuitePtr suite, const RowHeuristicOptions& options,

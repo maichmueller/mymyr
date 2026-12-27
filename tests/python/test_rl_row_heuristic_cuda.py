@@ -7,7 +7,7 @@ import pickle
 import numpy as np
 import pytest
 
-from mymyr import cuda, datasets, rl
+from mymyr import datasets, rl
 from conftest import no_host_waits, text_task
 from heuristic_rows import heuristic_rows, wanted
 from perfect_rows import outside_rows, perfect_rows
@@ -16,8 +16,9 @@ from row_tasks import in_framework
 torch = pytest.importorskip("torch")
 if not torch.cuda.is_available():
     pytest.skip("no visible CUDA device", allow_module_level=True)
+cuda = pytest.importorskip("mymyr.cuda", reason="mymyr was built without the CUDA backend", exc_type=ImportError)
 
-KINDS = ["max", "add", "ff", "set_additive", "h2"]
+KINDS = ["max", "add", "ff", "set_additive", "h2", "lmcut"]
 
 
 def same(got, want):
@@ -81,6 +82,16 @@ def test_padding_invalid_rows_and_goals(kind):
         assert same(got.value, want[0])
     none = h(words[:0], ids[:0])
     assert none.value.shape == (0,) and none.status.shape == (0,) and none.value.device == words.device
+
+
+def test_lm_cut_under_goal_masks_equals_the_host():
+    c, words, ids = rows()
+    h = rl.RowHeuristic(c.suite, "lmcut")
+    pos, neg = rl.goal_masks(c.suite, ids)
+    want = host(h, words, ids, (pos, neg))
+    with no_host_waits(first=True):
+        got = h(words, ids, goals=(pos, neg))
+    assert same(got.value, want[0]) and same(got.status, want[1]) and torch.isfinite(got.value).any()
 
 
 def test_wrong_arguments_raise():

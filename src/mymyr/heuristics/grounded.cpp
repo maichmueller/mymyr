@@ -12,7 +12,8 @@ namespace mymyr::heuristics
 std::unique_ptr<GroundedEvaluator> make_grounded_evaluator(const Task& task, const Options& options)
 {
     const Kind k = options.kind;
-    if (k != Kind::Max && k != Kind::Add && k != Kind::FF && k != Kind::SetAdditive && k != Kind::H2)
+    if (k != Kind::Max && k != Kind::Add && k != Kind::FF && k != Kind::SetAdditive && k != Kind::H2 &&
+        k != Kind::LmCut)
         throw std::invalid_argument(std::string("mymyr: no grounded evaluation of the heuristic '") + to_string(k) + "'");
     Options o = options;
     o.evaluation = Evaluation::Grounded;

@@ -11,7 +11,7 @@ from row_tasks import in_framework
 
 torch = pytest.importorskip("torch")
 
-KINDS = ["max", "ff", "set_additive", "h2"]
+KINDS = ["max", "ff", "set_additive", "h2", "lmcut"]
 
 
 def same(got, want):

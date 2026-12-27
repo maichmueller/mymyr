@@ -131,4 +131,32 @@ PackedRelaxed pack_relaxed(const heuristics::RelaxedTask& X, bool real, bool h2,
     t.goal_unreachable = X.goal_unreachable() ? 1 : 0;
     return t;
 }
+
+PackedLmCut pack_lm_cut(const heuristics::RelaxedTask& X, bool real, std::vector<u32>& words)
+{
+    const heuristics::LmCutGraph g = heuristics::lm_cut_graph(X, real);
+    const std::vector<u32> goal(X.goal().begin(), X.goal().end());
+    PackedLmCut t;
+    t.P = g.num_props;
+    t.O = g.num_ops;
+    t.GA = static_cast<u32>(g.ga_cost.size());
+    t.G = static_cast<u32>(goal.size());
+    t.num_false = static_cast<u32>(g.false_props.size());
+    t.goal_unreachable = X.goal_unreachable() ? 1 : 0;
+    t.pre_begin = append_section(words, g.pre_begin);
+    t.pre = append_section(words, g.pre);
+    t.eff_begin = append_section(words, g.eff_begin);
+    t.eff = append_section(words, g.eff);
+    t.pre_of_begin = append_section(words, g.pre_of_begin);
+    t.pre_of = append_section(words, g.pre_of);
+    t.ach_begin = append_section(words, g.ach_begin);
+    t.ach = append_section(words, g.ach);
+    t.op_ga = append_section(words, g.op_ga);
+    t.ga_cost = append_section(words, g.ga_cost);
+    t.ga_ops_begin = append_section(words, g.ga_ops_begin);
+    t.ga_ops = append_section(words, g.ga_ops);
+    t.false_props = append_section(words, g.false_props);
+    t.goal = append_section(words, goal);
+    return t;
+}
 }  // namespace mymyr::cuda::hk

@@ -1,7 +1,7 @@
 #pragma once
-// The kernels of the batched grounded heuristics (cuda/heuristics.hpp): h_max, h_add, h², set-additive and
-// h_FF of B states per launch over the relaxed grounding of heuristics/relaxed_task.hpp, one group of threads per state
-// (a block per state; for small groundings a warp per state, several states per block), the groups looping
+// The kernels of the batched grounded heuristics (cuda/heuristics.hpp): h_max, h_add, h², set-additive, h_FF and LM-cut
+// (LmCut below) of B states per launch over the relaxed grounding of heuristics/relaxed_task.hpp, one group of threads
+// per state (a block per state; for small groundings a warp per state, several states per block), the groups looping
 // over the states of a launch. Destination-passing launchers over the arrays the host driver owns.
 //
 // Per state:
@@ -64,6 +64,7 @@ enum : u32
     k_ff = 2,
     k_set_additive = 3,
     k_h2 = 4,
+    k_lm_cut = 5,  // its own record (LmCut) and kernels
 };
 
 /// Cost variants of a launch.
@@ -122,6 +123,46 @@ struct Relaxed
     const u32* ga_ops_begin = nullptr;
     const u32* ga_ops = nullptr;
 };
+
+/// LM-cut's operators on the device (heuristics::LmCutGraph, lm_cut_graph.hpp), the goal of the grounding and the atom
+/// slots. Each state is evaluated by one thread, which runs the CPU's algorithm step by step: h_max from the state (a
+/// FIFO worklist), the supporters, then per cut the goal zone depth first with the CPU's tie-breaking, the cut from the
+/// state's propositions, the lowered action costs and the incremental update of the costs and supporters. The goal zone
+/// depends on the order of its traversal, which is the CPU's; everything else is a fixpoint or a set, so the values are
+/// the CPU's. A lane's scratch (lm_cut_words words) is interleaved with those of the other lanes of its warp.
+struct LmCut
+{
+    u32 P = 0;   // propositions of the grounding; init = P and goal = P + 1 join them
+    u32 O = 0;   // operators, without the goal operator (index O)
+    u32 GA = 0;  // ground actions
+    u32 G = 0;   // goal propositions, in the grounding's order
+    const u32* pre_begin = nullptr;
+    const u32* pre = nullptr;
+    const u32* eff_begin = nullptr;
+    const u32* eff = nullptr;
+    const u32* pre_of_begin = nullptr;  // [P + 3]
+    const u32* pre_of = nullptr;
+    const u32* ach_begin = nullptr;  // [P + 3]
+    const u32* ach = nullptr;
+    const u32* op_ga = nullptr;    // [O + 1], k_none for axioms and the goal operator
+    const u32* ga_cost = nullptr;  // [GA]
+    const u32* ga_ops_begin = nullptr;
+    const u32* ga_ops = nullptr;
+    const u32* false_props = nullptr;
+    u32 num_false = 0;
+    const u32* goal = nullptr;
+    const u32* slot_pos = nullptr;  // as Relaxed's
+    const u32* slot_neg = nullptr;
+    u32 slots = 0;
+    u32 goal_unreachable = 0;
+};
+
+/// The u32 words of scratch of one state (one lane) of LM-cut.
+[[nodiscard]] MYMYR_HD u64 lm_cut_words(u32 P, u32 O, u32 GA)
+{
+    const u64 NP = u64{P} + 2;
+    return 7 * NP + 3 * u64{O} + 2 + GA + (u64{GA} + 31) / 32;
+}
 
 /// Rows of fluent words (row i at data + i * stride).
 struct Rows
@@ -188,6 +229,11 @@ cudaError_t launch_evaluate(const Relaxed& r, Rows rows, Launch l, Out out, cuda
 cudaError_t launch_to_f64(const u32* h, u64 n, f64 scale, f64* out, cudaStream_t s);
 /// Resident blocks per SM of the launch's kernel with its dynamic shared memory (0 when it does not fit).
 cudaError_t occupancy(const Launch& l, int* blocks_per_sm);
+
+/// LM-cut of rows.n states. l.threads threads per block, each a lane that evaluates its own states; l.scratch (global,
+/// l.blocks * max(1, l.threads / 32) slices of l.group_bytes) holds min(32, l.threads) interleaved lanes per slice.
+cudaError_t launch_lm_cut(const LmCut& r, Rows rows, Launch l, Out out, cudaStream_t s);
+cudaError_t occupancy_lm_cut(const Launch& l, int* blocks_per_sm);
 
 /// h² uses a block per state and global scratch, independent of the cost variant.
 cudaError_t launch_h2(const Relaxed& r, Rows rows, Launch l, Out out, cudaStream_t s);

@@ -3,6 +3,7 @@
 // and their places in the two blocks of a device copy. Both device heuristics upload a grounding this way.
 
 #include "mymyr/cuda/heuristics_kernels.hpp"
+#include "mymyr/heuristics/lm_cut_graph.hpp"
 #include "mymyr/heuristics/relaxed_task.hpp"
 
 #include <algorithm>
@@ -91,4 +92,43 @@ struct PackedRelaxed
 /// Appends the arrays of `X` to the blocks, with real action costs or unit ones, and those of h² if `h2`.
 [[nodiscard]] PackedRelaxed pack_relaxed(const heuristics::RelaxedTask& X, bool real, bool h2, std::vector<u32>& words,
                                          std::vector<u8>& bytes);
+
+/// LM-cut's arrays of one grounding in a block of u32, as element offsets, and the counts of hk::LmCut.
+struct PackedLmCut
+{
+    u64 pre_begin = 0, pre = 0, eff_begin = 0, eff = 0, pre_of_begin = 0, pre_of = 0, ach_begin = 0, ach = 0, op_ga = 0,
+        ga_cost = 0, ga_ops_begin = 0, ga_ops = 0, false_props = 0, goal = 0;
+    u32 P = 0, O = 0, GA = 0, G = 0, num_false = 0, goal_unreachable = 0;
+
+    /// The record of the copy whose block is at `words`; the atom slots are not set.
+    [[nodiscard]] LmCut view(const u32* words) const noexcept
+    {
+        LmCut r;
+        r.P = P;
+        r.O = O;
+        r.GA = GA;
+        r.G = G;
+        r.num_false = num_false;
+        r.goal_unreachable = goal_unreachable;
+        r.pre_begin = words + pre_begin;
+        r.pre = words + pre;
+        r.eff_begin = words + eff_begin;
+        r.eff = words + eff;
+        r.pre_of_begin = words + pre_of_begin;
+        r.pre_of = words + pre_of;
+        r.ach_begin = words + ach_begin;
+        r.ach = words + ach;
+        r.op_ga = words + op_ga;
+        r.ga_cost = words + ga_cost;
+        r.ga_ops_begin = words + ga_ops_begin;
+        r.ga_ops = words + ga_ops;
+        r.false_props = words + false_props;
+        r.goal = words + goal;
+        return r;
+    }
+};
+
+/// Appends the arrays of LM-cut's operators over `X` (lm_cut_graph.hpp), with real action costs or unit ones, and its
+/// goal to the block.
+[[nodiscard]] PackedLmCut pack_lm_cut(const heuristics::RelaxedTask& X, bool real, std::vector<u32>& words);
 }  // namespace mymyr::cuda::hk

@@ -38,8 +38,8 @@
 // effects and state metrics in flat device programs. Their F64 priorities use a host heap with the
 // eager CPU order, one node at a time; a step expands the next open nodes with it, ahead of the search (at most
 // `batch`, and at most 64), and the result is the CPU search's whatever the steps held. Numeric searches do not capture
-// graphs. Refused with std::invalid_argument ("mymyr: ..."): tasks the successor
-// kernels cannot run (ChunkGenerator::search_unsupported), heuristics other than blind, max, add, ff, h2 and set_additive (and
+// graphs. Refused with std::invalid_argument ("mymyr: ..."): tasks the successor kernels cannot run
+// (ChunkGenerator::search_unsupported), heuristics other than blind, max, add, ff, h2, set_additive and lmcut (and
 // groundings beyond the budget), other goals, blocked states, observers, caller-owned evaluators, a weight other than 1
 // (weighted A*) and a finite cost bound.
 

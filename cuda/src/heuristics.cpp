@@ -37,6 +37,7 @@ u32 kind_code(heuristics::Kind k)
         case heuristics::Kind::FF: return hk::k_ff;
         case heuristics::Kind::SetAdditive: return hk::k_set_additive;
         case heuristics::Kind::H2: return hk::k_h2;
+        case heuristics::Kind::LmCut: return hk::k_lm_cut;
         default: return ~u32{0};
     }
 }
@@ -59,7 +60,7 @@ std::string DeviceHeuristic::unsupported(const Task& task, const DeviceHeuristic
 {
     if (kind_code(o.kind) == ~u32{0})
         return std::string("the heuristic '") + heuristics::to_string(o.kind) +
-               "' (the device evaluates max, add, ff, h2 and set_additive)";
+               "' (the device evaluates max, add, ff, h2, set_additive and lmcut)";
     (void) task;
     return {};
 }
@@ -72,6 +73,7 @@ struct DeviceHeuristic::Impl
     std::shared_ptr<const heuristics::RelaxedTask> R;
     DeviceHeuristicStats st;
     hk::Relaxed view{};
+    hk::LmCut lm_cut{};  // LM-cut's operators (view holds only the counts and the atom slots then)
     hk::Launch launch{};
     DeviceBuffer words32, bytes8;  // the grounding's arrays (heuristic_tables.hpp)
     DeviceBuffer slot_tables;  // slot_pos then slot_neg
@@ -102,6 +104,9 @@ struct DeviceHeuristic::Impl
     void upload(cudaStream_t s);
     void refresh_slots(cudaStream_t s);
     void configure();
+    void configure_lm_cut();
+    /// The launch of the kind's kernels over `rows`.
+    [[nodiscard]] cudaError_t evaluate_rows(hk::Rows rows, hk::Out out, cudaStream_t s) const;
     void run(const u64* rows, u64 stride, u32 words, u64 n, u32* out, cudaStream_t s);
 };
 
@@ -175,6 +180,23 @@ void DeviceHeuristic::Impl::upload(cudaStream_t s)
     const heuristics::RelaxedTask& X = *R;
     std::vector<u32> host32;
     std::vector<u8> host8;
+    if (o.kind == heuristics::Kind::LmCut)
+    {
+        const hk::PackedLmCut t = hk::pack_lm_cut(X, o.costs == heuristics::Costs::Real, host32);
+        words32 = DeviceBuffer(ctx, std::max<u64>(host32.size() * sizeof(u32), 16), s);
+        enqueue_upload(words32.data(), host32.data(), host32.size() * sizeof(u32), s);
+        lm_cut = t.view(static_cast<const u32*>(words32.data()));
+        view = {};
+        view.P = t.P;
+        view.O = t.O;
+        view.GA = t.GA;
+        st.propositions = t.P;
+        st.operators = t.O;
+        st.ground_actions = t.GA;
+        refresh_slots(s);
+        wait(s, "the heuristic's upload");  // the host vector goes
+        return;
+    }
     const hk::PackedRelaxed t =
         hk::pack_relaxed(X, o.costs == heuristics::Costs::Real, o.kind == heuristics::Kind::H2, host32, host8);
     words32 = DeviceBuffer(ctx, std::max<u64>(host32.size() * sizeof(u32), 16), s);
@@ -210,11 +232,61 @@ void DeviceHeuristic::Impl::refresh_slots(cudaStream_t s)
     view.slot_pos = static_cast<const u32*>(slot_tables.data());
     view.slot_neg = view.slot_pos + n;
     view.slots = n;
+    lm_cut.slot_pos = view.slot_pos;
+    lm_cut.slot_neg = view.slot_neg;
+    lm_cut.slots = n;
     wait.stream(s);
+}
+
+void DeviceHeuristic::Impl::configure_lm_cut()
+{
+    launch.kind = hk::k_lm_cut;
+    launch.warp = 1;
+    launch.shared = 0;
+    st.variant = HeuristicVariant::Sweep;
+    const u64 lane = hk::lm_cut_words(view.P, view.O, view.GA) * sizeof(u32);
+    if (lane > o.max_scratch_bytes)
+        throw std::invalid_argument("mymyr: CUDA LM-cut needs " + std::to_string(lane) +
+                                    " scratch bytes per state; limit is " + std::to_string(o.max_scratch_bytes) +
+                                    " bytes (max_scratch_bytes)");
+    launch.threads = o.threads ? o.threads : 128;
+    if (launch.threads % 32 != 0 || launch.threads > 1024)
+        throw std::invalid_argument("mymyr: DeviceHeuristic: threads must be a multiple of 32, at most 1024");
+    if (lane * launch.threads > o.max_scratch_bytes)
+        launch.threads = lane * 32 <= o.max_scratch_bytes ? 32 : static_cast<u32>(o.max_scratch_bytes / lane);
+    const u32 lanes = std::min<u32>(launch.threads, 32), groups = std::max<u32>(launch.threads / 32, 1);
+    launch.group_bytes = lane * lanes;  // interleaved words: no padding between or after the lanes
+    int sms = 0;
+    check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ctx->device()), "cudaDeviceGetAttribute");
+    int per_sm = 0;
+    check(hk::occupancy_lm_cut(launch, &per_sm), "hk::occupancy_lm_cut");
+    if (per_sm <= 0)
+        throw std::runtime_error("mymyr: DeviceHeuristic: no resident block for the launch configuration");
+    u64 blocks = u64{static_cast<u32>(per_sm)} * static_cast<u32>(sms);
+    blocks = std::min<u64>(blocks, std::max<u64>(1, o.max_scratch_bytes / (launch.group_bytes * groups)));
+    if (o.max_blocks)
+        blocks = std::min<u64>(blocks, o.max_blocks);
+    launch.blocks = static_cast<u32>(std::max<u64>(blocks, 1));
+    const u64 bytes = launch.group_bytes * groups * launch.blocks;
+    scratch = DeviceBuffer(ctx, bytes, ctx->stream());
+    launch.scratch = scratch.data();
+    st.threads = launch.threads;
+    st.blocks = launch.blocks;
+    st.warp_groups = true;
+    st.shared = false;
+    st.group_bytes = launch.group_bytes;
+}
+
+cudaError_t DeviceHeuristic::Impl::evaluate_rows(hk::Rows rows, hk::Out out, cudaStream_t s) const
+{
+    return launch.kind == hk::k_lm_cut ? hk::launch_lm_cut(lm_cut, rows, launch, out, s)
+                                       : hk::launch_evaluate(view, rows, launch, out, s);
 }
 
 void DeviceHeuristic::Impl::configure()
 {
+    if (o.kind == heuristics::Kind::LmCut)
+        return configure_lm_cut();
     const u32 P = view.P, O = view.O;
     launch.kind = kind_code(o.kind);
     const bool h2 = launch.kind == hk::k_h2;
@@ -284,7 +356,7 @@ void DeviceHeuristic::Impl::run(const u64* rows, u64 stride, u32 words, u64 n, u
         counters = DeviceBuffer(ctx, 16, s);
     check(cudaMemsetAsync(counters.data(), 0, 8, s), "cudaMemsetAsync");
     hk::Out ho{out, static_cast<u8*>(status.data()), static_cast<u32*>(counters.data())};
-    check(hk::launch_evaluate(view, hk::Rows{rows, stride, words, n}, launch, ho, s), "hk::launch_evaluate");
+    check(evaluate_rows(hk::Rows{rows, stride, words, n}, ho, s), "hk::launch_evaluate");
     ++st.launches;
     st.evaluations += n;
     auto* c = static_cast<u32*>(pinned.data());
@@ -338,7 +410,7 @@ void DeviceHeuristic::evaluate_async(const u64* rows, u64 stride, u32 words, u64
         return;
     const cudaStream_t s = stream ? stream : m->ctx->stream();
     hk::Out ho{out, nullptr, flags};
-    check(hk::launch_evaluate(m->view, hk::Rows{rows, stride, words, n, count}, m->launch, ho, s), "hk::launch_evaluate");
+    check(m->evaluate_rows(hk::Rows{rows, stride, words, n, count}, ho, s), "hk::launch_evaluate");
     ++m->st.launches;
 }
 

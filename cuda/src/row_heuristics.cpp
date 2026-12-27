@@ -38,7 +38,10 @@ u32 kind_code(heuristics::Kind k)
         case heuristics::Kind::FF: return hk::k_ff;
         case heuristics::Kind::SetAdditive: return hk::k_set_additive;
         case heuristics::Kind::H2: return hk::k_h2;
-        default: throw std::invalid_argument("mymyr: RowHeuristics: a device evaluates max, add, ff, set_additive, h2");
+        case heuristics::Kind::LmCut: return hk::k_lm_cut;
+        default:
+            throw std::invalid_argument("mymyr: RowHeuristics: a device evaluates max, add, ff, set_additive, h2, "
+                                        "lmcut and perfect");
     }
 }
 
@@ -47,8 +50,17 @@ struct Class
 {
     rowh::Form form;  // its blocks: the planned number
     u32 largest = 0;  // the instance with the largest scratch
-    [[nodiscard]] u32 groups_per_block() const noexcept { return form.warp ? form.threads / 32 : 1; }
+    /// The scratch slices of a block.
+    [[nodiscard]] u32 groups_per_block() const noexcept { return form.warp ? std::max<u32>(form.threads / 32, 1) : 1; }
+    /// The rows that a block has in work at once (LM-cut: one per thread).
+    [[nodiscard]] u32 rows_per_block() const noexcept
+    {
+        return form.kind == hk::k_lm_cut ? form.threads : groups_per_block();
+    }
 };
+
+/// The global scratch of one block of a class.
+[[nodiscard]] u64 block_bytes(const Class& c) { return c.form.group_bytes * c.groups_per_block(); }
 
 struct Plan
 {
@@ -68,7 +80,39 @@ Plan plan_of(const rl::RowHeuristic& h, bool goals, const RowHeuristics::Force& 
     plan.of.resize(I);
     // (variant, warp, shared, threads, bucket)
     std::map<std::tuple<u32, bool, bool, u32, u32>, u32> found;
-    for (u32 g = 0; g < I; ++g)
+    for (u32 g = 0; g < I && kind == hk::k_lm_cut; ++g)
+    {
+        // a thread per row, the lanes of a warp interleaved in global scratch; fewer threads when a block of them does
+        // not fit max_scratch_bytes
+        const heuristics::RelaxedTask& R = h.grounding(g);
+        const u64 lane =
+            hk::lm_cut_words(R.num_props(), R.num_ops(), R.num_ground_actions()) * sizeof(u32);
+        const u64 limit = h.options().max_scratch_bytes;
+        if (lane > limit && plan.refusal.empty())
+            plan.refusal = "mymyr: RowHeuristic: instance " + std::to_string(g) + " needs " + std::to_string(lane) +
+                           " bytes of scratch per row on a device; max_scratch_bytes is " + std::to_string(limit);
+        const u32 threads = lane * 128 <= limit ? 128
+                            : lane * 32 <= limit
+                                ? 32
+                                : static_cast<u32>(std::max<u64>(limit / std::max<u64>(lane, 1), 1));
+        u32 bucket = 0;
+        for (u64 size = 4096; size < lane; size *= 4)
+            ++bucket;
+        const auto [it, added] = found.try_emplace({0, true, false, threads, bucket}, static_cast<u32>(found.size()));
+        if (added)
+            plan.classes.push_back({{.kind = kind, .variant = hk::k_sweep, .warp = true, .shared = false,
+                                     .goals = goals, .threads = threads, .blocks = 0, .group_bytes = 0},
+                                    g});
+        Class& c = plan.classes[it->second];
+        const u64 bytes = (lane * std::min<u32>(threads, 32) + 15) / 16 * 16;
+        if (bytes > c.form.group_bytes)
+        {
+            c.form.group_bytes = bytes;
+            c.largest = g;
+        }
+        plan.of[g] = static_cast<u8>(it->second);
+    }
+    for (u32 g = 0; g < I && kind != hk::k_lm_cut; ++g)
     {
         const heuristics::RelaxedTask& R = h.grounding(g);
         const bool real = heuristics::resolve_costs(*suite.task(g), h.options().costs) == heuristics::Costs::Real;
@@ -137,12 +181,12 @@ Plan plan_of(const rl::RowHeuristic& h, bool goals, const RowHeuristics::Force& 
         u64 blocks = u64{static_cast<u32>(per_sm)} * static_cast<u32>(sms);
         if (!c.form.shared)
         {
-            const u64 block = c.form.group_bytes * gpb, limit = h.options().max_scratch_bytes;
-            if (block > limit && plan.refusal.empty())
+            const u64 block = block_bytes(c), limit = h.options().max_scratch_bytes;
+            if (block > limit && plan.refusal.empty() && c.form.kind != hk::k_lm_cut)
                 plan.refusal = "mymyr: RowHeuristic: instance " + std::to_string(c.largest) + " needs " +
                                std::to_string(block) + " bytes of scratch per row" + (goals ? " with goals" : "") +
                                " on a device; max_scratch_bytes is " + std::to_string(limit);
-            blocks = std::min<u64>(blocks, limit / block);
+            blocks = std::min<u64>(blocks, limit / std::max<u64>(block, 1));
         }
         c.form.blocks = static_cast<u32>(std::max<u64>(blocks, 1));
     }
@@ -168,8 +212,9 @@ Layout layout_of(const Plan& p, u64 rows)
 /// The blocks that a class's launch over `rows` rows is planned for.
 u64 blocks_for(const Class& c, u64 rows)
 {
-    return std::min<u64>(c.form.blocks, (rows + c.groups_per_block() - 1) / c.groups_per_block());
+    return std::min<u64>(c.form.blocks, (rows + c.rows_per_block() - 1) / c.rows_per_block());
 }
+
 
 u64 scratch_of(const Plan& p, u64 rows)
 {
@@ -178,7 +223,7 @@ u64 scratch_of(const Plan& p, u64 rows)
     u64 slices = 0;
     for (const Class& c : p.classes)
         if (!c.form.shared)
-            slices = std::max(slices, blocks_for(c, rows) * c.form.group_bytes);
+            slices = std::max(slices, blocks_for(c, rows) * block_bytes(c));
     return layout_of(p, rows).global + slices;
 }
 }  // namespace
@@ -225,6 +270,8 @@ void RowHeuristics::Impl::upload(cudaStream_t s)
     const rl::TaskSuite& suite = *h->suite();
     const u32 I = suite.size();
     const bool h2 = h->options().kind == heuristics::Kind::H2;
+    const bool lm_cut = h->options().kind == heuristics::Kind::LmCut;
+    std::vector<hk::PackedLmCut> cuts(lm_cut ? I : 0);
     std::vector<u32> words32;
     std::vector<u8> bytes8;
     std::vector<hk::PackedRelaxed> packed(I);
@@ -245,11 +292,16 @@ void RowHeuristics::Impl::upload(cudaStream_t s)
         if (!added)
         {
             packed[g] = packed[it->second];
+            if (lm_cut)
+                cuts[g] = cuts[it->second];
             slot_pos[g] = slot_pos[it->second];
             slot_neg[g] = slot_neg[it->second];
             continue;
         }
-        packed[g] = hk::pack_relaxed(R, real, h2, words32, bytes8);
+        if (lm_cut)
+            cuts[g] = hk::pack_lm_cut(R, real, words32);
+        else
+            packed[g] = hk::pack_relaxed(R, real, h2, words32, bytes8);
         std::vector<u32> pos(slots[g]), neg(slots[g]);
         for (u32 slot = 0; slot < slots[g]; ++slot)
             std::tie(pos[slot], neg[slot]) = R.fluent_props(task.atoms().canonical(AtomKind::Fluent, slot));
@@ -263,6 +315,7 @@ void RowHeuristics::Impl::upload(cudaStream_t s)
         size = at + bytes;
         return at;
     };
+    const u64 at_lm_cut = place(lm_cut ? I * sizeof(hk::LmCut) : 0);
     const u64 at_relaxed = place(I * sizeof(hk::Relaxed)), at_scale = place(I * sizeof(f64)),
               at_words = place(I * sizeof(u32)), at_slots = place(I * sizeof(u32)), at_plain = place(I),
               at_goals = place(I), at_words32 = place(words32.size() * sizeof(u32)), at_bytes8 = place(bytes8.size());
@@ -276,6 +329,15 @@ void RowHeuristics::Impl::upload(cudaStream_t s)
         if (bytes)
             std::memcpy(host.data() + at, data, bytes);
     };
+    std::vector<hk::LmCut> records(cuts.size());
+    for (u32 g = 0; g < records.size(); ++g)
+    {
+        records[g] = cuts[g].view(base32);
+        records[g].slot_pos = base32 + slot_pos[g];
+        records[g].slot_neg = base32 + slot_neg[g];
+        records[g].slots = slots[g];
+    }
+    put(at_lm_cut, records.data(), records.size() * sizeof(hk::LmCut));
     std::vector<hk::Relaxed> relaxed(I);
     for (u32 g = 0; g < I; ++g)
     {
@@ -296,6 +358,7 @@ void RowHeuristics::Impl::upload(cudaStream_t s)
     upload.copy(block.data(), host.data(), host.size(), cudaMemcpyHostToDevice, s);
     tables.instances = I;
     tables.relaxed = reinterpret_cast<const hk::Relaxed*>(base + at_relaxed);
+    tables.lm_cut = lm_cut ? reinterpret_cast<const hk::LmCut*>(base + at_lm_cut) : nullptr;
     tables.scale = reinterpret_cast<const f64*>(base + at_scale);
     tables.instance_words = reinterpret_cast<const u32*>(base + at_words);
     tables.slots = reinterpret_cast<const u32*>(base + at_slots);
@@ -556,10 +619,10 @@ void RowHeuristics::run(const RowGoals::Batch& b, const RowGoals::Masks* goals, 
         u64 n = blocks_for(c, b.rows);
         if (!c.form.shared)
         {
-            n = std::min(n, scratch_bytes > at.global ? (scratch_bytes - at.global) / c.form.group_bytes : 0);
+            n = std::min(n, scratch_bytes > at.global ? (scratch_bytes - at.global) / block_bytes(c) : 0);
             if (n == 0)
                 refuse("a scratch of " + std::to_string(scratch_bytes) + " bytes; the call needs at least " +
-                       std::to_string(at.global + c.form.group_bytes));
+                       std::to_string(at.global + block_bytes(c)));
         }
         blocks[k] = static_cast<u32>(n);
     }

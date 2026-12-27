@@ -10,22 +10,27 @@
 // threads per state (cuda/heuristics_kernels.hpp). Values:
 //   - h_max, h_add and h² equal heuristics::make_heuristic's (grounded evaluation) exactly, dead ends (+inf) included;
 //   - h_FF and set-additive equal make_heuristic's too, with the rule for ties of heuristics/heuristic.hpp: among the
-//     operators that reach a proposition at its final cost, the lowest level, then the smallest operator id.
+//     operators that reach a proposition at its final cost, the lowest level, then the smallest operator id;
+//   - LM-cut equals make_heuristic's, with its documented choice of supporters.
 // h² sweeps over two global triangular pair tables. A block evaluates a state and reuses its slice for later rows;
 // the number of resident blocks is reduced to fit max_scratch_bytes (default 512 MiB). More than 8191 propositions,
 // or a single state's scratch larger than the budget, raises std::invalid_argument naming the size and limit.
 // Its resolved variant is Sweep, with a block per state and global scratch for every launch configuration.
+// LM-cut runs the CPU's algorithm with one thread per state in global scratch (warp groups, variant Sweep); the number
+// of resident threads is reduced to fit max_scratch_bytes, and a single state's scratch beyond it raises
+// std::invalid_argument. variant, force_global, shared_bytes and warp_groups do not change its launches.
 // Two variants of the h_max / h_add / supporter cost computation: synchronous Jacobi sweeps over all operators, or
 // the bucketed frontier (a generalized Dijkstra over precondition counters that evaluates every operator once and stops when the goals
 // are settled). Both compute the least fixpoint, so the values never depend on the variant, the group size, the grid
 // or where the scratch lives.
 // States with an atom outside the grounding (not reachable in the delete relaxation from the initial state) are
-// evaluated by the CPU heuristic (its lifted fallback), as heuristics::make_heuristic does. h² and set-additive
-// have no lifted fallback and throw std::runtime_error for such states, as their CPU counterparts do.
+// evaluated by the CPU heuristic (its lifted fallback), as heuristics::make_heuristic does. h², set-additive and
+// LM-cut have no lifted fallback and throw std::runtime_error for such states, as their CPU counterparts do.
 //
 // Numeric values and constraints are ignored as in the CPU relaxation.
 // Refused with std::invalid_argument ("mymyr: ..."): groundings beyond the budget
-// (heuristics::GroundingBudget, as the CPU's Evaluation::Grounded), kinds other than Max, Add, FF, H2 and SetAdditive,
+// (heuristics::GroundingBudget, as the CPU's Evaluation::Grounded), kinds other than Max, Add, FF, H2, SetAdditive and
+// LmCut,
 // and real costs the CPU refuses. Costs (heuristics::Costs, Auto by default) are those of the CPU heuristics: real costs
 // are integers in units of 1 / cost_scale() (heuristics::ActionCosts::relaxed_cost). One DeviceHeuristic serves one stream at a time (its scratch is reused across launches).
 
@@ -53,7 +58,7 @@ enum class HeuristicVariant : u8
 
 struct DeviceHeuristicOptions
 {
-    heuristics::Kind kind = heuristics::Kind::FF;  // Max, Add, FF, H2 or SetAdditive
+    heuristics::Kind kind = heuristics::Kind::FF;  // Max, Add, FF, H2, SetAdditive or LmCut
     heuristics::Costs costs = heuristics::Costs::Auto;
     heuristics::GroundingBudget budget;
     /// A grounding to use instead of building one (share it with CPU heuristics).

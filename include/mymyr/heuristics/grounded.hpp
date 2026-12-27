@@ -48,9 +48,9 @@ public:
     static constexpr u32 k_dead_end_cost = ~u32{0};
 };
 
-/// An evaluator for Kind::Max, Add, FF, SetAdditive or H2 over the grounding `options.relaxed` (null: grounds within
-/// options.budget). Throws as make_heuristic does for the options it cannot run, and std::invalid_argument for the
-/// other kinds.
+/// An evaluator for Kind::Max, Add, FF, SetAdditive, H2 or LmCut over the grounding `options.relaxed` (null: grounds
+/// within options.budget). Throws as make_heuristic does for the options it cannot run, and std::invalid_argument for
+/// the other kinds.
 [[nodiscard]] std::unique_ptr<GroundedEvaluator> make_grounded_evaluator(const Task& task, const Options& options);
 
 /// The grounding of `task` within `budget` (without its wall-clock limit, so that it depends on the task alone), shared

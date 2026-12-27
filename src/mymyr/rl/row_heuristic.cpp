@@ -191,7 +191,11 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, con
     if (!suite)
         throw std::invalid_argument("mymyr: RowHeuristic: null table");
     const Kind k = options.kind;
-    if (k != Kind::Max && k != Kind::Add && k != Kind::FF && k != Kind::SetAdditive && k != Kind::H2)
+    if (k == Kind::LmCount)
+        throw std::invalid_argument("mymyr: RowHeuristic: the landmark count depends on the path to a state, so rows have "
+                                    "no value of it; use search.Heuristic for it");
+    if (k != Kind::Max && k != Kind::Add && k != Kind::FF && k != Kind::SetAdditive && k != Kind::H2 &&
+        k != Kind::LmCut)
         throw std::invalid_argument(std::string("mymyr: RowHeuristic: kind '") + heuristics::to_string(k) +
                                     "' has no values of rows; use search.Heuristic for it");
     const auto t0 = std::chrono::steady_clock::now();

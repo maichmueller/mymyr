@@ -255,7 +255,8 @@ Both evaluate the grounded delete relaxation that `max`, `add` and `ff` use (`sh
 no lifted evaluation: `evaluation="lifted"` raises `ValueError`, and a state outside the grounding (only a state that
 the initial state cannot reach) raises `RuntimeError`. Like the other relaxation heuristics they ignore numeric
 conditions and effects. Negative preconditions count through a proposition per atom used negatively, true when the
-atom is false. The CUDA heuristics and device searches refuse both kinds.
+atom is false. [`rl.RowHeuristic`](heuristics.md#batches-of-rows) values rows of states with `"lmcut"` on every backend,
+and the CUDA device searches take it, with the values of `search.Heuristic`; both refuse `"lmcount"`.
 
 ### LM-cut
 
@@ -269,6 +270,9 @@ subtracts it from the cut's operators, and repeats until the goal costs 0.
   action's precondition, then the condition of the effect, each in the order of the schema). While the goal zone is
   marked, a zero-cost achiever's supporter moves to an equally expensive precondition without zero-cost
   achievers, else to one in the goal zone (Fast Downward's border and goal-zone detection).
+- The goal is an operator of cost 0 too, with the goal's atoms as its preconditions: in the task's order for the task's
+  goal, and in ascending order (the grounding's) for a goal given in its place (a search's `goal=`, the goal masks of
+  rows). The order decides ties, so one goal given in these two ways can have two values.
 - Costs: unit costs, or the task's action costs on the relaxation's integer scale (`costs="real"`): zero and
   fractional costs are exact up to 6 decimal places.
 - Conditional effects: the relaxation has an operator per effect, but an action's cost is charged once. A cut lowers

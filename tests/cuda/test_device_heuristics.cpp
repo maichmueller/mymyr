@@ -408,13 +408,15 @@ TEST(CudaHeuristic, StatesOutsideTheGroundingUseCpuEvaluation)
         w[outside / 64] |= u64{1} << (outside % 64);
         const std::vector<State> states{s0, State(w.data(), static_cast<u32>(w.size())), s0};
         const DeviceRows rows = upload(ctx, *task, states);
-        for (heuristics::Kind k : {heuristics::Kind::Max, heuristics::Kind::Add, heuristics::Kind::FF, heuristics::Kind::H2, heuristics::Kind::SetAdditive})
+        for (heuristics::Kind k : {heuristics::Kind::Max, heuristics::Kind::Add, heuristics::Kind::FF, heuristics::Kind::H2,
+                                   heuristics::Kind::SetAdditive, heuristics::Kind::LmCut})
         {
             cuda::DeviceHeuristicOptions o;
             o.kind = k;
             o.relaxed = R;
             cuda::DeviceHeuristic d(ctx, task, o);
-            if (k == heuristics::Kind::H2 || k == heuristics::Kind::SetAdditive)
+            // h², set-additive and LM-cut have no lifted evaluation
+            if (k == heuristics::Kind::H2 || k == heuristics::Kind::SetAdditive || k == heuristics::Kind::LmCut)
             {
                 EXPECT_THROW((void)eval_u32(d, rows), std::runtime_error);
                 EXPECT_THROW((void)cpu_value(*task, o, states[1].view()), std::runtime_error);
@@ -447,7 +449,7 @@ TEST(CudaHeuristic, IgnoresNumericValuesAndRefusesOtherKindsAndLargeGroundings)
     EXPECT_EQ(nh.evaluate(starts)[0], cpu_value(*numeric, {}, starts[0].view()));
     const TaskPtr task = load("depot__p02", true);
     for (heuristics::Kind k : {heuristics::Kind::Blind, heuristics::Kind::GoalCount, heuristics::Kind::Perfect,
-                               heuristics::Kind::LmCut, heuristics::Kind::LmCount})
+                               heuristics::Kind::LmCount})
     {
         cuda::DeviceHeuristicOptions o;
         o.kind = k;
@@ -572,7 +574,8 @@ TEST(CudaBestFirst, BatchOfOneIsTheCpuSearch)
         names = {"depot__p02", "philosophers__p03-phil4"};
     const u64 budget = sanitizer_size() ? 12 : full_suite() ? 3000 : 300;
     for (const std::string& name : names)
-        for (heuristics::Kind k : {heuristics::Kind::Max, heuristics::Kind::Add, heuristics::Kind::Blind})
+        for (heuristics::Kind k :
+             {heuristics::Kind::Max, heuristics::Kind::Add, heuristics::Kind::Blind, heuristics::Kind::LmCut})
         {
             const std::string what = name + " " + kind_name(k);
             const TaskPtr task = load(name, true);
@@ -762,12 +765,9 @@ TEST(CudaBestFirst, BudgetsStartsAndRefusals)
               search::gbfs_eager(*numeric, numeric_options.search).status);
     cuda::DeviceBestFirstOptions o = device_search(heuristics::Kind::GoalCount, 10);
     EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
-    for (heuristics::Kind k : {heuristics::Kind::LmCut, heuristics::Kind::LmCount})
-    {
-        o = device_search(k, 10);
-        EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument) << heuristics::to_string(k);
-        EXPECT_THROW((void)cuda::gbfs(ctx, task, o), std::invalid_argument) << heuristics::to_string(k);
-    }
+    o = device_search(heuristics::Kind::LmCount, 10);
+    EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
+    EXPECT_THROW((void)cuda::gbfs(ctx, task, o), std::invalid_argument);
     o = device_search(heuristics::Kind::Max, 0);
     EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
     o = device_search(heuristics::Kind::Max, 10);
@@ -998,6 +998,111 @@ TEST_P(CudaHeuristicSuite, H2AndSetAdditiveEqualTheirReferences)
                     EXPECT_EQ(eval_u32(h, rows), got);
                 }
         }
+}
+
+TEST_P(CudaHeuristicSuite, LmCutEqualsTheCpu)
+{
+    SKIP_WITHOUT_GPU();
+    const auto& [name, frozen] = GetParam();
+    if (beyond_budget(name, frozen))
+    {
+        EXPECT_TRUE(refused(name, frozen, {heuristics::Kind::LmCut}));
+        GTEST_SKIP() << "grounding beyond the budget";
+    }
+    const TaskPtr task = load(name, frozen);
+    const auto R = grounding(*task);
+    const auto ctx = context();
+    // (the CPU's LM-cut bounds the sample: it takes many passes per state on large groundings)
+    const auto states = device_ref_walks(*task, sanitizer_size() ? 1 : 4, sanitizer_size() ? 3 : 20, 2207);
+    const auto rows = upload(ctx, *task, states);
+    std::vector<heuristics::Costs> costs{heuristics::Costs::Unit};
+    if (!heuristics::ActionCosts(*task).unit() && R->real_costs_available())
+        costs.push_back(heuristics::Costs::Real);
+    for (auto c : costs)
+    {
+        SCOPED_TRACE(c == heuristics::Costs::Real ? "real" : "unit");
+        cuda::DeviceHeuristicOptions o;
+        o.kind = heuristics::Kind::LmCut;
+        o.costs = c;
+        o.relaxed = R;
+        cuda::DeviceHeuristic h(ctx, task, o);
+        auto cpu = cpu_heuristic(*task, o.kind, c, R);
+        const auto got = eval_u32(h, rows);
+        const auto got64 = eval_f64(h, rows);
+        u64 failures = 0;
+        for (usize i = 0; i < states.size() && failures < 5; ++i)
+        {
+            const f64 want = cpu->evaluate(states[i].view());
+            if (got[i] != as_u32(want) || got64[i] != want)
+            {
+                ADD_FAILURE() << "state " << i << ": device " << got[i] << " / " << got64[i] << ", expected " << want;
+                ++failures;
+            }
+        }
+        EXPECT_EQ(h.stats().fallbacks, 0u);
+    }
+}
+
+TEST(CudaHeuristic, LmCutScratchBudgetBoundsResidentStates)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = context();
+    const auto task = load("depot__p02", true);
+    cuda::DeviceHeuristicOptions o;
+    o.kind = heuristics::Kind::LmCut;
+    o.relaxed = grounding(*task);
+    cuda::DeviceHeuristic base(ctx, task, o);
+    const u64 NP = u64{o.relaxed->num_props()} + 2, O = o.relaxed->num_ops(), GA = o.relaxed->num_ground_actions();
+    const u64 lane = (7 * NP + 3 * O + 2 + GA + (GA + 31) / 32) * sizeof(u32);
+    o.max_scratch_bytes = lane - 1;
+    try
+    {
+        (void)cuda::DeviceHeuristic(ctx, task, o);
+        FAIL() << "accepted a state beyond the scratch budget";
+    }
+    catch (const std::invalid_argument& e)
+    {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("max_scratch_bytes"), std::string::npos) << msg;
+        EXPECT_NE(msg.find(std::to_string(lane - 1)), std::string::npos) << msg;
+    }
+    const auto states = device_ref_walks(*task, 4, 30, 19);
+    const auto want = base.evaluate(states);
+    // one state at a time, then a few lanes, then one warp
+    for (const u64 lanes : {u64{1}, u64{5}, u64{32}})
+    {
+        SCOPED_TRACE(lanes);
+        o.max_scratch_bytes = lanes * lane;
+        cuda::DeviceHeuristic few(ctx, task, o);
+        EXPECT_EQ(few.stats().threads, lanes);
+        EXPECT_EQ(few.stats().blocks, 1u);
+        EXPECT_EQ(few.evaluate(states), want);
+    }
+}
+
+TEST(CudaBestFirst, LmCutBatchesFindOptimalPlans)
+{
+    SKIP_WITHOUT_GPU();
+    const auto ctx = context();
+    const std::vector<std::string> names = {"depot__p02", "blocks__probBLOCKS-8-0", "gripper__prob05"};
+    for (const std::string& name : names)
+    {
+        SCOPED_TRACE(name);
+        const TaskPtr task = load(name, true);
+        auto co = cpu_search(heuristics::Kind::LmCut, sanitizer_size() ? 40 : 100000);
+        const search::BestFirstResult c = search::astar_eager(*task, co);
+        const cuda::DeviceBestFirstResult d =
+            cuda::astar(ctx, task, device_search(heuristics::Kind::LmCut, sanitizer_size() ? 8 : 64,
+                                                 sanitizer_size() ? 40 : 100000));
+        if (c.status == search::SearchStatus::Solved && !sanitizer_size())
+        {
+            ASSERT_EQ(d.result.status, search::SearchStatus::Solved);
+            EXPECT_EQ(d.result.cost, c.cost);
+            EXPECT_EQ(replay(*task, task->initial_state(), d.result.plan), c.cost);
+        }
+        if (sanitizer_size())
+            break;
+    }
 }
 
 TEST(CudaHeuristic, H2ScratchBudgetBoundsResidentStates)

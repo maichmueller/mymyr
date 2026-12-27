@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import mymyr
-from mymyr import cuda, rl
+from mymyr import rl
 from conftest import no_host_waits
 from heuristic_rows import heuristic_rows, wanted
 from perfect_rows import perfect_rows
@@ -21,8 +21,9 @@ try:
     jax.devices("gpu")
 except RuntimeError:
     pytest.skip("no visible CUDA device", allow_module_level=True)
+cuda = pytest.importorskip("mymyr.cuda", reason="mymyr was built without the CUDA backend", exc_type=ImportError)
 
-KINDS = ["max", "add", "ff", "set_additive", "h2"]
+KINDS = ["max", "add", "ff", "set_additive", "h2", "lmcut"]
 ROOT = Path(__file__).resolve().parents[2]
 
 

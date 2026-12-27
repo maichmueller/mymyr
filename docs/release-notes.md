@@ -10,6 +10,9 @@ the library as it is.
 - [`rl.RowHeuristic.perfect(table, spaces)`](heuristics.md#goal-distances-of-state-spaces): the goal distance of every
   row's state in the state space of its instance, over host or device state spaces, for NumPy, torch and JAX on the CPU
   and on CUDA.
+- [`rl.RowHeuristic(table, "lmcut")`](heuristics.md#batches-of-rows): LM-cut of state rows of many instances, with the
+  values of `search.Heuristic`, on every backend. [`cuda.astar` and `cuda.gbfs`](cuda.md) take `heuristic="lmcut"` as
+  well.
 
 ## 0.5.0
 

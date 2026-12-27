@@ -56,15 +56,15 @@ outside the space is rejected.
 ## Batches of rows
 
 `mymyr.rl.RowHeuristic(table, kind)` values the rows of many instances at once: row i is a state of instance
-`task_ids[i]` of a [table or suite](rl.md), and its value is `max`, `add`, `ff`, `set_additive` or `h2` of that state
-under that instance's goal. The values equal `search.Heuristic`'s, rounded to float32, whatever the framework of the
-rows is. `"goal_count"` and `"blind"` are kinds of it too, and `RowHeuristic.perfect` makes the
-[heuristic of goal distances](#goal-distances-of-state-spaces); `"lmcut"` and `"lmcount"` depend on the path to a state
-and stay with `search.Heuristic`. The object grounds every instance when it is made, in parallel on `pool=` (a
-`mymyr.rl.ThreadPool`, which the calls use as well), and shares what it grounded with others that value the same task.
-An instance whose grounding exceeds `max_operators` raises `ValueError` with its number. The object pickles by its
-arguments without `pool=`, so unpickling grounds again. Between calls it keeps up to 64 MiB of search arrays on the host,
-those of the instances valued last (and always those of one instance per thread of the pool).
+`task_ids[i]` of a [table or suite](rl.md), and its value is `max`, `add`, `ff`, `set_additive`, `h2` or `lmcut` of that
+state under that instance's goal. The values equal `search.Heuristic`'s, rounded to float32, whatever the framework of
+the rows is. `"goal_count"` and `"blind"` are kinds of it too, and `RowHeuristic.perfect` makes the [heuristic of goal
+distances](#goal-distances-of-state-spaces). `"lmcount"` depends on the path to a state and stays with
+`search.Heuristic`. The object grounds every instance when it is made, in parallel on `pool=` (a `mymyr.rl.ThreadPool`,
+which the calls use as well), and shares what it grounded with others that value the same task. An instance whose
+grounding exceeds `max_operators` raises `ValueError` with its number. The object pickles by its arguments without
+`pool=`, so unpickling grounds again. Between calls it keeps up to 64 MiB of search arrays on the host, those of the
+instances valued last (and always those of one instance per thread of the pool).
 
 ```python
 import numpy as np
@@ -106,8 +106,15 @@ allocator or from XLA. `h2` is the case to watch: every row in work has two tria
 proposition and operator arrays, `4 * P * (P + 1) + 4 * P + 4 * O` bytes, rounded up to 16 bytes, for `P` propositions
 (at most 8191, as on the CPU) and `O` operators, and `4 * P` bytes more under goals given as masks.
 
+On a device, `lmcut` runs one thread per row, and each row in work keeps its search in global memory: about
+`28 * P + 12 * O + 4 * G` bytes for `P` propositions, `O` operators and `G` ground actions. `max_scratch_bytes` bounds
+the rows in work at once, and an instance whose single row does not fit raises `ValueError`.
+
 `ff` and `set_additive` choose among the supporters of a proposition as `search.Heuristic` does: of the operators that
-reach it at its final cost, the lowest level and then the smallest operator id.
+reach it at its final cost, the lowest level and then the smallest operator id. [LM-cut](search.md#lm-cut) breaks its
+ties by the order of the goal's atoms: under the instances' own goals a row has the value of `search.Heuristic`, and
+under `goals=` that of the same goal listed with its atoms in ascending order, as a search with `goal=` values it. The
+two can differ for one and the same goal.
 
 ## Goal distances of state spaces
 

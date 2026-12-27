@@ -47,7 +47,8 @@ namespace
             GTEST_SKIP() << "no CUDA device";                                                                          \
     } while (0)
 
-constexpr H::Kind k_kinds[] = {H::Kind::Max, H::Kind::Add, H::Kind::FF, H::Kind::SetAdditive, H::Kind::H2};
+constexpr H::Kind k_kinds[] = {H::Kind::Max, H::Kind::Add, H::Kind::FF,
+                               H::Kind::SetAdditive, H::Kind::H2, H::Kind::LmCut};
 
 cuda::ContextPtr context()
 {
@@ -420,7 +421,7 @@ TEST(DeviceRowHeuristics, AnyScratchSizeAndContents)
     SKIP_WITHOUT_GPU();
     const rl::TaskSuitePtr suite = rl::TaskSuite::group(small_tasks());
     const Batch b = rows_of(*suite, 2000);
-    for (const H::Kind kind : {H::Kind::FF, H::Kind::H2})
+    for (const H::Kind kind : {H::Kind::FF, H::Kind::H2, H::Kind::LmCut})
     {
         SCOPED_TRACE(H::to_string(kind));
         const auto h = make(suite, kind);
@@ -463,6 +464,39 @@ TEST(DeviceRowHeuristics, AnyScratchSizeAndContents)
         const Device small(d, b, nullptr, 64);
         EXPECT_THROW(small.run(d), std::invalid_argument);
     }
+}
+
+TEST(DeviceRowHeuristics, LmCutEqualsTheHostWithEveryCostAndAnyNumberOfLanes)
+{
+    SKIP_WITHOUT_GPU();
+    const rl::TaskSuitePtr suite = rl::TaskSuite::group(mixed_tasks());
+    const Batch b = rows_of(*suite, 1500);
+    for (const H::Costs costs : {H::Costs::Unit, H::Costs::Real})
+    {
+        rl::RowHeuristicOptions o;
+        o.kind = H::Kind::LmCut;
+        o.costs = costs;
+        const auto h = rl::RowHeuristic::create(suite, o, std::make_shared<ThreadPool>(8));
+        compare(cuda::RowHeuristics(context(), h), *h, b);
+    }
+    // scratch for a few states alone, then for fewer than a warp of them
+    const rl::TaskSuitePtr small = rl::TaskSuite::group(small_tasks());
+    const Batch few = rows_of(*small, 300);
+    u64 lane = 0;
+    for (u32 g = 0; g < small->size(); ++g)
+    {
+        const auto R = H::shared_grounding(small->task(g), {});
+        const u64 NP = u64{R->num_props()} + 2, O = R->num_ops(), GA = R->num_ground_actions();
+        lane = std::max(lane, (7 * NP + 3 * O + 2 + GA + (GA + 31) / 32) * sizeof(u32));
+    }
+    for (const u64 states : {u64{40}, u64{5}, u64{1}})
+    {
+        const auto h = make(small, H::Kind::LmCut, states * lane);
+        const cuda::RowHeuristics d(context(), h);
+        compare(d, *h, few);
+        EXPECT_LE(d.scratch_bytes(few.size(), false), states * lane + 4096 * d.launch_classes()) << states;
+    }
+    EXPECT_THROW((void) cuda::RowHeuristics(context(), make(small, H::Kind::LmCut, 64)), std::invalid_argument);
 }
 
 TEST(DeviceRowHeuristics, InstancesBeyondTheScratchLimitAreRefused)

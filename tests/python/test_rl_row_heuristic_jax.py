@@ -14,7 +14,7 @@ from perfect_rows import perfect_rows
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-KINDS = ["max", "ff", "set_additive", "h2"]
+KINDS = ["max", "ff", "set_additive", "h2", "lmcut"]
 
 
 @pytest.fixture

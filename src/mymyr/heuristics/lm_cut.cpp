@@ -27,26 +27,129 @@
 // derived atoms of a state are reachable in the relaxation from its fluent atoms. "False" propositions (negative
 // preconditions) hold where their atom is false and are otherwise added by the operators deleting it, which
 // over-approximates every plan as well. Numeric conditions are ignored.
-// Grounded only: a state outside the grounding raises std::runtime_error.
+// Grounded only: a state outside the grounding raises std::runtime_error (a row of rl::RowHeuristic gets a status).
+// The operators are lm_cut_graph.hpp's, which the CUDA LM-cut (cuda/src/lm_cut.cu) shares; both decide every value in
+// the same way.
 
 #include "landmark_heuristics.hpp"
 #include "relaxation_detail.hpp"
 
 #include "mymyr/heuristics/action_costs.hpp"
+#include "mymyr/heuristics/lm_cut_graph.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace mymyr::heuristics
+{
+namespace
+{
+/// Inverts the operator lists `begin`/`items` (operator -> propositions) into proposition -> operators.
+void invert(u32 NP, const std::vector<u32>& begin, const std::vector<u32>& items, std::vector<u32>& out_begin,
+            std::vector<u32>& out)
+{
+    out_begin.assign(NP + 1, 0);
+    for (u32 x : items)
+        ++out_begin[x + 1];
+    for (u32 p = 0; p < NP; ++p)
+        out_begin[p + 1] += out_begin[p];
+    out.resize(items.size());
+    std::vector<u32> fill(out_begin.begin(), out_begin.end() - 1);
+    for (u32 o = 0; o + 1 < begin.size(); ++o)
+        for (u32 i = begin[o]; i < begin[o + 1]; ++i)
+            out[fill[items[i]]++] = o;
+}
+}  // namespace
+
+LmCutGraph lm_cut_graph(const RelaxedTask& R, bool real)
+{
+    constexpr u32 k_none = RelaxedTask::k_none;
+    LmCutGraph g;
+    g.num_props = R.num_props();
+    g.init = g.num_props;      // the artificial precondition of operators without one
+    g.goal = g.num_props + 1;  // the artificial goal proposition
+    const u32 NP = g.num_props + 2;
+    // One operator per ground action and precondition list: the effect instances of an action whose conditions add
+    // nothing to its precondition are one STRIPS operator.
+    std::vector<std::vector<u32>> pres, effs;
+    std::map<std::pair<u32, std::vector<u32>>, u32> merged;
+    std::vector<u32> pre, eff;
+    for (u32 o = 0; o < R.num_ops(); ++o)
+    {
+        if (!R.static_condition_holds(o))
+            continue;  // never fires
+        pre.assign(R.pre(o).begin(), R.pre(o).end());
+        // first occurrence order: the supporter is the last of the most expensive preconditions in this order
+        u32 k = 0;
+        for (u32 i = 0; i < pre.size(); ++i)
+            if (std::find(pre.begin(), pre.begin() + k, pre[i]) == pre.begin() + k)
+                pre[k++] = pre[i];
+        pre.resize(k);
+        if (pre.empty())
+            pre.push_back(g.init);
+        const u32 ga = R.is_axiom(o) ? k_none : R.ground_action(o);
+        u32 at = static_cast<u32>(pres.size());
+        if (ga != k_none)
+            at = merged.try_emplace({ga, pre}, at).first->second;
+        if (at == pres.size())
+        {
+            pres.push_back(pre);
+            effs.emplace_back();
+            g.op_ga.push_back(ga);
+        }
+        effs[at].insert(effs[at].end(), R.eff(o).begin(), R.eff(o).end());
+    }
+    const u32 O = static_cast<u32>(pres.size());
+    g.num_ops = O;
+    g.op_ga.push_back(k_none);  // the goal operator
+    g.pre_begin.assign(1, 0);
+    g.eff_begin.assign(1, 0);
+    for (u32 o = 0; o < O; ++o)
+    {
+        eff = std::move(effs[o]);
+        std::sort(eff.begin(), eff.end());
+        eff.erase(std::unique(eff.begin(), eff.end()), eff.end());
+        g.pre.insert(g.pre.end(), pres[o].begin(), pres[o].end());
+        g.pre_begin.push_back(static_cast<u32>(g.pre.size()));
+        g.eff.insert(g.eff.end(), eff.begin(), eff.end());
+        g.eff_begin.push_back(static_cast<u32>(g.eff.size()));
+    }
+    invert(NP, g.pre_begin, g.pre, g.pre_of_begin, g.pre_of);
+    invert(NP, g.eff_begin, g.eff, g.ach_begin, g.ach);
+    // ground action -> its operators
+    const u32 G = R.num_ground_actions();
+    g.ga_cost.resize(G);
+    for (u32 ga = 0; ga < G; ++ga)
+        g.ga_cost[ga] = real ? R.real_cost(ga) : 1;
+    g.ga_ops_begin.assign(G + 1, 0);
+    for (u32 o = 0; o < O; ++o)
+        if (g.op_ga[o] != k_none)
+            ++g.ga_ops_begin[g.op_ga[o] + 1];
+    for (u32 ga = 0; ga < G; ++ga)
+        g.ga_ops_begin[ga + 1] += g.ga_ops_begin[ga];
+    g.ga_ops.resize(g.ga_ops_begin[G]);
+    std::vector<u32> fill(g.ga_ops_begin.begin(), g.ga_ops_begin.end() - 1);
+    for (u32 o = 0; o < O; ++o)
+        if (g.op_ga[o] != k_none)
+            g.ga_ops[fill[g.op_ga[o]]++] = o;
+    for (u32 p = 0; p < g.num_props; ++p)
+        if (R.negative(p))
+            g.false_props.push_back(p);
+    return g;
+}
+}  // namespace mymyr::heuristics
 
 namespace mymyr::heuristics::detail
 {
 namespace
 {
-class LmCutHeuristic final : public Heuristic
+class LmCutHeuristic final : public Heuristic, public GroundedEvaluator
 {
 public:
     LmCutHeuristic(const Task& task, const Options& o)
@@ -76,6 +179,40 @@ public:
     [[nodiscard]] Kind kind() const noexcept override { return Kind::LmCut; }
     [[nodiscard]] bool admissible() const noexcept override { return m_admissible; }
     [[nodiscard]] std::shared_ptr<const RelaxedTask> relaxed() const override { return m_R; }
+    [[nodiscard]] f64 scale() const noexcept override { return m_scale; }
+    [[nodiscard]] u64 bytes() const noexcept override
+    {
+        return bytes_of(m_g.pre_begin, m_g.pre, m_g.eff_begin, m_g.eff, m_g.pre_of_begin, m_g.pre_of, m_g.ach_begin,
+                        m_g.ach, m_g.op_ga, m_g.ga_cost, m_g.ga_ops_begin, m_g.ga_ops, m_g.false_props, m_unsat_init,
+                        m_unsat, m_supp, m_supp_cost, m_rem, m_ga_stamp, m_negmark, m_cost, m_zone, m_in_goal) +
+               m_q.bytes();
+    }
+
+    std::optional<u32> evaluate_grounded(StateView s, const SlotGoal* goal) override
+    {
+        if (!m_props.convert(m_task, *m_R, s))
+            return std::nullopt;
+        if (!goal)
+        {
+            if (m_R->goal_unreachable())
+                return k_dead_end_cost;
+            set_goal(m_R->goal());
+        }
+        else
+        {
+            m_mask_goal.clear();
+            bool dead = false;
+            if (!detail::slot_goal_props(m_task, *m_R, s, *goal, false, m_mask_goal, dead))
+                return std::nullopt;
+            if (dead)
+                return k_dead_end_cost;
+            std::sort(m_mask_goal.begin(), m_mask_goal.end());
+            m_mask_goal.erase(std::unique(m_mask_goal.begin(), m_mask_goal.end()), m_mask_goal.end());
+            set_goal(m_mask_goal);
+        }
+        const u64 h = run();
+        return h >= k_inf ? k_dead_end_cost : static_cast<u32>(h);
+    }
 
     Value evaluate(StateView s) override
     {
@@ -149,133 +286,49 @@ private:
     // ------------------------------------------------------------------------------------ the operators
     void build()
     {
-        const RelaxedTask& R = *m_R;
-        m_P = R.num_props();
-        m_init = m_P;      // the artificial precondition of operators without one
-        m_G = m_P + 1;     // the artificial goal proposition
-        const u32 NP = m_P + 2;
-        // One operator per ground action and precondition list: the effect instances of an action whose conditions
-        // add nothing to its precondition are one STRIPS operator.
-        std::vector<std::vector<u32>> pres, effs;
-        std::map<std::pair<u32, std::vector<u32>>, u32> merged;
-        std::vector<u32> pre, eff;
-        for (u32 o = 0; o < R.num_ops(); ++o)
-        {
-            if (!R.static_condition_holds(o))
-                continue;  // never fires
-            pre.assign(R.pre(o).begin(), R.pre(o).end());
-            // first occurrence order: the supporter is the last of the most expensive preconditions in this order
-            u32 k = 0;
-            for (u32 i = 0; i < pre.size(); ++i)
-                if (std::find(pre.begin(), pre.begin() + k, pre[i]) == pre.begin() + k)
-                    pre[k++] = pre[i];
-            pre.resize(k);
-            if (pre.empty())
-                pre.push_back(m_init);
-            const u32 ga = R.is_axiom(o) ? k_none : R.ground_action(o);
-            u32 at = static_cast<u32>(pres.size());
-            if (ga != k_none)
-                at = merged.try_emplace({ga, pre}, at).first->second;
-            if (at == pres.size())
-            {
-                pres.push_back(pre);
-                effs.emplace_back();
-                m_op_ga.push_back(ga);
-            }
-            effs[at].insert(effs[at].end(), R.eff(o).begin(), R.eff(o).end());
-        }
-        const u32 O = static_cast<u32>(pres.size());
-        m_O = O;
-        m_GO = O;  // the goal operator
-        m_op_ga.push_back(k_none);
-        m_pre_begin.assign(1, 0);
-        m_eff_begin.assign(1, 0);
-        for (u32 o = 0; o < O; ++o)
-        {
-            eff = std::move(effs[o]);
-            std::sort(eff.begin(), eff.end());
-            eff.erase(std::unique(eff.begin(), eff.end()), eff.end());
-            m_pre.insert(m_pre.end(), pres[o].begin(), pres[o].end());
-            m_pre_begin.push_back(static_cast<u32>(m_pre.size()));
-            m_eff.insert(m_eff.end(), eff.begin(), eff.end());
-            m_eff_begin.push_back(static_cast<u32>(m_eff.size()));
-        }
-        // proposition -> operators having it as a precondition / an effect
-        csr(NP, m_pre_begin, m_pre, m_pre_of_begin, m_pre_of);
-        csr(NP, m_eff_begin, m_eff, m_ach_begin, m_ach);
-        // ground action -> its operators
-        const u32 G = R.num_ground_actions();
-        m_ga_cost.resize(G);
-        for (u32 ga = 0; ga < G; ++ga)
-            m_ga_cost[ga] = m_real ? R.real_cost(ga) : 1;
-        m_ga_ops_begin.assign(G + 1, 0);
-        for (u32 o = 0; o < O; ++o)
-            if (m_op_ga[o] != k_none)
-                ++m_ga_ops_begin[m_op_ga[o] + 1];
-        for (u32 ga = 0; ga < G; ++ga)
-            m_ga_ops_begin[ga + 1] += m_ga_ops_begin[ga];
-        m_ga_ops.resize(m_ga_ops_begin[G]);
-        {
-            std::vector<u32> fill(m_ga_ops_begin.begin(), m_ga_ops_begin.end() - 1);
-            for (u32 o = 0; o < O; ++o)
-                if (m_op_ga[o] != k_none)
-                    m_ga_ops[fill[m_op_ga[o]]++] = o;
-        }
-        m_rem = m_ga_cost;
+        m_g = lm_cut_graph(*m_R, m_real);
+        m_P = m_g.num_props;
+        m_init = m_g.init;
+        m_G = m_g.goal;
+        m_O = m_g.num_ops;
+        m_GO = m_O;  // the goal operator
+        const u32 NP = m_P + 2, O = m_O, G = static_cast<u32>(m_g.ga_cost.size());
+        m_rem = m_g.ga_cost;
         m_ga_stamp.assign(G, 0);
-        for (u32 p = 0; p < m_P; ++p)
-            if (R.negative(p))
-                m_false_props.push_back(p);
         m_cost.assign(NP, k_inf);
         m_zone.assign(NP, Reached);
         m_negmark.assign(NP, 0);
         m_in_goal.assign(NP, 0);
         m_unsat_init.resize(O + 1);
         for (u32 o = 0; o < O; ++o)
-            m_unsat_init[o] = m_pre_begin[o + 1] - m_pre_begin[o];
+            m_unsat_init[o] = m_g.pre_begin[o + 1] - m_g.pre_begin[o];
         m_unsat.resize(O + 1);
         m_supp.assign(O + 1, k_none);
         m_supp_cost.assign(O + 1, k_inf);
-    }
-
-    /// Inverts the operator lists `begin`/`items` (operator -> propositions) into proposition -> operators.
-    static void csr(u32 NP, const std::vector<u32>& begin, const std::vector<u32>& items, std::vector<u32>& out_begin,
-                    std::vector<u32>& out)
-    {
-        out_begin.assign(NP + 1, 0);
-        for (u32 x : items)
-            ++out_begin[x + 1];
-        for (u32 p = 0; p < NP; ++p)
-            out_begin[p + 1] += out_begin[p];
-        out.resize(items.size());
-        std::vector<u32> fill(out_begin.begin(), out_begin.end() - 1);
-        for (u32 o = 0; o + 1 < begin.size(); ++o)
-            for (u32 i = begin[o]; i < begin[o + 1]; ++i)
-                out[fill[items[i]]++] = o;
     }
 
     [[nodiscard]] std::span<const u32> pre(u32 o) const noexcept
     {
         if (o == m_GO)
             return m_goal;
-        return {m_pre.data() + m_pre_begin[o], m_pre_begin[o + 1] - m_pre_begin[o]};
+        return {m_g.pre.data() + m_g.pre_begin[o], m_g.pre_begin[o + 1] - m_g.pre_begin[o]};
     }
     [[nodiscard]] std::span<const u32> eff(u32 o) const noexcept
     {
-        return {m_eff.data() + m_eff_begin[o], m_eff_begin[o + 1] - m_eff_begin[o]};
+        return {m_g.eff.data() + m_g.eff_begin[o], m_g.eff_begin[o + 1] - m_g.eff_begin[o]};
     }
     [[nodiscard]] std::span<const u32> pre_of(u32 p) const noexcept
     {
-        return {m_pre_of.data() + m_pre_of_begin[p], m_pre_of_begin[p + 1] - m_pre_of_begin[p]};
+        return {m_g.pre_of.data() + m_g.pre_of_begin[p], m_g.pre_of_begin[p + 1] - m_g.pre_of_begin[p]};
     }
     /// Achievers of p (the goal proposition: the goal operator only).
     [[nodiscard]] std::span<const u32> achievers(u32 p) const noexcept
     {
         if (p == m_G)
             return {&m_GO, 1};
-        return {m_ach.data() + m_ach_begin[p], m_ach_begin[p + 1] - m_ach_begin[p]};
+        return {m_g.ach.data() + m_g.ach_begin[p], m_g.ach_begin[p + 1] - m_g.ach_begin[p]};
     }
-    [[nodiscard]] u32 op_cost(u32 o) const noexcept { return m_op_ga[o] == k_none ? 0 : m_rem[m_op_ga[o]]; }
+    [[nodiscard]] u32 op_cost(u32 o) const noexcept { return m_g.op_ga[o] == k_none ? 0 : m_rem[m_g.op_ga[o]]; }
 
     // ------------------------------------------------------------------------------------ evaluation
     void convert(StateView s)
@@ -308,7 +361,7 @@ private:
         }
         for (u32 np : m_props.neg)
             m_negmark[np] = m_negstamp;
-        for (u32 np : m_false_props)
+        for (u32 np : m_g.false_props)
             if (m_negmark[np] != m_negstamp)
                 f(np);
     }
@@ -484,9 +537,9 @@ private:
     {
         m_q.clear();
         for (u32 ga : m_lowered)
-            for (u32 i = m_ga_ops_begin[ga]; i < m_ga_ops_begin[ga + 1]; ++i)
+            for (u32 i = m_g.ga_ops_begin[ga]; i < m_g.ga_ops_begin[ga + 1]; ++i)
             {
-                const u32 o = m_ga_ops[i];
+                const u32 o = m_g.ga_ops[i];
                 if (m_supp[o] == k_none)
                     continue;
                 const u32 t = sat_add(m_supp_cost[o], op_cost(o));
@@ -525,7 +578,7 @@ private:
     {
         // the remaining costs of the actions the previous evaluation lowered
         for (u32 ga : m_all_lowered)
-            m_rem[ga] = m_ga_cost[ga];
+            m_rem[ga] = m_g.ga_cost[ga];
         m_all_lowered.clear();
         first_exploration();
         if (m_cost[m_G] == k_inf)
@@ -550,11 +603,11 @@ private:
             m_lowered.clear();
             for (u32 o : m_cut)
             {
-                const u32 ga = m_op_ga[o];
+                const u32 ga = m_g.op_ga[o];
                 if (m_ga_stamp[ga] == m_round)
                     continue;
                 m_ga_stamp[ga] = m_round;
-                if (m_rem[ga] == m_ga_cost[ga])
+                if (m_rem[ga] == m_g.ga_cost[ga])
                     m_all_lowered.push_back(ga);
                 m_rem[ga] -= cut_cost;
                 m_lowered.push_back(ga);
@@ -574,10 +627,11 @@ private:
     std::shared_ptr<const RelaxedTask> m_R;
     // the operators: those of the grounding, then the goal operator (index m_GO = m_O)
     u32 m_P = 0, m_O = 0, m_init = 0, m_G = 0, m_GO = 0;
-    std::vector<u32> m_pre_begin, m_pre, m_eff_begin, m_eff, m_pre_of_begin, m_pre_of, m_ach_begin, m_ach;
-    std::vector<u32> m_op_ga, m_ga_cost, m_ga_ops_begin, m_ga_ops, m_false_props, m_unsat_init;
+    LmCutGraph m_g;
+    std::vector<u32> m_unsat_init;
     // per evaluation
     StateProps m_props;
+    std::vector<u32> m_mask_goal;
     std::vector<u32> m_goal, m_cost, m_unsat, m_supp, m_supp_cost, m_rem, m_ga_stamp, m_negmark;
     std::vector<u8> m_zone, m_in_goal;
     std::vector<u32> m_cut, m_stack, m_touched, m_lowered, m_all_lowered;

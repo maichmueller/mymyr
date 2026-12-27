@@ -65,7 +65,7 @@ def as_float32(values):
 
 
 @pytest.mark.parametrize("name", SMALL_TASKS)
-@pytest.mark.parametrize("kind", ["max", "add", "ff", "h2", "set_additive"])
+@pytest.mark.parametrize("kind", ["max", "add", "ff", "h2", "set_additive", "lmcut"])
 def test_heuristic_equals_cpu(name, kind):
     task = text_task(name, atoms="dense")
     states = walk(task, steps=25, seed=5, walks=3)
@@ -78,7 +78,7 @@ def test_heuristic_equals_cpu(name, kind):
 def test_heuristic_real_costs():
     task = text_task("depot__p02", atoms="dense")
     states = walk(task, steps=10, seed=2, walks=1)[-3:]
-    for kind in ("max", "add", "h2", "set_additive"):
+    for kind in ("max", "add", "h2", "set_additive", "lmcut"):
         h = rl.RowHeuristic(task, kind, costs="real")
         cpu = mymyr.search.Heuristic(task, kind, costs="real")
         assert values_of(h, device_rows(task, states)) == as_float32(cpu(s) for s in states)
@@ -113,14 +113,14 @@ def test_a_goal_that_no_state_can_have_is_a_dead_end(ctx, problem):
     task = mymyr.Task.from_pddl(goals / "domain.pddl", goals / f"{problem}.pddl", atoms="dense")
     states = walk(task, steps=10)
     rows = device_rows(task, states)
-    for kind in ("max", "add", "ff", "h2", "set_additive"):
+    for kind in ("max", "add", "ff", "h2", "set_additive", "lmcut"):
         assert set(values_of(rl.RowHeuristic(task, kind), rows)) == {math.inf}, kind
     dev, cpu = mc.astar(task, heuristic="max", ctx=ctx), mymyr.search.astar(task, heuristic="max")
     assert not dev.solved and (dev.status, dev.stats.expanded) == (cpu.status, cpu.stats.expanded)
 
 
 @pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "logistics00__probLOGISTICS-6-1", "depot__p02"])
-@pytest.mark.parametrize("h", ["blind", "max"])
+@pytest.mark.parametrize("h", ["blind", "max", "lmcut"])
 def test_astar_batch_one_is_the_cpu_search(ctx, name, h):
     task = text_task(name)
     cpu = mymyr.search.astar(task, heuristic=h, max_expanded=20000)
@@ -153,6 +153,16 @@ def test_astar_batches_find_optimal_plans(ctx, name):
         assert again.stats.expanded == dev.stats.expanded and again.stats.generated == dev.stats.generated
 
 
+@pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "gripper__prob05"])
+def test_astar_with_lm_cut_in_batches_finds_optimal_plans(ctx, name):
+    task = text_task(name)
+    cpu = mymyr.search.astar(task, heuristic="lmcut")
+    assert cpu.solved
+    dev = mc.astar(task, heuristic="lmcut", ctx=ctx, batch=256)
+    assert dev.solved and dev.cost == cpu.cost
+    assert replay(task, dev.plan) == dev.goal_state and task.is_goal(dev.goal_state)
+
+
 def test_gbfs(ctx):
     task = text_task("depot__p02")
     cpu = mymyr.search.gbfs(task, heuristic="add")
@@ -181,11 +191,9 @@ def test_errors(ctx):
     assert mc.astar(numeric, ctx=ctx, max_expanded=10).status == mymyr.search.astar(numeric, heuristic="max", max_expanded=10).status
     task = text_task("depot__p02")
     other = text_task("gripper__prob05")
-    for kind in ("lmcut", "lmcount"):
-        with pytest.raises(ValueError, match=f"'{kind}'"):
-            mc.astar(task, heuristic=kind, ctx=ctx)
-        with pytest.raises(ValueError, match=f"'{kind}'"):
-            mc.gbfs(task, heuristic=kind, ctx=ctx)
+    for search in (mc.astar, mc.gbfs):
+        with pytest.raises(ValueError, match="'lmcount'"):
+            search(task, heuristic="lmcount", ctx=ctx)
     with pytest.raises(ValueError, match="heuristic"):
         mc.astar(task, heuristic="nope", ctx=ctx)
     with pytest.raises(ValueError, match="batch"):

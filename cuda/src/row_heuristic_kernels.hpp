@@ -20,6 +20,7 @@ struct Call
     // by instance
     u32 instances = 0;
     const hk::Relaxed* relaxed = nullptr;
+    const hk::LmCut* lm_cut = nullptr;  // LM-cut's, by instance
     const f64* scale = nullptr;
     const u32* instance_words = nullptr;
     const u32* slots = nullptr;
@@ -59,6 +60,12 @@ cudaError_t launch_rows(const Form& f, const Call& c, const u32* list, const u32
 
 /// The kernel of a form (null: there is no such form). The forms of h² are one kernel.
 [[nodiscard]] const void* kernel_of(const Form& f);
+
+/// LM-cut's launch of one class (lm_cut.cu): every thread is a lane that takes rows of its own; `scratch`: blocks *
+/// max(1, threads / 32) slices of group_bytes, each of min(32, threads) interleaved lanes.
+cudaError_t launch_lm_cut_rows(const Form& f, const Call& c, const u32* list, const u32* count, u32* cursor,
+                               void* scratch, cudaStream_t s);
+[[nodiscard]] const void* lm_cut_rows_kernel();
 
 /// The state space of one instance of the perfect heuristic: its state rows, their values and a hash table over them.
 struct Distances

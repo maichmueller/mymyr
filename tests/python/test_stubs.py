@@ -308,7 +308,7 @@ def test_cuda_stubs_are_typed():
     assert "def goal_state(self, i: int) -> mymyr._core.State | None" in cuda
     # device A* and GBFS
     assert "class Heuristic" not in cuda
-    assert "heuristic: Literal['blind', 'max', 'add', 'ff', 'h2', 'set_additive'] = 'max', costs: Literal['auto', 'unit', 'real'] = 'auto'" in cuda
+    assert "heuristic: Literal['blind', 'max', 'add', 'ff', 'h2', 'set_additive', 'lmcut'] = 'max', costs: Literal['auto', 'unit', 'real'] = 'auto'" in cuda
     assert "variant: Literal['auto', 'sweep', 'frontier'] = 'auto') -> DeviceSearchResult" in cuda
     assert "def stats(self) -> mymyr._core._search.Statistics" in cuda
     assert "def counters(self) -> dict[str, float | int | bool | str]" in cuda
