@@ -4,6 +4,7 @@
 
 #include "py_task.hpp"
 
+#include "mymyr/datasets/knowledge_base.hpp"
 #include "mymyr/datasets/state_space.hpp"
 #include "mymyr/search/control.hpp"
 
@@ -19,6 +20,9 @@ struct PyStateSpace
     datasets::StateSpacePtr space;
     Owner owner;  // the Task (or handle) the space was generated from: States and Actions are owned by it
 };
+
+/// The knowledge base of a mymyr.datasets.KnowledgeBase; null for another object.
+[[nodiscard]] datasets::KnowledgeBasePtr knowledge_base_of(nanobind::handle obj);
 
 /// The unit goal distances of a mymyr.cuda.DeviceStateSpace, downloaded: true (and `out` filled) if `obj` is one. The
 /// CUDA bindings install it (null in CPU builds); StateSpaceSampler takes device spaces through it.

@@ -9,9 +9,10 @@ import numpy as np
 import pytest
 
 import mymyr
-from mymyr import rl
+from mymyr import datasets, rl, search
 from conftest import text_task
 from heuristic_rows import heuristic_rows, wanted
+from perfect_rows import check_values, outside_rows, perfect_rows, roads_problem, roads_task, rows_of
 
 KINDS = ["max", "add", "ff", "set_additive", "h2"]
 
@@ -107,8 +108,10 @@ def test_counters_and_refusals():
     for kind in ("lmcut", "lmcount"):
         with pytest.raises(ValueError, match="mymyr.search.Heuristic"):
             rl.RowHeuristic(c.suite, kind)
-    with pytest.raises(ValueError, match="unknown heuristic"):
+    with pytest.raises(ValueError, match="RowHeuristic.perfect"):
         rl.RowHeuristic(c.suite, "perfect")
+    with pytest.raises(ValueError, match="unknown heuristic"):
+        rl.RowHeuristic(c.suite, "best")
     with pytest.raises(ValueError, match="costs"):
         rl.RowHeuristic(c.suite, "ff", costs="cheap")
     with pytest.raises(ValueError, match="instance 0.*max_operators"):
@@ -130,3 +133,133 @@ def test_pickles_by_its_arguments(kind):
         rows = np.asarray(task.encode([task.initial_state]))[0]
         ids = np.zeros(1, np.int32)
         assert same(got(rows, ids).value, h(rows, ids).value) and got(rows, ids).status.tolist() == [0]
+
+
+@pytest.mark.parametrize("costs", ["auto", "unit", "real"])
+def test_perfect_values_are_the_goal_distances(costs):
+    c = perfect_rows()
+    h = rl.RowHeuristic.perfect(c.suite, c.spaces, costs=costs)
+    check_values(c, *h(c.words, c.ids), costs)
+    assert h.kind == "perfect" and h.table is c.suite and h.counters["instances"] == len(c.suite)
+    assert np.isinf(c.auto).any() and (c.unit != c.real).any()  # dead ends and costs that are not the unit ones
+    # as mymyr.search.Heuristic.perfect values every state of every space
+    for g, (task, space) in enumerate(zip(c.suite.tasks, c.spaces)):
+        single = search.Heuristic.perfect(space, costs=costs)
+        states = [space.state(i) for i in range(space.num_states)]
+        want = np.array([single(s) for s in states], np.float64).astype(np.float32)
+        words = rows_of(c.suite, np.asarray(space.arrays()["state_words"]).reshape(space.num_states, -1), task)
+        got = h(words, np.full(space.num_states, g, np.int32))
+        assert same(got.value, want) and not got.status.any()
+
+
+def test_perfect_states_outside_missing_spaces_and_padding():
+    c = perfect_rows()
+    h = rl.RowHeuristic.perfect(c.suite, c.spaces)
+    rows, ids = outside_rows(c)
+    value, status = h(rows, ids)
+    assert np.isnan(value).all() and status.tolist() == [64] * len(ids)
+    counters = np.flatnonzero(c.ids == 1)[:4]  # a numeric word alone tells these rows from their states
+    moved = c.words[counters].copy()
+    moved[:, c.suite.words] = np.array(100.5, np.float64).view(np.uint64)
+    assert h(moved, c.ids[counters]).status.tolist() == [64] * 4
+
+    some = rl.RowHeuristic.perfect(c.suite, [c.spaces[0], None, c.spaces[2], None])
+    value, status = some(c.words, c.ids)
+    held = np.isin(c.ids, [0, 2])
+    assert same(value[held], c.auto[held]) and not status[held].any()
+    assert np.isnan(value[~held]).all() and (status[~held] == 64).all()
+
+    ids = c.ids.copy()
+    ids[2] = -1
+    value, status = h(c.words, ids)
+    assert np.isnan(value[2]) and status[2] == 1 and same(np.delete(value, 2), np.delete(c.auto, 2))
+    ids[5] = len(c.suite)
+    with pytest.raises(ValueError, match="RowHeuristic"):
+        h(c.words, ids)
+    assert h(c.words[:0], ids[:0]).value.shape == (0,)
+    with pytest.raises(ValueError, match="needs task ids"):
+        h(c.words)
+
+
+def test_perfect_spaces_of_every_form():
+    c = perfect_rows()
+    first = c.suite.tasks[0]
+    one = rl.RowHeuristic.perfect(first, c.spaces[0])  # one space for a table of one instance
+    held = c.ids == 0
+    assert same(one(c.words[held][:, :1]).value, c.auto[held])
+    assert one([first.initial_state]).value.tolist() == [3]
+    results = datasets.generate_many(c.suite.tasks, remove_if_unsolvable=False)
+    check_values(c, *rl.RowHeuristic.perfect(c.suite, results)(c.words, c.ids))
+    gripper = datasets.KnowledgeBase([c.suite.tasks[0], c.suite.tasks[3]], remove_if_unsolvable=False)
+    value, status = rl.RowHeuristic.perfect(c.suite, gripper)(c.words, c.ids)
+    held = np.isin(c.ids, [0, 3])
+    assert same(value[held], c.auto[held]) and (status[~held] == 64).all() and not status[held].any()
+    # the space of an equal task serves: the same problem, instantiated anew
+    spaces = [*c.spaces[:2], datasets.state_space(roads_task(), remove_if_unsolvable=False), c.spaces[3]]
+    check_values(c, *rl.RowHeuristic.perfect(c.suite, spaces)(c.words, c.ids))
+    threads = rl.RowHeuristic.perfect(c.suite, c.spaces, pool=rl.ThreadPool(3))
+    check_values(c, *threads(c.words, c.ids))
+    got = pickle.loads(pickle.dumps(rl.RowHeuristic.perfect(c.suite, c.spaces, costs="unit")))
+    assert got.kind == "perfect"
+    check_values(c, *got(c.words, c.ids), "unit")
+
+
+def test_perfect_refusals():
+    c = perfect_rows()
+    with pytest.raises(ValueError, match="instances 0, 1"):
+        rl.RowHeuristic.perfect(c.suite, [c.spaces[1], c.spaces[0], None, None])
+    with pytest.raises(ValueError, match="one state space.*4 instances, 1 spaces"):
+        rl.RowHeuristic.perfect(c.suite, [c.spaces[0]])
+    with pytest.raises(TypeError, match="space of instance 0"):
+        rl.RowHeuristic.perfect(c.suite, [1, None, None, None])
+    with pytest.raises(TypeError, match="spaces must be"):
+        rl.RowHeuristic.perfect(c.suite, 7)
+    cut = datasets.generate(c.suite.tasks[0], max_states=3)
+    with pytest.raises(ValueError, match=r"instances 0 \(out_of_states\).*cut off"):
+        rl.RowHeuristic.perfect(c.suite, [cut, None, None, None])
+    with pytest.raises(ValueError, match="knowledge base"):
+        rl.RowHeuristic.perfect(c.suite.tasks[0], datasets.KnowledgeBase([c.suite.tasks[3]]))
+    h = rl.RowHeuristic.perfect(c.suite, c.spaces)
+    masks = rl.goal_masks(c.suite, c.ids)
+    with pytest.raises(ValueError, match="takes no goal masks"):
+        h(c.words, c.ids, goals=masks)
+    with pytest.raises(ValueError, match="costs"):
+        rl.RowHeuristic.perfect(c.suite, c.spaces, costs="cheap")
+    # a task with other facts is another task
+    domain = mymyr.Domain.from_string(
+        "(define (domain d) (:requirements :strips) (:predicates (p) (q))"
+        " (:action a :parameters () :precondition (p) :effect (q)))")
+    have, want = (mymyr.Task(domain.instantiate_string(f"(define (problem i) (:domain d) (:init {init}) (:goal (q)))"))
+                  for init in ("(p)", ""))
+    with pytest.raises(ValueError, match="another task"):
+        rl.RowHeuristic.perfect(want, datasets.state_space(have))
+
+
+def test_optimal_actions_from_the_values_of_successors():
+    """The actions that lead on a cheapest way are those whose cost plus the value of the successor is the value."""
+    c = perfect_rows()
+    gripper = rl.TaskTable([c.suite.tasks[0], c.suite.tasks[3]])
+    spaces = [c.spaces[0], c.spaces[3]]
+    h = rl.RowHeuristic.perfect(gripper, spaces)
+    for g, space in enumerate(spaces):
+        rows = np.asarray(space.arrays()["state_words"]).reshape(space.num_states, -1)
+        ids = np.full(space.num_states, g, np.int32)
+        x = rl.expand(gripper, rows, ids)
+        best = -rl.segment_max(-(1 + h(x.succ, ids[x.parent]).value), x.offsets)
+        value = h(rows, ids).value
+        goal = rl.is_goal(gripper, rows, ids)
+        assert np.array_equal(best[~goal], value[~goal]) and not value[goal].any()
+
+
+def test_perfect_action_costs_of_a_space_follow_the_successors_of_expand():
+    c = perfect_rows()
+    task, space = c.suite.tasks[1], c.spaces[1]  # counters, whose actions have different costs
+    h = rl.RowHeuristic.perfect(task, space)
+    arrays = space.arrays()
+    rows = np.asarray(arrays["state_words"]).reshape(space.num_states, -1)
+    x = rl.expand(task, rows)
+    assert np.array_equal(x.offsets, np.asarray(arrays["forward_offsets"]))
+    q = np.asarray(arrays["costs"], np.float32) + h(x.succ).value
+    goal = rl.is_goal(task, rows)
+    best = -rl.segment_max(-q, x.offsets)
+    assert np.array_equal(best[~goal], h(rows).value[~goal]) and len(np.unique(arrays["costs"])) > 1

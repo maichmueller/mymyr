@@ -12,6 +12,9 @@
 #include "arrays.hpp"
 #include "dlpack.hpp"
 #include "py_datasets.hpp"
+#include "py_row_heuristic.hpp"
+
+#include "mymyr/cuda/row_heuristics.hpp"
 #include "py_table.hpp"
 #include "py_task.hpp"
 
@@ -190,6 +193,13 @@ bool device_distances(nb::handle obj, std::vector<i32>& out)
     nb::gil_scoped_release release;
     out = download(D, D.unit_goal_distances(), D.num_states());
     return true;
+}
+
+rl::DistanceSpacePtr device_space(nb::handle obj)
+{
+    if (!nb::isinstance<PyDeviceStateSpace>(obj))
+        return nullptr;
+    return cuda::distance_space(nb::cast<const PyDeviceStateSpace&>(obj).d);
 }
 
 u32 state_id(const PyDeviceStateSpace& x, i64 id)
@@ -374,6 +384,7 @@ void bind_cuda_datasets(nb::module_& parent)
 {
     nb::module_ m = nb::borrow<nb::module_>(parent.attr("_cuda"));
     set_device_distances_hook(&device_distances);
+    set_device_space_hook(&device_space);
 
     nb::class_<PyDeviceStateSpace>(
         m, "DeviceStateSpace",

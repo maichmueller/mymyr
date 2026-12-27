@@ -1,12 +1,15 @@
-"""Delete-relaxation heuristics of state rows: :class:`RowHeuristic` (use it through :mod:`mymyr.rl`)."""
+"""Heuristics of state rows: :class:`RowHeuristic` (use it through :mod:`mymyr.rl`)."""
 
 import threading
 import weakref
+from collections.abc import Iterable
 from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
 from mymyr._core import _rl_rows
+from mymyr._core._datasets import KnowledgeBase
+from mymyr._core._search import Status
 from mymyr._core._rl import ThreadPool
 
 from ._rows import TableLike, _framework_of, _goal_pair, _in_jax, num_unsatisfied_goals, row_status
@@ -22,8 +25,10 @@ class HeuristicValues(NamedTuple):
     """The values of a batch of rows and why a row has none.
 
     ``value`` is float32 [N], in the framework of the rows: NaN for a row without a value and +inf for a dead end of
-    the relaxation. ``status`` is uint8 [N]: 0 for a row with a value or a dead end, else the bits of
-    :func:`mymyr.rl.row_status` and 64 for a state or goal outside the relaxed grounding of its instance."""
+    the relaxation (the perfect heuristic: a state from which no goal is reachable). ``status`` is uint8 [N]: 0 for a
+    row with a value or a dead end, else the bits of :func:`mymyr.rl.row_status` and 64 for a state or goal outside the
+    relaxed grounding of its instance, or for the perfect heuristic a state that its instance's state space does not
+    hold and an instance without a space."""
 
     value: Any
     status: Any
@@ -36,6 +41,7 @@ class RowHeuristic:
     :class:`mymyr.search.Heuristic` with their values, or ``"goal_count"`` (:func:`mymyr.rl.num_unsatisfied_goals` as
     float) or ``"blind"`` (0). ``"lmcut"`` and ``"lmcount"`` are single-state heuristics of ``mymyr.search.Heuristic``
     and raise ValueError here. ``costs`` is ``"auto"``, ``"unit"`` or ``"real"`` as there.
+    :meth:`RowHeuristic.perfect` makes the heuristic of goal distances in state spaces.
 
     Row i is valued under the goal of instance ``task_ids[i]`` (a source of one instance needs no ids), or under goal
     masks given to the call. A row with task id -1 is padding. The grounding of every instance happens here, in
@@ -58,6 +64,9 @@ class RowHeuristic:
         if kind in _SEARCH_ONLY:
             raise ValueError(f"mymyr: RowHeuristic: '{kind}' is a heuristic of single states; use "
                              "mymyr.search.Heuristic")
+        if kind == "perfect":
+            raise ValueError("mymyr: RowHeuristic: the perfect heuristic needs state spaces; make it with "
+                             "RowHeuristic.perfect(table, spaces)")
         if kind not in _RELAXATION + _COUNTING:
             raise ValueError(f"mymyr: RowHeuristic: unknown heuristic {kind!r} (one of "
                              f"{', '.join(_RELAXATION + _COUNTING)})")
@@ -69,9 +78,43 @@ class RowHeuristic:
                                                  max_scratch_bytes=max_scratch_bytes, pool=pool)
         elif costs not in ("auto", "unit", "real"):
             raise ValueError("mymyr: RowHeuristic: costs must be 'auto', 'unit' or 'real'")
+        self._init_registrations()
+
+    def _init_registrations(self) -> None:
         self._registrations: dict[str, Any] = {}
         self._lock = threading.Lock()
         weakref.finalize(self, _release, self._registrations)
+
+    @classmethod
+    def perfect(cls, table: TableLike, spaces: Any, *, costs: str = "auto",
+                pool: Optional[ThreadPool] = None) -> "RowHeuristic":
+        """The perfect heuristic: the value of a row is the goal distance of its state in the state space of its
+        instance, that of :meth:`mymyr.search.Heuristic.perfect` in float32 (+inf: no goal is reachable from it).
+
+        ``spaces`` holds one :class:`mymyr.datasets.StateSpace` or :class:`mymyr.cuda.DeviceStateSpace` per instance of
+        ``table``, or None for an instance without one, whose rows then get NaN and status 64. A single space serves a
+        table of one instance; a :class:`mymyr.datasets.KnowledgeBase` gives every instance the space it has of its
+        task. The results of :func:`mymyr.datasets.generate_many` (and of :func:`mymyr.cuda.generate_state_spaces`) are
+        taken too: a generation that ran out of states or time raises ValueError, an unsolvable one that left no space
+        counts as None. A space must be of its instance's task, or of an equal task with the same atom encoding, and
+        the message of the ValueError names the instances whose spaces are not. Keep the states from which no goal is
+        reachable with ``remove_if_unsolvable=False``. A state that is not in the space gets NaN and status 64.
+
+        ``costs`` chooses the distances: ``"real"`` the cost distances, ``"unit"`` the numbers of actions, ``"auto"``
+        (default) the former unless a space has unit costs. The distances are those to the goals of the instances'
+        tasks, so a call takes no goal masks. The object is called like the other heuristics, on every framework and
+        device; the first use on a CUDA device builds a hash table over the rows of the spaces there (device spaces are
+        not copied through the host). Rows in host memory read host copies of device spaces, downloaded once."""
+        if costs not in ("auto", "unit", "real"):
+            raise ValueError("mymyr: RowHeuristic: costs must be 'auto', 'unit' or 'real'")
+        spaces = _spaces_of(spaces)
+        self = cls.__new__(cls)
+        self._table, self._kind = table, "perfect"
+        self._options = {"costs": costs}
+        self._native = _rl_rows.RowHeuristic.perfect(table, spaces, costs=costs, pool=pool)
+        self._spaces = spaces
+        self._init_registrations()
+        return self
 
     @property
     def kind(self) -> str:
@@ -101,6 +144,11 @@ class RowHeuristic:
         }
 
     def __reduce__(self) -> Any:
+        if self._kind == "perfect":
+            spaces = self._spaces
+            if isinstance(spaces, list):  # a device space pickles as its host copy
+                spaces = [s.to_host() if hasattr(s, "to_host") else s for s in spaces]
+            return (_remake_perfect, (type(self), self._table, spaces, self._options))
         return (_remake, (type(self), self._table, self._kind, self._options))
 
     def __repr__(self) -> str:
@@ -113,6 +161,9 @@ class RowHeuristic:
         ``goals=(goal_pos, goal_neg)`` are the masks of :func:`mymyr.rl.is_goal`, which replace the instances' goals."""
         if self._native is None:
             return self._counting(states, task_ids, goals)
+        if goals is not None and self._kind == "perfect":
+            raise ValueError("mymyr: RowHeuristic: the perfect heuristic knows the distances to the goals of the "
+                             "instances' tasks only; it takes no goal masks")
         masks = tuple(goals) if isinstance(goals, (tuple, list)) else ()
         if _framework_of(states) == "torch":
             from mymyr.rl.torch import _rows as ops
@@ -149,6 +200,35 @@ class RowHeuristic:
 def _remake(cls: type, table: TableLike, kind: str, options: dict[str, Any]) -> "RowHeuristic":
     """The RowHeuristic that a pickle names."""
     return cls(table, kind, **options)
+
+
+def _remake_perfect(cls: type, table: TableLike, spaces: Any, options: dict[str, Any]) -> "RowHeuristic":
+    """The perfect heuristic that a pickle names."""
+    return cls.perfect(table, spaces, **options)
+
+
+def _spaces_of(spaces: Any) -> Any:
+    """The spaces of RowHeuristic.perfect as a KnowledgeBase or a list of one space or None per instance."""
+    if isinstance(spaces, KnowledgeBase):
+        return spaces
+    if hasattr(spaces, "num_states"):  # a single space
+        return [spaces]
+    if isinstance(spaces, str) or not isinstance(spaces, Iterable):
+        raise TypeError("mymyr: RowHeuristic: spaces must be a KnowledgeBase, a state space, or a sequence of one "
+                        "state space (or None) per instance")
+    out, cut = [], []
+    for g, space in enumerate(spaces):
+        if hasattr(space, "status"):  # a generation's result
+            found = space.space if space.space is not None else getattr(space, "host", None)
+            if found is None and space.status not in (Status.EXHAUSTED, Status.UNSOLVABLE):
+                cut.append((g, space.status.name.lower()))
+            space = found
+        out.append(space)
+    if cut:
+        named = ", ".join(f"{g} ({status})" for g, status in cut)
+        raise ValueError(f"mymyr: RowHeuristic: the state spaces of the instances {named} are not complete: their "
+                         "generations were cut off")
+    return out
 
 
 def _float_values(count: Any, valid: Any, status: Any) -> tuple[Any, Any]:

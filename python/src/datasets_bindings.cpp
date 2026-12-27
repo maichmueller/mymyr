@@ -73,6 +73,7 @@ DeviceDistancesHook g_device_distances = nullptr;
 
 void set_device_distances_hook(DeviceDistancesHook hook) noexcept { g_device_distances = hook; }
 
+
 namespace
 {
 using namespace nb::literals;
@@ -781,6 +782,13 @@ const char* k_options_doc =
     nb::kw_only(), "threads"_a = 1, "max_states"_a = nb::none(), "max_seconds"_a = nb::none(),                           \
         "remove_if_unsolvable"_a = true, "labels"_a = true
 }  // namespace
+
+datasets::KnowledgeBasePtr knowledge_base_of(nb::handle obj)
+{
+    if (!nb::isinstance<PyKnowledgeBase>(obj))
+        return nullptr;
+    return nb::cast<const PyKnowledgeBase&>(obj).kb;
+}
 
 void bind_datasets(nb::module_& parent)
 {

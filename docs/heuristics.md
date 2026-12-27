@@ -58,8 +58,9 @@ outside the space is rejected.
 `mymyr.rl.RowHeuristic(table, kind)` values the rows of many instances at once: row i is a state of instance
 `task_ids[i]` of a [table or suite](rl.md), and its value is `max`, `add`, `ff`, `set_additive` or `h2` of that state
 under that instance's goal. The values equal `search.Heuristic`'s, rounded to float32, whatever the framework of the
-rows is. `"goal_count"` and `"blind"` are kinds of it too; `"lmcut"` and `"lmcount"` depend on the path to a state and
-stay with `search.Heuristic`. The object grounds every instance when it is made, in parallel on `pool=` (a
+rows is. `"goal_count"` and `"blind"` are kinds of it too, and `RowHeuristic.perfect` makes the
+[heuristic of goal distances](#goal-distances-of-state-spaces); `"lmcut"` and `"lmcount"` depend on the path to a state
+and stay with `search.Heuristic`. The object grounds every instance when it is made, in parallel on `pool=` (a
 `mymyr.rl.ThreadPool`, which the calls use as well), and shares what it grounded with others that value the same task.
 An instance whose grounding exceeds `max_operators` raises `ValueError` with its number. The object pickles by its
 arguments without `pool=`, so unpickling grounds again. Between calls it keeps up to 64 MiB of search arrays on the host,
@@ -107,3 +108,60 @@ proposition and operator arrays, `4 * P * (P + 1) + 4 * P + 4 * O` bytes, rounde
 
 `ff` and `set_additive` choose among the supporters of a proposition as `search.Heuristic` does: of the operators that
 reach it at its final cost, the lowest level and then the smallest operator id.
+
+## Goal distances of state spaces
+
+`mymyr.rl.RowHeuristic.perfect(table, spaces)` is the perfect heuristic of rows: the value of a row is the goal distance
+of its state in the state space of its instance, the value of `search.Heuristic.perfect` in float32, and +inf where no
+goal is reachable. Use it for the targets of a value or policy network while instances are small enough to enumerate.
+
+```python
+from pathlib import Path
+
+import numpy as np
+
+from mymyr import datasets, rl
+
+domain = Path("tests/data/pddl/gripper")
+table = rl.TaskTable.from_pddl(domain / "domain.pddl", [domain / "p01.pddl", domain / "p02.pddl"])
+spaces = datasets.generate_many(table.tasks, remove_if_unsolvable=False)  # the states that cannot reach a goal stay
+perfect = rl.RowHeuristic.perfect(table, spaces)
+
+ids = np.arange(len(table), dtype=np.int32)
+first = rl.expand(table, rl.initial_states(table, ids), ids)
+states, ids = first.succ, ids[first.parent]  # a batch of states, and the instance of each
+
+value = perfect(states, ids).value  # [N]
+x = rl.expand(table, states, ids)
+q = 1 + perfect(x.succ, ids[x.parent]).value  # [M]: the action's cost, 1 here, and the successor's goal distance
+optimal = (q == value[x.parent]) & np.isfinite(q)  # [M]: the actions that a cheapest way to a goal takes
+count = x.offsets[1:] - x.offsets[:-1]
+best = -rl.segment_max(-q, x.offsets)  # [N]: the smallest q of each state
+goal = rl.is_goal(table, states, ids)
+assert np.array_equal(best[~goal], value[~goal]) and count.min() > 0
+assert (rl.segment_max(optimal.astype(np.float32), x.offsets)[~goal] == 1).all()
+target = optimal / np.maximum(1, np.add.reduceat(optimal, x.offsets[:-1]))[x.parent]  # [M]: uniform over the optimal
+```
+
+`spaces` has one `mymyr.datasets.StateSpace` or `mymyr.cuda.DeviceStateSpace` per instance, or None for an instance
+without one. One space alone serves a table of one instance, a `mymyr.datasets.KnowledgeBase` gives each instance the
+space that it has of its task, and the results of `mymyr.datasets.generate_many` or
+`mymyr.cuda.generate_state_spaces` are taken as they are. `ValueError` names the instances whose space is of another task
+(a space of an equal task with the same atom encoding serves) or whose generation was cut off by `max_states` or
+`max_seconds`. A row whose state its space does not hold, and every row of an instance without a space, gets NaN and
+status 64. A space generated with `remove_if_unsolvable=True` (the default) is None for an instance whose initial state
+cannot reach a goal; `remove_if_unsolvable=False` keeps such a space.
+
+`costs="auto"` (default) takes the cost distances of a space unless it has unit costs, `"real"` always the cost
+distances and `"unit"` the numbers of actions. With action costs, `q` above is the cost of the action plus the value of
+the successor, compared with `value` up to float32 rounding: the values are the float32 of the spaces' float64
+distances. For states of a space, the costs of their actions are those of its transitions, `space.arrays()["costs"]`
+from `forward_offsets[i]` to `forward_offsets[i + 1]` for state `i`, in the order of the successors of `rl.expand`.
+
+The distances are those to the goals of the instances' tasks: `goals=` raises `ValueError`. The object is called like
+the other row heuristics, with NumPy, torch and JAX arrays on the CPU and on CUDA, eager, captured, compiled and mapped,
+and pickles with its spaces (a device space as its host copy). The first use on a CUDA device builds a hash table over
+the state rows of the spaces there, and a row is found by comparing its atom words and numeric words in full. The rows of
+a `DeviceStateSpace` are copied on the device, not through the host; calls on host rows read a host copy of it, which is
+downloaded once.
+

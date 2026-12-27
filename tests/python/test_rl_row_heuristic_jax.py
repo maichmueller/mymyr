@@ -9,6 +9,7 @@ import pytest
 import mymyr
 from mymyr import rl
 from heuristic_rows import heuristic_rows, wanted
+from perfect_rows import perfect_rows
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
@@ -94,3 +95,19 @@ def test_wrong_arguments_raise(ffi):
         jax.jit(lambda w: h(w))(halves(c.words))
     with pytest.raises(TypeError, match="'task_ids' must"):
         jax.jit(lambda w, i: h(w, i))(halves(c.words), c.ids.astype(np.float32))
+
+
+def test_perfect_eager_jitted_and_mapped_calls(ffi):
+    c = perfect_rows()
+    h = rl.RowHeuristic.perfect(c.suite, c.spaces)
+    words, ids = halves(c.words), c.ids
+    value, status = h(jnp.asarray(words), jnp.asarray(ids))
+    assert same(value, c.auto) and status.dtype == jnp.uint8 and not np.asarray(status).any()
+    assert same(jax.jit(lambda w, i: h(w, i))(words, ids)[0], c.auto)
+    n = len(ids) // 4 * 4
+    w, i = words[:n].reshape(4, -1, words.shape[1]), ids[:n].reshape(4, -1)
+    mapped = jax.vmap(lambda a, b: h(a, b))(w, i)
+    assert same(np.asarray(mapped[0]).reshape(-1), c.auto[:n]) and mapped[1].shape == i.shape
+    masks = rl.goal_masks(c.suite, c.ids)
+    with pytest.raises(ValueError, match="takes no goal masks"):
+        jax.jit(lambda a, b, p, q: h(a, b, goals=(p, q)))(words, ids, halves(masks[0]), halves(masks[1]))

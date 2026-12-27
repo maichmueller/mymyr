@@ -3,6 +3,7 @@
 
 #include "arrays.hpp"
 #include "py_pool.hpp"
+#include "py_datasets.hpp"
 #include "py_row_heuristic.hpp"
 #include "py_rows.hpp"
 #include "py_table.hpp"
@@ -28,6 +29,22 @@ using namespace nb::literals;
 
 namespace
 {
+DeviceSpaceHook g_device_space = nullptr;
+
+/// The distances of one instance's space: None, a mymyr.datasets.StateSpace or a mymyr.cuda.DeviceStateSpace.
+rl::DistanceSpacePtr distances_of(nb::handle space, usize instance)
+{
+    if (space.is_none())
+        return nullptr;
+    if (nb::isinstance<PyStateSpace>(space))
+        return rl::distance_space(nb::cast<const PyStateSpace&>(space).space);
+    if (g_device_space)
+        if (rl::DistanceSpacePtr d = g_device_space(space))
+            return d;
+    throw nb::type_error(("mymyr: RowHeuristic: the space of instance " + std::to_string(instance) +
+                          " must be a mymyr.datasets.StateSpace, a mymyr.cuda.DeviceStateSpace or None")
+                             .c_str());
+}
 using PoolArg = Arg<PyPool>;
 using ArrayOut = Arg<ann::Any>;
 using GoalsArg = Arg<nb::typed<nb::tuple, ann::ArrayLike, ann::ArrayLike>>;
@@ -209,6 +226,8 @@ struct RowInfo
 };
 }  // namespace
 
+void set_device_space_hook(DeviceSpaceHook hook) noexcept { g_device_space = hook; }
+
 void bind_rl_rows(nb::module_& parent)
 {
     nb::module_ m = parent.def_submodule("_rl_rows", "Functions of state rows on the host (use mymyr.rl).");
@@ -300,6 +319,38 @@ void bind_rl_rows(nb::module_& parent)
             "table"_a, "kind"_a = "ff", nb::kw_only(), "costs"_a = "auto", "max_operators"_a.none() = nb::none(),
             "max_bindings"_a.none() = nb::none(), "max_scratch_bytes"_a.none() = nb::none(),
             "pool"_a.none() = nb::none())
+        .def_static(
+            "perfect",
+            [](SuiteArg table_obj, nb::handle spaces, const std::string& costs, PoolArg pool)
+            {
+                const heuristics::Costs c = parse_row_costs(costs);
+                PyPool* p = pool_arg(pool);
+                const SuiteRef ref = suite_of(table_obj);
+                const datasets::KnowledgeBasePtr kb = knowledge_base_of(spaces);
+                std::vector<rl::DistanceSpacePtr> each;
+                if (!kb)
+                {
+                    if (!nb::isinstance<nb::sequence>(spaces) || nb::isinstance<nb::str>(spaces))
+                        throw nb::type_error("mymyr: RowHeuristic: spaces must be a KnowledgeBase, a state space, or a "
+                                             "sequence of one state space (or None) per instance");
+                    for (nb::handle space : nb::borrow<nb::sequence>(spaces))
+                        each.push_back(distances_of(space, each.size()));
+                }
+                std::shared_ptr<const rl::RowHeuristic> made;
+                try
+                {
+                    nb::gil_scoped_release release;
+                    made = kb ? rl::RowHeuristic::perfect(ref.suite, *kb, c, p ? p->pool : nullptr)
+                              : rl::RowHeuristic::perfect(ref.suite, std::move(each), c, p ? p->pool : nullptr);
+                }
+                catch (const std::invalid_argument& e)
+                {
+                    throw nb::value_error(e.what());
+                }
+                return PyRowHeuristic{std::move(made), nb::borrow(pool), nb::borrow(table_obj)};
+            },
+            "table"_a, "spaces"_a, nb::kw_only(), "costs"_a = "auto", "pool"_a.none() = nb::none(),
+            "The perfect heuristic of rows (mymyr.rl.RowHeuristic.perfect).")
         .def(
             "__call__",
             [](const PyRowHeuristic& self, StatesLike states, TaskIdsArg task_ids, GoalsArg goals, bool mark)

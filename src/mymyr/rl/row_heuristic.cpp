@@ -23,7 +23,32 @@ constexpr u32 k_chunk = 64;  // rows of one instance that a member evaluates at 
 constexpr u64 k_idle_bytes = u64{64} << 20;  // of the evaluators that stay between calls
 
 using Evaluator = std::unique_ptr<heuristics::GroundedEvaluator>;
+
+class HostSpace final : public DistanceSpace
+{
+public:
+    explicit HostSpace(datasets::StateSpacePtr space) : m_space(std::move(space)) {}
+    [[nodiscard]] const TaskPtr& task() const noexcept override { return m_space->task(); }
+    [[nodiscard]] bool unit_costs() const noexcept override { return m_space->unit_costs(); }
+    [[nodiscard]] datasets::StateSpacePtr host() const override { return m_space; }
+
+private:
+    datasets::StateSpacePtr m_space;
+};
+
+/// Whether a state space of `space` holds the states of `task` in the rows of `task`: the same task, or an equal one
+/// with the same atom encoding.
+bool same_rows(const Task& task, const Task& space)
+{
+    return &task == &space ||
+           (task.fingerprint() == space.fingerprint() && task.encoding_fingerprint() == space.encoding_fingerprint());
+}
 }  // namespace
+
+DistanceSpacePtr distance_space(datasets::StateSpacePtr space)
+{
+    return space ? std::make_shared<const HostSpace>(std::move(space)) : nullptr;
+}
 
 struct RowHeuristic::Impl
 {
@@ -32,6 +57,7 @@ struct RowHeuristic::Impl
     std::shared_ptr<ThreadPool> pool;
     std::vector<std::shared_ptr<const heuristics::RelaxedTask>> relaxed;  // [I]
     std::vector<f64> scale;                                               // [I]
+    std::vector<DistanceSpacePtr> spaces;                                 // [I] (the perfect heuristic)
     Counters counters;
 
     /// An evaluator that no call uses, a node of `idle` and of its instance's chain from the most recently used down.
@@ -231,6 +257,62 @@ std::shared_ptr<const RowHeuristic> RowHeuristic::create(TaskSuitePtr suite, con
     return std::shared_ptr<const RowHeuristic>(new RowHeuristic(std::move(impl)));
 }
 
+std::shared_ptr<const RowHeuristic> RowHeuristic::perfect(TaskSuitePtr suite, std::vector<DistanceSpacePtr> spaces,
+                                                          heuristics::Costs costs, std::shared_ptr<ThreadPool> pool)
+{
+    if (!suite)
+        throw std::invalid_argument("mymyr: RowHeuristic: null table");
+    const u32 I = suite->size();
+    if (spaces.size() != I)
+        throw std::invalid_argument("mymyr: RowHeuristic: the perfect heuristic needs one state space (or none) per "
+                                    "instance: " +
+                                    std::to_string(I) + " instances, " + std::to_string(spaces.size()) + " spaces");
+    std::string others;
+    u32 count = 0;
+    for (u32 g = 0; g < I; ++g)
+        if (spaces[g] && !same_rows(*suite->task(g), *spaces[g]->task()))
+            others += (count++ ? ", " : "") + std::to_string(g);
+    if (count)
+        throw std::invalid_argument("mymyr: RowHeuristic: the state space of instance" + std::string(count > 1 ? "s " : " ") +
+                                    others + (count > 1 ? " is each" : " is") +
+                                    " of another task, or of another atom encoding of it");
+    auto impl = std::make_unique<Impl>();
+    impl->suite = std::move(suite);
+    impl->options.kind = heuristics::Kind::Perfect;
+    impl->options.costs = costs;
+    impl->pool = std::move(pool);
+    impl->spaces = std::move(spaces);
+    impl->scale.assign(I, 1);
+    return std::shared_ptr<const RowHeuristic>(new RowHeuristic(std::move(impl)));
+}
+
+std::shared_ptr<const RowHeuristic> RowHeuristic::perfect(TaskSuitePtr suite, const datasets::KnowledgeBase& spaces,
+                                                          heuristics::Costs costs, std::shared_ptr<ThreadPool> pool)
+{
+    if (!suite)
+        throw std::invalid_argument("mymyr: RowHeuristic: null table");
+    std::vector<DistanceSpacePtr> found(suite->size());
+    bool any = false;
+    for (u32 g = 0; g < suite->size(); ++g)
+        for (const auto& space : spaces.state_spaces())
+            if (same_rows(*suite->task(g), *space->task()))
+            {
+                found[g] = distance_space(space);
+                any = true;
+                break;
+            }
+    if (!any)
+        throw std::invalid_argument("mymyr: RowHeuristic: the knowledge base has no state space of any instance's task "
+                                    "(with the same atom encoding)");
+    return perfect(std::move(suite), std::move(found), costs, std::move(pool));
+}
+
+const DistanceSpacePtr& RowHeuristic::space(u32 instance) const noexcept { return m->spaces[instance]; }
+bool RowHeuristic::real_distances(u32 instance) const noexcept
+{
+    return m->options.costs == heuristics::Costs::Real ||
+           (m->options.costs == heuristics::Costs::Auto && !m->spaces[instance]->unit_costs());
+}
 const TaskSuitePtr& RowHeuristic::suite() const noexcept { return m->suite; }
 const RowHeuristicOptions& RowHeuristic::options() const noexcept { return m->options; }
 const std::shared_ptr<ThreadPool>& RowHeuristic::pool() const noexcept { return m->pool; }
@@ -244,6 +326,11 @@ void RowHeuristic::evaluate(StateBatchView in, const i32* task_ids, const RowGoa
     const Impl& I = *m;
     if (in.rows > std::numeric_limits<u32>::max())
         throw std::invalid_argument(std::string("mymyr: ") + what + ": more than 2^32 - 1 rows in one call");
+    const bool perfect = I.options.kind == heuristics::Kind::Perfect;
+    if (perfect && goals)
+        throw std::invalid_argument(std::string("mymyr: ") + what +
+                                    ": the perfect heuristic knows the distances to the goals of the instances' tasks "
+                                    "only; it takes no goal masks");
     std::vector<u8> own;
     if (!status)
     {
@@ -256,6 +343,46 @@ void RowHeuristic::evaluate(StateBatchView in, const i32* task_ids, const RowGoa
     // the valid rows by instance: a counting sort
     std::vector<u32> begin(u64{instances} + 1, 0), order;
     const auto id = [&](u32 i) { return task_ids ? static_cast<u32>(task_ids[i]) : 0u; };
+    if (perfect)
+    {
+        // the host spaces first, on this thread: a device space downloads itself
+        std::vector<datasets::StateSpacePtr> spaces(instances);
+        std::vector<u8> asked(instances, 0);
+        for (u32 i = 0; i < rows; ++i)
+            if (!status[i] && !asked[id(i)])
+            {
+                asked[id(i)] = 1;
+                if (I.spaces[id(i)])
+                    spaces[id(i)] = I.spaces[id(i)]->host();
+            }
+        I.each((u64{rows} + k_chunk - 1) / k_chunk,
+               [&](u64 c)
+               {
+                   for (u64 i = c * k_chunk; i < std::min<u64>(rows, (c + 1) * k_chunk); ++i)
+                   {
+                       value[i] = row_nan();
+                       if (status[i])
+                           continue;
+                       const u32 g = id(static_cast<u32>(i));
+                       const datasets::StateSpace* S = spaces[g].get();
+                       const Task& task = *I.suite->task(g);
+                       const u64* row = in.row(i);
+                       const StateView s{row, task.words(), in.numeric_words ? row + in.words : nullptr,
+                                         task.numeric_words()};
+                       const i64 found = S ? S->find(s) : -1;
+                       if (found < 0)
+                           status[i] = k_row_outside;
+                       else if (real_distances(g))
+                           value[i] = static_cast<f32>(S->cost_goal_distances()[static_cast<u64>(found)]);
+                       else
+                       {
+                           const i32 d = S->unit_goal_distances()[static_cast<u64>(found)];
+                           value[i] = d == datasets::k_unsolvable_distance ? __builtin_huge_valf() : static_cast<f32>(d);
+                       }
+                   }
+               });
+        return;
+    }
     for (u32 i = 0; i < rows; ++i)
         if (!status[i])
             ++begin[id(i) + 1];

@@ -88,6 +88,10 @@ potential = -heuristic(states).value  # float32; NaN where a row has no value
 assert (potential[goals] == 0).all() and (potential <= 0).all()
 ```
 
+For instances whose state spaces can be generated, `rl.RowHeuristic.perfect(table, spaces)` gives the exact
+[goal distance](heuristics.md#goal-distances-of-state-spaces) of every row in the same way: the target of a value
+network, and with the values of the successors the optimal actions of a batch.
+
 ### Heuristic values as potentials and features
 
 **Reward shaping with a potential.** `gamma * potential(reached) - potential(before)` added to the reward leaves the

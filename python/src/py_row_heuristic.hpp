@@ -21,6 +21,11 @@ struct RowHeuristicDevices
     unsigned launch_classes = 0;  // of the object made last
 };
 
+/// The distances of a mymyr.cuda.DeviceStateSpace (null for another object). The CUDA bindings install it (null in CPU
+/// builds); RowHeuristic.perfect takes device spaces through it (rl_row_bindings.cpp).
+using DeviceSpaceHook = rl::DistanceSpacePtr (*)(nanobind::handle obj);
+void set_device_space_hook(DeviceSpaceHook hook) noexcept;
+
 struct PyRowHeuristic
 {
     std::shared_ptr<const rl::RowHeuristic> h;

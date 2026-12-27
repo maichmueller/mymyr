@@ -9,9 +9,10 @@ import numpy as np
 import pytest
 
 import mymyr
-from mymyr import rl
+from mymyr import cuda, rl
 from conftest import no_host_waits
 from heuristic_rows import heuristic_rows, wanted
+from perfect_rows import perfect_rows
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
@@ -189,3 +190,35 @@ def test_an_instance_beyond_the_scratch_limit_is_refused():
     h = rl.RowHeuristic(c.suite, "h2", max_scratch_bytes=16)
     with pytest.raises(Exception, match="max_scratch_bytes"):
         h(gpu(c.words), gpu(c.ids))
+
+
+@pytest.mark.parametrize("source", ["host", "device"])
+def test_perfect_eager_jitted_mapped_and_scanned_calls(source):
+    c = perfect_rows()
+    spaces = c.spaces if source == "host" else cuda.state_spaces(c.suite, remove_if_unsolvable=False)
+    h = rl.RowHeuristic.perfect(c.suite, spaces)
+    words, ids = gpu(c.words), gpu(c.ids)
+    value, status = h(words, ids)
+    assert value.devices() == words.devices() and same(value, c.auto) and not np.asarray(status).any()
+    run = jax.jit(lambda w, i: h(w, i))
+    assert same(run(words, ids)[0], c.auto)
+    with no_host_waits():
+        again = run(words, ids)
+    assert same(again[0], c.auto)
+    n = len(c.ids) // 4 * 4
+    w, i = words[:n].reshape(4, -1, words.shape[1]), gpu(c.ids[:n].reshape(4, -1))
+    mapped = jax.vmap(lambda a, b: h(a, b))(w, i)
+    assert same(np.asarray(mapped[0]).reshape(-1), c.auto[:n]) and mapped[1].shape == i.shape
+
+    def step(carry, x):
+        value, _ = h(x[0], x[1])
+        return carry + jnp.sum(jnp.where(jnp.isfinite(value), value, 0)), value
+
+    loop = jax.jit(lambda a, b: jax.lax.scan(step, jnp.float32(0), (a, b)))
+    loop(w, i)
+    with no_host_waits():
+        _, each = loop(w, i)
+    assert same(np.asarray(each).reshape(-1), c.auto[:n])
+    masks = rl.goal_masks(c.suite, c.ids)
+    with pytest.raises(ValueError, match="takes no goal masks"):
+        h(words, ids, goals=(gpu(masks[0]), gpu(masks[1])))

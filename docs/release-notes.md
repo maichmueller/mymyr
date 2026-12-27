@@ -3,6 +3,14 @@
 What a release adds, and what changes for code and stored data that worked with an earlier one. The other pages describe
 the library as it is.
 
+## After 0.5.0
+
+### What is new
+
+- [`rl.RowHeuristic.perfect(table, spaces)`](heuristics.md#goal-distances-of-state-spaces): the goal distance of every
+  row's state in the state space of its instance, over host or device state spaces, for NumPy, torch and JAX on the CPU
+  and on CUDA.
+
 ## 0.5.0
 
 ### What is new

@@ -8,9 +8,12 @@
 //   - goals given as masks: per row and one for all, unreachable, negative and empty ones;
 //   - whatever the scratch holds and however large it is; an instance beyond max_scratch_bytes is refused;
 //   - no call waits, a captured graph reads the new contents of its buffers, and threads with groundings of different
-//     size call at once.
+//     size call at once;
+//   - the perfect heuristic over host and device state spaces gives the values of the spaces, without waits after its
+//     upload, in captured graphs too.
 
 #include "../cpp/rl/row_goal_cases.hpp"
+#include "../cpp/support/distance_rows.hpp"
 #include "../cpp/support/suite.hpp"
 #include "mymyr/core/random.hpp"
 #include "mymyr/cuda/row_heuristics.hpp"
@@ -573,4 +576,95 @@ TEST(DeviceRowHeuristics, ThreadsWithGroundingsOfDifferentSizeCallAtOnce)
         t.join();
     EXPECT_EQ(failures[0], "");
     EXPECT_EQ(failures[1], "");
+}
+
+TEST(DeviceRowHeuristics, PerfectValuesAreTheGoalDistancesOfHostAndDeviceSpaces)
+{
+    SKIP_WITHOUT_GPU();
+    const test::distances::Rows r = test::distances::rows();
+    std::vector<rl::DistanceSpacePtr> host, device;
+    u32 on_device = 0;
+    for (u32 g = 0; g < r.suite->size(); ++g)
+    {
+        host.push_back(rl::distance_space(r.spaces[g]));
+        const TaskPtr& task = r.suite->task(g);
+        if (!cuda::state_space_unsupported(*task).empty())
+        {
+            device.push_back(host.back());
+            continue;
+        }
+        cuda::DeviceStateSpaceOptions o;
+        o.space.remove_if_unsolvable = false;
+        const cuda::DeviceStateSpaceResult made = cuda::state_space(context(), task, o);
+        ASSERT_TRUE(made.space);
+        ASSERT_EQ(made.space->num_states(), r.spaces[g]->num_states());
+        device.push_back(cuda::distance_space(made.space));
+        ++on_device;
+    }
+    EXPECT_GE(on_device, 2u);
+    std::vector<i32> ids = r.ids;
+    for (const auto& [costs, mode] : {std::pair{H::Costs::Auto, 0}, {H::Costs::Unit, 1}, {H::Costs::Real, 2}})
+        for (const int source : {0, 1, 2})
+        {
+            SCOPED_TRACE("costs " + std::to_string(mode) + " source " + std::to_string(source));
+            std::vector<rl::DistanceSpacePtr> spaces = source == 0 ? host : device;
+            std::vector<datasets::StateSpacePtr> expected = r.spaces;
+            if (source == 2)
+            {
+                spaces[1] = nullptr;
+                expected[1] = nullptr;
+            }
+            const auto h = rl::RowHeuristic::perfect(r.suite, spaces, costs, nullptr);
+            const cuda::RowHeuristics d(context(), h);
+            EXPECT_EQ(d.launch_classes(), 1u);
+            EXPECT_GT(d.device_bytes(), 0u);
+            EXPECT_EQ(d.scratch_bytes(r.size(), false), 0u);
+            const Batch b{r.words, r.ids, r.W, r.stride, r.NN};
+            for (const u64 rows : {r.size(), u64{1}, u64{0}})
+            {
+                Batch head = b;
+                head.ids.resize(rows);
+                head.words.resize(rows * r.stride);
+                const Device on(d, head, nullptr, 0);
+                {
+                    const cuda::SyncModeScope no_waits(cuda::SyncMode::Error);
+                    on.run(d);
+                }
+                const Values got = on.values();
+                for (u64 i = 0; i < rows; ++i)
+                {
+                    const auto [value, status] = r.expected(i, expected, mode);
+                    ASSERT_EQ(got.value[i], value) << "row " << i << " of instance " << r.ids[i];
+                    ASSERT_EQ(got.status[i], status) << "row " << i;
+                }
+            }
+        }
+    // a captured graph reads the rows of each replay
+    const cuda::RowHeuristics d(context(), rl::RowHeuristic::perfect(r.suite, device, H::Costs::Auto, nullptr));
+    const Batch b{r.words, r.ids, r.W, r.stride, r.NN};
+    const Device on(d, b, nullptr, 0);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaStream_t s = context()->stream();
+    cuda::check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture");
+    on.run(d);
+    cuda::check(cudaStreamEndCapture(s, &graph), "end capture");
+    cuda::check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    cuda::check(cudaGraphLaunch(exec, s), "launch");
+    const Values first = on.values();
+    std::vector<i32> rotated(r.ids.begin() + 1, r.ids.end());
+    rotated.push_back(r.ids.front());
+    std::vector<u64> words(r.words.begin() + r.stride, r.words.end());
+    words.insert(words.end(), r.words.begin(), r.words.begin() + r.stride);
+    cuda::check(cudaMemcpy(on.states.data(), words.data(), words.size() * sizeof(u64), cudaMemcpyHostToDevice), "H2D");
+    cuda::check(cudaMemcpy(on.ids.data(), rotated.data(), rotated.size() * sizeof(i32), cudaMemcpyHostToDevice), "H2D");
+    cuda::check(cudaGraphLaunch(exec, s), "launch");
+    const Values second = on.values();
+    for (u64 i = 0; i < r.size(); ++i)
+    {
+        ASSERT_EQ(second.value[i], first.value[(i + 1) % r.size()]) << i;
+        ASSERT_EQ(second.status[i], first.status[(i + 1) % r.size()]) << i;
+    }
+    cuda::check(cudaGraphExecDestroy(exec), "destroy");
+    cuda::check(cudaGraphDestroy(graph), "destroy");
 }

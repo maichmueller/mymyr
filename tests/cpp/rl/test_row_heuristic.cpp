@@ -8,8 +8,11 @@
 //   - so does a suite of more instances than evaluators stay between calls;
 //   - goals given as masks equal the instance goal when they are its masks, and follow the rules of the grounding for
 //     unreachable, negative and empty goals;
-//   - groundings are shared while a RowHeuristic that uses them lives.
+//   - groundings are shared while a RowHeuristic that uses them lives;
+//   - the perfect heuristic gives every state of its instance's state space its goal distance, and states outside,
+//     instances without a space and invalid rows their status; spaces that do not fit are refused.
 
+#include "../support/distance_rows.hpp"
 #include "../support/suite.hpp"
 #include "mymyr/core/random.hpp"
 #include "mymyr/core/thread_pool.hpp"
@@ -398,4 +401,60 @@ TEST(RowHeuristic, RefusalsNameTheInstance)
         {
             EXPECT_NE(std::string(e.what()).find("instance 0"), std::string::npos) << e.what();
         }
+}
+
+TEST(PerfectRowHeuristic, ValuesAreTheGoalDistancesOfTheSpaces)
+{
+    const test::distances::Rows r = test::distances::rows();
+    std::vector<rl::DistanceSpacePtr> all, some;
+    std::vector<datasets::StateSpacePtr> without = r.spaces;
+    without[1] = nullptr;
+    for (const auto& s : r.spaces)
+        all.push_back(rl::distance_space(s));
+    for (const auto& s : without)
+        some.push_back(rl::distance_space(s));
+    const auto pool = std::make_shared<ThreadPool>(5);
+    u64 found = 0, outside = 0;
+    for (const auto& [costs, mode] : {std::pair{H::Costs::Auto, 0}, {H::Costs::Unit, 1}, {H::Costs::Real, 2}})
+        for (const bool missing : {false, true})
+        {
+            const auto h = rl::RowHeuristic::perfect(r.suite, missing ? some : all, costs, mode == 1 ? nullptr : pool);
+            Values v(r.size());
+            h->evaluate(r.view(), r.ids.data(), nullptr, v.value.data(), v.status.data(), rl::Invalid::Mark);
+            for (u64 i = 0; i < r.size(); ++i)
+            {
+                const auto [value, status] = r.expected(i, missing ? without : r.spaces, mode);
+                ASSERT_EQ(bits_of(v.value[i]), value) << "row " << i << " of instance " << r.ids[i];
+                ASSERT_EQ(v.status[i], status) << "row " << i;
+                found += status == 0;
+                outside += status == rl::k_row_outside;
+            }
+        }
+    EXPECT_GT(found, 100u);
+    EXPECT_GT(outside, 100u);
+}
+
+TEST(PerfectRowHeuristic, SpacesThatDoNotFitAndGoalsAreRefused)
+{
+    const test::distances::Rows r = test::distances::rows(0);
+    const auto a = rl::distance_space(r.spaces[0]), b = rl::distance_space(r.spaces[1]);
+    EXPECT_EQ(rl::distance_space(datasets::StateSpacePtr{}), nullptr);
+    EXPECT_THROW((void) rl::RowHeuristic::perfect(r.suite, {a, b}, H::Costs::Auto, nullptr), std::invalid_argument);
+    try
+    {
+        (void) rl::RowHeuristic::perfect(r.suite, {b, a, nullptr}, H::Costs::Auto, nullptr);
+        FAIL() << "spaces of other tasks are accepted";
+    }
+    catch (const std::invalid_argument& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("instances 0, 1"), std::string::npos) << e.what();
+    }
+    const auto h = rl::RowHeuristic::perfect(r.suite, {a, b, nullptr}, H::Costs::Auto, nullptr);
+    EXPECT_EQ(h->options().kind, H::Kind::Perfect);
+    const std::vector<u64> empty(r.W, 0);
+    const rl::StateBatchView none{empty.data(), 1, r.W, r.W, 0};
+    const rl::RowGoalMasks goals{none, none};
+    Values v(r.size());
+    EXPECT_THROW(h->evaluate(r.view(), r.ids.data(), &goals, v.value.data(), v.status.data(), rl::Invalid::Mark),
+                 std::invalid_argument);
 }

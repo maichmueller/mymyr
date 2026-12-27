@@ -183,6 +183,28 @@ u64 scratch_of(const Plan& p, u64 rows)
 }
 }  // namespace
 
+/// A device state space: rl::DistanceSpace, with the space for the uploads on its device.
+class DeviceDistanceSpace final : public rl::DistanceSpace
+{
+public:
+    explicit DeviceDistanceSpace(DeviceStateSpacePtr space) : m_space(std::move(space)) {}
+    [[nodiscard]] const TaskPtr& task() const noexcept override { return m_space->task(); }
+    [[nodiscard]] bool unit_costs() const noexcept override { return m_space->unit_costs(); }
+    [[nodiscard]] datasets::StateSpacePtr host() const override
+    {
+        std::lock_guard lock(m_mutex);
+        if (!m_host)
+            m_host = m_space->to_host();
+        return m_host;
+    }
+    [[nodiscard]] const DeviceStateSpace& device_space() const noexcept { return *m_space; }
+
+private:
+    DeviceStateSpacePtr m_space;
+    mutable std::mutex m_mutex;
+    mutable datasets::StateSpacePtr m_host;
+};
+
 struct RowHeuristics::Impl
 {
     ContextPtr ctx;
@@ -195,6 +217,7 @@ struct RowHeuristics::Impl
     std::vector<cudaStream_t> streams;  // the streams the tables were used on
 
     void upload(cudaStream_t s);
+    void upload_spaces(cudaStream_t s);
 };
 
 void RowHeuristics::Impl::upload(cudaStream_t s)
@@ -282,6 +305,135 @@ void RowHeuristics::Impl::upload(cudaStream_t s)
     upload.stream(s);
 }
 
+void RowHeuristics::Impl::upload_spaces(cudaStream_t s)
+{
+    const rl::TaskSuite& suite = *h->suite();
+    const u32 I = suite.size();
+    struct Source
+    {
+        const DeviceStateSpace* device = nullptr;  // a space on this device
+        datasets::StateSpacePtr host;              // else its arrays in host memory
+        bool real = false;
+        u64 rows = 0, value = 0, table = 0;  // places in the block
+    };
+    std::vector<Source> sources;
+    std::vector<rowh::Distances> records(I);
+    std::vector<u32> words(I), slots(I), source_of(I, ~u32{0});
+    // instances with the same space and distances share its arrays
+    std::map<std::pair<const rl::DistanceSpace*, bool>, u32> first;
+    for (u32 g = 0; g < I; ++g)
+    {
+        const Task& task = *suite.task(g);
+        words[g] = task.words();
+        slots[g] = task.atoms().fluent_slots();
+        const rl::DistanceSpace* space = h->space(g).get();
+        if (!space)
+            continue;
+        const bool real = h->real_distances(g);
+        const auto [it, added] = first.try_emplace({space, real}, static_cast<u32>(sources.size()));
+        source_of[g] = it->second;
+        if (!added)
+            continue;
+        Source src;
+        src.real = real;
+        const auto* on_device = dynamic_cast<const DeviceDistanceSpace*>(space);
+        if (on_device && on_device->device_space().context()->device() == ctx->device())
+            src.device = &on_device->device_space();
+        else
+            src.host = space->host();
+        sources.push_back(std::move(src));
+    }
+    u64 size = 0;
+    const auto place = [&](u64 bytes)
+    {
+        const u64 at = aligned(size, 64);
+        size = at + bytes;
+        return at;
+    };
+    const u64 at_records = place(I * sizeof(rowh::Distances)), at_words = place(I * sizeof(u32)),
+              at_slots = place(I * sizeof(u32));
+    std::vector<rowh::Distances> shapes(sources.size());
+    for (size_t k = 0; k < sources.size(); ++k)
+    {
+        Source& src = sources[k];
+        rowh::Distances& d = shapes[k];
+        d.n = src.device ? src.device->num_states() : src.host->num_states();
+        d.words = src.device ? src.device->words() : src.host->words();
+        d.numeric = src.device ? src.device->numeric_words() : src.host->numeric_words();
+        d.stride = d.words + d.numeric;
+        if (d.n >= (u32{1} << 30))
+            throw std::invalid_argument("mymyr: RowHeuristic: the perfect heuristic on a device takes state spaces of "
+                                        "fewer than 2^30 states");
+        u32 capacity = 16;
+        while (capacity < 2 * d.n)
+            capacity *= 2;
+        d.mask = capacity - 1;
+        src.rows = place(u64{d.n} * d.stride * sizeof(u64));
+        src.value = place(u64{d.n} * sizeof(f32));
+        src.table = place(u64{capacity} * sizeof(u32));
+    }
+    block = DeviceBuffer(ctx, std::max<u64>(size, 16), s);
+    auto* base = static_cast<std::byte*>(block.data());
+    for (size_t k = 0; k < sources.size(); ++k)
+    {
+        rowh::Distances& d = shapes[k];
+        d.rows = reinterpret_cast<const u64*>(base + sources[k].rows);
+        d.value = reinterpret_cast<const f32*>(base + sources[k].value);
+        d.table = reinterpret_cast<const u32*>(base + sources[k].table);
+    }
+    for (u32 g = 0; g < I; ++g)
+        if (source_of[g] != ~u32{0})
+            records[g] = shapes[source_of[g]];
+    const HostWait upload("the heuristic's upload");
+    std::vector<std::vector<f32>> values(sources.size());  // in place until the wait
+    for (size_t k = 0; k < sources.size(); ++k)
+    {
+        const Source& src = sources[k];
+        const rowh::Distances& d = shapes[k];
+        const u64 row_bytes = u64{d.n} * d.stride * sizeof(u64);
+        auto* value = reinterpret_cast<f32*>(base + src.value);
+        if (src.device)
+        {
+            // the rows and distances stay on the device
+            stream_wait(s, src.device->stream());
+            if (row_bytes)
+                check(cudaMemcpyAsync(base + src.rows, src.device->state_words(), row_bytes, cudaMemcpyDeviceToDevice, s),
+                      "cudaMemcpyAsync");
+            check(rowh::launch_distance_values(src.real ? nullptr : src.device->unit_goal_distances(),
+                                               src.real ? src.device->cost_goal_distances() : nullptr, d.n, value, s),
+                  "launch_distance_values");
+        }
+        else
+        {
+            const datasets::StateSpace& space = *src.host;
+            std::vector<f32>& v = values[k];
+            v.resize(d.n);
+            for (u32 i = 0; i < d.n; ++i)
+                if (src.real)
+                    v[i] = static_cast<f32>(space.cost_goal_distances()[i]);
+                else
+                {
+                    const i32 unit = space.unit_goal_distances()[i];
+                    v[i] = unit == datasets::k_unsolvable_distance ? __builtin_huge_valf() : static_cast<f32>(unit);
+                }
+            upload.copy(base + src.rows, space.state_words().data(), row_bytes, cudaMemcpyHostToDevice, s);
+            upload.copy(value, v.data(), u64{d.n} * sizeof(f32), cudaMemcpyHostToDevice, s);
+        }
+        auto* table = reinterpret_cast<u32*>(base + src.table);
+        check(cudaMemsetAsync(table, 0, (u64{d.mask} + 1) * sizeof(u32), s), "cudaMemsetAsync");
+        check(rowh::launch_distance_table(d, table, s), "launch_distance_table");
+    }
+    upload.copy(base + at_records, records.data(), I * sizeof(rowh::Distances), cudaMemcpyHostToDevice, s);
+    upload.copy(base + at_words, words.data(), I * sizeof(u32), cudaMemcpyHostToDevice, s);
+    upload.copy(base + at_slots, slots.data(), I * sizeof(u32), cudaMemcpyHostToDevice, s);
+    tables.instances = I;
+    tables.distances = reinterpret_cast<const rowh::Distances*>(base + at_records);
+    tables.instance_words = reinterpret_cast<const u32*>(base + at_words);
+    tables.slots = reinterpret_cast<const u32*>(base + at_slots);
+    // the tables are complete before any call: the calls need no wait (and may be captured)
+    upload.stream(s);
+}
+
 RowHeuristics::RowHeuristics(ContextPtr ctx, std::shared_ptr<const rl::RowHeuristic> h, const Force& force)
     : m(std::make_unique<Impl>())
 {
@@ -290,6 +442,12 @@ RowHeuristics::RowHeuristics(ContextPtr ctx, std::shared_ptr<const rl::RowHeuris
     m->ctx = std::move(ctx);
     m->h = std::move(h);
     DeviceGuard guard(m->ctx->device());
+    if (m->h->options().kind == heuristics::Kind::Perfect)
+    {
+        const PassiveWaits constructing;
+        m->upload_spaces(m->ctx->stream());
+        return;
+    }
     int optin = 0;
     check(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, m->ctx->device()),
           "cudaDeviceGetAttribute");
@@ -311,14 +469,25 @@ RowHeuristics::RowHeuristics(ContextPtr ctx, std::shared_ptr<const rl::RowHeuris
 
 RowHeuristics::~RowHeuristics() = default;
 
+rl::DistanceSpacePtr distance_space(DeviceStateSpacePtr space)
+{
+    return space ? std::make_shared<const DeviceDistanceSpace>(std::move(space)) : nullptr;
+}
+
 const ContextPtr& RowHeuristics::context() const noexcept { return m->ctx; }
 u64 RowHeuristics::device_bytes() const noexcept { return m->block.size(); }
-u32 RowHeuristics::launch_classes() const noexcept { return static_cast<u32>(m->plans[0].classes.size()); }
-u64 RowHeuristics::scratch_bytes(u64 rows, bool goals) const { return scratch_of(m->plans[goals], rows); }
+u32 RowHeuristics::launch_classes() const noexcept
+{
+    return m->h->options().kind == heuristics::Kind::Perfect ? 1 : static_cast<u32>(m->plans[0].classes.size());
+}
+u64 RowHeuristics::scratch_bytes(u64 rows, bool goals) const
+{
+    return m->h->options().kind == heuristics::Kind::Perfect ? 0 : scratch_of(m->plans[goals], rows);
+}
 
 u64 row_heuristic_scratch(const rl::RowHeuristic& h, int device, u64 rows, bool goals)
 {
-    if (rows == 0)
+    if (rows == 0 || h.options().kind == heuristics::Kind::Perfect)
         return 0;
     DeviceGuard guard(device);
     const Plan plan = plan_of(h, goals, {}, device);
@@ -344,11 +513,40 @@ void RowHeuristics::run(const RowGoals::Batch& b, const RowGoals::Masks* goals, 
         refuse("the goal masks need one row, or one per state");
     if (goals && b.rows && goals->words && (!goals->pos || !goals->neg))
         refuse("null goal masks");
+    const bool perfect = m->h->options().kind == heuristics::Kind::Perfect;
+    if (perfect && goals)
+        refuse("the perfect heuristic knows the distances to the goals of the instances' tasks only; it takes no goal "
+               "masks");
     const Plan& plan = m->plans[goals ? 1 : 0];
     if (!plan.refusal.empty())
         throw std::invalid_argument(plan.refusal);
     if (b.rows == 0)
         return;
+    // the buffers' frees wait for the work of every stream they were used on
+    const auto uses = [&]
+    {
+        std::lock_guard lock(m->mutex);
+        if (std::ranges::find(m->streams, s) == m->streams.end())
+        {
+            m->block.record_stream(s);
+            m->streams.push_back(s);
+        }
+    };
+    if (perfect)
+    {
+        DeviceGuard guard(m->ctx->device());
+        uses();
+        rowh::Call call = m->tables;
+        call.states = b.states;
+        call.stride = b.stride;
+        call.words = b.words;
+        call.rows = static_cast<u32>(b.rows);
+        call.task_ids = b.task_ids;
+        call.value = value;
+        call.status = status;
+        check(rowh::launch_distance_rows(call, s), "launch_distance_rows");
+        return;
+    }
     const Layout at = layout_of(plan, b.rows);
     // the global classes take as many of their blocks as the scratch holds
     std::vector<u32> blocks(plan.classes.size());
@@ -368,15 +566,7 @@ void RowHeuristics::run(const RowGoals::Batch& b, const RowGoals::Masks* goals, 
     if (!scratch || scratch_bytes < at.global)
         refuse("null or too small scratch");
     DeviceGuard guard(m->ctx->device());
-    {
-        // the buffers' frees wait for the work of every stream they were used on
-        std::lock_guard lock(m->mutex);
-        if (std::ranges::find(m->streams, s) == m->streams.end())
-        {
-            m->block.record_stream(s);
-            m->streams.push_back(s);
-        }
-    }
+    uses();
     auto* bytes = static_cast<std::byte*>(scratch);
     const u64 C = plan.classes.size();
     auto* count = reinterpret_cast<u32*>(bytes);

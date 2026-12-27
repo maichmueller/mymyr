@@ -24,6 +24,7 @@ struct Call
     const u32* instance_words = nullptr;
     const u32* slots = nullptr;
     const u8* classes = nullptr;  // the class of an instance
+    const struct Distances* distances = nullptr;  // the perfect heuristic's, by instance
     // given goals (has_goals): masks of goal_words words, one row of them or one per state
     bool has_goals = false;
     const u64* goal_pos = nullptr;
@@ -58,4 +59,26 @@ cudaError_t launch_rows(const Form& f, const Call& c, const u32* list, const u32
 
 /// The kernel of a form (null: there is no such form). The forms of h² are one kernel.
 [[nodiscard]] const void* kernel_of(const Form& f);
+
+/// The state space of one instance of the perfect heuristic: its state rows, their values and a hash table over them.
+struct Distances
+{
+    const u64* rows = nullptr;    // [n, stride] state words: the atom words, then the numeric words
+    const f32* value = nullptr;   // [n]: the goal distance (+inf: no goal is reachable)
+    const u32* table = nullptr;   // [mask + 1]: state id + 1, 0 for an empty slot (linear probing)
+    u32 mask = 0;
+    u32 n = 0;  // 0: the instance has no space
+    u32 stride = 0;
+    u32 words = 0;    // the atom words of a state row
+    u32 numeric = 0;  // its numeric words
+};
+
+/// Fills `table` (zero before) of the space `d`, whose other members are set.
+cudaError_t launch_distance_table(const Distances& d, u32* table, cudaStream_t s);
+/// value[i] of n states as a float32, from the unit distances `unit` (-1: unsolvable) or, where `unit` is null, the
+/// cost distances `cost`.
+cudaError_t launch_distance_values(const i32* unit, const f64* cost, u32 n, f32* value, cudaStream_t s);
+/// The values and status of the rows of `c` from their instances' spaces (c.distances); a row that its space does not
+/// hold gets NaN and rl::k_row_outside.
+cudaError_t launch_distance_rows(const Call& c, cudaStream_t s);
 }  // namespace mymyr::cuda::rowh

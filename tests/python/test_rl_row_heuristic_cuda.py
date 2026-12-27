@@ -1,12 +1,16 @@
 """rl.RowHeuristic on torch CUDA tensors: the values and status equal the host's bit for bit, eagerly, under
-torch.compile and torch.func.vmap and in a CUDA graph capture, and no call waits after the first use of a heuristic."""
+torch.compile and torch.func.vmap and in a CUDA graph capture, and no call waits after the first use of a heuristic;
+the same for rl.RowHeuristic.perfect over host and device state spaces."""
+
+import pickle
 
 import numpy as np
 import pytest
 
-from mymyr import rl
+from mymyr import cuda, datasets, rl
 from conftest import no_host_waits, text_task
 from heuristic_rows import heuristic_rows, wanted
+from perfect_rows import outside_rows, perfect_rows
 from row_tasks import in_framework
 
 torch = pytest.importorskip("torch")
@@ -166,3 +170,114 @@ def test_a_task_and_a_table_of_one_task():
     for source in (task, rl.TaskTable([task])):
         h = rl.RowHeuristic(source, "ff")
         assert same(h(words).value, h(words.cpu()).value)
+
+
+def perfect():
+    c = perfect_rows()
+    words, ids = in_framework(c.words, "torch").cuda(), in_framework(c.ids, "torch").cuda()
+    spaces = cuda.state_spaces(c.suite, remove_if_unsolvable=False)
+    assert [s.num_states for s in spaces] == [s.num_states for s in c.spaces]
+    return c, words, ids, spaces
+
+
+@pytest.mark.parametrize("source", ["host", "device", "mixed"])
+@pytest.mark.parametrize("costs", ["auto", "unit", "real"])
+def test_perfect_values_of_host_and_device_spaces(source, costs):
+    c, words, ids, device = perfect()
+    spaces = {"host": c.spaces, "device": device, "mixed": [device[0], c.spaces[1], device[2], c.spaces[3]]}[source]
+    h = rl.RowHeuristic.perfect(c.suite, spaces, costs=costs)
+    want = torch.from_numpy(getattr(c, costs).copy())
+    before = cuda.sync_count()
+    value, status = h(words, ids)
+    assert cuda.sync_count() - before == 1  # the upload: a device space does not travel over the host
+    assert value.device == words.device and same(value, want) and not status.any()
+    assert h.counters["device_bytes"] > 0 and h.counters["launch_classes"] == 1
+    with no_host_waits():
+        again = h(words, ids.to(torch.int64))
+        other = torch.cuda.Stream()
+        with torch.cuda.stream(other):
+            third = h(words, ids)
+    other.synchronize()
+    assert same(again.value, value) and same(third.value, value)
+    assert same(h(words.cpu(), ids.cpu()).value, want)  # host rows read host copies of device spaces
+
+
+def test_perfect_states_outside_missing_spaces_and_padding():
+    c, words, ids, device = perfect()
+    h = rl.RowHeuristic.perfect(c.suite, [device[0], None, device[2], None])
+    value, status = h(words, ids)
+    held = torch.from_numpy(np.isin(c.ids, [0, 2])).cuda()
+    want = torch.from_numpy(c.auto.copy()).cuda()
+    assert same(value[held], want[held]) and not status[held].any()
+    assert torch.isnan(value[~held]).all() and (status[~held] == 64).all()
+
+    full = rl.RowHeuristic.perfect(c.suite, device)
+    rows, own = outside_rows(c)
+    value, status = full(in_framework(rows, "torch").cuda(), in_framework(own, "torch").cuda())
+    assert torch.isnan(value).all() and status.tolist() == [64] * len(own)
+    spoiled = ids.clone()
+    spoiled[[1, 4]] = -1
+    spoiled[7] = len(c.suite)
+    value, status = full(words, spoiled)
+    assert torch.isnan(value[[1, 4, 7]]).all() and status[[1, 4, 7]].tolist() == [1, 1, 1]
+    keep = spoiled.cpu() >= 0
+    keep[7] = False
+    assert same(value.cpu()[keep], torch.from_numpy(c.auto.copy())[keep])
+    assert full(words[:0], ids[:0]).value.shape == (0,)
+    masks = rl.goal_masks(c.suite, ids)
+    with pytest.raises(ValueError, match="takes no goal masks"):
+        full(words, ids, goals=masks)
+
+    task = c.suite.tasks[0]
+    one = rl.RowHeuristic.perfect(task, cuda.state_space(task))  # one instance: no task ids
+    start = torch.as_tensor(np.asarray(task.encode([task.initial_state])[0]).view(np.int64).reshape(1, -1),
+                            device="cuda")
+    assert one(start).value.tolist() == [3]
+    copy = pickle.loads(pickle.dumps(rl.RowHeuristic.perfect(c.suite, device, costs="unit")))
+    assert same(copy(words, ids).value, torch.from_numpy(c.unit.copy()))
+    generations = cuda.generate_state_spaces(c.suite, remove_if_unsolvable=False, output="both")
+    assert same(rl.RowHeuristic.perfect(c.suite, generations)(words, ids).value, torch.from_numpy(c.auto.copy()))
+    cut = cuda.generate_state_space(task, max_states=3)
+    with pytest.raises(ValueError, match="instances 0 .*cut off"):
+        rl.RowHeuristic.perfect(c.suite, [cut, None, None, None])
+
+
+def test_perfect_in_a_captured_graph():
+    c, words, ids, device = perfect()
+    h = rl.RowHeuristic.perfect(c.suite, device)
+    want = torch.from_numpy(c.auto.copy())
+    w, i = words.clone(), ids.clone()
+    graph, marker = torch.cuda.CUDAGraph(), torch.zeros(1, device="cuda")
+    with torch.cuda.graph(graph):
+        marker.add_(1)
+        with pytest.raises(ValueError, match="capture"):
+            h(w, i)
+    h(w, i)
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with no_host_waits():
+        with torch.cuda.graph(graph, stream=stream):
+            out = h(w, i)
+    for order in (torch.arange(len(ids)), torch.arange(len(ids) - 1, -1, -1), torch.arange(len(ids))):
+        order = order.cuda()
+        w.copy_(words[order])
+        i.copy_(ids[order])
+        graph.replay()
+        torch.cuda.synchronize()
+        assert same(out.value, want[order.cpu()])
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+def test_perfect_compiled_and_mapped_calls():
+    c, words, ids, device = perfect()
+    h = rl.RowHeuristic.perfect(c.suite, device)
+    want = torch.from_numpy(c.auto.copy())
+    run = torch.compile(lambda w, i: h(w, i), fullgraph=True, backend="aot_eager")
+    assert same(run(words, ids)[0], want)
+    with no_host_waits():
+        again = run(words, ids)[0]
+    assert same(again, want)
+    n = len(ids) // 4 * 4
+    w, i = words[:n].reshape(4, -1, words.shape[1]), ids[:n].reshape(4, -1)
+    value, status = torch.func.vmap(lambda a, b: h(a, b))(w, i)
+    assert same(value.reshape(-1), want[:n]) and value.shape == i.shape and status.shape == i.shape
