@@ -19,6 +19,8 @@ the library as it is.
 - [`step_path`](rl.md#stepping-along-a-path) of `BatchedEnv`, `CpuEnvPool` and the JAX `Env`: the steps along a path of
   actions per environment, which a lookahead chose, up to the end of its episode, with the discounted reward, the steps
   made and the episode's record.
+- [`rl.expand(..., costs=True)`](rl.md#costs-of-expanded-actions) gives the cost of every action beside its successor,
+  and `rl.action_costs` those of actions at hand, the environments' step costs, on every backend.
 
 ## 0.5.0
 

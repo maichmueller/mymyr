@@ -33,6 +33,7 @@ struct PyTable
     std::atomic<u32> branching{8};  // expected successors per state (sizing rl.expand outputs)
     std::mutex cuda_mutex;          // device state (cuda_bindings.cpp), as PyTaskCore's
     std::shared_ptr<void> cuda;
+    StepCostsCache step_costs;
     std::mutex meta_mutex;
     std::shared_ptr<const rl::ArrayBundle> meta;  // table_atom_metadata, rebuilt when lazy slots grew
     u64 meta_key = ~u64{0};
@@ -47,6 +48,7 @@ struct PySuite
     std::atomic<u32> branching{8};
     std::mutex cuda_mutex;
     std::shared_ptr<void> cuda;
+    StepCostsCache step_costs;
     std::mutex meta_mutex;
     std::shared_ptr<const rl::ArrayBundle> meta;  // suite_atom_metadata, rebuilt when lazy slots grew
     u64 meta_key = ~u64{0};
@@ -109,6 +111,9 @@ struct SuiteRef
     }
     [[nodiscard]] std::mutex& cuda_mutex() const { return ps ? ps->cuda_mutex : py ? py->cuda_mutex : core->cuda_mutex; }
     [[nodiscard]] std::shared_ptr<void>& cuda() const { return ps ? ps->cuda : py ? py->cuda : core->cuda; }
+    /// The step costs of the instances (of the task itself for a task's ref without a suite). Raises ValueError for an
+    /// objective without step costs.
+    [[nodiscard]] std::shared_ptr<const rl::StepCosts> step_costs() const;
 };
 
 /// A TaskTable, Task or TaskHandle. Raises TypeError otherwise.

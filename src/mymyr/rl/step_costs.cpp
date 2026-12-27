@@ -8,26 +8,36 @@
 #include "mymyr/task/workspace.hpp"
 
 #include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace mymyr::rl
 {
-StepCosts::StepCosts(TaskSuitePtr suite) : m_suite(std::move(suite))
+StepCosts::StepCosts(TaskSuitePtr suite)
 {
-    m_costs.reserve(m_suite->size());
-    for (u32 i = 0; i < m_suite->size(); ++i)
-    {
-        const heuristics::ActionCosts& c = m_costs.emplace_back(*m_suite->task(i));
-        c.check_step_costs();
-        m_needs_state = m_needs_state || c.step_needs_state();
-    }
+    m_tasks.reserve(suite->size());
+    m_costs.reserve(suite->size());
+    for (u32 i = 0; i < suite->size(); ++i)
+        add(suite->task(i));
+}
+
+StepCosts::StepCosts(TaskPtr task) { add(std::move(task)); }
+
+void StepCosts::add(TaskPtr task)
+{
+    const heuristics::ActionCosts& c = m_costs.emplace_back(*task);
+    c.check_step_costs();
+    m_needs_state = m_needs_state || c.step_needs_state();
+    m_tasks.push_back(std::move(task));
 }
 
 f32 StepCosts::step(u32 instance, const u64* row, u32 words, i32 schema, const i32* binding) const
 {
     if (schema < 0)
         return 0.0f;
-    const WorkspaceLease lease = m_suite->task(instance)->workspace();
+    const WorkspaceLease lease = m_tasks[instance]->workspace();
     std::vector<ObjectId> label;
     StateBuilder next;
     return step(instance, row, words, schema, binding, lease->successors(), label, next);
@@ -45,10 +55,76 @@ f32 StepCosts::step(u32 instance, const u64* row, u32 words, i32 schema, const i
         label[k] = ObjectId{static_cast<u32>(binding[k])};
     if (!costs.step_needs_state(s))
         return static_cast<f32>(costs.step_cost(s, label.data()));
-    const Task& task = *m_suite->task(instance);
+    const Task& task = *m_tasks[instance];
     const u32 nn = task.numeric_words();
     const StateView from{row, bits::trimmed_size(row, std::min(words, task.words())), nn ? row + words : nullptr, nn};
     return static_cast<f32>(
         costs.step_cost(succ.apply_with_delta(from, ActionLabel{SchemaId{s}, label}, next), costs.value(from)));
+}
+
+void StepCosts::actions(const StateBatchView& states, const i32* ids, const ActionLabels& labels, f32* out,
+                        Invalid invalid) const
+{
+    if (!labels.count)
+        return;
+    if (!labels.parent && (!states.rows || labels.count % states.rows != 0))
+        throw std::invalid_argument("mymyr: action costs: " + std::to_string(labels.count) + " actions of " +
+                                    std::to_string(states.rows) + " states without parents");
+    const u64 per_state = labels.parent ? 1 : labels.count / states.rows;
+    WorkspaceLease lease;  // of the instance of the last action
+    u32 leased = 0;
+    std::vector<ObjectId> label;
+    StateBuilder next;
+    for (u64 i = 0; i < labels.count; ++i)
+    {
+        const auto refuse = [&](const std::string& why)
+        {
+            if (invalid == Invalid::Throw)
+                throw std::invalid_argument("mymyr: action costs: action " + std::to_string(i) + why);
+            out[i] = std::numeric_limits<f32>::quiet_NaN();
+        };
+        const i32 schema = labels.schema[i];
+        const i64 parent = labels.parent ? i64{labels.parent[i]} : static_cast<i64>(i / per_state);
+        out[i] = 0.0f;
+        if (schema < 0 || parent < 0)
+            continue;
+        if (static_cast<u64>(parent) >= states.rows)
+        {
+            refuse(": its state " + std::to_string(parent) + " is past the " + std::to_string(states.rows) + " states");
+            continue;
+        }
+        const i32 id = ids ? ids[parent] : 0;
+        if (id == -1)
+            continue;
+        if (id < 0 || static_cast<u32>(id) >= m_tasks.size())
+        {
+            refuse(": task id " + std::to_string(id) + " is outside the table of " + std::to_string(m_tasks.size()) +
+                   " instances");
+            continue;
+        }
+        const u32 k = static_cast<u32>(id);
+        const Task& task = *m_tasks[k];
+        if (static_cast<u32>(schema) >= task.num_schemas())
+        {
+            refuse(": instance " + std::to_string(k) + " has no schema " + std::to_string(schema));
+            continue;
+        }
+        const u32 arity = task.data().schemas[static_cast<u32>(schema)].arity();
+        const i32* binding = labels.binding + i * labels.width;
+        if (arity > labels.width ||
+            std::any_of(binding, binding + arity,
+                        [&](i32 o) { return o < 0 || static_cast<u32>(o) >= task.num_objects(); }))
+        {
+            refuse(": its binding does not name " + std::to_string(arity) + " objects of instance " + std::to_string(k));
+            continue;
+        }
+        if (!lease || leased != k)
+        {
+            lease = task.workspace();
+            leased = k;
+        }
+        out[i] = step(k, states.row(static_cast<u64>(parent)), states.words, schema, binding, lease->successors(),
+                      label, next);
+    }
 }
 }  // namespace mymyr::rl

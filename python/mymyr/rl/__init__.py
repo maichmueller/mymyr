@@ -35,6 +35,7 @@ The primitive is :func:`expand`: a batch of states ``[N, W]`` in, the flat CSR e
     exp.succ_hash # [M] native state hashes, with hashes=True (uint32 pairs for JAX)
     exp.noop      # [M] bitwise parent equality, with noops=True or drop_noops=True
     exp.index     # [M] positions in each parent's full successor order, with drop_noops=True
+    exp.cost      # [M] float32 cost of each action, the environments' step cost, with costs=True (action_costs)
     exp.generated # pre-drop successor count; capacity bounds this count
     exp.pad(k)    # the padded [N, k] view: succ [N, k, W], schema, binding, index, mask, count (count > k = overflow);
                   #   exp.pad() sizes k to the next power of two at or above the largest count; expand(..., k=k)
@@ -149,6 +150,9 @@ Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its insta
 row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none
 of them waits, except for goals over axioms that only the host can evaluate.
 
+Costs of actions: :func:`action_costs` gives the step cost of each action of an expansion, or of one that a policy chose,
+and ``expand(..., costs=True)`` those of its rows.
+
 Heuristics of rows: :class:`RowHeuristic` values the rows of many instances at once with the delete-relaxation
 heuristics of :class:`mymyr.search.Heuristic` (``max``, ``add``, ``ff``, ``set_additive``, ``h2``), ``goal_count`` or
 ``blind``, as float32 with a status like :func:`row_status`; NumPy arrays, torch tensors and JAX arrays on the CPU and
@@ -205,6 +209,7 @@ from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, s
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
 from mymyr.rl._rows import (
+    action_costs,
     TableLike,
     goal_masks,
     initial_states,
@@ -265,6 +270,7 @@ __all__ = [
     "TaskTable",
     "ThreadPool",
     "applicable_objects",
+    "action_costs",
     "applicable_schemas",
     "is_applicable",
     "as_table",

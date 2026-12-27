@@ -230,8 +230,7 @@ struct DeviceEnv::Impl
     // rl::EnvConfig::costs: every domain's cost programs and their views on the device, unless a cost depends on the
     // state (general path only: the host computes the costs of every row then)
     std::unique_ptr<const rl::StepCosts> step_costs;
-    std::vector<costs::Programs> programs;
-    DeviceBuffer program_views;
+    costs::SuitePrograms priced_programs;
     // scratch: the labels of the moves (when the caller wants none) and the costs the host computed
     DeviceBuffer move_schema, move_binding, move_cost;
     DeviceBuffer f_succ, f_schema, f_binding, f_goal, f_offsets, f_offsets2;
@@ -262,12 +261,12 @@ struct DeviceEnv::Impl
                                      &pick_row,    &status,      &goal_flag,   &order_temp, &part_ids,  &f_succ,
                                      &f_schema,    &f_binding,   &f_goal,      &f_offsets,  &f_offsets2,
                                      &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds, &weight_scratch,
-                                     &max_steps, &program_views, &move_schema, &move_binding, &move_cost,
+                                     &max_steps, &priced_programs.views, &move_schema, &move_binding, &move_cost,
                                      &closure_of.records, &closure_of.reads, &ax_der, &ax_views};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
                 v.push_back(b);
-        for (costs::Programs& p : programs)
+        for (costs::Programs& p : priced_programs.programs)
             v.push_back(&p.buf);
         return v;
     }
@@ -770,7 +769,7 @@ struct DeviceEnv::Impl
             f.final_cost = out.final_cost;
             f.cost = out.cost;
             f.episode_cost = b.episode_cost;
-            f.programs = static_cast<const costs::Program*>(program_views.data());
+            f.programs = static_cast<const costs::Program*>(priced_programs.views.data());
             f.domain_of = several() ? static_cast<const u32*>(dom_of.data()) : nullptr;
             f.local_of = several() ? static_cast<const u32*>(loc_of.data()) : nullptr;
         }
@@ -863,25 +862,16 @@ struct DeviceEnv::Impl
                 throw std::logic_error("mymyr: device env: costs that depend on the state on the fast path (internal error)");
             return;
         }
-        std::vector<std::vector<const Task*>> tasks(D);
-        std::vector<std::vector<const heuristics::ActionCosts*>> priced_by(D);
-        std::vector<u32> dom(I), loc(I);
-        for (u32 g = 0; g < I; ++g)
-        {
-            const rl::TaskSuite::Ref r = suite->ref(g);
-            dom[g] = r.domain;
-            loc[g] = r.local;
-            tasks[r.domain].resize(std::max<usize>(tasks[r.domain].size(), r.local + 1));
-            priced_by[r.domain].resize(tasks[r.domain].size());
-            tasks[r.domain][r.local] = suite->task(g).get();
-            priced_by[r.domain][r.local] = &step_costs->of(g);
-        }
-        std::vector<costs::Program> views;
-        for (u32 d = 0; d < D; ++d)
-            views.push_back(programs.emplace_back(costs::build(ctx, tasks[d], priced_by[d], s)).view);
-        program_views = upload(ctx, views, s);
+        priced_programs = costs::build_suite(ctx, *suite, *step_costs, s);
         if (several() && !dom_of.data())
         {
+            std::vector<u32> dom(I), loc(I);
+            for (u32 g = 0; g < I; ++g)
+            {
+                const rl::TaskSuite::Ref r = suite->ref(g);
+                dom[g] = r.domain;
+                loc[g] = r.local;
+            }
             dom_of = upload(ctx, dom, s);
             loc_of = upload(ctx, loc, s);
         }

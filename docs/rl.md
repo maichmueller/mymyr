@@ -650,6 +650,52 @@ and of label steps are functions of the instance and the action, which the step 
 for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents, whose
 tasks take the general path; the host evaluates them there.
 
+### Costs of expanded actions
+
+`rl.expand(..., costs=True)` gives every successor the cost of its action, the step cost of the environments:
+`Expansion.cost` float32 `[M]` and, with `k=`, `padded.cost` `[N, K]` (zeros in the padding). It takes NumPy arrays,
+torch tensors and JAX arrays, on the CPU and on CUDA, and raises ValueError for an objective without step costs. Without
+`costs=True` there is no `cost`.
+
+`rl.action_costs(table, states, schema, binding, task_ids, parent=...)` gives the costs of actions that you have already:
+
+- with `parent` `[M]`, the flat arrays of an expansion: action `i` starts in state `parent[i]`;
+- without it, `schema` `[N]` or `[N, K]` and `binding` `[N, L]` or `[N, K, L]`, the first axis that of the states: the
+  padded view, or the action that a policy chose in every state.
+
+```python
+expansion = rl.expand(counters, rl.initial_states(counters, np.array([0, 1])), np.array([0, 1]), costs=True, k=8)
+padded = expansion.padded
+again = rl.action_costs(counters, rl.initial_states(counters, np.array([0, 1])), padded.schema, padded.binding,
+                        np.array([0, 1]))
+assert np.array_equal(again, padded.cost)
+print(expansion.cost)  # an inc costs the counter's step, a dec 1
+```
+
+A schema or a parent of -1, which pads expansions, costs 0. `action_costs` also runs inside compiled functions: it
+traces under `torch.compile` and `jax.jit`, maps under `vmap` and captures into CUDA graphs, where `rl.expand`, which
+reads the number of successors, cannot. Take the labels of `mymyr.rl.torch.expand_flat`, `rj.expand_flat` or
+`rj.expand`, which have their own capacity:
+
+```python needs-jax
+from mymyr.rl import jax as rj
+
+
+@jax.jit
+def expansion_costs(states, ids):
+    flat = rj.expand_flat(counters, states, ids, capacity=64, device="cpu")
+    return rl.action_costs(counters, states, flat.schema, flat.binding, ids, parent=flat.parent)
+
+
+ids = jnp.arange(2, dtype=jnp.int32)
+print(expansion_costs(rl.initial_states(counters, ids), ids)[:8])
+```
+
+On a CUDA device the costs that do not depend on the state are one kernel, which waits for nothing; the first use of a
+table there uploads its costs. Costs that depend on the state (conditional effects on `total-cost`, costs over numeric
+fluents, a metric over them) are evaluated on the host, as in the environments: the call waits for the device, and a
+CUDA graph capture refuses it. The actions are taken to be applicable in their states, as those of an expansion are.
+
 ### Statistics per instance
 
 `EpisodeStats(num_instances)` sums up the finished episodes of every instance by their outcome: how many they were, and

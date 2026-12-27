@@ -48,7 +48,7 @@ def lake_task(n, wet, name, go, dry, metric="(:metric minimize (total-cost))", *
     return mymyr.Task(lake_domain(name, go, dry).instantiate_string(
         f"(define (problem p) (:domain lake) (:objects {' '.join(f'l{i}' for i in range(n))} - place)"
         f" (:init (at l0) {init})"
-        f" (:goal (and (at l{n // 2}) (not (wet l{wet[-1]})))) {metric})"), atoms="dense", **options)
+        f" (:goal (and (at l{n // 2}) (not (wet l{wet[-1]})))) {metric})"), **{"atoms": "dense", **options})
 
 
 LAKES = {  # name: (effects of go, effects of dry, metric)

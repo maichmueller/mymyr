@@ -118,6 +118,76 @@ def row_status(table: TableLike, states: Any, task_ids: Optional[Any] = None, *,
     return _goals(STATUS, table, states, task_ids, goals)
 
 
+def action_costs(table: TableLike, states: Any, schema: Any, binding: Any, task_ids: Optional[Any] = None, *,
+                 parent: Optional[Any] = None) -> Any:
+    """The cost of each action under the objective of its instance, the step cost of the environments (``costs=True``):
+    float32, in the shape of ``schema`` and in the framework and on the device of ``states`` (NumPy for States). It is 1
+    in a task without action costs, the sum of what the action adds to ``total-cost``, or the change of a metric over the
+    state's numeric fluents. ``rl.expand(..., costs=True)`` gives the costs of an expansion's actions with it.
+
+    ``schema`` and ``binding`` are labels as expansions give them: with ``parent`` [M], ``schema`` [M] and ``binding``
+    [M, L] are actions of which action i starts in state ``parent[i]`` (the flat arrays of an expansion). Without
+    ``parent`` the first axis is that of the states: ``schema`` [N] or [N, K] with ``binding`` [N, L] or [N, K, L], such
+    as the padded view or the action that a policy chose for each state. ``task_ids`` [N] are the states' instances
+    (None: a source of one instance).
+
+    A padding entry costs 0: a schema or a parent of -1, and every action of a state with task id -1. The actions are
+    taken to be applicable in their states; the cost of another action is unspecified. An action that its instance does
+    not have (a schema or an object outside it) and a parent past the states raise ValueError in host memory and cost
+    NaN on a CUDA device and in a compiled JAX function.
+
+    ValueError for an objective without step costs: a metric that is maximized or combines total-cost with other terms,
+    and an action that changes total-cost other than by increasing it. CUDA tensors and JAX arrays on a GPU or in a trace
+    are read on their device by one kernel, which waits for nothing; the first use of a table on a device uploads its
+    costs, which waits, so make that call before a CUDA graph capture and keep ``table`` until the last replay. Costs
+    that depend on the state (conditional effects on total-cost, costs over numeric fluents, a metric over them) are
+    evaluated on the host: such a call waits for the device, and a CUDA graph capture refuses it. The call traces under
+    ``torch.compile`` and ``jax.jit`` and maps under ``vmap``."""
+    if _framework_of(states) == "torch":
+        from mymyr.rl.torch import _rows as ops
+
+        plain = ops.plain(states, schema, binding, task_ids, parent)
+        if plain and states.is_cuda:
+            return ops.costs_of(table, states, schema, binding, task_ids, parent)
+        if not plain or parent is not None and not isinstance(parent, type(states)):
+            return ops.action_costs(ops.handle(table), states, schema, binding, task_ids, parent)
+    elif _in_jax(states, schema, binding, task_ids, parent):
+        from mymyr.rl.jax import _rows
+
+        return _rows.action_costs(table, states, schema, binding, task_ids, parent)
+    return _host_action_costs(table, states, schema, binding, task_ids, parent)
+
+
+def _action_shapes(schema: tuple, binding: tuple, parent: Optional[tuple]) -> None:
+    """ValueError for actions whose arrays do not fit each other."""
+    if len(schema) not in ((1, 2) if parent is None else (1,)):
+        raise ValueError(f"mymyr: action_costs: 'schema' must be [{'N] or [N, K' if parent is None else 'M'}], not "
+                         f"{list(schema)}")
+    if binding[:-1] != schema or len(binding) != len(schema) + 1:
+        raise ValueError(f"mymyr: action_costs: 'binding' must be {[*schema, 'L']} like 'schema', not {list(binding)}")
+    if parent is not None and parent != schema:
+        raise ValueError(f"mymyr: action_costs: 'parent' must be {list(schema)} like 'schema', not {list(parent)}")
+
+
+def _host_action_costs(table: TableLike, states: Any, schema: Any, binding: Any, task_ids: Optional[Any],
+                       parent: Optional[Any]) -> Any:
+    """:func:`action_costs` of arrays in host memory."""
+
+    def int32(x: Any, name: str) -> np.ndarray:
+        x = host_array(x, name)
+        if not np.issubdtype(x.dtype, np.integer):
+            raise TypeError(f"mymyr: action_costs: '{name}' must hold integers, not {x.dtype}")
+        return x if x.dtype == np.int32 else np.clip(x, -1, 0x7FFFFFFF).astype(np.int32)
+
+    schema, binding = int32(schema, "schema"), int32(binding, "binding")
+    parent = None if parent is None else int32(parent, "parent")
+    _action_shapes(schema.shape, binding.shape, None if parent is None else parent.shape)
+    out = _rl_rows.action_costs(table, states, np.ascontiguousarray(schema).reshape(-1),
+                                np.ascontiguousarray(binding).reshape(schema.size, binding.shape[-1]), task_ids,
+                                None if parent is None else np.ascontiguousarray(parent), schema.shape[0])
+    return out.reshape(schema.shape)
+
+
 def _in_jax(*arrays: Any) -> bool:
     """Whether a call on these arrays runs in JAX: one of them is traced or on a device."""
     jax = sys.modules.get("jax")

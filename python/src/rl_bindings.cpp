@@ -33,6 +33,7 @@
 #include "mymyr/core/threads.hpp"
 #include "mymyr/heuristics/relaxed_task.hpp"
 #include "mymyr/rl/expand.hpp"
+#include "mymyr/rl/step_costs.hpp"
 #include "mymyr/rl/goal_templates.hpp"
 #include "mymyr/rl/masks.hpp"
 #include "mymyr/rl/pool.hpp"
@@ -262,6 +263,15 @@ rl::DeadEnd parse_dead_end(const std::string& s)
 
 const char* dead_end_name(rl::DeadEnd d) noexcept { return d == rl::DeadEnd::None ? "none" : "no_successors"; }
 
+std::shared_ptr<const rl::StepCosts> SuiteRef::step_costs() const
+{
+    StepCostsCache& c = ps ? ps->step_costs : py ? py->step_costs : core->step_costs;
+    const std::lock_guard lock(c.mutex);
+    if (!c.costs)
+        c.costs = suite ? std::make_shared<const rl::StepCosts>(suite) : std::make_shared<const rl::StepCosts>(core->task);
+    return c.costs;
+}
+
 namespace
 {
 /// The flat result of one expand call: one block holding every array.
@@ -274,8 +284,8 @@ struct FlatResult
     u64 off_succ = 0, off_parent = 0, off_schema = 0, off_binding = 0, off_goal = 0, off_derived = 0, off_offsets = 0;
     u32 derived_words = 0;  // words per row of the derived array
     bool has_goal = false, has_derived = false;
-    bool has_hashes = false, has_noops = false, has_index = false;
-    u64 off_hashes = 0, off_noops = 0, off_canonical = 0;
+    bool has_hashes = false, has_noops = false, has_index = false, has_cost = false;
+    u64 off_hashes = 0, off_noops = 0, off_canonical = 0, off_cost = 0;
 
     [[nodiscard]] u64 valid() const noexcept { return std::min(total, capacity); }
     template<class T>
@@ -309,7 +319,8 @@ struct FlatResult
     [[nodiscard]] i64 row_words() const noexcept { return static_cast<i64>(words) + numeric_words; }
 };
 
-FlatResult allocate_flat(u64 rows, u64 cap, u32 W, u32 NN, u32 L, bool goal, std::optional<u32> derived, bool hashes, bool noops, bool drop)
+FlatResult allocate_flat(u64 rows, u64 cap, u32 W, u32 NN, u32 L, bool goal, std::optional<u32> derived, bool hashes, bool noops,
+                         bool drop, bool costs)
 {
     FlatResult r;
     BlockLayout lay;
@@ -334,6 +345,9 @@ FlatResult allocate_flat(u64 rows, u64 cap, u32 W, u32 NN, u32 L, bool goal, std
     r.off_goal = lay.add(goal ? cap : 0, 1);
     r.off_derived = lay.add(derived ? cap : 0, u64{r.derived_words} * sizeof(u64));
     r.off_offsets = lay.add(checked_add(rows, 1, "the offsets"), sizeof(i32));
+    r.has_cost = costs;
+    if (costs)
+        r.off_cost = lay.add(cap, sizeof(f32));
     r.block = Block::make(lay.bytes);
     return r;
 }
@@ -346,8 +360,8 @@ struct PaddedResult
     u64 off_index = 0, off_mask = 0, off_count = 0, off_succ = 0, off_schema = 0, off_binding = 0, off_goal = 0, off_derived = 0;
     u32 derived_words = 0;
     bool has_goal = false, has_derived = false, overflow = false;
-    bool has_hashes = false, has_noops = false, has_canonical = false;
-    u64 off_hashes = 0, off_noops = 0, off_canonical = 0;
+    bool has_hashes = false, has_noops = false, has_canonical = false, has_cost = false;
+    u64 off_hashes = 0, off_noops = 0, off_canonical = 0, off_cost = 0;
     Framework fw = Framework::Numpy;
     WordEncoding enc;
 };
@@ -381,6 +395,9 @@ PaddedResult make_padded(const FlatResult& f, u32 k, Framework fw, WordEncoding 
     p.off_binding = lay.add(NK, u64{f.label_width} * sizeof(i32));
     p.off_goal = lay.add(f.has_goal ? NK : 0, 1);
     p.off_derived = lay.add(f.has_derived ? NK : 0, u64{f.derived_words} * sizeof(u64));
+    p.has_cost = f.has_cost;
+    if (f.has_cost)
+        p.off_cost = lay.add(NK, sizeof(f32));
     p.block = Block::make(lay.bytes);
     std::byte* b = p.block->data();
     rl::PaddedExpansion out;
@@ -403,6 +420,13 @@ PaddedResult make_padded(const FlatResult& f, u32 k, Framework fw, WordEncoding 
     {
         nb::gil_scoped_release release;
         rl::pad(f.view(), f.rows, out);
+        if (f.has_cost)
+        {
+            const f32* cost = f.at<f32>(f.off_cost);
+            auto* padded = reinterpret_cast<f32*>(b + p.off_cost);
+            for (u64 i = 0; i < NK; ++i)
+                padded[i] = out.mask[i] ? cost[out.index[i]] : 0.0f;
+        }
     }
     p.overflow = out.overflow;
     return p;
@@ -550,11 +574,11 @@ using BundleDict = nb::typed<nb::dict, std::string, ann::Any>;
 
 ExpansionOut expand(SuiteArg table, StatesLike states, TaskIdsArg task_ids, SizeArg capacity, SizeArg words, SizeArg k,
                     bool goal, bool derived, bool canonical, bool witness, PoolArg pool, IntArg threads_in, FrameworkArg framework,
-                    bool validate, StreamArg stream, ContextArg ctx, bool hashes, bool noops, bool drop)
+                    bool validate, StreamArg stream, ContextArg ctx, bool hashes, bool noops, bool drop, bool costs)
 {
     if (device_hooks().expand && is_cuda_array(states))
-        return device_hooks().expand(
-            {table, states, task_ids, capacity, words, k, goal, derived, canonical, witness, framework, validate, stream, ctx, hashes, noops, drop});
+        return device_hooks().expand({table, states, task_ids, capacity, words, k, goal, derived, canonical, witness,
+                                      framework, validate, stream, ctx, hashes, noops, drop, costs});
     const u32 threads = threads_arg(threads_in);
     ExpansionSource tt(table);
     SuiteRef& ref = tt.ref;
@@ -563,6 +587,7 @@ ExpansionOut expand(SuiteArg table, StatesLike states, TaskIdsArg task_ids, Size
     const auto [fw, enc] = output_kind(in, framework, from_array);
     PyPool* p = pool_arg(pool);
     const rl::ExpandOptions opt = expand_options(canonical, witness, validate, drop);
+    const std::shared_ptr<const rl::StepCosts> priced = costs ? ref.step_costs() : nullptr;
     const u64 N = in.view.rows;
     const TaskIds ids(task_ids, in, tt);
     const u32 L = tt.label_width();
@@ -582,7 +607,7 @@ ExpansionOut expand(SuiteArg table, StatesLike states, TaskIdsArg task_ids, Size
     for (int attempt = 0;; ++attempt)
     {
         f = allocate_flat(N, cap, W, tt.numeric_words(), L, goal,
-                          derived ? std::optional<u32>(tt.derived_words()) : std::nullopt, hashes, noops, drop);
+                          derived ? std::optional<u32>(tt.derived_words()) : std::nullopt, hashes, noops, drop, costs);
         rl::Expansion x = f.view();
         tt.run(in.view, ids.ptr, x, opt, p, threads);
         f.total = x.total;
@@ -605,6 +630,14 @@ ExpansionOut expand(SuiteArg table, StatesLike states, TaskIdsArg task_ids, Size
         const u32 cur = branching.load(std::memory_order_relaxed);
         if (est > cur || (N >= 16 && cur > est + 1))
             branching.store(est, std::memory_order_relaxed);
+    }
+    if (priced)
+    {
+        nb::gil_scoped_release release;
+        // (marked, not refused: an expansion that overflowed while dropping no-ops has rows without a meaning)
+        priced->actions(in.view, ids.ptr,
+                        {f.at<i32>(f.off_parent), f.at<i32>(f.off_schema), f.at<i32>(f.off_binding), f.valid(), L},
+                        f.at<f32>(f.off_cost), rl::Invalid::Mark);
     }
     PyExpansion e;
     e.flat = std::move(f);
@@ -2212,6 +2245,11 @@ void bind_rl(nb::module_& parent)
                 return nb::none();
             return padded_array(p, p.off_noops, rl::DType::Bool, {static_cast<i64>(p.rows), p.k});
         }, "[N, K] successor noop, zero padding; None if absent")
+        .def_prop_ro("cost", [](const PaddedResult& p) -> ArrayOut {
+            if (!p.has_cost)
+                return nb::none();
+            return padded_array(p, p.off_cost, rl::DType::F32, {static_cast<i64>(p.rows), p.k});
+        }, "[N, K] float32 costs of the actions, zero padding; None without costs=True")
         .def_prop_ro("canonical", [](const PaddedResult& p) -> ArrayOut {
             if (!p.has_canonical)
                 return nb::none();
@@ -2248,6 +2286,11 @@ void bind_rl(nb::module_& parent)
                 return nb::none();
             return e.array(e.flat.off_goal, rl::DType::Bool, {static_cast<i64>(e.flat.valid())});
         }, "[M] bool goal flags of the successors (expand(..., goal=True))")
+        .def_prop_ro("cost", [](const PyExpansion& e) -> ArrayOut {
+            if (!e.flat.has_cost)
+                return nb::none();
+            return e.array(e.flat.off_cost, rl::DType::F32, {static_cast<i64>(e.flat.valid())});
+        }, "[M] float32 costs of the actions, as the environments' step costs (expand(..., costs=True)); None without")
         .def_prop_ro("derived", [](const PyExpansion& e) -> ArrayOut {
             if (!e.flat.has_derived)
                 return nb::none();
@@ -2359,7 +2402,8 @@ void bind_rl(nb::module_& parent)
     m.def("expand", &expand, "table"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(), "capacity"_a = nb::none(),
           "words"_a = nb::none(), "k"_a = nb::none(), "goal"_a = false, "derived"_a = false, "canonical_order"_a = true, "witness_pruning"_a = false,
           "pool"_a = nb::none(), "threads"_a = 1, "framework"_a = nb::none(), "validate"_a = true,
-          "stream"_a = nb::none(), "ctx"_a = nb::none(), "hashes"_a = false, "noops"_a = false, "drop_noops"_a = false, "Expands a batch of states [N, W] (see mymyr.rl.expand).");
+          "stream"_a = nb::none(), "ctx"_a = nb::none(), "hashes"_a = false, "noops"_a = false, "drop_noops"_a = false,
+          "costs"_a = false, "Expands a batch of states [N, W] (see mymyr.rl.expand).");
     m.def("expand_into", &expand_into, "table"_a, "states"_a, "task_ids"_a = nb::none(), nb::kw_only(),
           "succ"_a = nb::none(), "parent"_a = nb::none(), "schema"_a = nb::none(), "binding"_a = nb::none(),
           "goal"_a = nb::none(), "derived"_a = nb::none(), "offsets"_a = nb::none(), "canonical_order"_a = true, "witness_pruning"_a = false,

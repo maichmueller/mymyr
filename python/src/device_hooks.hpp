@@ -18,7 +18,7 @@ struct ExpandArgs
     nb::handle framework;
     bool validate = true;
     nb::handle stream, ctx;
-    bool hashes = false, noops = false, drop_noops = false;
+    bool hashes = false, noops = false, drop_noops = false, costs = false;
 };
 
 /// The arguments of rl.expand_into.

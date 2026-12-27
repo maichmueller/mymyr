@@ -2,7 +2,8 @@
 :mod:`mymyr.rl` run on arrays of a GPU and in traces. The arrays of the instances are constants of a compiled function,
 and a device keeps those that eager calls have used while the table lives. The goals are calls of the FFI target
 ``mymyr_row_goals``. An invalid row, of a task id outside the table for one, is a padding row (0; -1 for a domain and
-for a goal count, NaN for numeric values), wherever the function runs."""
+for a goal count, NaN for numeric values), wherever the function runs. The step costs of actions are calls of the FFI
+target ``mymyr_action_costs``."""
 
 import functools
 import threading
@@ -17,11 +18,11 @@ from mymyr._core import _rl_rows, _rl_rows_jax
 from mymyr.encoding.jax import _cuda_device, _ordinal
 
 from .._ops import host_array
-from .._rows import COUNT, DOMAINS, GOAL_NEG, GOAL_POS, NUMERIC_SLOTS, STATUS, WORDS
+from .._rows import COUNT, DOMAINS, GOAL_NEG, GOAL_POS, NUMERIC_SLOTS, STATUS, WORDS, _action_shapes
 from . import _ffi
 from ._expand import _device_of, where_its_arrays_are
 
-__all__ = ["goal_masks", "goals", "heuristic", "instance_rows", "numeric_values"]
+__all__ = ["action_costs", "goal_masks", "goals", "heuristic", "instance_rows", "numeric_values"]
 
 _uploaded: "weakref.WeakKeyDictionary[Any, dict[tuple, jax.Array]]" = weakref.WeakKeyDictionary()
 _lock = threading.Lock()
@@ -344,3 +345,62 @@ def heuristic(owner: Any, native: Any, states: Any, task_ids: Optional[Any], goa
             registration = _rl_rows_jax.RowHeuristicFfi(native)
             held = _heuristics[owner] = (registration, _heuristic_call(registration))
     return held[1](states, _NO_IDS if ids is None else ids, pos, neg)
+
+
+def _costs_call(native: Any) -> Callable[..., Any]:
+    """The call of an FFI target over the step costs of a table: the costs (float32 [M]) of the actions (``schema`` int32
+    [M], ``binding`` int32 [M, L], ``parent`` int32 [M], or [0]: action i is of state i / (M / N)) that start in the rows
+    ``states`` (uint32 [N, 2 RW]) with the task ids ``ids`` (int32 [N], or [0]: a table of one). Costs that depend on the
+    state are those of the target that waits for the device, which XLA runs outside command buffers."""
+    target = "mymyr_action_costs_sync" if native.needs_state else "mymyr_action_costs"
+    attributes = {"handle": np.int64(native.handle)}
+
+    def run(states: Any, ids: Any, schema: Any, binding: Any, parent: Any) -> Any:
+        arrays = (states, ids, schema, binding, parent)
+        return jax.ffi.ffi_call(target, [jax.ShapeDtypeStruct((schema.shape[0],), jnp.float32)],
+                                input_layouts=[tuple(range(a.ndim)) for a in arrays], output_layouts=[(0,)],
+                                vmap_method="sequential")(*arrays, **attributes)[0]
+
+    return jax.jit(run, inline=True)
+
+
+# per table its registration, which lives as long as the calls, and the calls
+_costs: "weakref.WeakKeyDictionary[Any, tuple[Any, Callable[..., Any]]]" = weakref.WeakKeyDictionary()
+
+
+def _costs_of(table: Any) -> Callable[..., Any]:
+    """The registered step costs of a table, one per table while it lives."""
+    _ffi.register()
+    with _lock:
+        held = _costs.get(table)
+        if held is None:
+            native = _rl_rows_jax.RowCosts(table)
+            held = _costs[table] = (native, _costs_call(native))
+    return held[1]
+
+
+@where_its_arrays_are
+def action_costs(table: Any, states: Any, schema: Any, binding: Any, task_ids: Optional[Any],
+                 parent: Optional[Any]) -> Any:
+    """:func:`mymyr.rl.action_costs` of rows ``states`` (uint32 [N, 2 (W + NN)]) in JAX."""
+    info = _rl_rows.row_info(table)
+    states, ids = _rows_and_ids("action_costs", info, states, task_ids)
+
+    def int32(x: Any, name: str) -> Any:
+        x = x if isinstance(x, jax.Array) else jnp.asarray(host_array(x, name))
+        if not jnp.issubdtype(x.dtype, jnp.integer):
+            raise TypeError(f"mymyr: action_costs: '{name}' must hold integers, not {x.dtype}")
+        return x if x.dtype == jnp.int32 else x.astype(jnp.int32)
+
+    schema, binding = int32(schema, "schema"), int32(binding, "binding")
+    parent = None if parent is None else int32(parent, "parent")
+    _action_shapes(schema.shape, binding.shape, None if parent is None else parent.shape)
+    if parent is None and schema.shape[0] != states.shape[0]:
+        raise ValueError(f"mymyr: action_costs: without parent=, the actions have one row per state, not "
+                         f"{schema.shape[0]} for {states.shape[0]} states")
+    count = schema.size
+    if not count:
+        return jnp.zeros(schema.shape, jnp.float32)
+    out = _costs_of(table)(states, _NO_IDS if ids is None else ids, schema.reshape(-1),
+                           binding.reshape(count, binding.shape[-1]), _NO_IDS if parent is None else parent)
+    return out.reshape(schema.shape)

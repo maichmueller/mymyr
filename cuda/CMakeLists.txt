@@ -106,7 +106,7 @@ target_sources(mymyr_cuda PRIVATE src/wl.cpp src/wl.cu)
 # task suites (several domains) on the device: the suite expand and the domain split of a batch
 target_sources(mymyr_cuda PRIVATE src/suite.cu src/suite_expand.cpp)
 # device action costs (cuda/cost_program.hpp: programs over static functions, the state spaces and A*)
-target_sources(mymyr_cuda PRIVATE src/cost_program.cpp)
+target_sources(mymyr_cuda PRIVATE src/cost_program.cpp src/row_costs.cu src/row_costs.cpp)
 # Numeric programs use the CPU's operation order and rounding at every arithmetic instruction.
 target_sources(mymyr_cuda PRIVATE src/numeric.cu src/numeric_pad.cu src/goal_program.cpp)
 # goals of state rows, numeric constraints included (cuda/row_goals.hpp)

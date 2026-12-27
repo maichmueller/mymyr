@@ -330,12 +330,9 @@ __device__ __forceinline__ f32 move_cost(const Finish& p, u64 i, u32 k)
 {
     if (p.move_cost)
         return p.move_cost[i];
-    const costs::Program& program = p.programs[p.domain_of ? p.domain_of[k] : 0u];
-    const u32 schema = static_cast<u32>(p.move_schema[i]);
-    if (schema >= program.num_schemas)
-        return 0.0f;  // a row whose pick failed (reported in `error`) has no label
-    return static_cast<f32>(costs::evaluate(program, p.local_of ? p.local_of[k] : k, schema,
-                                            reinterpret_cast<const u32*>(p.move_binding) + i * p.move_width));
+    // (a row whose pick failed, reported in `error`, has no label: schema -1)
+    return costs::step_at(p.programs, p.domain_of, p.local_of, k, static_cast<u32>(p.move_schema[i]),
+                          reinterpret_cast<const u32*>(p.move_binding) + i * p.move_width);
 }
 
 /// Row i of k_finish; returns the instance that the row's visited table restarts with (an autoreset with visited

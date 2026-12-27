@@ -1,6 +1,7 @@
 // mymyr._core._rl_rows_jax: the XLA FFI targets of the functions of state rows (mymyr.rl.jax).
 //   RowGoals(table)               a TaskSuite, a TaskTable or a Task registered for the targets below: `handle` is the
 //                                 FFI attribute of its calls
+//   RowCosts(table)               the same for the step costs of mymyr_action_costs
 //   ffi_targets(), ffi_types()    the XLA FFI handlers and the state types, for jax.ffi.register_ffi_target and
 //                                 jax.ffi.register_ffi_type (empty without the XLA FFI headers)
 //
@@ -19,6 +20,15 @@
 // axioms the device cannot run (RowGoals.host_axioms) on the host, which waits for the device, so XLA runs it outside
 // command buffers.
 //
+// The targets mymyr_action_costs and mymyr_action_costs_sync (CPU: rl::StepCosts, CUDA: cuda::RowCosts) give the step
+// costs of actions that start in state rows:
+//   operands    states uint32 [N, 2 RW]; task_ids int32 [N] or [0]; schema int32 [M]; binding int32 [M, L]; parent
+//               int32 [M], or [0]: action i is of state i / (M / N)
+//   attributes  handle
+//   results     cost float32 [M]: NaN for an action that the host function refuses
+// The first target is for costs that do not depend on the state, one kernel on CUDA. The second is for the others,
+// which the host evaluates: it waits for the device, so XLA runs it outside command buffers.
+//
 // State and lifetime: the instantiate stage looks the handle up once and keeps the entry as the call's state, which XLA
 // destroys with the executable: a compiled function works on after its table is gone. The initialize stage uploads the
 // goals to the call's device once, and the execute stage enqueues kernels alone.
@@ -30,11 +40,13 @@
 
 #include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/row_heuristic.hpp"
+#include "mymyr/rl/step_costs.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
 #include "capture_scope.hpp"
 #include "completed_release.hpp"
 #include "deferred_release.hpp"
+#include "mymyr/cuda/row_costs.hpp"
 #include "mymyr/cuda/row_goals.hpp"
 #include "mymyr/cuda/row_heuristics.hpp"
 #include "mymyr/cuda/runtime.hpp"
@@ -224,6 +236,59 @@ public:
 
 private:
     EntryPtr m_entry;
+    i64 m_handle = 0;
+};
+
+/// The step costs of a registered suite, and their device objects on each CUDA device that a call ran on.
+struct CostsEntry : FfiEntry
+{
+    rl::TaskSuitePtr suite;
+    std::shared_ptr<const rl::StepCosts> costs;
+    std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
+#if defined(MYMYR_HAS_CUDA)
+    using Device = DeviceTables<cuda::RowCosts>;
+    std::mutex devices_mutex;
+    std::map<int, std::shared_ptr<Device>> devices;
+
+    /// The programs on device `ordinal`, as RowsEntry::device gives its goals.
+    std::shared_ptr<Device> device(int ordinal, bool create)
+    {
+        std::lock_guard lock(devices_mutex);
+        const auto it = devices.find(ordinal);
+        if (it != devices.end() || !create)
+            return it == devices.end() ? nullptr : it->second;
+        const cuda::PassiveWaits constructing;
+        const cuda::detail::RelaxedCaptureScope capture_mode;
+        auto made = std::make_shared<Device>();
+        made->ctx = cuda::DeviceContext::create(ordinal);
+        made->tables = std::make_shared<const cuda::RowCosts>(made->ctx, suite, costs);
+        devices.emplace(ordinal, made);
+        return made;
+    }
+#endif
+};
+using CostsEntryPtr = std::shared_ptr<CostsEntry>;
+
+/// The registration of a table's step costs (Python): the registry holds its entry while this object lives.
+class PyRowCosts
+{
+public:
+    explicit PyRowCosts(SuiteArg table) : m_entry(std::make_shared<CostsEntry>())
+    {
+        const SuiteRef ref = suite_of(table);
+        m_entry->suite = ref.suite;
+        m_entry->costs = ref.step_costs();
+        m_handle = ffi_registry().add(m_entry);
+    }
+    ~PyRowCosts() { ffi_registry().remove(m_handle); }
+    PyRowCosts(const PyRowCosts&) = delete;
+    PyRowCosts& operator=(const PyRowCosts&) = delete;
+
+    [[nodiscard]] i64 handle() const noexcept { return m_handle; }
+    [[nodiscard]] CostsEntry& entry() const noexcept { return *m_entry; }
+
+private:
+    CostsEntryPtr m_entry;
     i64 m_handle = 0;
 };
 
@@ -424,6 +489,105 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_instantiate_cpu, instantiate<C
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_cpu, row_goals_cpu,
                               ffi::Ffi::Bind().Ctx<ffi::State<CpuCall>>() MYMYR_ROW_GOALS_BINDING);
 
+/// The state of one call site of mymyr_action_costs.
+template<int Platform>
+struct CostsCall
+{
+    static ffi::TypeId id;
+    CostsEntryPtr entry;
+};
+template<int Platform>
+ffi::TypeId CostsCall<Platform>::id = {};
+template<int Platform>
+constexpr ffi::TypeInfo k_costs_call_info = ffi::MakeTypeInfo<CostsCall<Platform>>();
+using CpuCostsCall = CostsCall<0>;
+using CudaCostsCall = CostsCall<1>;
+
+template<class Call>
+ffi::ErrorOr<std::unique_ptr<Call>> instantiate_costs(ffi::Dictionary attrs)
+{
+    const auto handle = attrs.get<i64>("handle");
+    if (!handle.has_value())
+        return ffi::Error::InvalidArgument("mymyr: action costs: a call needs its 'handle'");
+    auto call = std::make_unique<Call>();
+    call->entry = ffi_registry().find_as<CostsEntry>(handle.value());
+    if (!call->entry)
+        return ffi::Error::InvalidArgument(
+            "mymyr: action costs: no table is registered under handle " + std::to_string(handle.value()) +
+            " (it was collected; keep the table alive until its functions are compiled)");
+    return call;
+}
+
+/// The arrays of a call of mymyr_action_costs; `states.words` are the atom words of a row.
+struct CostsArrays
+{
+    rl::StateBatchView states;
+    const i32* ids = nullptr;
+    rl::ActionLabels labels;
+    f32* cost = nullptr;
+};
+
+CostsArrays costs_arrays(const CostsEntry& e, const ffi::RemainingArgs& ops, const ffi::RemainingRets& rets)
+{
+    const auto refuse = [](const std::string& why) { throw std::invalid_argument("mymyr: action costs: " + why); };
+    if (ops.size() != 5 || rets.size() != 1)
+        refuse("a call has 5 operands and 1 result");
+    const auto states = ops.get<ffi::AnyBuffer>(0);
+    if (!states.has_value() || states->element_type() != ffi::DataType::U32 || states->dimensions().size() != 2 ||
+        states->dimensions()[1] % 2 != 0)
+        refuse("'states' must be uint32 [rows, 2 words]");
+    if (states->element_count() && reinterpret_cast<std::uintptr_t>(states->untyped_data()) % alignof(u64) != 0)
+        refuse("'states' is not 8-byte aligned");
+    CostsArrays a;
+    a.states = {static_cast<const u64*>(states->untyped_data()), static_cast<u64>(states->dimensions()[0]),
+                static_cast<u32>(states->dimensions()[1] / 2), 0, 0};
+    const u32 numbers = e.suite->numeric_words();
+    if (a.states.words < numbers)
+        refuse("'states' must have two uint32 columns per word of a row");
+    a.states.words -= numbers;
+    a.states.numeric_words = numbers;
+    const auto ints = [&](usize i, const char* name, usize ndim)
+    {
+        const auto b = ops.get<ffi::AnyBuffer>(i);
+        if (!b.has_value() || b->element_type() != ffi::DataType::S32 || b->dimensions().size() != ndim)
+            refuse(std::string("'") + name + "' must be an int32 array of " + std::to_string(ndim) + " dimensions");
+        return *b;
+    };
+    const auto ids = ints(1, "task_ids", 1), schema = ints(2, "schema", 1), binding = ints(3, "binding", 2),
+               parent = ints(4, "parent", 1);
+    const u64 count = schema.element_count();
+    if (ids.element_count() && ids.element_count() != a.states.rows)
+        refuse("'task_ids' must be int32 [rows] or empty");
+    if (static_cast<u64>(binding.dimensions()[0]) != count || (parent.element_count() && parent.element_count() != count))
+        refuse("'binding' and 'parent' must have one row per action");
+    a.ids = ids.element_count() ? static_cast<const i32*>(ids.untyped_data()) : nullptr;
+    a.labels = {parent.element_count() ? static_cast<const i32*>(parent.untyped_data()) : nullptr,
+                static_cast<const i32*>(schema.untyped_data()), static_cast<const i32*>(binding.untyped_data()), count,
+                static_cast<u32>(binding.dimensions()[1])};
+    const auto cost = rets.get<ffi::AnyBuffer>(0);
+    if (!cost.has_value() || (**cost).element_type() != ffi::DataType::F32 || (**cost).element_count() != count)
+        refuse("the result must be float32 [actions]");
+    a.cost = static_cast<f32*>((**cost).untyped_data());
+    return a;
+}
+
+ffi::Error action_costs_cpu(CpuCostsCall* call, ffi::Dictionary, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            CostsEntry& e = *call->entry;
+            const CostsArrays a = costs_arrays(e, ops, rets);
+            ++e.cpu_calls;
+            e.costs->actions(a.states, a.ids, a.labels, a.cost, rl::Invalid::Mark);
+        });
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_costs_instantiate_cpu, instantiate_costs<CpuCostsCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_costs_cpu, action_costs_cpu,
+                              ffi::Ffi::Bind().Ctx<ffi::State<CpuCostsCall>>() MYMYR_ROW_GOALS_BINDING);
+
 /// The state of one call site of mymyr_row_heuristic.
 template<int Platform>
 struct HeuristicCall
@@ -601,6 +765,38 @@ ffi::Error row_goals_sync_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, ffi:
     return row_goals_on_cuda(s, ordinal, call, ops, rets, true);
 }
 
+/// Uploads the cost programs to the call's device before XLA runs a call, or traces it into a command buffer.
+ffi::Error action_costs_initialize_cuda(i32 ordinal, CudaCostsCall* call, ffi::Dictionary, ffi::RemainingArgs,
+                                        ffi::RemainingRets)
+{
+    return guarded([&] { (void)call->entry->device(ordinal, true); });
+}
+
+ffi::Error action_costs_cuda(cudaStream_t s, i32 ordinal, CudaCostsCall* call, ffi::Dictionary,
+                             ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            const cuda::CallScope scope("rl.action_costs");
+            CostsEntry& e = *call->entry;
+            const CostsArrays a = costs_arrays(e, ops, rets);
+            const cuda::DeviceGuard guard(ordinal);
+            cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+            cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
+            const bool capturing = status != cudaStreamCaptureStatusNone;
+            ++e.cuda_calls;
+            if (capturing)
+                ++e.captured_calls;
+            const auto d = e.device(ordinal, !capturing);
+            if (!d)
+                throw std::invalid_argument("mymyr: action costs: the cost programs are not on cuda:" +
+                                            std::to_string(ordinal) + " (the initialize stage uploads them)");
+            const EndOfCall<cuda::RowCosts> end{capturing ? nullptr : d.get(), s};
+            d->tables->run(a.states, a.ids, a.labels, a.cost, s);
+        });
+}
+
 /// Uploads the tables to the call's device before XLA runs a call, or traces it into a command buffer.
 ffi::Error row_heuristic_initialize_cuda(i32 ordinal, CudaHeuristicCall* call, ffi::Dictionary, ffi::RemainingArgs,
                                          ffi::RemainingRets)
@@ -664,6 +860,21 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_cuda, row_heuristic_cuda,
                                   .RemainingArgs()
                                   .RemainingRets(),
                               {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_costs_instantiate_cuda, instantiate_costs<CudaCostsCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_costs_initialize_cuda, action_costs_initialize_cuda,
+                              ffi::Ffi::BindInitialize().Ctx<ffi::DeviceOrdinal>().Ctx<ffi::State<CudaCostsCall>>()
+                                  MYMYR_ROW_GOALS_BINDING);
+#define MYMYR_ACTION_COSTS_CUDA                                                                                        \
+    ffi::Ffi::Bind()                                                                                                   \
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()                                                                      \
+        .Ctx<ffi::DeviceOrdinal>()                                                                                     \
+        .Ctx<ffi::State<CudaCostsCall>>() MYMYR_ROW_GOALS_BINDING
+// A kernel on XLA's stream: compatible with command buffers. The other target runs on the host and waits.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_costs_cuda, action_costs_cuda, MYMYR_ACTION_COSTS_CUDA,
+                              {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_costs_sync_cuda, action_costs_cuda, MYMYR_ACTION_COSTS_CUDA);
+#undef MYMYR_ACTION_COSTS_CUDA
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_instantiate_cuda, instantiate<CudaCall>,
                               ffi::Ffi::BindInstantiate().Attrs());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_initialize_cuda, row_goals_initialize_cuda,
@@ -700,6 +911,8 @@ std::vector<Target> ffi_targets()
         add(name, "cpu", mymyr_ffi_row_goals_instantiate_cpu, nullptr, mymyr_ffi_row_goals_cpu, false);
     add("mymyr_row_heuristic", "cpu", mymyr_ffi_row_heuristic_instantiate_cpu, nullptr, mymyr_ffi_row_heuristic_cpu,
         false);
+    for (const char* name : {"mymyr_action_costs", "mymyr_action_costs_sync"})
+        add(name, "cpu", mymyr_ffi_action_costs_instantiate_cpu, nullptr, mymyr_ffi_action_costs_cpu, false);
 #if defined(MYMYR_HAS_CUDA)
     add("mymyr_row_goals", "CUDA", mymyr_ffi_row_goals_instantiate_cuda, mymyr_ffi_row_goals_initialize_cuda,
         mymyr_ffi_row_goals_cuda, true);
@@ -707,6 +920,10 @@ std::vector<Target> ffi_targets()
         mymyr_ffi_row_goals_sync_cuda, false);
     add("mymyr_row_heuristic", "CUDA", mymyr_ffi_row_heuristic_instantiate_cuda,
         mymyr_ffi_row_heuristic_initialize_cuda, mymyr_ffi_row_heuristic_cuda, true);
+    add("mymyr_action_costs", "CUDA", mymyr_ffi_action_costs_instantiate_cuda, mymyr_ffi_action_costs_initialize_cuda,
+        mymyr_ffi_action_costs_cuda, true);
+    add("mymyr_action_costs_sync", "CUDA", mymyr_ffi_action_costs_instantiate_cuda,
+        mymyr_ffi_action_costs_initialize_cuda, mymyr_ffi_action_costs_sync_cuda, false);
 #endif
 #endif
     return out;
@@ -729,9 +946,11 @@ std::vector<TypeRegistration> ffi_types()
     };
     add("cpu", &CpuCall::id, &k_call_info<0>);
     add("cpu", &CpuHeuristicCall::id, &k_heuristic_call_info<0>, "mymyr_row_heuristic_call");
+    add("cpu", &CpuCostsCall::id, &k_costs_call_info<0>, "mymyr_action_costs_call");
 #if defined(MYMYR_HAS_CUDA)
     add("CUDA", &CudaCall::id, &k_call_info<1>);
     add("CUDA", &CudaHeuristicCall::id, &k_heuristic_call_info<1>, "mymyr_row_heuristic_call");
+    add("CUDA", &CudaCostsCall::id, &k_costs_call_info<1>, "mymyr_action_costs_call");
 #endif
 #endif
     return out;
@@ -794,6 +1013,19 @@ void bind_rl_rows_jax(nb::module_& parent)
                 return out;
             },
             "The CUDA devices that hold the goals.");
+    nb::class_<PyRowCosts>(m, "RowCosts",
+                           "The step costs of a TaskTable, a TaskSuite or a Task, registered for the XLA FFI targets "
+                           "mymyr_action_costs and mymyr_action_costs_sync: their calls carry `handle`.")
+        .def("__init__", [](PyRowCosts* self, SuiteArg table) { new (self) PyRowCosts(std::move(table)); }, "table"_a)
+        .def_prop_ro("handle", &PyRowCosts::handle, "The FFI attribute `handle` of this table's calls.")
+        .def_prop_ro("needs_state", [](const PyRowCosts& r) { return r.entry().costs->needs_state(); },
+                     "Whether some cost depends on the state: the calls are then those of mymyr_action_costs_sync.")
+        .def_prop_ro("cpu_calls", [](const PyRowCosts& r) { return r.entry().cpu_calls.load(); },
+                     "The calls run on the CPU so far.")
+        .def_prop_ro("cuda_calls", [](const PyRowCosts& r) { return r.entry().cuda_calls.load(); },
+                     "The calls enqueued on CUDA devices so far (a replay of a command buffer enqueues none).")
+        .def_prop_ro("captured_calls", [](const PyRowCosts& r) { return r.entry().captured_calls.load(); },
+                     "Those of cuda_calls that XLA traced into command buffers.");
     nb::class_<PyRowHeuristicFfi>(m, "RowHeuristicFfi",
                                   "A RowHeuristic registered for the XLA FFI target mymyr_row_heuristic: its calls carry "
                                   "`handle`.")

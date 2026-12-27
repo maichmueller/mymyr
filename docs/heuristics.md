@@ -139,13 +139,13 @@ first = rl.expand(table, rl.initial_states(table, ids), ids)
 states, ids = first.succ, ids[first.parent]  # a batch of states, and the instance of each
 
 value = perfect(states, ids).value  # [N]
-x = rl.expand(table, states, ids)
-q = 1 + perfect(x.succ, ids[x.parent]).value  # [M]: the action's cost, 1 here, and the successor's goal distance
-optimal = (q == value[x.parent]) & np.isfinite(q)  # [M]: the actions that a cheapest way to a goal takes
+x = rl.expand(table, states, ids, costs=True)
+q = x.cost + perfect(x.succ, ids[x.parent]).value  # [M]: the action's cost and the successor's goal distance
+optimal = np.isclose(q, value[x.parent], rtol=1e-6, atol=0) & np.isfinite(q)  # [M]: on a cheapest way to a goal
 count = x.offsets[1:] - x.offsets[:-1]
 best = -rl.segment_max(-q, x.offsets)  # [N]: the smallest q of each state
 goal = rl.is_goal(table, states, ids)
-assert np.array_equal(best[~goal], value[~goal]) and count.min() > 0
+assert np.allclose(best[~goal], value[~goal], rtol=1e-6) and count.min() > 0
 assert (rl.segment_max(optimal.astype(np.float32), x.offsets)[~goal] == 1).all()
 target = optimal / np.maximum(1, np.add.reduceat(optimal, x.offsets[:-1]))[x.parent]  # [M]: uniform over the optimal
 ```
@@ -160,10 +160,9 @@ status 64. A space generated with `remove_if_unsolvable=True` (the default) is N
 cannot reach a goal; `remove_if_unsolvable=False` keeps such a space.
 
 `costs="auto"` (default) takes the cost distances of a space unless it has unit costs, `"real"` always the cost
-distances and `"unit"` the numbers of actions. With action costs, `q` above is the cost of the action plus the value of
-the successor, compared with `value` up to float32 rounding: the values are the float32 of the spaces' float64
-distances. For states of a space, the costs of their actions are those of its transitions, `space.arrays()["costs"]`
-from `forward_offsets[i]` to `forward_offsets[i + 1]` for state `i`, in the order of the successors of `rl.expand`.
+distances and `"unit"` the numbers of actions, for which `q` above takes 1 in place of
+[`x.cost`](rl.md#costs-of-expanded-actions). `q` is compared with `value` up to float32 rounding: the values are the
+float32 of the spaces' float64 distances, and `q` is the sum of two float32 numbers.
 
 The distances are those to the goals of the instances' tasks: `goals=` raises `ValueError`. The object is called like
 the other row heuristics, with NumPy, torch and JAX arrays on the CPU and on CUDA, eager, captured, compiled and

@@ -694,6 +694,14 @@ void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowHeuristic
     CompletedRelease release(ctx);
     heuristics.reset();
 }
+
+void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowCosts>& costs)
+{
+    if (!costs)
+        return;
+    CompletedRelease release(ctx);
+    costs.reset();
+}
 }  // namespace detail
 
 // ------------------------------------------------------------------------------------------------ LastUse
