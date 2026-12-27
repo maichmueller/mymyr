@@ -13,6 +13,9 @@ the library as it is.
 - [`rl.RowHeuristic(table, "lmcut")`](heuristics.md#batches-of-rows): LM-cut of state rows of many instances, with the
   values of `search.Heuristic`, on every backend. [`cuda.astar` and `cuda.gbfs`](cuda.md) take `heuristic="lmcut"` as
   well.
+- [`mymyr.rl.evaluate`](rl.md#evaluating-a-policy), with `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate`: a
+  policy on every instance of a table or suite, each pair (instance, episode) exactly once, with outcomes, costs,
+  validated plans, coverage and the IPC satisficing score.
 
 ## 0.5.0
 

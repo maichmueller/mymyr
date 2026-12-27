@@ -131,6 +131,10 @@ lifted hindsight relabelling: per instance a few lifted conjunctions of its goal
 :class:`EpisodeStats` sums up the finished episodes of every instance from the episode records of the environments'
 steps, in NumPy here, on a device in :mod:`mymyr.rl.torch` and as a pytree in :mod:`mymyr.rl.jax`.
 
+Evaluation: :func:`evaluate` runs a policy on every instance of a table or suite, each pair (instance, episode) exactly
+once, and returns an :class:`Evaluation` with outcomes, costs and plans; ``mymyr.rl.torch.evaluate`` and
+``mymyr.rl.jax.evaluate`` do the same in their environments, on the CPU or a CUDA device.
+
 Policy helpers over the ragged action sets of a batch (one flat array of scores with CSR offsets, as expansions and
 encodings give them), for NumPy arrays, torch tensors on any device and JAX arrays: :func:`segment_max`,
 :func:`segment_logsumexp`, :func:`segment_log_softmax`, :func:`segment_entropy`, :func:`segment_argmax`,
@@ -193,6 +197,7 @@ from mymyr.rl._inputs import (
 )
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
+from mymyr.rl._evaluate import Evaluation, PoolObservation, evaluate
 from mymyr.rl._heuristic import HeuristicValues, RowHeuristic
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
@@ -240,6 +245,7 @@ __all__ = [
     "EnvSnapshot",
     "EpisodeStats",
     "EpisodeTotals",
+    "Evaluation",
     "Expansion",
     "GoalTemplates",
     "DeviceGoalTemplates",
@@ -251,6 +257,7 @@ __all__ = [
     "Outcome",
     "PaddedSegments",
     "PoolBatch",
+    "PoolObservation",
     "TaskSuite",
     "TaskTable",
     "ThreadPool",
@@ -260,6 +267,7 @@ __all__ = [
     "as_table",
     "decode",
     "encode_inputs",
+    "evaluate",
     "expand",
     "expand_into",
     "gae",

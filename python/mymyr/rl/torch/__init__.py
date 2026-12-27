@@ -17,6 +17,9 @@ of one):
   ``restore(snapshot, index=..., mask=...)`` continues them from any of its rows (:class:`EnvSnapshot`);
   ``state_dict()`` and ``load_state_dict()`` save them, for any device.
 
+- :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once, in the
+  environments of a BatchedEnv (:func:`mymyr.rl.evaluate`).
+
 - torch custom ops (``torch.library``; :mod:`mymyr.rl.torch._ops`): ``reset / refresh / step / restore /
   random_actions`` on an environment handle, and ``expand`` (padded [N, K]) / ``expand_flat`` (CSR;
   ``capacity=None``: the row count is an unbacked symbolic size under ``torch.compile``; ``derived=True``
@@ -82,6 +85,7 @@ from mymyr._core._rl_torch import Env, fast_unsupported
 from . import rng
 from ._batched import ActionRows, BatchedEnv, Observation, StepResult, SuiteObservation
 from ._episodes import EpisodeStats
+from ._evaluate import evaluate
 from ._graph import CapturedRollout, Rollout
 from ._masks import applicable_objects, applicable_schemas, is_applicable
 from ._ops import (
@@ -130,6 +134,7 @@ __all__ = [
     "StepResult",
     "SuiteObservation",
     "encode_flat_v2",
+    "evaluate",
     "expand",
     "expand_flat",
     "fast_unsupported",
