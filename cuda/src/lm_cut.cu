@@ -1,6 +1,6 @@
 // LM-cut of one state per thread (hk::LmCut in heuristics_kernels.hpp), the algorithm of
-// src/mymyr/heuristics/lm_cut.cpp step by step, and its kernels for DeviceHeuristic and for the rows of many instances. Compiled by nvcc as C++23;
-// includes only the device-code subset.
+// src/mymyr/heuristics/lm_cut.cpp step by step, and its kernels for DeviceHeuristic and for the rows of many
+// instances. Compiled by nvcc as C++23; includes only the device-code subset.
 
 #include "row_heuristic_kernels.hpp"
 

@@ -408,8 +408,8 @@ TEST(CudaHeuristic, StatesOutsideTheGroundingUseCpuEvaluation)
         w[outside / 64] |= u64{1} << (outside % 64);
         const std::vector<State> states{s0, State(w.data(), static_cast<u32>(w.size())), s0};
         const DeviceRows rows = upload(ctx, *task, states);
-        for (heuristics::Kind k : {heuristics::Kind::Max, heuristics::Kind::Add, heuristics::Kind::FF, heuristics::Kind::H2,
-                                   heuristics::Kind::SetAdditive, heuristics::Kind::LmCut})
+        for (heuristics::Kind k : {heuristics::Kind::Max, heuristics::Kind::Add, heuristics::Kind::FF,
+                                   heuristics::Kind::H2, heuristics::Kind::SetAdditive, heuristics::Kind::LmCut})
         {
             cuda::DeviceHeuristicOptions o;
             o.kind = k;

@@ -73,7 +73,6 @@ DeviceDistancesHook g_device_distances = nullptr;
 
 void set_device_distances_hook(DeviceDistancesHook hook) noexcept { g_device_distances = hook; }
 
-
 namespace
 {
 using namespace nb::literals;

@@ -46,7 +46,8 @@ struct type_caster<mymyr::python::ann::CudaContext>
 template<>
 struct type_caster<mymyr::python::ann::DeviceKind>
 {
-    static constexpr auto Name = const_name("typing.Literal['blind', 'max', 'add', 'ff', 'h2', 'set_additive', 'lmcut']");
+    static constexpr auto Name =
+        const_name("typing.Literal['blind', 'max', 'add', 'ff', 'h2', 'set_additive', 'lmcut']");
 };
 template<>
 struct type_caster<mymyr::python::ann::HeuristicCosts>

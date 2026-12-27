@@ -63,7 +63,8 @@ target_sources(mymyr_cuda PRIVATE src/rl_ops.cu src/rl_match.cu)
 # batched grounded heuristics, device A* and GBFS (cuda/heuristics.hpp, cuda/astar.hpp, cuda/gbfs.hpp)
 target_sources(mymyr_cuda PRIVATE src/heuristics.cu src/h2.cu src/heuristics.cpp src/heuristic_tables.cpp
                                   src/row_heuristics.cu src/row_distances.cu src/lm_cut.cu
-                                  src/row_heuristics.cpp src/astar.cu src/astar.cpp src/gbfs.cpp src/numeric_best_first.cpp)
+                                  src/row_heuristics.cpp src/astar.cu src/astar.cpp src/gbfs.cpp
+                                  src/numeric_best_first.cpp)
 # axiom strata on the device
 target_sources(mymyr_cuda PRIVATE src/axioms.cu)
 # the kernel instantiations of the successor generator (conditional effects, wide rows, deep matchers, picks, count caches),

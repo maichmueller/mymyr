@@ -131,7 +131,7 @@ from mymyr import datasets, rl
 
 domain = Path("tests/data/pddl/gripper")
 table = rl.TaskTable.from_pddl(domain / "domain.pddl", [domain / "p01.pddl", domain / "p02.pddl"])
-spaces = datasets.generate_many(table.tasks, remove_if_unsolvable=False)  # the states that cannot reach a goal stay
+spaces = datasets.generate_many(table.tasks, remove_if_unsolvable=False)  # an unsolvable instance keeps its space
 perfect = rl.RowHeuristic.perfect(table, spaces)
 
 ids = np.arange(len(table), dtype=np.int32)
@@ -153,8 +153,8 @@ target = optimal / np.maximum(1, np.add.reduceat(optimal, x.offsets[:-1]))[x.par
 `spaces` has one `mymyr.datasets.StateSpace` or `mymyr.cuda.DeviceStateSpace` per instance, or None for an instance
 without one. One space alone serves a table of one instance, a `mymyr.datasets.KnowledgeBase` gives each instance the
 space that it has of its task, and the results of `mymyr.datasets.generate_many` or
-`mymyr.cuda.generate_state_spaces` are taken as they are. `ValueError` names the instances whose space is of another task
-(a space of an equal task with the same atom encoding serves) or whose generation was cut off by `max_states` or
+`mymyr.cuda.generate_state_spaces` are taken as they are. `ValueError` names the instances whose space is of another
+task (a space of an equal task with the same atom encoding serves) or whose generation was cut off by `max_states` or
 `max_seconds`. A row whose state its space does not hold, and every row of an instance without a space, gets NaN and
 status 64. A space generated with `remove_if_unsolvable=True` (the default) is None for an instance whose initial state
 cannot reach a goal; `remove_if_unsolvable=False` keeps such a space.
@@ -166,9 +166,8 @@ distances. For states of a space, the costs of their actions are those of its tr
 from `forward_offsets[i]` to `forward_offsets[i + 1]` for state `i`, in the order of the successors of `rl.expand`.
 
 The distances are those to the goals of the instances' tasks: `goals=` raises `ValueError`. The object is called like
-the other row heuristics, with NumPy, torch and JAX arrays on the CPU and on CUDA, eager, captured, compiled and mapped,
-and pickles with its spaces (a device space as its host copy). The first use on a CUDA device builds a hash table over
-the state rows of the spaces there, and a row is found by comparing its atom words and numeric words in full. The rows of
-a `DeviceStateSpace` are copied on the device, not through the host; calls on host rows read a host copy of it, which is
-downloaded once.
-
+the other row heuristics, with NumPy, torch and JAX arrays on the CPU and on CUDA, eager, captured, compiled and
+mapped, and pickles with its spaces (a device space as its host copy). The first use on a CUDA device builds a hash
+table over the state rows of the spaces there, and a row is found by comparing its atom words and numeric words in
+full. The rows of a `DeviceStateSpace` are copied on the device, not through the host; calls on host rows read a host
+copy of it, which is downloaded once.
