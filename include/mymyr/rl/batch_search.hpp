@@ -23,8 +23,18 @@
 //
 // Scores. State: the values are those of the new states, as of an evaluator of search.beam, search.gbfs and
 // search.astar (smaller is better, +inf is a dead end), and a search has the result of the host search with the same
-// options. Action: one value per successor row of the expanded states; a state keeps the value of the row that reached
-// it first. Policy: one log-probability per row; the search minimizes the sum of -log p along a path.
+// options. The states of a round are valued once all its parents are expanded, and only those that the host search
+// evaluates: none in a round that a goal of beam search, a full store or max_expanded ends, and in GBFS those before
+// the goal. A NaN or negative value fails the search then. Action: one value per successor row of the expanded states;
+// a state keeps the value of the row that reached it first. Policy: one log-probability per row; the search minimizes
+// the sum of -log p along a path. A row with a bad value fails the search when its parent's rows are applied. In beam
+// search and GBFS a goal counts as reached whatever the value of the row that reached it.
+//
+// path_cost (beam and GBFS with action costs; policy) is what the plan to a node costs: path_cost of the parent plus the
+// least cost of the rows of the parent's expansion that lead to the node.
+//
+// Limit. With max_expanded, A* keeps at most max_states replaced open-list entries (stale_g); with more, it can go on
+// where search::astar_eager ends with OutOfStates.
 //
 // An object is used from one thread at a time; its calls run the searches on the pool.
 

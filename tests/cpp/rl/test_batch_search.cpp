@@ -2,9 +2,9 @@
 //   - with the values of states, beam search, greedy best-first search and weighted A* with and without reopening, of
 //     several widths, end with the status, plan, cost, expansions, transitions and states of search::beam,
 //     search::gbfs_eager and search::astar_eager over an evaluator of the same values, under every state and expansion
-//     budget, numeric tasks included;
+//     budget, numeric tasks included, their reopenings and evaluations too;
 //   - the value of the successor given per action gives the same searches as the value of the state;
-//   - the capacities of a step, the pool and the other searches of the batch change nothing;
+//   - the capacities of a step, the pool and the other searches of the batch change nothing, with NaN values too;
 //   - arrays that a search used before start again as fresh ones;
 //   - the refusals of the constructor.
 
@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -82,7 +83,7 @@ struct Arrays
 struct Outcome
 {
     u32 status = 0;
-    u64 expanded = 0, generated = 0, states = 0, reopened = 0;
+    u64 expanded = 0, generated = 0, states = 0, reopened = 0, evaluations = 0;
     f64 cost = 0;
     std::vector<Action> plan;
     bool operator==(const Outcome&) const = default;
@@ -91,7 +92,7 @@ struct Outcome
 std::ostream& operator<<(std::ostream& out, const Outcome& o)
 {
     out << "status " << o.status << " expanded " << o.expanded << " generated " << o.generated << " states " << o.states
-        << " reopened " << o.reopened << " cost " << o.cost << " plan";
+        << " reopened " << o.reopened << " evaluations " << o.evaluations << " cost " << o.cost << " plan";
     for (const Action& a : o.plan)
     {
         out << " (" << a.schema.v;
@@ -110,6 +111,7 @@ Outcome outcome(const rl::HostBatchSearch& engine, const Arrays& x, u32 b)
     o.generated = x.word(b, bs::k_generated);
     o.states = x.word(b, bs::k_nodes);
     o.reopened = x.word(b, bs::k_reopened);
+    o.evaluations = x.word(b, bs::k_evaluations);
     if (o.status == bs::status_code(search::SearchStatus::Solved))
     {
         const u32 goal = x.word(b, bs::k_goal_node);
@@ -120,8 +122,8 @@ Outcome outcome(const rl::HostBatchSearch& engine, const Arrays& x, u32 b)
     return o;
 }
 
-/// Runs the searches of the instances `ids` to their ends.
-void run(rl::HostBatchSearch& engine, Arrays& x, const std::vector<i32>& ids, u32 modulus)
+/// Runs the searches of the instances `ids` to their ends. With `bad`, the values of some states are NaN.
+void run(rl::HostBatchSearch& engine, Arrays& x, const std::vector<i32>& ids, u32 modulus, bool bad = false)
 {
     const rl::TaskSuite& suite = *engine.suite();
     const u32 n = static_cast<u32>(ids.size()), W = suite.words(), NN = suite.numeric_words(), R = W + NN;
@@ -142,7 +144,9 @@ void run(rl::HostBatchSearch& engine, Arrays& x, const std::vector<i32>& ids, u3
         for (u32 i = 0; i < live; ++i)
         {
             const u64* row = from + usize{i} * R;
-            values[i] = value_of({row, W, NN ? row + W : nullptr, NN}, modulus);
+            const StateView state{row, W, NN ? row + W : nullptr, NN};
+            values[i] = bad && hash::mix64(state.hash() + 5) % 41 == 3 ? std::numeric_limits<f32>::quiet_NaN()
+                                                                      : value_of(state, modulus);
         }
         engine.supply(x.a, values.data(), false);
     }
@@ -161,11 +165,11 @@ rl::BatchSearchConfig config(bs::Algorithm algorithm, u32 width, u32 max_states,
     return c;
 }
 
-Outcome batch(const TaskPtr& task, const rl::BatchSearchConfig& c, u32 modulus)
+Outcome batch(const TaskPtr& task, const rl::BatchSearchConfig& c, u32 modulus, bool bad = false)
 {
     rl::HostBatchSearch engine(rl::TaskSuite::group({task}), c);
     Arrays x(engine, c.searches);
-    run(engine, x, std::vector<i32>(c.searches, 0), modulus);
+    run(engine, x, std::vector<i32>(c.searches, 0), modulus, bad);
     const Outcome first = outcome(engine, x, 0);
     for (u32 b = 1; b < c.searches; ++b)
         EXPECT_EQ(outcome(engine, x, b), first) << "search " << b;
@@ -199,23 +203,23 @@ Outcome host(const Task& task, const rl::BatchSearchConfig& c, u32 modulus)
     out.expanded = r.stats.expanded;
     out.generated = r.stats.generated;
     out.states = r.stats.states;
+    out.reopened = r.reopened;
+    out.evaluations = r.evaluations;
     out.cost = r.status == search::SearchStatus::Solved ? r.cost : 0;
     if (r.status == search::SearchStatus::Solved)
         out.plan = r.plan;
     return out;
 }
 
-/// Equal to the host search; returns the reopenings, which the host does not count.
+/// Equal to the host search; returns the reopenings.
 u64 expect_host(const TaskPtr& task, const rl::BatchSearchConfig& c, u32 modulus, const std::string& what)
 {
-    Outcome got = batch(task, c, modulus);
-    const u64 reopened = got.reopened;
-    got.reopened = 0;
+    const Outcome got = batch(task, c, modulus);
     EXPECT_EQ(got, host(*task, c, modulus))
         << what << " algorithm " << static_cast<int>(c.algorithm) << " width " << c.width << " max_states "
         << c.max_states << " max_expanded " << c.max_expanded << " weight " << c.weight << " reopen " << c.reopen
         << " modulus " << modulus;
-    return reopened;
+    return got.reopened;
 }
 
 constexpr bs::Algorithm k_algorithms[] = {bs::Algorithm::Beam, bs::Algorithm::Gbfs, bs::Algorithm::Astar};
@@ -295,11 +299,13 @@ TEST(BatchSearch, ValuesPerActionSearchAsValuesPerState)
             for (const u32 width : {1u, 3u, 64u})
             {
                 rl::BatchSearchConfig c = config(algorithm, width, 600);
-                const Outcome per_state = batch(task, c, 40);
+                Outcome per_state = batch(task, c, 40);
                 if (per_state.status == bs::status_code(search::SearchStatus::Unsolvable))
                     continue;  // a start of value +inf, which a search of action values never asks for
                 c.scores = bs::Scores::Action;
-                EXPECT_EQ(batch(task, c, 40), per_state) << k.domain << " width " << width;
+                const Outcome per_action = batch(task, c, 40);
+                per_state.evaluations = per_action.evaluations;  // of states here, of expanded parents there
+                EXPECT_EQ(per_action, per_state) << k.domain << " width " << width;
             }
     }
 }
@@ -315,11 +321,17 @@ TEST(BatchSearch, CapacitiesPoolAndOtherSearchesChangeNothing)
     while (ids.size() < 17)
         ids.push_back(static_cast<i32>(rng.bounded(2)));
     for (const bs::Algorithm algorithm : k_algorithms)
-        for (const bs::Scores scores : {bs::Scores::State, bs::Scores::Action})
+        for (const auto& [scores, bad] : {std::pair{bs::Scores::State, false}, std::pair{bs::Scores::Action, false},
+                                          std::pair{bs::Scores::State, true}, std::pair{bs::Scores::Action, true}})
         {
             rl::BatchSearchConfig c = config(algorithm, 5, 200);
             c.scores = scores;
-            const Outcome alone[2] = {batch(tasks[0], c, 5), batch(tasks[1], c, 5)};
+            const Outcome alone[2] = {batch(tasks[0], c, 5, bad), batch(tasks[1], c, 5, bad)};
+            if (bad)
+            {
+                const u32 failed = bs::status_code(search::SearchStatus::Failed);
+                EXPECT_TRUE(alone[0].status == failed || alone[1].status == failed);
+            }
             c.searches = 17;
             for (u32 round = 0; round < 8; ++round)
             {
@@ -331,7 +343,7 @@ TEST(BatchSearch, CapacitiesPoolAndOtherSearchesChangeNothing)
                 // twice in the same arrays, the instances in another order the second time
                 for (u32 again = 0; again < 2; ++again)
                 {
-                    run(engine, x, ids, 5);
+                    run(engine, x, ids, 5, bad);
                     for (u32 b = 0; b < c.searches; ++b)
                         EXPECT_EQ(outcome(engine, x, b),
                                   alone[static_cast<usize>(ids[b])])

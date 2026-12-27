@@ -50,6 +50,17 @@ def _readonly(array: np.ndarray) -> np.ndarray:
     return view
 
 
+class _WithSuccessors(NamedTuple):
+    """The rows of a step's expansion with their successor states, for an encoder that reads those."""
+
+    parent: np.ndarray
+    schema: np.ndarray
+    binding: np.ndarray
+    offsets: np.ndarray
+    succ: np.ndarray
+    index: None = None  # every row of the expansion is kept (without the field, `index` is the method of tuples)
+
+
 class SearchBatch(NamedTuple):
     """What the function of a :class:`BatchSearch` sees: the rows to value in one step. The arrays have the same shapes
     on every call and are read-only views of the search's memory, which the next call overwrites: copy what is kept.
@@ -191,7 +202,7 @@ class _Part:
         self.domain, self.table, self.encoder = domain, table, encoder
         self.pad = 0  # the instance of the suite whose initial state fills the unused rows of a batch
         self.capacities: Optional[dict] = None
-        self.expands_itself = False  # the encoder reads successor states, which ActionRows does not carry
+        self.reads_after = False  # the encoder reads successor states, which ActionRows does not carry
         self.begin = self.end = 0  # its searches in the arrays
         self.set_arrays: dict[str, np.ndarray] = {}
         self.arrays: Any = None
@@ -226,7 +237,16 @@ class BatchSearch:
       most probable open state first. Action costs are only added up for ``result.cost``. A* needs a cost-to-go and is
       refused.
 
-    A NaN or negative value ends the search that got it with status ``FAILED`` (:meth:`BatchSearchResult.check`).
+    A NaN or negative value ends the search that got it with status ``FAILED`` (:meth:`BatchSearchResult.check`). With
+    ``scores="state"`` the states of a round are valued once all its parents are expanded, as :mod:`mymyr.search` does:
+    nothing is asked, and no value can fail a search, in a round that ends with a goal of beam search, a full store or
+    ``max_expanded``, and GBFS values only the states that it generated before its goal. In beam search and GBFS a goal
+    counts as reached whatever the value of the action that leads to it, ``inf`` or a probability of 0 included, while
+    other states that such an action reaches are not expanded.
+
+    With ``max_expanded``, A* keeps up to ``max_states`` open-list entries that a cheaper path replaced, which count
+    against the budget as in ``search.astar``; beyond that it gives up those of the largest g, and can then go on where
+    ``search.astar`` ends with ``OUT_OF_STATES``.
 
     ``observation``: an encoder of the table (a ``FlatRelationEncoder``; over a suite a sequence of one per domain, or a
     ``SuiteEncoder``) for ``batch.obs``; ``scores="action"`` and ``"policy"`` need one that reads actions, or none.
@@ -235,7 +255,7 @@ class BatchSearch:
     A step expands at most ``parents`` states (default min(searches * width, 65536)) and ``successors`` successor rows
     (default max(16 * parents, 65536)) and values at most ``evaluations`` states (default min(16 * parents, 65536)); a
     search whose state has more than ``successors`` successors fails. These capacities and the number and order of the
-    searches change how many steps a search takes and nothing about its result. ``pool`` (a ``rl.ThreadPool``) runs
+    searches change how many steps a search takes and nothing about its result, ``evaluations`` included. ``pool`` (a ``rl.ThreadPool``) runs
     the searches of a step in parallel. An object is used from one thread at a time."""
 
     def __init__(self, table: Any, algorithm: str, *, searches: int = 1024, width: int = 64, max_states: int = 32768,
@@ -334,7 +354,7 @@ class BatchSearch:
                 if not encoder.reads_actions:
                     raise _error(f"scores={self.scores!r} values actions, so the observation needs an encoder that "
                                  "reads them (include_actions=True)")
-                part.expands_itself = any(o["name"] == "action_succ" for o in signature["operands"])
+                part.reads_after = any(o["name"] == "action_succ" for o in signature["operands"])
         return parts
 
     def _default_capacities(self, given: Any) -> None:
@@ -539,7 +559,10 @@ class BatchSearch:
             if goals is not None and encoder.reads_goals:
                 options["goals"] = goals
             if not state:
-                options["actions"] = True if part.expands_itself else actions
+                # the encoder must not expand the rows itself: rows past the count and parents that wait have no actions
+                options["actions"] = (_WithSuccessors(actions.parent, actions.schema, actions.binding, actions.offsets,
+                                                      self._domain_rows(part, self._scratch["succ"]))
+                                      if part.reads_after else actions)
             obs = encoder.encode(states, ids, **options)
             sizes = obs.sizes
             if sizes["overflow"]:

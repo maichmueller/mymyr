@@ -76,7 +76,13 @@ struct HostBatchSearch::Impl
         [[nodiscard]] u64* row(u32 node) const noexcept { return a.states + at(node) * m.R; }
         [[nodiscard]] usize slot(u32 k) const noexcept { return usize{b} * m.c.width + k; }
         [[nodiscard]] u32 instance() const noexcept { return static_cast<u32>(a.task_ids[b]); }
-        void finish(SearchStatus s) const noexcept { word(k_status) = status_code(s); }
+        void finish(SearchStatus s) const noexcept
+        {
+            // the host searches drop the transitions of a round that a budget stops, so its reopenings do not count
+            if (s == SearchStatus::OutOfStates)
+                word(k_reopened) = word(k_round_reopened);
+            word(k_status) = status_code(s);
+        }
         void solve(u32 node) const noexcept
         {
             word(k_goal_node) = node;
@@ -113,6 +119,29 @@ struct HostBatchSearch::Impl
         if (!costs)
             return 1;
         return costs->of(instance).step_cost(static_cast<u32>(schema), reinterpret_cast<const ObjectId*>(binding));
+    }
+
+    /// The end of the states that a round of state scores values: GBFS with a goal ends at it, so it values only the
+    /// states before the goal, as search::gbfs does.
+    [[nodiscard]] u32 valued_end(const Search& s) const noexcept
+    {
+        const u32 goal = s.word(k_goal_node);
+        return c.algorithm == Algorithm::Gbfs && static_cast<i32>(goal) >= 0 ? goal : s.word(k_nodes);
+    }
+
+    /// The slot of `row` (of hash h) in the table of a search: the one that holds it, else the empty one that takes it.
+    [[nodiscard]] u64 find_slot(const Search& s, const u64* row, u64 h) const noexcept
+    {
+        const u64* table = s.a.table + usize{s.b} * H;
+        u64 slot = h & (H - 1);
+        for (; table[slot]; slot = (slot + 1) & (H - 1))
+        {
+            if ((table[slot] ^ h) >> 32)
+                continue;
+            if (std::memcmp(s.row(static_cast<u32>(table[slot]) - 1), row, usize{R} * sizeof(u64)) == 0)
+                break;
+        }
+        return slot;
     }
 
     /// Counts the searches that run into batch_control.
@@ -173,6 +202,7 @@ void HostBatchSearch::Impl::select(const Search& s, Selection& buf) const
 {
     const BatchSearchArrays& a = s.a;
     const u32 K = c.width, nodes = s.word(k_nodes), expanded = s.word(k_expanded);
+    s.word(k_round_reopened) = s.word(k_reopened);
     // the expansions that max_expanded leaves
     const u64 left = c.max_expanded > expanded ? c.max_expanded - expanded : 0;
     buf.states.clear();
@@ -360,6 +390,8 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
     const u32 first = static_cast<u32>(a.offsets[p]), all = static_cast<u32>(a.offsets[p + 1]);
     const u32 end = static_cast<u32>(std::min<u64>(all, first + (H - N)));
     i32 beam_goal = -1;
+    bool full = false, moved = false;  // the store is full; a stored state got another parent
+    u32 done = first;                  // the rows [first, done) are applied
     for (u32 r = first; r < end; ++r)
     {
         const u32 seq = ++s.word(k_generated);
@@ -371,21 +403,11 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
         if (astar && g < gp)
             return s.fail(Failure::NegativeCost);
 
+        done = r + 1;
         const u64* row = a.succ + usize{r} * R;
         const u64 h = row_hash(row, R);
-        u64 slot = h & (H - 1);
-        u32 found = 0;  // node + 1
-        for (; table[slot]; slot = (slot + 1) & (H - 1))
-        {
-            if ((table[slot] ^ h) >> 32)
-                continue;
-            const u32 node = static_cast<u32>(table[slot]) - 1;
-            if (std::memcmp(s.row(node), row, usize{R} * sizeof(u64)) == 0)
-            {
-                found = node + 1;
-                break;
-            }
-        }
+        const u64 slot = find_slot(s, row, h);
+        const u32 found = static_cast<u32>(table[slot]);  // node + 1
 
         const u32 node = found ? found - 1 : s.word(k_nodes)++;
         const usize n = s.at(node);
@@ -408,7 +430,10 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
             link();
             table[slot] = table_slot(h, node);
             if (s.word(k_nodes) >= N)  // the state that fills the store ends the search, before any goal test
-                return s.finish(SearchStatus::OutOfStates);
+            {
+                full = true;
+                break;
+            }
             bool goal = false;
             if (!a.has_goals[s.b])
                 goal = a.succ_goal[r] != 0;
@@ -441,9 +466,9 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
             continue;
         }
 
-        // plans take the cheapest of the actions between two states
         if (a.path_cost && a.parent[n] == static_cast<i32>(pid))
             a.path_cost[n] = std::min(a.path_cost[n], a.path_cost[s.at(pid)] + cost);
+        const bool other = a.parent[n] != static_cast<i32>(pid);
         const u8 flags = a.flags[n];
         const u8 st = flags & k_status_mask;
         if (beam)
@@ -451,7 +476,10 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
             if (st != k_new || (!policy && (flags & k_candidate)))
                 continue;
             if (g < a.g[n])
+            {
                 link();
+                moved = moved || other;
+            }
             else if (flags & k_candidate || std::isinf(a.g[n]))
                 continue;
             else
@@ -463,6 +491,7 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
             if (!policy || (st != k_new && st != k_open) || !(g < a.g[n]))
                 continue;  // GBFS does not reopen
             link();
+            moved = moved || other;
             a.flags[n] = static_cast<u8>((flags & ~k_status_mask) | k_open);
         }
         else if (g < a.g[n] && (st == k_open || (st == k_closed && c.reopen)))
@@ -475,6 +504,20 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
             a.flags[n] = static_cast<u8>((flags & ~k_status_mask) | k_open);
         }
     }
+    // path_cost is what the plan costs, which takes the cheapest action between two states: a state that a later row
+    // linked to this parent also takes the cost of an earlier row that did not link it
+    if (moved && a.path_cost && costs)
+        for (u32 r = first; r < done; ++r)
+        {
+            const u64* row = a.succ + usize{r} * R;
+            const usize n = s.at(static_cast<u32>(table[find_slot(s, row, row_hash(row, R))]) - 1);
+            if (a.parent[n] == static_cast<i32>(pid))
+                a.path_cost[n] = std::min(a.path_cost[n], a.path_cost[s.at(pid)] +
+                                                              step_cost(instance, a.succ_schema[r],
+                                                                        a.succ_binding + usize{r} * L));
+        }
+    if (full)
+        return s.finish(SearchStatus::OutOfStates);
     if (beam_goal >= 0 && end == all)
         s.solve(static_cast<u32>(beam_goal));
 }
@@ -787,8 +830,9 @@ void HostBatchSearch::advance(const BatchSearchArrays& a)
             [&](u32 b, u32 t)
             {
                 const Impl::Search s{*m, a, b};
+                // a round is finished once it is expanded and valued; one that max_expanded cuts needs no values
                 if (s.running() && s.word(k_frontier_next) == s.word(k_frontier_count) &&
-                    s.word(k_pending) == s.word(k_nodes))
+                    (s.word(k_cut) || s.word(k_pending) >= m->valued_end(s)))
                     m->commit(s, m->selections[t]);
             });
 
@@ -919,17 +963,19 @@ void HostBatchSearch::advance(const BatchSearchArrays& a)
                     m->expand_parent(s, p, nullptr);
                 if (s.running() && s.word(k_fail_next))
                     s.fail(static_cast<Failure>(s.word(k_fail_next)));
-                // a round that ends the search needs no values
-                if (s.word(k_cut) || (c.algorithm == Algorithm::Gbfs && static_cast<i32>(s.word(k_goal_node)) >= 0))
-                    s.word(k_pending) = s.word(k_nodes);
             });
 
-    // the states that wait for their value, search after search
+    // The states that wait for their value, search after search. A round is valued once all its parents are expanded,
+    // as the host searches do it: a goal of beam search, a full store and max_expanded end a search before that, so
+    // what a search asks to value, and which value can fail it, depend on nothing but the search.
     u32 rows = 0;
     for (u32 b = 0; b < n; ++b)
     {
         const Impl::Search s{*m, a, b};
-        const u32 take = s.running() ? std::min(s.word(k_nodes) - s.word(k_pending), c.evaluations - rows) : 0;
+        const bool whole = s.running() && s.word(k_frontier_next) == s.word(k_frontier_count);
+        const u32 take = whole && !s.word(k_cut)
+                             ? std::min(m->valued_end(s) - s.word(k_pending), c.evaluations - rows)
+                             : 0;
         s.word(k_batch_begin) = rows;
         s.word(k_batch_take) = take;
         rows += take;

@@ -928,6 +928,10 @@ state first; action costs are only added up for `result.cost`, and `"astar"` is 
 of the model per new state, an action value one per expanded state: prefer `"action"` when the model is the
 bottleneck.
 
+A NaN or negative value (a log-probability above 1e-5) ends the search that got it with status `FAILED`. A state with
+value `inf`, and with `"policy"` a state reached with probability 0, is not expanded. In beam search and GBFS a goal
+counts as reached whatever the value of the action that leads to it, `inf` or a probability of 0 included.
+
 The function gets an `rl.SearchBatch`. With an `observation` encoder (over a suite one per domain)
 `batch.obs` is the encoding of the rows, with `scores="action"` or `"policy"` together with their actions, which
 `batch.actions` lists as [`rl.ActionRows`](rl.md). `batch.scores_of_targets(values)` turns the values of the target
@@ -942,8 +946,8 @@ encoder = encoding.FlatRelationEncoder(table, targets=("action",))
 
 def policy(b):
     """A stand-in for a trained model: the same probability for every action of a state."""
+    # a row without a target of its own repeats an action of its state and gets -inf: probability 0
     logits = b.scores_of_targets(np.zeros(len(b.obs.target_entity), np.float32))
-    logits[logits == -np.inf] = 0.0               # actions without a target of their own
     return rl.segment_log_softmax(logits, b.actions.offsets)
 
 
@@ -954,12 +958,17 @@ assert (result.evaluations > 0).all()
 
 **Capacities.** A step expands at most `parents` states and `successors` successor rows and values at most
 `evaluations` states; what does not fit waits for the next step, so they change the number of steps and nothing about
-the results. All arrays are allocated by the constructor (`batch.nbytes`). A state with more than `successors`
+the results. The states of a round are valued once all its parents are expanded, as the searches of `mymyr.search` value
+them, so `evaluations` too depends on the search alone. All arrays are allocated by the constructor (`batch.nbytes`). A state with more than `successors`
 successors fails its search. An observation that does not fit `obs_capacities` (by default the encoder's
 `capacity_bounds`) raises ValueError; set larger capacities and go on with `batch.step`.
 
 **Differences to the searches of `mymyr.search`.** With the values of states, status, plan, cost and counts are those of
-`search.beam`, `search.gbfs(lazy=False)` or `search.astar(lazy=False)` with the same options. The batch has no lazy
+`search.beam`, `search.gbfs(lazy=False)` or `search.astar(lazy=False)` with the same options (`evaluations`: with an
+evaluator that values states in batches). One case differs: with `max_expanded`, an open-list entry of A* that a cheaper
+path replaced still counts against the budget until it is passed, and a search of the batch keeps at most `max_states`
+such entries. Beyond that it gives up those of the largest g, and can then go on, and solve its instance, where
+`search.astar` ends with `OUT_OF_STATES`. The batch has no lazy
 searches, preferred operators, path-dependent heuristics, cost bounds, time or memory limits, observers or goal
 conditions other than masks. A state with more successors than a search's table has room for (at least `max(max_states,
 4096)`) fails the search unless they fill `max_states`. `costs="unit"` counts every action as 1, while `costs=` of the

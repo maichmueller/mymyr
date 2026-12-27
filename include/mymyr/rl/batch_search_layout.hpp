@@ -35,7 +35,7 @@ enum Control : u32
     k_nodes,           // stored states; node 0 is the start
     k_frontier_count,  // states of the round
     k_frontier_next,   // the first of them that is not expanded yet
-    k_pending,         // nodes [pending, nodes) wait for their value
+    k_pending,         // nodes [pending, nodes) wait for their value (state scores; valued once the round is expanded)
     k_expanded,
     k_generated,
     k_evaluations,
@@ -47,7 +47,8 @@ enum Control : u32
     k_fail_next,     // the Failure that ends the search once those parents are expanded
     k_stale,         // entries of stale_g, stale_seq and stale_node
     k_reason,        // the Failure of a failed search
-    k_control_words  // 16
+    k_round_reopened,  // k_reopened when the round started: a round that a budget stops does not count
+    k_control_words    // 17
 };
 
 /// The control words of the steps of one set of searches.
@@ -158,7 +159,10 @@ struct BatchSearchArrays
     u64* goal_pos = nullptr;        // [B, W]: the goal masks, with goals given to init
     u64* goal_neg = nullptr;        // [B, W]
     u32* has_goals = nullptr;       // [B]: 1 with goals given to init
-    // A* with max_expanded: the open-list entries that a cheaper path replaced and no selection has passed yet
+    // A* with max_expanded: the open-list entries that a cheaper path replaced and no selection has passed yet, which
+    // still count against the budget. At most N are kept: of the kept ones and a further one, the entry with the
+    // largest g is given up (the further one unless its g is smaller; among kept ones of that g, the first in the
+    // array). A passed entry leaves the array for the last one, a selection's passed entries from the back.
     f64* stale_g = nullptr;    // [B, N]
     u32* stale_seq = nullptr;  // [B, N]
     i32* stale_node = nullptr; // [B, N]

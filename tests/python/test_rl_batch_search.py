@@ -5,6 +5,7 @@ Python loop over State.apply; and results that depend neither on the capacities 
 import heapq
 import math
 import random
+import types
 
 import numpy as np
 import pytest
@@ -117,8 +118,8 @@ def names(plan):
 def same_as_host(result, plans, i, want, what):
     status = getattr(rl.BatchSearchResult, want.status.name)
     got = (int(result.status[i]), int(result.expanded[i]), int(result.generated[i]), int(result.states[i]),
-           float(result.cost[i]), names(plans[i]))
-    wanted = (status, want.stats.expanded, want.stats.generated, want.stats.states,
+           int(result.reopened[i]), int(result.evaluations[i]), float(result.cost[i]), names(plans[i]))
+    wanted = (status, want.stats.expanded, want.stats.generated, want.stats.states, want.reopened, want.evaluations,
               want.cost if want.solved else 0.0, names(want.plan) if want.solved else [])
     assert got == wanted, what
 
@@ -458,7 +459,7 @@ def action_score(words, schema, binding, policy):
     return math.inf if key % 17 == 3 else float(key % 7)
 
 
-def of_actions(policy):
+def of_actions(policy, bad=None):
     def fn(batch):
         out = np.full(len(batch.actions.schema), np.nan, np.float32)
         offsets = batch.actions.offsets
@@ -466,6 +467,8 @@ def of_actions(policy):
             for r in range(offsets[p], offsets[p + 1]):
                 binding = [o for o in batch.actions.binding[r] if o >= 0]
                 out[r] = action_score(batch.states[p], batch.actions.schema[r], binding, policy)
+                if bad is not None and hash((*batch.states[p].tolist(), *map(int, binding))) % 11 == 5:
+                    out[r] = bad  # a function of the state and the action, wherever their row is
         return out
 
     return fn
@@ -556,13 +559,15 @@ def blocks_table():
 def fields(result):
     plans = result.plans()
     return [(int(result.status[i]), float(result.cost[i]), int(result.expanded[i]), int(result.generated[i]),
-             int(result.reopened[i]), int(result.states[i]), int(result.goal_node[i]), names(plans[i]))
-            for i in range(len(result))]
+             int(result.reopened[i]), int(result.states[i]), int(result.evaluations[i]), int(result.goal_node[i]),
+             names(plans[i])) for i in range(len(result))]
 
 
+@pytest.mark.parametrize("bad", [None, np.nan])
 @pytest.mark.parametrize("algorithm, scores", [("beam", "state"), ("gbfs", "state"), ("astar", "state"),
-                                               ("beam", "action"), ("astar", "action"), ("gbfs", "policy")])
-def test_results_depend_on_neither_the_capacities_nor_the_other_searches(algorithm, scores):
+                                               ("beam", "action"), ("gbfs", "action"), ("astar", "action"),
+                                               ("beam", "policy"), ("gbfs", "policy")])
+def test_results_depend_on_neither_the_capacities_nor_the_other_searches(algorithm, scores, bad):
     table = blocks_table()
     values = [values_of(load("blocks", "smedium"), "hash5"), values_of(load("blocks", "probBLOCKS-8-0"), "hash5")]
     rng = random.Random(11)
@@ -571,13 +576,15 @@ def test_results_depend_on_neither_the_capacities_nor_the_other_searches(algorit
 
     def fn(batch):
         if scores != "state":
-            return of_actions(scores == "policy")(batch)
+            return of_actions(scores == "policy", bad)(batch)
         n = int(batch.count[0])
         out = np.full(len(batch.states), np.nan, np.float32)
         for t in (0, 1):
             rows = np.flatnonzero(batch.task_ids[:n] == t)
             if len(rows):
                 out[rows] = values[t](batch.states[rows])
+                if bad is not None:  # a few states of each search, at various places of its rounds
+                    out[rows[mix(batch.states[rows]) % 97 == 5]] = bad
         return out
 
     def run(task_ids, **options):
@@ -590,6 +597,9 @@ def test_results_depend_on_neither_the_capacities_nor_the_other_searches(algorit
     assert run(ids) == want
     order = np.array(rng.sample(range(17), 17))
     assert run(ids[order]) == [want[i] for i in order]
+    if bad is not None:
+        assert {r[0] for r in alone.values()} & {rl.BatchSearchResult.FAILED}
+    assert run(ids, parents=1) == want
     for _ in range(12):
         options = {"parents": rng.randint(1, 90), "successors": rng.randint(30, 400)}
         if scores == "state":
@@ -782,6 +792,171 @@ def test_a_bad_value_of_an_action_fails_the_search():
     assert result.status[0] == result.SOLVED
 
 
+def graph(edges):
+    """A token that moves from s to g along the edges of a graph."""
+    domain = """(define (domain graph) (:requirements :strips) (:predicates (at ?l) (e ?a ?b))
+      (:action go :parameters (?a ?b) :precondition (and (at ?a) (e ?a ?b)) :effect (and (not (at ?a)) (at ?b))))"""
+    places = sorted({p for edge in edges for p in edge})
+    facts = " ".join(f"(e {a} {b})" for a, b in edges)
+    problem = f"""(define (problem p) (:domain graph) (:objects {' '.join(places)})
+      (:init (at s) {facts}) (:goal (at g)))"""
+    return task_from_strings(domain, problem)
+
+
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs", "astar"])
+@pytest.mark.parametrize("bad", [np.nan, -1.0])
+@pytest.mark.parametrize("to_bad, to_goal", [("a", "b"), ("b", "a")])
+def test_a_bad_value_and_a_goal_of_one_round(algorithm, bad, to_bad, to_goal):
+    # s -> a, b; one of them leads to the state with the bad value and the other one to the goal, in one round
+    task = graph([("s", "a"), ("s", "b"), (to_bad, "n"), (to_goal, "g")])
+    bad_row = np.array(task.state([task.atom("at", "n")]).words, np.uint64)
+
+    def values(rows):
+        return np.where((np.asarray(rows, np.uint64) == bad_row).all(1), bad, 1.0).astype(np.float32)
+
+    # a goal of beam search ends the round before anything is valued, one of GBFS after the states before it
+    fails = algorithm == "astar" or (algorithm == "gbfs" and to_bad < to_goal)
+    if fails:
+        with pytest.raises(ValueError, match="heuristic returned"):
+            host(task, algorithm, 4, values, max_states=50)
+    for options in ({}, {"parents": 1}, {"evaluations": 1}, {"parents": 1, "evaluations": 1}):
+        result = rl.BatchSearch(task, algorithm, searches=3, width=4, max_states=50, **options).run(of_states(values))
+        if fails:
+            assert list(result.status) == [result.FAILED] * 3, options
+        else:
+            want = host(task, algorithm, 4, values, max_states=50)
+            for i in range(3):
+                same_as_host(result, result.plans(), i, want, (algorithm, options))
+
+
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs", "astar"])
+@pytest.mark.parametrize("domain, problem", [("blocks", "probBLOCKS-8-0"), ("gripper", "p02"), ("rollout", "p02")])
+def test_bad_values_of_single_states_fail_where_the_host_searches_raise(domain, problem, algorithm):
+    task = load(domain, problem)
+    good = values_of(task, "goal_count")
+    rng = random.Random(7)
+    raised = set()
+    for share in (2, 5, 11, 29, 101, 331):
+        for width in (1, 3, 64):
+
+            def values(rows, share=share):
+                out = np.array(good(rows), np.float32)
+                out[(mix(rows) >> 3) % share == 1] = np.nan
+                return out
+
+            for budget in ({"max_states": 600}, {"max_states": 60}, {"max_states": 600, "max_expanded": 9}):
+                try:
+                    want = host(task, algorithm, width, values, **budget)
+                except ValueError as error:
+                    assert "heuristic returned nan" in str(error)
+                    want = None
+                raised.add(want is None)
+                for options in ({}, {"parents": 1, "evaluations": 1},
+                                {"parents": rng.randint(1, 9), "evaluations": rng.randint(1, 30)}):
+                    batch = rl.BatchSearch(task, algorithm, searches=2, width=width, **budget, **options)
+                    result = batch.run(of_states(values))
+                    what = (share, width, budget, options)
+                    if want is None:
+                        assert list(result.status) == [result.FAILED] * 2, what
+                    else:
+                        for i in range(2):
+                            same_as_host(result, result.plans(), i, want, what)
+    assert raised == {True, False}
+
+
+ROADS = """(define (domain roads) (:requirements :strips :action-costs) (:predicates (at ?l) (e ?a ?b))
+  (:functions (total-cost))
+  (:action cheap :parameters (?a ?b) :precondition (and (at ?a) (e ?a ?b))
+    :effect (and (not (at ?a)) (at ?b) (increase (total-cost) 1)))
+  (:action dear :parameters (?a ?b) :precondition (and (at ?a) (e ?a ?b))
+    :effect (and (not (at ?a)) (at ?b) (increase (total-cost) 5))))"""
+
+
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
+def test_the_cost_of_a_policy_search_is_that_of_its_plan(algorithm):
+    # the cheap action into n is the less probable one: it links nothing, and the dear one then gives n another parent
+    problem = """(define (problem p) (:domain roads) (:objects s a b n g)
+      (:init (at s) (= (total-cost) 0) (e s a) (e s b) (e a n) (e b n) (e n g))
+      (:goal (at g)) (:metric minimize (total-cost)))"""
+    task = task_from_strings(ROADS, problem)
+    logps = {("cheap", "s", "a"): -0.1, ("cheap", "s", "b"): -0.2, ("cheap", "a", "n"): -3.0,
+             ("dear", "a", "n"): -9.0, ("cheap", "b", "n"): -5.0, ("dear", "b", "n"): -1.0, ("cheap", "n", "g"): -0.1}
+    objects = [str(o) for o in task.objects]
+    schemas = ("cheap", "dear")
+
+    def fn(batch):
+        out = np.zeros(len(batch.actions.schema), np.float32)
+        for r in range(batch.actions.offsets[batch.count[0]]):
+            label = (schemas[batch.actions.schema[r]], *(objects[i] for i in batch.actions.binding[r] if i >= 0))
+            out[r] = logps.get(label, -20.0)
+        return out
+
+    result = rl.BatchSearch(task, algorithm, searches=1, width=4 if algorithm == "beam" else 1, max_states=50,
+                            scores="policy").run(fn)
+    plan = result.plans()[0]
+    assert names(plan) == ["(cheap s b)", "(cheap b n)", "(cheap n g)"]
+    assert result.cost[0] == search.validate_plan(task, plan).cost == 3
+
+
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
+def test_policy_searches_with_several_actions_between_two_states_cost_their_plans(algorithm):
+    task = travel(side=3)
+    solved = 0
+    for seed in range(40):
+
+        def fn(batch, seed=seed):
+            out = np.full(len(batch.actions.schema), np.nan, np.float32)
+            offsets = batch.actions.offsets
+            for p in range(int(batch.count[0])):
+                for r in range(offsets[p], offsets[p + 1]):
+                    label = (seed, batch.states[p].tolist(), int(batch.actions.schema[r]),
+                             batch.actions.binding[r].tolist())
+                    out[r] = -0.25 * random.Random(repr(label)).randrange(12)
+            return out
+
+        for width in (1, 3, 64):
+            result = rl.BatchSearch(task, algorithm, searches=1, width=width, max_states=400, scores="policy").run(fn)
+            if result.status[0] == result.SOLVED:
+                solved += 1
+                checked = search.validate_plan(task, result.plans()[0])
+                assert checked.valid and result.cost[0] == checked.cost, (seed, width)
+    assert solved > 30
+
+
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
+@pytest.mark.parametrize("scores, value", [("action", np.inf), ("policy", -np.inf)])
+def test_a_goal_counts_whatever_the_value_of_the_action_into_it(algorithm, scores, value):
+    task = graph([("s", "g"), ("s", "a"), ("a", "b")])
+    result = rl.BatchSearch(task, algorithm, searches=1, width=2, max_states=20, scores=scores).run(
+        lambda b: np.full(len(b.actions.schema), value, np.float32))
+    assert result.status[0] == result.SOLVED and names(result.plans()[0]) == ["(go s g)"]
+    assert result.expanded[0] == 1
+
+
+def test_rows_that_repeat_an_action_have_probability_zero():
+    domain = """(define (domain twice) (:requirements :adl) (:predicates (at ?l) (e ?a ?b) (f ?a ?b))
+      (:action go :parameters (?a ?b) :precondition (and (at ?a) (or (e ?a ?b) (f ?a ?b)))
+        :effect (and (not (at ?a)) (at ?b))))"""
+    problem = """(define (problem p) (:domain twice) (:objects s a b g)
+      (:init (at s) (e s a) (f s a) (e s b) (f a g)) (:goal (at g)))"""
+    task = task_from_strings(domain, problem)
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
+    probabilities = []
+
+    def policy(b):
+        logits = b.scores_of_targets(np.zeros(len(b.obs.target_entity), np.float32))
+        logps = rl.segment_log_softmax(logits, b.actions.offsets)
+        if not probabilities:
+            probabilities.extend(np.exp(logps[: b.actions.offsets[1]]).tolist())
+        return logps
+
+    result = rl.BatchSearch(task, "beam", searches=1, width=4, max_states=20, scores="policy",
+                            observation=encoder).run(policy)
+    assert result.status[0] == result.SOLVED
+    # three rows: (go s a) by both of its conditions, and (go s b)
+    assert sorted(probabilities) == [0.0, 0.5, 0.5]
+
+
 def test_a_state_with_more_successors_than_a_step_takes_fails():
     task = load("blocks", "probBLOCKS-8-0")
     branching = len(task.initial_state.applicable_actions())
@@ -905,6 +1080,109 @@ def test_capacities_of_an_observation_are_checked():
                              obs_capacities={"entities": 1000, "args": 10000})
     assert search_.obs_capacities["graphs"] == 16
     assert rl.BatchSearch(task, "beam", searches=1, max_states=8).obs_capacities is None
+
+
+def gains_encoder(table):
+    """An encoder that relates each action to the goal atoms that it makes true: it reads the successor states."""
+    spec = encoding.EncodingSpec()
+    predicates, actions, state = spec.each_domain_predicate(static=False), spec.actions, spec.state
+    family = spec.each_normalized_action_family()
+    does = actions.of(family)
+    move, goal = spec.entities("move", does), spec.entities("goal", spec.goal)
+    spec.relation(family.name + "!", does, move[does] + does.objects)
+    gain = spec.goal.facts(predicates, 1).false_in(state).true_in(actions.after)
+    spec.relation("reaches_" + predicates.name, gain, move[gain] + goal[gain])
+    spec.targets("move", move)
+    return encoding.FlatRelationEncoder(table, spec=spec)
+
+
+def gains_of_targets(encoder, obs):
+    """The goal atoms that the action of each target reaches, counted in the encoding."""
+    offsets, args = np.asarray(obs.relation_offsets), np.asarray(obs.relation_args)
+    relations = list(zip(encoder.relation_names, encoder.relation_arities))
+    count, at = {}, 0
+    for k in range(obs.num_graphs * len(relations)):
+        name, arity = relations[k % len(relations)]
+        tuples = offsets[k + 1] - offsets[k]
+        if name.startswith("reaches_"):
+            for move in args[at:at + tuples * arity:arity]:
+                count[int(move)] = count.get(int(move), 0) + 1
+        at += tuples * arity
+    return np.array([count.get(int(e), 0) for e in np.asarray(obs.target_entity)], np.int64)
+
+
+GOALS = {"blocks": [("on", "a", "b"), ("clear", "c"), ("holding", "d")],
+         "gripper": [("at", "ball1", "roomb"), ("carry", "ball1", "left"), ("at-robby", "roomb")],
+         "counters": [("locked", "a"), ("locked", "c"), ("done",)]}
+
+
+@pytest.mark.parametrize("scores", ["action", "policy"])
+@pytest.mark.parametrize("domains", [("blocks",), ("counters",), ("gripper", "blocks", "counters")])
+def test_an_encoder_that_reads_the_successor_states(domains, scores):
+    problems = {"blocks": "probBLOCKS-8-0", "gripper": "p01", "counters": "p02"}
+    tasks = [load(d, problems[d]) for d in domains]
+    tables = [rl.TaskTable([t]) for t in tasks]
+    table = tables[0] if len(tables) == 1 else rl.TaskSuite(tables)
+    encoders = [gains_encoder(t) for t in tables]
+    B = 2 * len(tasks)
+    ids = np.arange(B, dtype=np.int32) % len(tasks)
+    pos = np.zeros((B, table.words), np.uint64)
+    for i, g in enumerate(ids):
+        values = {"values": tasks[g].initial_state.numeric_values()} if tasks[g].numeric_slots else {}
+        words = tasks[g].state([tasks[g].atom(*atom) for atom in GOALS[domains[g]]], **values).words
+        pos[i, :len(words)] = words
+    goals = (pos, np.zeros_like(pos))
+    reached = set()
+
+    def score(gain):
+        return (-0.5 * (3 - gain) if scores == "policy" else 10.0 - gain).astype(np.float32)
+
+    def by_rows(b):
+        n, part = int(b.count[0]), tables[b.domain]
+        expansion = rl.expand(part, np.array(b.states[:n]), np.array(b.task_ids[:n]))
+        assert np.array_equal(b.actions.offsets[:n + 1], expansion.offsets)
+        parent = expansion.parent
+        gained = b.goals[0][parent] & ~b.states[parent, :part.words] & expansion.succ[:, :part.words]
+        gain = np.unpackbits(np.ascontiguousarray(gained).view(np.uint8), axis=1).sum(1, dtype=np.int64)
+        reached.update(gain.tolist())
+        out = np.full(len(b.actions.schema), np.nan, np.float32)
+        out[:len(gain)] = score(gain)
+        return out
+
+    def by_targets(b):
+        out = b.scores_of_targets(score(gains_of_targets(encoders[b.domain], b.obs)))
+        live = b.actions.offsets[int(b.count[0])]
+        assert np.array_equal(out[:live], by_rows(b)[:live])
+        return out
+
+    observation = encoders[0] if len(encoders) == 1 else encoders
+    for width in (1, 4):
+        for options in ({}, {"parents": 3, "successors": 40}):
+            results = []
+            for fn, obs in ((by_rows, None), (by_targets, observation)):
+                batch = rl.BatchSearch(table, "gbfs", searches=B, width=width, max_states=200, scores=scores,
+                                       observation=obs, **options)
+                results.append(fields(batch.run(fn, task_ids=ids, goals=goals)))
+            assert results[0] == results[1], (width, options)
+    assert len(reached) > 1
+
+
+def test_action_labels_with_successor_states_encode_as_their_expansion():
+    task = load("blocks", "probBLOCKS-8-0")
+    table = rl.TaskTable([task])
+    encoder = gains_encoder(table)
+    states = [task.initial_state, task.initial_state.apply(task.initial_state.applicable_actions()[0])]
+    expansion = rl.expand(table, states)
+
+    labels = types.SimpleNamespace(schema=expansion.schema, binding=expansion.binding, offsets=expansion.offsets,
+                                   succ=expansion.succ)
+    want = encoder.encode(states, actions=expansion)
+    got = encoder.encode(states, actions=labels)
+    for name in ("relation_offsets", "relation_args", "entity_offsets", "entity_role", "target_entity"):
+        assert np.array_equal(getattr(got, name), getattr(want, name)), name
+    with pytest.raises(ValueError, match="successor states"):
+        encoder.encode(states, actions=rl.ActionRows(expansion.parent, expansion.schema, expansion.binding,
+                                                     expansion.offsets))
 
 
 # ------------------------------------------------------------------------------------------------ suites
