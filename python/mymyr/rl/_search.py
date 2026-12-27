@@ -210,7 +210,8 @@ class BatchSearch:
     ``max_states``: the states that one search stores, the start included. ``weight`` (at least 1) and ``reopen`` are
     those of A*; ``max_expanded`` bounds the expansions of each search and ``max_depth`` (beam search and GBFS) the
     depth of the expanded states. ``costs``: ``"auto"`` (default) and ``"real"`` take the task's action costs,
-    ``"unit"`` counts actions; actions whose cost depends on the state are refused, except with ``"unit"``.
+    ``"unit"`` counts actions; negative action costs and costs that depend on the state are refused, except with
+    ``"unit"``.
 
     ``scores`` says what the function returns (:class:`SearchBatch`):
 

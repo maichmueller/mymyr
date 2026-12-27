@@ -520,7 +520,10 @@ HostBatchSearch::HostBatchSearch(TaskSuitePtr suite, const BatchSearchConfig& co
         }
         catch (const std::invalid_argument& e)
         {
-            refuse(std::string(e.what()) + "; or use costs=\"unit\"");
+            std::string_view why = e.what();
+            if (why.starts_with("mymyr: "))
+                why.remove_prefix(7);
+            refuse(std::string(why) + "; or use costs=\"unit\"");
         }
         for (u32 i = 0; i < s.size() && m->costs->needs_state(); ++i)
             if (m->costs->of(i).step_needs_state())

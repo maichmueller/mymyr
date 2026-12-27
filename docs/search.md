@@ -964,7 +964,7 @@ searches, preferred operators, path-dependent heuristics, cost bounds, time or m
 conditions other than masks. A state with more successors than a search's table has room for (at least `max(max_states,
 4096)`) fails the search unless they fill `max_states`. `costs="unit"` counts every action as 1, while `costs=` of the
 searches above chooses the costs of their heuristic only; `costs="auto"`, the default, takes the action costs of the
-task, and refuses costs that depend on the state.
+task, and refuses negative costs and costs that depend on the state.
 
 In a training loop that owns the steps, `batch.reset(task_ids)`, `batch.step(fn)` while `batch.running`, and
 `batch.result()` do what `run` does.

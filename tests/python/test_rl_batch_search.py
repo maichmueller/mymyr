@@ -296,6 +296,13 @@ def test_cost_refusals():
     with pytest.raises(ValueError, match=r'mymyr: BatchSearch: .*depend on the state.*costs="unit"'):
         rl.BatchSearch(task, "astar", searches=2, max_states=8)
     check(task, "astar", 1, values_of(task, "goal_count"), max_states=64, costs="unit")
+    for effect, why in (("(increase (total-cost) -1)", "negative action cost in schema 'drive'"),
+                        ("(decrease (total-cost) 1)", "action 'drive' decreases total-cost")):
+        task = task_from_strings(text.replace("(increase (total-cost) (length ?a ?b))", effect)
+                                 .replace("(increase (total-cost) (toll)) (increase (toll) 1)",
+                                          "(increase (total-cost) 1)"), problem)
+        with pytest.raises(ValueError, match=rf'mymyr: BatchSearch: {why}.*; or use costs="unit"'):
+            rl.BatchSearch(task, "beam", searches=1, max_states=8)
 
 
 # ------------------------------------------------------------------------------------------------ against a Python loop
