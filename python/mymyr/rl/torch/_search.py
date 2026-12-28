@@ -416,7 +416,6 @@ class BatchSearch(base.BatchSearch):
                 if why:
                     raise _error(f"capture: a step of these searches needs the host: {why}; use run(), which steps "
                                  "them with a wait in each step")
-            host_wait("BatchSearch.capture", "a CUDA graph capture begins with an idle device")
             # engines of the graph's own, whose scratch no eager step moves
             natives = [self._native(self._arguments, part.domain) for part in parts]
             bound = [self._bind(part, self._order, native) for part, native in zip(parts, natives)]
@@ -474,6 +473,7 @@ class CapturedBatchSearch:
 
     def __init__(self, search: BatchSearch, fn: Callable[[SearchBatch], Any], steps: int, parts: list, natives: list,
                  bound: list) -> None:
+        host_wait("BatchSearch.capture", "a CUDA graph capture begins with an idle device")
         self.search, self.fn, self.steps = search, fn, steps
         self._signature = search._signature(parts)
         device = search.device

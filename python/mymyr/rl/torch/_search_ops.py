@@ -112,7 +112,7 @@ def batch_search_supply(search: int, arrays: List[Tensor], values: Tensor, overf
             flags = overflow.data_ptr()
         engine.supply(native, values.data_ptr(), flags, _stream(bound.device))
     else:
-        engine.supply(native, values.detach().numpy(), overflow is not None and bool(overflow.item()))
+        engine.supply(native, values.detach().numpy(), overflow is not None and bool(overflow.numpy()[0]))
 
 
 @batch_search_supply.register_fake
