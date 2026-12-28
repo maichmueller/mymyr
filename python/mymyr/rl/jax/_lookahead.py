@@ -272,7 +272,7 @@ class IwLookahead:
             if len(bad):
                 raise _error(f"task id {int(ids[bad[0]])} of search {int(bad[0])} is outside the table's {len(table)} "
                              "instances")
-            return np.array(ids, np.int32)  # (the host checks take writable arrays)
+            return ids.astype(np.int32)  # (a copy: the host checks take writable arrays)
 
         if not isinstance(task_ids, jax.Array):  # (checked before the cast to int32, whatever the other inputs are)
             task_ids = checked(task_ids)
