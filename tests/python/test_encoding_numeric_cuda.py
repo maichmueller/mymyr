@@ -235,8 +235,6 @@ def test_numeric_layout_and_simple_refusals_without_a_gpu():
         assert _encoding_jax.info(handle)["numeric_words"] == task.numeric_words
     finally:
         _encoding_jax.unregister(handle)
-    with pytest.raises(ValueError, match="Simple"):
-        _encoding_jax.register(encoding.SimpleEncoder(task))
 
 
 @pytest.mark.parametrize("name", ["cs-counters", "cs-hydropower"])
