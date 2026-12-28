@@ -17,6 +17,7 @@ import mymyr
 from mymyr import encoding, rl
 from mymyr.rl._inputs import attach
 from conftest import cuda_graph, no_host_waits
+import numeric_levels_task
 from python_children import run_code
 from test_rl_costs import lakes, suite
 from test_rl_episodes import walks
@@ -63,6 +64,8 @@ CASES = {
     "axioms": (linking, dict(max_steps=7, track_visited=True)),
     "suite": (suite, dict(max_steps=8, costs=True, goals=True)),
     "numeric": (lambda: lakes("metric"), dict(max_steps=8, costs=True, track_visited=16)),
+    "gauges": (numeric_levels_task.gauges, dict(max_steps=4, costs=True, track_visited=16, step_reward=-0.1,
+                                                dead_end_reward=-0.5)),
     "history": (moves, dict(max_steps=6)),
     "previous": (linking, dict(max_steps=6)),
 }

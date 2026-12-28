@@ -13,6 +13,7 @@ import pytest
 
 import mymyr
 from mymyr import rl, search
+import numeric_levels_task
 
 pytestmark = pytest.mark.skipif(not hasattr(mymyr, "Domain"), reason="built without the loki front end")
 
@@ -256,6 +257,24 @@ def test_numeric_tasks(backend):
     result = run(backend, table, max_steps=10, num_envs=2, episodes=2)
     check(result, table, 10, 2)
     assert (result.cost != result.steps).any()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("actions", ["index", "label"])
+def test_numeric_goals_dead_ends_and_limits(backend, actions):
+    """Numeric goals, states without an applicable action and step limits, with fewer environments than episodes."""
+    evaluate, _, own = backend_of(backend)
+    table = numeric_levels_task.gauges()
+    if actions == "label":
+        result = evaluate(table, label_policy(backend, table), max_steps=3, actions="label", num_envs=2, episodes=3,
+                          **own)
+    else:
+        result = run(backend, table, max_steps=3, num_envs=2, episodes=3)
+    check(result, table, 3, 3)
+    assert {int(o) for o in result.outcome[:, 0]} == {rl.Outcome.GOAL, rl.Outcome.DEAD_END, rl.Outcome.STEP_LIMIT}
+    levels = numeric_levels_task.table()
+    if actions == "index":
+        check(run(backend, levels, max_steps=20, num_envs=2), levels, 20, 1)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -577,12 +596,17 @@ def label_policy(backend, table):
         def policy(pool, obs):
             expansion = rl.expand(table, obs.states, obs.task_ids)
             count = np.diff(expansion.offsets)
+            if not len(expansion.schema):  # (only finished environments are left)
+                return np.full(len(count), -1, np.int32), np.full((len(count), table.label_width), -1, np.int32)
             row = np.minimum(expansion.offsets[:-1] + numpy_choice(obs.states, count), len(expansion.schema) - 1)
             return expansion.schema[row], expansion.binding[row]
     elif framework == "torch":
         def policy(env, obs):
             expansion = rl.expand(env.table, obs.states, obs.task_ids)
             offsets = expansion.offsets.to(obs.count.dtype).long()
+            if not len(expansion.schema):
+                schema = obs.count.new_full((len(obs.count),), -1).int()
+                return schema, schema[:, None].expand(-1, env.table.label_width).contiguous()
             row = offsets[:-1] + torch_choice(obs.states, offsets.diff())
             row = row.clamp(max=len(expansion.schema) - 1)
             return expansion.schema[row], expansion.binding[row]
@@ -688,6 +712,11 @@ def test_an_evaluator_of_the_random_policy_and_of_labels(backend):
     labelled = rj.Evaluator(suite(), lambda params, obs, key: acting(obs, key), max_steps=12, actions="label",
                             num_envs=3, **own)
     check(labelled(None), suite(), 12, 1)
+    gauges = numeric_levels_task.gauges()
+    for actions, chosen in (("index", None), ("label", label_policy(backend, gauges))):
+        policy = None if chosen is None else (lambda params, obs, key: chosen(obs, key))
+        ours = rj.Evaluator(gauges, policy, max_steps=4, actions=actions, num_envs=2, **own)
+        same(ours(None, seed=2), evaluate(gauges, chosen, max_steps=4, actions=actions, num_envs=2, seed=2, **own))
     with pytest.raises(ValueError, match="^mymyr: evaluate: chunk"):
         rj.Evaluator(table, None, max_steps=9, chunk=0, **own)
     with pytest.raises(ValueError, match="^mymyr: evaluate: max_steps"):
@@ -733,11 +762,15 @@ def test_score_summary_and_pickle():
 
 
 @pytest.mark.parametrize("backend", ["torch-cuda", "jax-cuda"])
-def test_one_wait_per_chunk(backend):
+@pytest.mark.parametrize("values", ["classical", "numeric"])
+def test_one_wait_per_chunk(backend, values):
     evaluate, policy, own = backend_of(backend)
     from mymyr import cuda
 
-    table = rl.TaskTable([walk_task(7, ring(6), 6)])  # the goal is unreachable: max_steps steps
+    if values == "classical":
+        table = rl.TaskTable([walk_task(7, ring(6), 6)])  # the goal is unreachable: max_steps steps
+    else:  # the first gauge is past its goal, and 40 others have at least two steps each
+        table = rl.TaskTable([numeric_levels_task.gauge([3] + [0] * 40)])
     waits = {}
     for chunk in (4, 16):
         before = cuda.sync_count()

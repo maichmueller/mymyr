@@ -182,6 +182,8 @@ def compare(env, backend, rng, rounds, *, next_ids=False):
         equal(env.columns(order=False), state, f"round {r}")
         cut = made < np.clip(paths[3], 0, T)
         seen.update(name for name in ("goal", *ENDINGS) if (cut & got[name]).any())
+        if (cut & got["terminated"] & ~got["goal"]).any():
+            seen.add("dead_end")
     return seen
 
 
@@ -197,15 +199,18 @@ def opened(backend, case, monkeypatch, n=N, **more):
 def test_a_path_is_its_steps(case, backend, monkeypatch):
     env = opened(backend, case, monkeypatch)
     run(env, 0, 4)
-    seen = compare(env, backend, np.random.default_rng(len(case)), 4, next_ids=case in ("walks", "suite", "everything"))
+    seen = compare(env, backend, np.random.default_rng(len(case)), 4,
+                   next_ids=case in ("walks", "suite", "everything", "gauges"))
     if case == "everything":
         assert {"goal", "truncated", "invalid"} <= seen, seen
     if case == "ends":
         assert {"terminated", "truncated"} <= seen, seen
+    if case == "gauges":  # numeric goals and dead ends
+        assert {"goal", "dead_end", "truncated", "invalid"} <= seen, seen
 
 
 @pytest.mark.parametrize("backend", ["pool-1", "pool-3"])
-@pytest.mark.parametrize("case", ["everything", "suite", "history", "numeric"])
+@pytest.mark.parametrize("case", ["everything", "suite", "history", "numeric", "gauges"])
 def test_paths_of_some_environments_of_a_pool(case, backend):
     env = open_env(backend, case)
     run(env, 0, 4)

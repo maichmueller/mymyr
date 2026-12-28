@@ -16,6 +16,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, assert_same, no_host_waits
+import numeric_levels_task
 from test_rl_inputs import definition, table  # noqa: F401
 from test_rl_table import gpu_device, sets  # noqa: F401
 
@@ -276,7 +277,8 @@ def linking():
                          for i in (1, 2, 3)])
 
 
-CASES = ["states", "goals", "relations", "actions", "history", "axioms", "labels", "suite", "absorbing"]
+CASES = ["states", "goals", "relations", "actions", "history", "axioms", "labels", "suite", "absorbing", "numeric",
+         "numeric-labels"]
 
 
 @pytest.fixture
@@ -308,6 +310,14 @@ def make(gripper, suite, linking, table):  # noqa: F811
             env = rt.BatchedEnv(gripper, N, observation=encoder, obs_actions=True, obs_capacities=CAPS,
                                 actions="label", **options)
             return env, label_policy, last_state
+        if case.startswith("numeric"):  # numeric goals, dead ends and costs that depend on the state
+            source = numeric_levels_task.gauges()
+            encoder = encoding.FlatRelationEncoder(source)
+            labels = case == "numeric-labels"
+            env = rt.BatchedEnv(source, N, observation=encoder, obs_actions=True,
+                                obs_capacities=dict(CAPS, numeric=1 << 11), costs=True,
+                                actions="label" if labels else "index", sampler="uniform", **options)
+            return env, label_policy if labels else rotating, last_state
         source, extra = (linking, {}) if case == "axioms" else (gripper, {})
         encoder = encoding.FlatRelationEncoder(source, targets=("action",))
         if case != "relations":
@@ -332,7 +342,7 @@ def make(gripper, suite, linking, table):  # noqa: F811
 @pytest.mark.parametrize("case", CASES)
 def test_rollout_equals_the_loop_of_steps(make, case, dev):
     (a, policy, bootstrap), (b, other, other_bootstrap) = make(case, device_of(dev), 2)
-    done = 0
+    done, goals, dead_ends, truncated = 0, 0, 0, 0
     for final in (False, True):  # the second one continues from the first
         out = a.rollout(K, policy, final=final, bootstrap=bootstrap)
         with torch.no_grad():
@@ -340,8 +350,13 @@ def test_rollout_equals_the_loop_of_steps(make, case, dev):
         assert_equal(out, want, (case, final))
         assert_equal(state_of(a), state_of(b), (case, final))
         done += int((out.terminated | out.truncated).sum())
+        goals += int(out.goal.sum())
+        dead_ends += int((out.terminated & ~out.goal).sum())
+        truncated += int(out.truncated.sum())
         assert (out.schema >= 0).any()
     assert done  # episodes ended within the rollouts
+    if case.startswith("numeric"):
+        assert goals and dead_ends and truncated, (goals, dead_ends, truncated)
 
 
 @pytest.mark.parametrize("final", [False, True])
