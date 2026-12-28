@@ -1171,6 +1171,28 @@ def test_observations_that_do_not_fit_stop_the_searches_until_the_capacities_are
         assert fields(batch.result()) == want, scores
 
 
+def padded_by_a_larger_instance():
+    """A table whose first instance, which pads the unused rows of the batches, is larger than instance 1; the options of
+    searches of instance 1 whose steps now and then have no state to value, with the capacities that the batches with
+    rows reach and no more; and the result of the NumPy search, which values a state by its number of atoms."""
+    table = rl.TaskTable([load("gripper", "test_problem"), load("gripper", "p01")])
+    options = dict(searches=1, width=1, max_states=500, scores="state", evaluations=1,
+                   observation=encoding.FlatRelationEncoder(table))
+    seen: list = []
+
+    def fn(batch):
+        seen.append(dict(batch.obs.sizes))
+        return np.bitwise_count(batch.states).sum(1).astype(np.float32)
+
+    search = rl.BatchSearch(table, "gbfs", **options)
+    search.run(fn, task_ids=[1])
+    reached = {name: max(sizes[name] for sizes in seen) for name in ("entities", "args")}
+    options["obs_capacities"] = {**search.obs_capacities, **reached}
+    want = rl.BatchSearch(table, "gbfs", **options).run(fn, task_ids=[1])
+    assert want.status.tolist() == [rl.BatchSearchResult.SOLVED]
+    return table, options, want
+
+
 def test_capacities_of_an_observation_are_checked():
     task = load("blocks", "smedium")
     encoder = encoding.FlatRelationEncoder(task)

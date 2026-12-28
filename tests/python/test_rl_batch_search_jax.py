@@ -4,18 +4,22 @@ device; observations that do not fit, searches inside a training step and the ta
 The CUDA cases skip without a device."""
 
 import functools
+import gc
+import os
 import re
+import subprocess
+import time
 
 import numpy as np
 import pytest
 
 from mymyr import encoding, rl
 from conftest import no_host_waits
-from test_rl_batch_search import blocks_table, gains_encoder, load, task_from_strings
+from test_rl_batch_search import blocks_table, gains_encoder, load, padded_by_a_larger_instance, task_from_strings
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
-from mymyr._core import _rl_jax  # noqa: E402
+from mymyr._core import _rl_jax, _rl_search_jax  # noqa: E402
 
 if not _rl_jax.has_ffi():
     pytest.skip("mymyr was built without the XLA FFI headers", allow_module_level=True)
@@ -317,6 +321,37 @@ def test_start_states_and_goal_masks(device, algorithm):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_traced_calls_keep_the_whole_words_of_numpy_rows(device):
+    """init with a traced input next to NumPy uint64 rows, whose atoms lie in both halves of a word."""
+    device = device_of(device)
+    task = load("blocks", "probBLOCKS-8-0")
+    table = rl.TaskTable([task])
+    starts = [task.initial_state]
+    for i in range(3):
+        actions = starts[-1].applicable_actions()
+        starts.append(starts[-1].apply(actions[i % len(actions)]))
+    rows = np.asarray(task.encode(starts), np.uint64)
+    pos = np.tile(np.array(task.state([task.atom("on", "a", "b")]).words, np.uint64), (4, 1))
+    neg = np.zeros_like(pos)
+    high = np.uint64(32)
+    assert (rows >> high).any() and (pos >> high).any()
+    options = dict(searches=4, width=3, max_states=80)
+    search = rj.BatchSearch(table, "gbfs", device=device, **options)
+    want = rl.BatchSearch(table, "gbfs", **options).run(reference_values(hashed), states=rows, goals=(pos, neg))
+    chosen = np.zeros(4, np.int32)
+
+    def run(task_ids, states, goals):
+        return search.result(search.run(search.init(task_ids, states, goals), hashed))
+
+    traced_ids = jax.jit(lambda t: run(t, rows, (pos, neg)))
+    assert_results(want, traced_ids(jax.device_put(chosen, device)), search)
+    traced_states = jax.jit(lambda s: run(chosen, s, (pos, neg)))
+    assert_results(want, traced_states(jax.device_put(halves(rows), device)), search)
+    traced_goals = jax.jit(lambda g: run(chosen, rows, g))
+    assert_results(want, traced_goals(jax.device_put((halves(pos), halves(neg)), device)), search)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_task_ids_of_one_table_may_be_traced(device):
     device = device_of(device)
     table = blocks_table()
@@ -360,6 +395,63 @@ def test_searches_inside_a_training_step_take_their_parameters(device):
         assert_results(want, result, search)
         seen.append(result.expanded.tolist())
     assert any(a != seen[0] for a in seen[1:])
+
+
+@pytest.mark.parametrize("max_steps", [None, 100])
+@pytest.mark.parametrize("device", DEVICES)
+def test_an_eager_run_inside_a_transformation_takes_its_parameters(device, max_steps):
+    device = device_of(device)
+    table = blocks_table()
+    options = dict(searches=4, width=3, max_states=100)
+    search = rj.BatchSearch(table, "beam", device=device, **options)
+    weights = jnp.asarray(np.random.default_rng(3).integers(-3, 4, 64 * table.words), jnp.float32)
+    state = search.init(ids(4, 2))
+    want = rl.BatchSearch(table, "beam", **options).run(reference_values(functools.partial(scored, weights)),
+                                                        task_ids=ids(4, 2))
+
+    def loss(weights):
+        result = search.result(search.run(state, functools.partial(scored, weights), max_steps=max_steps))
+        return (weights ** 2).sum() + result.expanded.sum(), result
+
+    (_, result), gradient = jax.value_and_grad(loss, has_aux=True)(weights)
+    assert_results(want, result, search)
+    assert np.array_equal(np.array(gradient), 2 * np.array(weights))
+
+
+def device_mib():
+    """The device memory of this process in MiB as nvidia-smi reports it; None where it reports none (under MPS)."""
+    run = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, check=False)
+    used = [int(mib) for pid, mib in (line.split(",") for line in run.stdout.splitlines() if "," in line)
+            if pid.strip() == str(os.getpid()) and mib.strip().isdigit()]
+    return sum(used) if used else None
+
+
+@pytest.mark.parametrize("max_steps", [None, 20])
+@pytest.mark.parametrize("device", DEVICES)
+def test_searches_of_eager_loops_go_with_their_objects(device, max_steps):
+    """Nothing that run compiles outlives the BatchSearch: neither its engines nor their device memory."""
+    device = device_of(device)
+    table = blocks_table()
+
+    def search_once():
+        search = rj.BatchSearch(table, "beam", device=device, searches=9, width=5, max_states=60)
+        state = search.step(search.init(ids(9, 2)), hashed)
+        search.result(search.run(state, hashed, max_steps=max_steps)).plans()
+
+    def settled():
+        gc.collect()
+        time.sleep(0.5)  # a worker frees what was given up on a device
+        return _rl_search_jax.live_searches(), None if device.platform == "cpu" else device_mib()
+
+    search_once()
+    live, memory = settled()
+    for _ in range(8):
+        search_once()
+    live_after, memory_after = settled()
+    assert live_after <= live
+    if memory is not None and memory_after is not None:
+        assert memory_after - memory < 100  # (the engines of one of these searches take about 30 MiB)
 
 
 @pytest.mark.parametrize("scores", ["action", "policy"])
@@ -504,6 +596,33 @@ def test_the_loops_update_the_arrays_of_a_donated_state_in_place(device, domains
         assert [a.unsafe_buffer_pointer() for a in (*out.trees, *out.sets, out.scratch) for a in a] == held
         if int(search.running(out)) == 0:
             assert results_of(search, out) == want
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_batch_without_rows_fits_every_capacity(device):
+    """Its rows are all padding, which here needs more than the searched instance does."""
+    device = device_of(device)
+    table, options, want = padded_by_a_larger_instance()
+    search = rj.BatchSearch(table, "gbfs", device=device, **options)
+    empty = []
+
+    def atoms(batch):
+        return jnp.bitwise_count(batch.states).sum(1).astype(jnp.float32)
+
+    def counted(batch):
+        empty.append(int(batch.count[0]) == 0)
+        return atoms(batch)
+
+    state = search.init([1])
+    stepped = state
+    while search.running(stepped):
+        stepped = search.step(stepped, counted)
+    assert any(empty)
+    compiled = jax.jit(lambda s: search.run(s, atoms))
+    for out in (stepped, search.run(state, atoms), search.run(state, atoms, max_steps=len(empty)), compiled(state)):
+        result = search.result(out)
+        result.check()
+        assert_results(want, result, search)
 
 
 def copied(loop, state, **jit):
@@ -654,6 +773,9 @@ def test_vmap_is_refused(device):
         jax.vmap(lambda s: search.step(s, hashed))(stacked)
     with refused:
         jax.vmap(lambda s: search.run(s, hashed, max_steps=2))(stacked)
+    for max_steps in (None, 2):  # an eager run of one state whose function takes mapped parameters
+        with refused:
+            jax.vmap(lambda scale: search.run(state, lambda b: hashed(b) * scale, max_steps=max_steps))(jnp.ones(3))
     with refused:  # a batch of parameters for one state: its values are mapped
         jax.vmap(lambda scale: search.step(state, lambda b: hashed(b) * scale))(jnp.ones(3))
 
@@ -701,6 +823,43 @@ def test_arguments_and_values_are_checked(device):
     if device.platform != "cpu":
         with pytest.raises(ValueError, match="mymyr: BatchSearch: pool runs the searches on the CPU"):
             rj.BatchSearch(table, "beam", device=device, searches=2, max_states=20, pool=rl.ThreadPool(2))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_values_on_another_device(device):
+    """Committed there they are refused; uncommitted, as JAX makes them on its default device, they are moved."""
+    device = device_of(device)
+    other = device_of("cuda" if device.platform == "cpu" else "cpu")
+    search = rj.BatchSearch(blocks_table(), "beam", device=device, searches=2, width=2, max_states=40)
+    state = search.init([0, 1])
+    values = np.arange(search.evaluations, dtype=np.float32) % 7
+    there = jax.device_put(values, other)
+    refused = pytest.raises(ValueError, match=re.escape(f"mymyr: BatchSearch: the function must return values on "
+                                                        f"{device}, the search's device, not on {other}"))
+    for call in (search.step, search.run, functools.partial(search.run, max_steps=3),
+                 lambda s, fn: jax.jit(lambda s: search.step(s, fn))(s)):
+        with refused:
+            call(state, lambda batch: there)
+    want = results_of(search, search.run(state, lambda batch: values))
+    with jax.default_device(other):
+        loose = jnp.asarray(values)
+    assert not loose.committed and loose.devices() == {other}
+    for given in (loose, jax.device_put(values, device)):
+        assert results_of(search, search.run(state, lambda batch, given=given: given)) == want
+        assert results_of(search, jax.jit(lambda s: search.run(s, lambda batch: given))(state)) == want
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64, np.float64])
+@pytest.mark.parametrize("device", DEVICES)
+def test_numpy_values_of_64_bits_are_read_as_the_numpy_search_reads_them(device, dtype):
+    device = device_of(device)
+
+    def wide_values(batch):
+        h = np.array(mixed(batch)[0], dtype)
+        return h % dtype(5) + (h % dtype(3)) * dtype(1 << 33)  # past 32 bits
+
+    lockstep(blocks_table(), "beam", device, dict(searches=4, width=3, max_states=100), fn=wide_values,
+             start={"task_ids": ids(4, 2)})
 
 
 def test_states_and_results_are_pytrees():

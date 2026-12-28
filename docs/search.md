@@ -1072,8 +1072,8 @@ the expansion takes: `run` steps them.
 from the same values its searches, results and plans are the same, byte for byte, on every device. It holds no searches:
 `init` returns their state, a pytree, and `step`, `run`, `running` and `result` take it, inside `jax.jit` too. The
 function sees an `rl.SearchBatch` of JAX arrays, with `states` as uint32 halves `[rows, 2 W]` (the low half of each word
-first), and returns an array of values; `batch.scores_of_targets` takes and gives JAX arrays. No gradient passes through
-the values.
+first), and returns an array of values, a NumPy or a JAX one; `batch.scores_of_targets` takes and gives JAX arrays. A JAX
+array of values that is committed to another device than the search's is refused. No gradient passes through the values.
 
 ```python needs-jax
 import functools
@@ -1114,7 +1114,8 @@ assert np.array_equal(np.asarray(solved(1.0, jax_search.init(ids))), want.status
 steps, whose steps after the last search ended change no result. `step(state, fn)` makes one step of every running
 search, for a loop of your own. Outside of a compiled function `run` compiles its loop on every call: wrap it in
 `jax.jit` to run it repeatedly. A compiled function runs on the device that its inputs are on, which has to be the
-search's `device`.
+search's `device`. JAX keeps the program of an eager `lax.scan` or `lax.while_loop` of your own over `step`, and with it
+the engines of the searches and their device memory, until `jax.clear_caches()`: compile such a loop with `jax.jit`.
 
 **What a state is.** The arrays of the searches: `nbytes` of them per object, as for `rl.BatchSearch`, in the order that
 `init` gave them. A state is a value: a step returns a new one and the old one stays valid. The loops update the arrays of

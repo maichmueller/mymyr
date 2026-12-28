@@ -10,7 +10,8 @@ import pytest
 
 from mymyr import encoding, rl
 from conftest import no_host_waits
-from test_rl_batch_search import blocks_table, gains_encoder, load, task_from_strings, travel, wide
+from test_rl_batch_search import (blocks_table, gains_encoder, load, padded_by_a_larger_instance, task_from_strings,
+                                  travel, wide)
 from test_rl_table import gpu_device
 
 torch = pytest.importorskip("torch")
@@ -833,6 +834,31 @@ def test_an_observation_that_does_not_fit_halts_until_the_capacities_are_larger(
     while search.running:
         search.step(fn)
     assert results_of(search, search.result()) == want
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_batch_without_rows_fits_every_capacity(device):
+    """Its rows are all padding, which here needs more than the searched instance does."""
+    device = device_of(device)
+    table, options, want = padded_by_a_larger_instance()
+    search = rt.BatchSearch(table, "gbfs", device=device, **options)
+    empty = []
+
+    def atoms(batch):
+        return ((batch.states[:, :, None] >> torch.arange(64, device=device)) & 1).sum((1, 2)).to(torch.float32)
+
+    def counted(batch):
+        empty.append(int(batch.count[0]) == 0)
+        return atoms(batch)
+
+    def check(result):
+        assert result.status.tolist() == want.status.tolist() and result.expanded.tolist() == want.expanded.tolist()
+        assert result.plans() == want.plans()
+
+    check(search.run(counted, task_ids=[1]))
+    if device.type == "cuda":  # a CPU search does not call the function for a batch without rows
+        assert any(empty)
+        check(search.capture(atoms, steps=4).run(task_ids=[1]))  # (a later run replaces the earlier result's trees)
 
 
 # ------------------------------------------------------------------------------------------------ ops and arguments

@@ -249,6 +249,9 @@ class BatchSearch(base.BatchSearch):
         with torch.no_grad():
             values = self._values(fn(batch))
         sizes = batch.obs.device_sizes if self._cuda and batch.obs is not None else None
+        if sizes is not None:
+            # a batch without rows is all padding, whose instance may be larger than the searched ones: it fits
+            sizes = torch.where(part.set_arrays["count"][:1] > 0, sizes, 0)
         _search_ops.batch_search_supply(handle, tensors, values, None if sizes is None else sizes[5:6])
         if sizes is not None:
             # the sizes of the first observation that did not fit

@@ -75,6 +75,10 @@ using Engine = DeviceTables<cuda::DeviceBatchSearch>;
 /// A batch search registered for the targets.
 struct SearchEntry : FfiEntry
 {
+    static inline std::atomic<i64> live{0};  // the entries that the Python object or a compiled call still holds
+    SearchEntry() { ++live; }
+    ~SearchEntry() override { --live; }
+
     std::shared_ptr<rl::HostBatchSearch> host;
     std::vector<rl::BatchSearchArray> layout;
     std::mutex host_mutex;  // the host engine serves one call at a time
@@ -932,6 +936,9 @@ void bind_rl_search_jax(nb::module_& parent)
                                                   {"captured_calls", e.captured_calls.load()}};
             },
             "The calls of the targets so far (a replay of a command buffer enqueues none).");
+    m.def("live_searches", [] { return SearchEntry::live.load(); },
+          "The registrations that are alive, with their engines: a Search holds its own, and so does every compiled "
+          "function that calls its targets.");
     m.def("ffi_targets", &ffi_targets);
     m.def("ffi_types", &ffi_types);
 }

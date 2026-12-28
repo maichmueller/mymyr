@@ -144,9 +144,10 @@ class BatchSearch(base.BatchSearch):
     Every argument of :class:`mymyr.rl.BatchSearch` means what it means there, and from the same values the searches,
     their results and their plans are the same, byte for byte, on every device. A network's values can differ in the
     last bits between devices and batch shapes; then ties can be broken differently, and the plans stay valid. The
-    function sees a :class:`mymyr.rl.SearchBatch` of JAX arrays (``states`` uint32 halves ``[rows, 2 W]``, low first;
-    a pytree) and returns an array of values; it is called in every step, once per domain, also when no search has rows
-    to value (``count`` is 0). No gradient passes through the values.
+    function sees a :class:`mymyr.rl.SearchBatch` of JAX arrays (``states`` uint32 halves ``[rows, 2 W]``, low first; a
+    pytree) and returns an array of values; it is called in every step, once per domain, also when no search has rows to
+    value (``count`` is 0). The values are a NumPy array or a JAX array; a JAX array that is committed to another device
+    than the search's is refused. No gradient passes through the values.
 
     The object holds no searches: :meth:`init` returns their :class:`SearchState`, a pytree, and :meth:`step`,
     :meth:`run`, :meth:`running` and :meth:`result` take it, inside ``jax.jit`` too, where ``fn`` and ``init``'s
@@ -154,10 +155,12 @@ class BatchSearch(base.BatchSearch):
     domain. ``jax.vmap`` is refused; ``searches`` is the batch.
 
     Memory and waits: the loop of :meth:`run` updates the arrays of the state in place. A state passed to a compiled
-    function stays valid, so the function works on a copy of its arrays; ``jax.jit(..., donate_argnums=...)`` gives
-    them up and updates them in place. An eager :meth:`step` copies as well. Outside of a compiled function :meth:`run`
-    compiles its loop on every call: wrap it in ``jax.jit`` to run it repeatedly. The first runs of a compiled function
-    on a CUDA device wait, once, for a device engine of its own. On a CUDA device :meth:`step` waits for
+    function stays valid, so the function works on a copy of its arrays; ``jax.jit(..., donate_argnums=...)`` gives them
+    up and updates them in place. An eager :meth:`step` copies as well. Outside of a compiled function :meth:`run`
+    compiles its loop on every call: wrap it in ``jax.jit`` to run it repeatedly. JAX keeps the program of an eager
+    ``lax.scan`` or ``lax.while_loop`` of your own over :meth:`step`, and with it the engines of the searches and their
+    device memory, until ``jax.clear_caches()``: compile such a loop with ``jax.jit``. The first runs of a compiled
+    function on a CUDA device wait, once, for a device engine of its own. On a CUDA device :meth:`step` waits for
     nothing; :meth:`run` without ``max_steps`` is a ``lax.while_loop``, in which XLA reads in every iteration whether
     searches still run, and with ``max_steps`` a ``lax.scan`` of that many steps, which reads nothing. A table whose
     expansion needs the host (numeric fluents, CPU-fallback schemas) is stepped with a wait for the number of successors
@@ -233,6 +236,8 @@ class BatchSearch(base.BatchSearch):
         """``x`` (a host array, or a JAX array) on the search's device."""
         if isinstance(x, jax.core.Tracer):
             return x
+        if isinstance(x, jax.Array):
+            return x if x.devices() == {self.device} else jax.device_put(x, self.device)
         if isinstance(x, np.ndarray) and x.dtype == np.uint64:
             x = np.ascontiguousarray(x).view(np.uint32).reshape(*x.shape, 2)
         if self.device == _device_of(None):
@@ -252,14 +257,18 @@ class BatchSearch(base.BatchSearch):
         return x
 
     def _words(self, x: Any, name: str) -> Any:
-        """Traced rows of u64 words as their halves uint32 [B, 2 W]."""
-        x = jnp.asarray(x)
+        """Rows of u64 words as their halves uint32 [B, 2 W], JAX arrays (for a call with traced inputs)."""
+        if not isinstance(x, jax.Array):
+            x = np.asarray(x)
+            # split here: without x64, jnp.asarray keeps only the low half of each word
+            if x.ndim == 2 and x.dtype in (np.uint64, np.int64):
+                x = _halves(x)
         if x.ndim == 2 and x.dtype in (jnp.uint64, jnp.int64):
             return jax.lax.bitcast_convert_type(x, jnp.uint32).reshape(x.shape[0], 2 * x.shape[1])
         if x.ndim != 2 or x.dtype not in (jnp.uint32, jnp.int32) or x.shape[1] % 2:
             raise _error(f"'{name}' must be uint32 [B, 2 W], the halves of rows of u64 words, not {x.dtype} "
                          f"{list(x.shape)}")
-        return x.astype(jnp.uint32)
+        return jnp.asarray(x).astype(jnp.uint32)
 
     # ------------------------------------------------------------------------------------------ init
 
@@ -478,10 +487,12 @@ class BatchSearch(base.BatchSearch):
         overflow = self._placed(np.zeros(0, np.uint32))
         sizes = state.sizes
         if batch.obs is not None:
-            overflow = jnp.stack([batch.obs.overflow, jnp.zeros((), jnp.uint32)])
+            # a batch without rows is all padding, whose instance may be larger than the searched ones: it fits
+            live = batch.count[0] > 0
+            overflow = jnp.stack([jnp.where(live, batch.obs.overflow, 0), jnp.zeros((), jnp.uint32)])
             found = batch.obs.device_sizes[:len(_SIZE_WORDS)]
             kept = jnp.where(sizes[i][_SIZE_WORDS.index("overflow"), 0] != 0, sizes[i], found)
-            kept = jnp.where(found[_SIZE_WORDS.index("overflow"), 0] != 0, kept, sizes[i])
+            kept = jnp.where(live & (found[_SIZE_WORDS.index("overflow"), 0] != 0), kept, sizes[i])
             sizes = (*sizes[:i], kept, *sizes[i + 1:])
         trees, sets, scratch = self._supply_call(domain, goals)(trees, (sets, scratch), values, overflow)
         return state._replace(trees=(*state.trees[:i], trees, *state.trees[i + 1:]),
@@ -496,6 +507,12 @@ class BatchSearch(base.BatchSearch):
                                                             or jnp.issubdtype(values.dtype, jnp.floating)):
             raise _error(f"the function must return numbers [{size}], one per {what}, not {values.dtype} "
                          f"{list(values.shape)}")
+        if not isinstance(values, jax.Array):
+            # cast on the host, as mymyr.rl.BatchSearch does: without x64, jnp.asarray cuts 64-bit numbers
+            values = values.astype(np.float32)
+        elif not isinstance(values, jax.core.Tracer) and values.committed and values.devices() != {self.device}:
+            found = ", ".join(sorted(str(d) for d in values.devices()))
+            raise _error(f"the function must return values on {self.device}, the search's device, not on {found}")
         return jax.lax.stop_gradient(self._placed(values).reshape(size).astype(jnp.float32))
 
     def _domain_rows(self, part: Any, rows: Any) -> Any:
@@ -593,12 +610,20 @@ class BatchSearch(base.BatchSearch):
         functions ValueError when an observation did not fit ``obs_capacities``."""
         self._check_state(state)
         if max_steps is None:
-            out = jax.lax.while_loop(lambda s: self._alive(s) > 0, lambda s: self.step(s, fn), state)
+            def loop(start: SearchState) -> SearchState:
+                return jax.lax.while_loop(lambda s: self._alive(s) > 0, lambda s: self.step(s, fn), start)
         else:
             steps = operator.index(max_steps)
             if steps < 0:
                 raise _error(f"max_steps must be at least 0, not {steps}")
-            out, _ = jax.lax.scan(lambda s, _: (self.step(s, fn), None), state, None, length=steps)
+
+            def loop(start: SearchState) -> SearchState:
+                return jax.lax.scan(lambda s, _: (self.step(s, fn), None), start, None, length=steps)[0]
+        if not _traced(state):
+            # compiled for this call and gone with it: JAX keeps the program of an eager lax loop, and with it the
+            # engines of the searches and their device memory
+            loop = jax.jit(loop)
+        out = loop(state)
         if not _traced(out.sets) and any(part.encoder is not None for part in self._domains):
             self._raise_halted("BatchSearch.run", out)
         return out
