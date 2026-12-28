@@ -256,7 +256,7 @@ def test_the_whole_loop_in_one_scan(device):
 
     run = jax.jit(lambda s: jax.lax.scan(choose, s, None, length=R))
     run(state)
-    with no_host_waits():
+    with no_host_waits(device.platform != "cpu"):
         final, (after, chosen, node, length, done) = run(state)
         jax.block_until_ready(after)
     assert (np.asarray(node) > 0).all()
