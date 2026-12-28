@@ -1073,6 +1073,7 @@ void HostBatchSearch::supply(const BatchSearchArrays& a, const f32* values, bool
                     const Impl::Search s{*m, a, b};
                     const u32 begin = s.word(k_batch_begin), take = s.word(k_batch_take);
                     s.word(k_batch_take) = 0;
+                    const bool active = take && s.running();  // only its parents change a search
                     for (u32 p = begin; p < begin + take && s.running(); ++p)
                     {
                         for (i32 r = a.offsets[p]; r < a.offsets[p + 1]; ++r)
@@ -1084,7 +1085,8 @@ void HostBatchSearch::supply(const BatchSearchArrays& a, const f32* values, bool
                     if (s.running() && s.word(k_fail_next))
                         s.fail(static_cast<Failure>(s.word(k_fail_next)));
                     s.word(k_fail_next) = 0;
-                    s.word(k_pending) = s.word(k_nodes);
+                    if (active)
+                        s.word(k_pending) = s.word(k_nodes);
                 });
     }
     m->count_running(a);

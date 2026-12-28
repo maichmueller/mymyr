@@ -2,12 +2,14 @@
 step for step; on CUDA steps and results without a wait for the device, capture into CUDA graphs, observations that do
 not fit and the tables whose expansion needs the host. The CUDA cases skip without a device."""
 
+import random
+
 import numpy as np
 import pytest
 
 from mymyr import encoding, rl
 from conftest import no_host_waits
-from test_rl_batch_search import blocks_table, gains_encoder, load, task_from_strings
+from test_rl_batch_search import blocks_table, gains_encoder, load, task_from_strings, travel, wide
 from test_rl_table import gpu_device
 
 torch = pytest.importorskip("torch")
@@ -109,8 +111,9 @@ def assert_searches(ref, search, where):
         assert a.tobytes() == b.tobytes(), (where, name)
 
 
-def lockstep(table, algorithm, device, options, fn=hashed, start=None, expect=None):
-    """Steps the NumPy search and the torch search together: the same batches, arrays and results."""
+def lockstep(table, algorithm, device, options, fn=hashed, start=None, expect=None, after=None):
+    """Steps the NumPy search and the torch search together: the same batches, arrays and results. ``after(ref)`` is
+    called after every step."""
     start = start or {}
     ref = rl.BatchSearch(table, algorithm, **options)
     search = rt.BatchSearch(table, algorithm, device=device, **options)
@@ -150,6 +153,8 @@ def lockstep(table, algorithm, device, options, fn=hashed, start=None, expect=No
         search.step(of_search)
         assert not seen, (step, "domains that the search did not value", sorted(seen))
         assert_searches(ref, search, f"after step {step}")
+        if after:
+            after(ref)
         step += 1
         assert step < 3000
     assert search.running == 0
@@ -559,6 +564,104 @@ def test_a_capture_is_of_the_searches_that_it_was_made_for():
         lambda b: hashed(on_host(b)).numpy(), task_ids=[0, 1, 1])
     got = graph.run(task_ids=[0, 1, 1])
     assert np.array_equal(want.expanded, got.expanded.cpu().numpy()) and got.plans() == want.plans()
+
+
+@pytest.mark.parametrize("algorithm, scores", [("beam", "action"), ("gbfs", "action"), ("astar", "action"),
+                                               ("beam", "policy")])
+@pytest.mark.parametrize("device", DEVICES)
+def test_searches_that_end_at_their_start(device, algorithm, scores):
+    # every state satisfies the empty goal, none a goal of every atom: every other search is solved by the reset, and
+    # max_expanded=0 ends the others without a row, so that the NumPy search never takes a value
+    table = blocks_table()
+    atoms = table.tasks[0].num_atoms
+    every = np.array([sum(1 << k for k in range(atoms) if k // 64 == w) for w in range(table.words)], np.uint64)
+    goal = np.zeros((4, table.words), np.uint64)
+    goal[1::2] = every
+    start = {"task_ids": ids(4, 2), "goals": (goal, np.zeros_like(goal))}
+    for max_expanded in (0, None):
+        lockstep(table, algorithm, device_of(device),
+                 dict(searches=4, width=3, max_states=40, scores=scores, max_expanded=max_expanded), start=start)
+
+
+@pytest.mark.parametrize("scores", ["state", "action", "policy"])
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
+@pytest.mark.parametrize("device", DEVICES)
+def test_several_actions_between_two_states_on_the_device(device, algorithm, scores):
+    # three actions of different costs lead from a place to its neighbour: the cost of a plan takes the cheapest, also
+    # after the state got another parent
+    table = rl.as_table(travel())
+    for width in (3, 20):
+        lockstep(table, algorithm, device_of(device), dict(searches=2, width=width, max_states=600, scores=scores))
+
+
+def shortcuts(places, seed):
+    """Places with a road between every two: the road to the next place costs 1, one that skips places costs less the
+    later it starts and one back much more, so that A* lowers the cost of its open states again and again."""
+    rng = random.Random(seed)
+    names = [f"q{i}" for i in range(places)]
+    facts = []
+    for i in range(places):
+        for j in range(places):
+            if i != j:
+                length = 1 if j == i + 1 else 1000 - 7 * i + rng.choice([0, 0, 1]) if j > i else 5000
+                facts.append(f"(road {names[i]} {names[j]}) (= (length {names[i]} {names[j]}) {length})")
+    domain = """(define (domain shortcuts) (:requirements :strips :action-costs)
+      (:predicates (at ?l) (road ?a ?b) (never)) (:functions (total-cost) (length ?a ?b))
+      (:action drive :parameters (?a ?b) :precondition (and (at ?a) (road ?a ?b))
+        :effect (and (not (at ?a)) (at ?b) (increase (total-cost) (length ?a ?b))))
+      (:action stay :parameters (?a) :precondition (and (at ?a) (never)) :effect (never)))"""
+    problem = f"""(define (problem p) (:domain shortcuts) (:objects {' '.join(names)})
+      (:init (at q0) (= (total-cost) 0) {' '.join(facts)}) (:goal (never)) (:metric minimize (total-cost)))"""
+    return task_from_strings(domain, problem)
+
+
+@pytest.mark.parametrize("width, max_expanded, parents", [(1, 16, None), (3, 20, 1)])
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_full_array_of_replaced_open_list_entries(device, width, max_expanded, parents):
+    # max_states=18 entries at most are kept of the open-list entries that cheaper paths replaced
+    most = []
+    stale = 14  # the control word of their number (rl::batch_search)
+    lockstep(rl.as_table(shortcuts(16, 0)), "astar", device_of(device),
+             dict(searches=2, width=width, max_states=18, max_expanded=max_expanded, parents=parents),
+             after=lambda ref: most.append(int(ref._search_arrays["control"][:, stale].max())))
+    assert max(most) == 18
+
+
+@pytest.mark.parametrize("big, small, big_first", [(280, 300, True), (560, 10, False)])
+def test_a_step_with_more_successors_than_int32_offsets_count(big, small, big_first):
+    # 8 million successors per big state: the successors of the first step pass 2^31, where the int32 offsets turn
+    # negative, and in the second case 2^32, where they saturate
+    device = gpu_device()
+    table = rl.TaskTable([wide("set", "(flag)", 2, arity=3), wide("set", "(flag)", 200, arity=3)])
+    large = np.arange(big + small) < big if big_first else np.arange(big + small) >= small
+    successors = 1 << 16
+    search = rt.BatchSearch(table, "gbfs", device=device, searches=big + small, width=1, max_states=10,
+                            parents=big + small, successors=successors)
+    search.reset(task_ids=torch.from_numpy(large.astype(np.int32)).to(device))
+    # the independent evaluation: the search of the small instance alone on the host
+    alone = rl.BatchSearch(table, "gbfs", searches=1, width=1, max_states=10)
+    alone.reset(task_ids=[0])
+
+    def step_both():
+        search.step(lambda batch: torch.zeros(len(batch.states), device=device))
+        alone.step(lambda batch: np.zeros(len(batch.states), np.float32))
+
+    step_both()  # the start states get their values
+    step_both()  # the first expansion
+    result, want = search.result(), alone.result()
+    status, expanded = result.status.cpu().numpy(), result.expanded.cpu().numpy()
+    failed = np.zeros(big + small, bool)
+    if big_first:  # the first parent alone has more successors than a step takes, and no other fits behind it
+        failed[0] = True
+        assert not expanded.any()
+    else:  # the small searches' parents come first and fit; the big ones wait
+        assert not expanded[large].any() and want.expanded[0] == 1
+        for name in ("expanded", "generated", "evaluations", "states"):
+            assert (getattr(result, name).cpu().numpy()[~large] == getattr(want, name)[0]).all(), name
+    assert (status == np.where(failed, result.FAILED, result.RUNNING)).all()
+    if big_first:
+        with pytest.raises(ValueError, match=f"mymyr: BatchSearch: .*successors={successors}"):
+            result.check()
 
 
 # ------------------------------------------------------------------------------------------------ the host's tables

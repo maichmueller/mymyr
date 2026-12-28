@@ -138,7 +138,8 @@ public:
     /// The expansion of a batch into destinations of a fixed capacity, without waiting for the device: count() and
     /// write() in stream order, with what they read back kept on the device. out.offsets is required and gets the true
     /// counts while the total is at most 2^31 - 1 (offsets[rows] is the total, even past the capacity); above that,
-    /// the i32 offsets are unusable and only status bit 0 reports the overflow. Rows past the capacity are not written.
+    /// the offsets leave the range of i32: read as uint32 words they still do not decrease and are exact below 2^32 - 1,
+    /// where they saturate, and status bit 0 reports the overflow. Rows past the capacity are not written.
     /// *status (a device u32, required) gets bit 0 when the successors exceed the capacity, bit 1 when the batch is
     /// invalid (a task id outside the table, a row with bits its instance has no slot for, a successor wider than
     /// out.words); an invalid batch writes no successor or label. Once the running total saturates at UINT32_MAX,

@@ -971,18 +971,21 @@ def test_a_state_with_more_successors_than_a_step_takes_fails():
 
 WIDE = """(define (domain wide) (:requirements :strips)
   (:predicates (item ?x) (linked ?x ?y) (flag) (here) (there) (never))
-  (:action {name} :parameters (?a ?b) :precondition (and (item ?a) (item ?b)) :effect {effect})
+  (:action {name} :parameters ({params}) :precondition (and {items}) :effect {effect})
   (:action go :parameters () :precondition (here) :effect (and (not (here)) (there)))
   (:action back :parameters () :precondition (there) :effect (and (not (there)) (here)))
   (:action win :parameters () :precondition (and (here) (there)) :effect (never)))"""
 
 
-def wide(name, effect, items=100):
-    """A task whose states have items**2 successors."""
+def wide(name, effect, items=100, arity=2):
+    """A task whose states have items**arity successors."""
     objects = " ".join(f"i{k}" for k in range(items))
     facts = " ".join(f"(item i{k})" for k in range(items))
     problem = f"(define (problem p) (:domain wide) (:objects {objects}) (:init (here) {facts}) (:goal (never)))"
-    return task_from_strings(WIDE.format(name=name, effect=effect), problem)
+    params = [f"?{c}" for c in "abcdefgh"[:arity]]
+    domain = WIDE.format(name=name, params=" ".join(params), items=" ".join(f"(item {p})" for p in params),
+                         effect=effect)
+    return task_from_strings(domain, problem)
 
 
 @pytest.mark.parametrize("algorithm", ["beam", "gbfs", "astar"])

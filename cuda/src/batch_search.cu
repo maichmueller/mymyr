@@ -620,6 +620,10 @@ __global__ void k_no_rows(Args x)
 
 // ------------------------------------------------------------------------------------------------ accepting parents
 
+/// A word of the expansion's offsets. Past 2^31 - 1 successors of a step the offsets leave the range of i32; as
+/// unsigned words they still do not decrease, since the expansion saturates them at 2^32 - 1.
+__device__ __forceinline__ u32 offset_of(const i32* offsets, u64 i) { return static_cast<u32>(offsets[i]); }
+
 /// The number of i in [lo, hi) with offsets[i + 1] <= most: the offsets do not decrease.
 __device__ __forceinline__ u32 fitting(const i32* offsets, u32 lo, u32 hi, i64 most)
 {
@@ -627,7 +631,7 @@ __device__ __forceinline__ u32 fitting(const i32* offsets, u32 lo, u32 hi, i64 m
     while (from < to)
     {
         const u32 mid = from + (to - from) / 2;
-        if (offsets[mid + 1] <= most)
+        if (offset_of(offsets, mid + 1) <= most)
             from = mid + 1;
         else
             to = mid;
@@ -640,10 +644,10 @@ __global__ void k_fit_parents(Args x)
     if (halted(x))
         return;
     const u32 used = x.d.words[k_used], fit = fitting(x.a.offsets, 0, used, x.c.M);
-    const u32 written = used ? static_cast<u32>(x.a.offsets[used]) : 0;
+    const u32 written = used ? offset_of(x.a.offsets, used) : 0;
     x.d.words[k_fit] = fit;
     x.d.words[k_written] = written < x.c.M ? written : x.c.M;
-    x.d.words[k_total] = static_cast<u32>(x.a.offsets[fit]);
+    x.d.words[k_total] = offset_of(x.a.offsets, fit);
 }
 
 __global__ void k_accept(Args x)
@@ -657,7 +661,7 @@ __global__ void k_accept(Args x)
     {
         u32* c = control(x, static_cast<u32>(b));
         const u32 begin = c[bs::k_batch_begin], take = c[bs::k_batch_take];
-        const i64 first = take ? i64{offsets[begin + 1]} - offsets[begin] : 0;
+        const i64 first = take ? i64{offset_of(offsets, begin + 1)} - offset_of(offsets, begin) : 0;
         u32 accepted = 0;
         bs::Failure why = bs::Failure::None;
         if (take && begin == 0 && first > static_cast<i64>(x.c.M))
@@ -670,7 +674,7 @@ __global__ void k_accept(Args x)
         else if (take)
         {
             const u32 end = begin + take < fit ? begin + take : fit;
-            accepted = begin < end ? fitting(offsets, begin, end, offsets[begin] + room) : 0;
+            accepted = begin < end ? fitting(offsets, begin, end, offset_of(offsets, begin) + room) : 0;
         }
         c[bs::k_batch_take] = accepted;
         if (why != bs::Failure::None)
@@ -1344,7 +1348,8 @@ __global__ void k_end_step(Args x)
         if (scored)
         {
             c[bs::k_fail_next] = 0;
-            c[bs::k_pending] = c[bs::k_nodes];
+            if (st.active)
+                c[bs::k_pending] = c[bs::k_nodes];
         }
     }
 }
