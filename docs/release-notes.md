@@ -48,8 +48,8 @@ the library as it is.
   mixed widths included, expands in one batch. As over a classical table such a call returns no `total` and reports an
   invalid row in the status instead of raising; a successor value that is not an int32 (i32 storage) sets status bits 1
   and 2 (value 6), which the searches and lookaheads report as an `OverflowError` from `check()`. CPU-fallback schemas,
-  axioms with numeric comparisons, numeric rows of more than 64 words and tables with an instance that has numeric
-  conditions or effects and no numeric value still wait.
+  axioms with numeric comparisons, numeric rows of more than 64 words, numeric instances of more than 512 objects and
+  tables with an instance that has numeric conditions or effects and no numeric value still wait.
 - CUDA environments over numeric tables step without a wait (the torch `BatchedEnv`, the JAX `Env` and
   `cuda::DeviceEnv`, of one or several instances): costs that depend on the state, goals with numeric conditions,
   truncation, autoresets, visited tables, `step_path`, snapshots and observations included, and `capture` runs their
@@ -66,6 +66,8 @@ the library as it is.
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path
   lengths in them; steps flagged such indices `invalid`.
 - `rl.jax.expand` and `expand_flat` take task ids in unsigned NumPy arrays, which raised an `OverflowError`.
+- On CUDA, expansions and environments of numeric tasks with more than 512 objects raised `cudaErrorInvalidValue`; such
+  instances run on the host.
 - After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
   same task could raise it as well, return wrong values or lose successors.
 

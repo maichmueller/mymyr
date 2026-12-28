@@ -197,6 +197,10 @@ std::string ChunkGenerator::unsupported(const Task& task)
     if (C.ow > lifted::k_max_ow)
         return "object bitsets of " + std::to_string(C.ow) + " words (the device kernels take at most " +
                std::to_string(lifted::k_max_ow) + ", i.e. " + std::to_string(64 * lifted::k_max_ow) + " objects)";
+    // the numeric kernels are built for object bitsets of up to 8 words
+    if (task.numeric_slots() && C.ow > 8)
+        return "numeric states over object bitsets of " + std::to_string(C.ow) +
+               " words (the numeric kernels take at most 8, i.e. 512 objects)";
     // the numeric kernels hold whole rows
     if (task.numeric_slots() &&
         (lifted::wide_row(task.numeric_slots()) ||

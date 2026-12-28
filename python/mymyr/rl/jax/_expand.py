@@ -171,8 +171,8 @@ def _waits(x: Any, arrays: tuple, device: Any, witness_pruning: bool) -> bool:
 
 def expand_unsupported(table: Any, rows: int, *, device: Any = None, witness_pruning: bool = False) -> str:
     """Why :func:`expand_flat` of ``rows`` states waits for the device: an empty string when it does not (always on the
-    CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows of more than 64 words, schemas or
-    axioms that need the CPU, an instance with numeric conditions or effects and no numeric value, atoms of a lazy task
+    CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows of more than 64 words or of
+    more than 512 objects, schemas or axioms that need the CPU, an instance with numeric conditions or effects and no numeric value, atoms of a lazy task
     without a slot, a batch above one chunk of the device's scratch, a suite of several domains. It answers for rows of
     the table's width (:func:`expand_flat` also asks for the width of the rows it gets). ``device`` as in
     :class:`Env` (None: JAX's default device). An expansion with a reason still runs, as a call that reads the number

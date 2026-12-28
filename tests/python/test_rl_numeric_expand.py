@@ -417,3 +417,33 @@ def test_jitted_expansions_of_several_instances_do_not_wait(name):
     np.testing.assert_array_equal(succ.reshape(total, -1), want.succ)
     np.testing.assert_array_equal(np.asarray(got.succ_hash)[:total],
                                   np.ascontiguousarray(want.succ_hash).view(np.uint32).reshape(-1, 2))
+
+
+MANY = ("(define (domain many) (:requirements :strips :numeric-fluents) (:predicates (ok ?o)) (:functions (n))"
+        " (:action take :parameters (?o) :precondition (and (ok ?o) (< (n) 2))"
+        " :effect (and (not (ok ?o)) (increase (n) 1))))")
+
+
+def test_more_objects_than_the_numeric_kernels_take_run_on_the_host():
+    """600 objects: the expansions wait for the host, and the environments take the general path."""
+    dev = gpu()
+    rt = pytest.importorskip("mymyr.rl.torch")
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    names = " ".join(f"o{i}" for i in range(600))
+    problem = (f"(define (problem p) (:domain many) (:objects {names}) (:init (ok o0) (ok o599) (ok o300) (= (n) 0))"
+               " (:goal (= (n) 2)))")
+    table = rl.as_table(mymyr.Task(mymyr.Domain.from_string(MANY).instantiate_string(problem)))
+    assert "512 objects" in rt.fast_unsupported(table)
+    ids = torch.zeros(2, dtype=torch.int32)
+    host_env, env = (rt.BatchedEnv(table, 2, device=d, max_steps=4) for d in ("cpu", dev))
+    want, got = (rl.expand(table, e.states, ids.to(e.states.device)) for e in (host_env, env))
+    assert want.schema.shape[0] == 6
+    for name in ("succ", "schema", "binding", "offsets"):
+        assert torch.equal(getattr(got, name).cpu(), getattr(want, name)), name
+    for _ in range(3):
+        action = torch.ones(2, dtype=torch.int64)
+        a, b = host_env.step(action), env.step(action.to(dev))
+        for name in ("states", "reward", "terminated", "truncated", "goal", "count"):
+            assert torch.equal(getattr(b, name).cpu(), getattr(a, name)), name
+    env.check_errors()

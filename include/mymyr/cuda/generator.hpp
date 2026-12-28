@@ -121,8 +121,8 @@ public:
     ~ChunkGenerator();
 
     /// Empty if the device can run the task (with CPU fallback for some schemas), otherwise the reason: object
-    /// bitsets wider than lifted::k_max_ow words, numeric conditions or effects without numeric state values, or
-    /// numeric states wider than lifted::k_max_words words.
+    /// bitsets wider than lifted::k_max_ow words (than 8 with numeric state values), numeric conditions or effects
+    /// without numeric state values, or numeric states wider than lifted::k_max_words words.
     [[nodiscard]] static std::string unsupported(const Task& task);
     /// The device searches' support check: classical rows have runtime width; numeric rows retain unsupported()'s
     /// whole-row limit.

@@ -345,7 +345,8 @@ row is invalid (a task id outside the table, bits its instance has no slot for, 
 is written then); successor rows past the total are zero. Bit 2 (value 4), set with bit 1, says that a successor of a
 numeric table has a value that is not an int32 (i32 storage), which makes the batch invalid; a call that waits raises
 `OverflowError` for it. The result holds only `capacity`, unless the table's expansion needs the host (instances
-expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words,
+expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words or
+instances of more than 512 objects,
 [numeric conditions or effects without a numeric value](cuda.md) in one instance, suites of several domains, batches
 beyond one chunk of views), which waits as without `status` and returns the usual keys (`total` among them): then rows
 past the total keep what the destination held, and an invalid row raises `ValueError` instead of setting bit 1.
@@ -534,7 +535,7 @@ a successor's numeric value is not an int32 (i32 storage). A missing or malforme
 call is traced.
 
 On a CUDA device an expansion waits for nothing and XLA may record it in its command buffers, unless the table needs
-the host: `expand_unsupported(table, N)` says why (numeric state rows of more than 64 words, several instances with
+the host: `expand_unsupported(table, N)` says why (numeric state rows of more than 64 words or of more than 512 objects, several instances with
 schemas that the CPU expands, an instance with numeric conditions or effects and no numeric value, a batch above one
 chunk of the device's scratch, a suite of several domains), and `""` where the call does not wait. An expansion with a
 reason runs all the same, as a call that reads the number of successors back every time. `expand_unsupported` answers

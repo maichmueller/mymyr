@@ -256,16 +256,16 @@ selects, applies, tests the goals with their numeric conditions and resets witho
 graphs. So do expansion with `status=`, the [searches of a batch](search.md#searches-of-a-batch-with-torch) and
 [lookaheads](search.md#lookaheads-with-iw1) over them. The general path, which synchronizes, is left for tables with a
 schema on the CPU fallback, axioms beyond the device's evaluator (numeric comparisons among them), numeric rows of more
-than 64 words, an instance without a numeric value beside instances that have values, canonical-order keys wider than
-64 bits, and suites of several domains with a numeric domain; `fast_unsupported(table)` names the reason. On the fast
+than 64 words, numeric instances of more than 512 objects, an instance without a numeric value beside instances that
+have values, canonical-order keys wider than 64 bits, and suites of several domains with a numeric domain; `fast_unsupported(table)` names the reason. On the fast
 path a successor value that is not an int32 (i32 storage) is a sticky error that `check_errors()` raises as
 `OverflowError`; the CPU environments raise it in the step.
 Environments with `costs=True` stay on the path of their tables. Costs that depend on the state come from numeric
 fluents and conditional effects: the step over a numeric table computes them on the device, and the general path copies
 the rows to the host, which evaluates them.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
-up to 32 words). Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows of any width that fits memory.
-Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks; successors are built
+up to 32 words), numeric ones of up to 512. Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows
+of any width that fits memory. Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks; successors are built
 one chunk at a time. Numeric kernels hold whole rows and take states of at most 64 words; a numeric search raises
 `ValueError` when its states reach more (also when a lazy task's rows grow there during the search).
 When a state's successors exceed what the context can still allocate, the device BrFS deduplicates and stores them
@@ -289,7 +289,7 @@ only when no domain fits; `SuiteIwBatch.message` joins the domains' messages. Gr
 context can still allocate; a single search's table beyond it ends that search the same way, the `message` naming
 what holds the context's memory. Wide exact novelty uses full 32-bit atom slots and stable radix sorting, preserving
 CPU candidate order. A `DeviceExpander` expands an instance the
-kernels cannot run (more than 2048 objects, numeric rows wider than 64 words) on the host: its rows are copied to the
+kernels cannot run (more than 2048 objects, or 512 with numeric values; numeric rows wider than 64 words) on the host: its rows are copied to the
 host, expanded on the host's threads and the successors copied back, which synchronizes. In a table or suite only
 those instances take the host and the others stay on the device, so the environments' general path serves every
 table and suite; the fast path and CUDA graph capture need every instance on the device. Unsupported schema/axiom
