@@ -8,6 +8,9 @@
 //   engine.advance(a, scratch, goals != nullptr, stream);               // the batch: a.count, a.batch_*
 //   engine.supply(a, scratch, values, overflow, stream);
 //
+// IW lookaheads (rl::BatchSearchConfig with Algorithm::Iw) also start from device arrays without a wait (start()), so
+// that a whole lookahead, its start included, can be captured.
+//
 // Every array equals the one that rl::HostBatchSearch keeps, byte for byte after every call, but for the hash tables
 // and, with state scores, the rows of the expansion past its total (which the next step overwrites). advance() and
 // supply() of searches whose expansion stays on the device (async_unsupported() empty) enqueue kernels only: they
@@ -59,6 +62,15 @@ public:
     /// rl::HostBatchSearch::init with host inputs, into device arrays. Waits for the device once.
     void init(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* task_ids,
               rl::StateBatchView starts, const rl::RowGoalMasks* goals, cudaStream_t s);
+    /// IW: why start() cannot run (empty: it can): instance goals that the device does not evaluate. With goal masks
+    /// (`goals`) it always can.
+    [[nodiscard]] std::string start_unsupported(bool goals) const;
+    /// IW: init() from device memory, rows of the suite's width (null states: the initial states; null task ids:
+    /// instance 0). Enqueues only, so it can be captured. A search whose instance is unknown or of another domain, or
+    /// whose row or goal mask sets atoms that its instance does not have, has status Failed (Failure::Start) and the
+    /// initial state of the pad instance as its only node.
+    void start(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const searchk::StartRows& from,
+               cudaStream_t s);
     /// rl::HostBatchSearch::advance; `goals`: whether init was given goals. Needs async_unsupported(P) empty.
     void advance(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, bool goals, cudaStream_t s);
     /// advance() with the expansion on the path that waits for the device.

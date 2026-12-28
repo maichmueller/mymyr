@@ -3,6 +3,8 @@
 
 #include "mymyr/rl/batch_search.hpp"
 
+#include "mymyr/rl/row_status.hpp"
+#include "mymyr/search/search_tree.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/task.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -20,6 +22,11 @@ namespace mymyr::rl
 {
 using namespace batch_search;
 using search::SearchStatus;
+using search::TreeNodeFlag;
+
+static_assert(k_node_expanded == static_cast<u8>(TreeNodeFlag::Expanded) &&
+              k_node_goal == static_cast<u8>(TreeNodeFlag::Goal) &&
+              k_node_skipped == static_cast<u8>(TreeNodeFlag::Skipped));
 
 namespace
 {
@@ -61,7 +68,7 @@ struct HostBatchSearch::Impl
     std::vector<Selection> selections;  // per thread of the pool
     u32 W = 0, NN = 0, R = 0, L = 0;
     u64 H = 0;
-    bool path_costs = false, cheaper = false, stale = false;
+    bool path_costs = false, cheaper = false, stale = false, iw = false;
 
     /// The arrays of search b.
     struct Search
@@ -152,6 +159,38 @@ struct HostBatchSearch::Impl
             n += a.control[usize{b} * k_control_words + k_status] == k_running_status;
         a.batch_control[k_running] = n;
     }
+
+    /// Whether row r of the expansion satisfies the goal of the search (its masks, else its instance's).
+    [[nodiscard]] bool goal_of(const Search& s, u32 r) const noexcept
+    {
+        if (!s.a.has_goals[s.b])
+            return s.a.succ_goal[r] != 0;
+        const u64* row = s.a.succ + usize{r} * R;
+        const u64* pos = s.a.goal_pos + usize{s.b} * W;
+        const u64* neg = s.a.goal_neg + usize{s.b} * W;
+        for (u32 w = 0; w < W; ++w)
+            if ((row[w] & pos[w]) != pos[w] || (row[w] & neg[w]))
+                return false;
+        return true;
+    }
+
+    // IW
+    [[nodiscard]] bool expandable(const Search& s, u32 node) const noexcept
+    {
+        const usize n = s.at(node);
+        return !(s.a.pruned && s.a.pruned[n]) && static_cast<u32>(s.a.depth[n]) < c.max_depth;
+    }
+    /// Pops the nodes before `end` that are not popped: none of them is expanded.
+    void skip_to(const Search& s, u32 end) const noexcept
+    {
+        u32& popped = s.word(k_pending);
+        for (u32 node = popped; node < end; ++node)
+            s.a.flags[s.at(node)] |= k_node_skipped;
+        s.word(k_expanded) += end - std::min(popped, end);
+        popped = std::max(popped, end);
+    }
+    void select_nodes(const Search& s) const noexcept;
+    void expand_node(const Search& s, u32 p) const noexcept;
 
     void push_stale(const Search& s, u32 node) const noexcept;
     void select(const Search& s, Selection& buf) const;
@@ -440,17 +479,7 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
                 full = true;
                 break;
             }
-            bool goal = false;
-            if (!a.has_goals[s.b])
-                goal = a.succ_goal[r] != 0;
-            else
-            {
-                const u64* pos = a.goal_pos + usize{s.b} * W;
-                const u64* neg = a.goal_neg + usize{s.b} * W;
-                goal = true;
-                for (u32 w = 0; w < W && goal; ++w)
-                    goal = (row[w] & pos[w]) == pos[w] && !(row[w] & neg[w]);
-            }
+            const bool goal = goal_of(s, r);
             const u8 in_order = beam ? u8{k_new | k_candidate} : k_open;
             u8 flags = goal ? k_goal_flag : u8{0};
             f32 hv = 0;
@@ -532,6 +561,83 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
         s.solve(static_cast<u32>(beam_goal));
 }
 
+/// IW: the next nodes of a search that runs and whose selected nodes are all expanded, or its end.
+void HostBatchSearch::Impl::select_nodes(const Search& s) const noexcept
+{
+    const i32 goal = static_cast<i32>(s.word(k_goal_node));
+    const bool cut_at_goal = c.stop_at_goal && goal >= 0;
+    const u32 cut = cut_at_goal ? static_cast<u32>(goal) : s.word(k_nodes);
+    u32 taken = 0;
+    for (u32 node = s.word(k_pending); node < cut && taken < c.width; ++node)
+        if (expandable(s, node))
+            s.a.frontier[s.slot(taken++)] = static_cast<i32>(node);
+    s.word(k_frontier_count) = taken;
+    s.word(k_frontier_next) = 0;
+    if (taken)
+        return;
+    skip_to(s, cut);
+    s.finish(cut_at_goal ? SearchStatus::Solved : SearchStatus::Exhausted);
+}
+
+/// IW: expands parent p of the expansion batch, the next selected node of the search.
+void HostBatchSearch::Impl::expand_node(const Search& s, u32 p) const noexcept
+{
+    const BatchSearchArrays& a = s.a;
+    const u32 N = c.max_states;
+    const u32 v = static_cast<u32>(a.frontier[s.slot(s.word(k_frontier_next)++)]);
+    skip_to(s, v);
+    s.word(k_pending) = v + 1;
+    ++s.word(k_expanded);
+    a.flags[s.at(v)] |= k_node_expanded;
+    const bool root = v == 0 && c.root_successors;
+    u64* seen = a.seen + usize{s.b} * W;
+    u64* table = root ? a.table + usize{s.b} * H : nullptr;
+    // a start with more successors than the table has room for gets its first rows only (expand_parent)
+    const u32 first = static_cast<u32>(a.offsets[p]), all = static_cast<u32>(a.offsets[p + 1]);
+    const u32 end = root ? static_cast<u32>(std::min<u64>(all, first + (H - N))) : all;
+    for (u32 r = first; r < end; ++r)
+    {
+        ++s.word(k_generated);
+        const u64* row = a.succ + usize{r} * R;
+        bool novel = false;
+        for (u32 w = 0; w < W && !novel; ++w)
+            novel = (row[w] & ~seen[w]) != 0;
+        u64 h = 0, slot = 0;
+        if (root)
+        {
+            h = row_hash(row, R);
+            slot = find_slot(s, row, h);
+            if (table[slot])
+                continue;
+        }
+        else if (!novel)
+            continue;
+        if (s.word(k_nodes) >= N)  // the start fills the store
+            return s.finish(SearchStatus::OutOfStates);
+        const u32 node = s.word(k_nodes)++;
+        const usize n = s.at(node);
+        std::memcpy(s.row(node), row, usize{R} * sizeof(u64));
+        a.parent[n] = static_cast<i32>(v);
+        a.schema[n] = a.succ_schema[r];
+        std::copy_n(a.succ_binding + usize{r} * L, L, a.binding + n * L);
+        a.index[n] = static_cast<i32>(r - first);
+        a.depth[n] = a.depth[s.at(v)] + 1;
+        if (root)
+        {
+            table[slot] = table_slot(h, node);
+            a.pruned[n] = !novel;
+        }
+        for (u32 w = 0; w < W; ++w)
+            seen[w] |= row[w];
+        const bool goal = goal_of(s, r);
+        a.flags[n] = goal ? k_node_goal : u8{0};
+        if (goal && static_cast<i32>(s.word(k_goal_node)) < 0)
+            s.word(k_goal_node) = node;
+        if (s.word(k_nodes) >= N)  // the node that fills the store ends the search
+            return s.finish(SearchStatus::OutOfStates);
+    }
+}
+
 /// `cheaper` of the nodes that parent p (rows [first, done)) is the parent of: 0 where the recorded action has their
 /// path_cost, else 1 + the position of the first row that has it.
 void HostBatchSearch::Impl::cheapest_actions(const Search& s, u32 p, u32 first, u32 done,
@@ -594,6 +700,10 @@ HostBatchSearch::HostBatchSearch(TaskSuitePtr suite, const BatchSearchConfig& co
         refuse("max_depth applies to \"beam\" and \"gbfs\" only");
     if (c.algorithm == Algorithm::Astar && c.scores == Scores::Policy)
         refuse("a policy gives no cost-to-go; use \"gbfs\", or \"beam\", or scores=\"action\"");
+    if (c.algorithm == Algorithm::Iw &&
+        (c.scores != Scores::State || !c.unit_costs || c.max_expanded != k_no_limit))
+        refuse("an IW lookahead takes no values, costs or max_expanded");
+    m->iw = c.algorithm == Algorithm::Iw;
     m->suite = std::move(suite);
     m->c = config;
     m->pool = std::move(pool);
@@ -641,29 +751,43 @@ std::vector<BatchSearchArray> HostBatchSearch::layout() const
     std::vector<BatchSearchArray> out;
     auto add = [&](const char* name, DType d, std::vector<i64> shape, Scope scope)
     { out.push_back({name, d, std::move(shape), scope}); };
+    const bool iw = m->iw, table = !iw || m->c.root_successors;
     add("states", U64, {B, N, R}, Scope::Search);
     add("parent", I32, {B, N}, Scope::Search);
     add("index", I32, {B, N}, Scope::Search);
     add("schema", I32, {B, N}, Scope::Search);
     add("binding", I32, {B, N, L}, Scope::Search);
     add("depth", I32, {B, N}, Scope::Search);
-    add("g", F64, {B, N}, Scope::Search);
-    add("h", F32, {B, N}, Scope::Search);
-    add("seq", U32, {B, N}, Scope::Search);
+    if (!iw)
+    {
+        add("g", F64, {B, N}, Scope::Search);
+        add("h", F32, {B, N}, Scope::Search);
+        add("seq", U32, {B, N}, Scope::Search);
+    }
     add("flags", U8, {B, N}, Scope::Search);
     if (m->path_costs)
         add("path_cost", F64, {B, N}, Scope::Search);
     if (m->cheaper)
         add("cheaper", I32, {B, N}, Scope::Search);
-    add("table", U64, {B, H}, Scope::Search);
+    if (table)
+        add("table", U64, {B, H}, Scope::Search);
     add("control", U32, {B, k_control_words}, Scope::Search);
     add("frontier", I32, {B, K}, Scope::Search);
-    add("frontier_g", F64, {B, K}, Scope::Search);
-    add("frontier_depth", I32, {B, K}, Scope::Search);
+    if (!iw)
+    {
+        add("frontier_g", F64, {B, K}, Scope::Search);
+        add("frontier_depth", I32, {B, K}, Scope::Search);
+    }
     add("task_ids", I32, {B}, Scope::Search);
     add("goal_pos", U64, {B, W}, Scope::Search);
     add("goal_neg", U64, {B, W}, Scope::Search);
     add("has_goals", U32, {B}, Scope::Search);
+    if (iw)
+    {
+        add("seen", U64, {B, W}, Scope::Search);
+        if (m->c.root_successors)
+            add("pruned", U8, {B, N}, Scope::Search);
+    }
     if (m->stale)
     {
         add("stale_g", F64, {B, N}, Scope::Search);
@@ -672,7 +796,7 @@ std::vector<BatchSearchArray> HostBatchSearch::layout() const
     }
     add("batch_control", U32, {k_batch_words}, Scope::Set);
     add("count", I32, {1}, Scope::Set);
-    if (m->c.scores == Scores::State)
+    if (!iw && m->c.scores == Scores::State)
     {
         add("batch_states", U64, {E, R}, Scope::Set);
         add("batch_task_ids", I32, {E}, Scope::Set);
@@ -720,6 +844,8 @@ void HostBatchSearch::assign(BatchSearchArrays& a, std::string_view name, void* 
     MYMYR_ARRAY(goal_pos)
     MYMYR_ARRAY(goal_neg)
     MYMYR_ARRAY(has_goals)
+    MYMYR_ARRAY(seen)
+    MYMYR_ARRAY(pruned)
     MYMYR_ARRAY(stale_g)
     MYMYR_ARRAY(stale_seq)
     MYMYR_ARRAY(stale_node)
@@ -743,7 +869,7 @@ void HostBatchSearch::assign(BatchSearchArrays& a, std::string_view name, void* 
 }
 
 BatchSearchStarts HostBatchSearch::starts(u32 n, const i32* task_ids, StateBatchView starts,
-                                          const RowGoalMasks* goals, u32 pad_instance) const
+                                          const RowGoalMasks* goals, u32 pad_instance, Invalid invalid) const
 {
     const TaskSuite& suite = *m->suite;
     const BatchSearchConfig& c = m->c;
@@ -755,11 +881,14 @@ BatchSearchStarts HostBatchSearch::starts(u32 n, const i32* task_ids, StateBatch
     if (starts.rows != n)
         refuse("one start state per search is needed");
     // checks the task ids, the rows and the goal masks, and tells which starts are goals
-    std::vector<u8> holds(n);
+    const bool marks = m->iw && invalid == Invalid::Mark;
+    std::vector<u8> holds(n), status(n);
     RowGoalOutputs outputs;
     outputs.holds = holds.data();
-    row_goals(suite, starts, task_ids, goals, outputs, Invalid::Throw, m->pool.get(), "BatchSearch");
-    for (u32 b = 0; b < n; ++b)
+    outputs.status = status.data();
+    row_goals(suite, starts, task_ids, goals, outputs, marks ? Invalid::Mark : Invalid::Throw, m->pool.get(),
+              m->iw ? "IwLookahead" : "BatchSearch");
+    for (u32 b = 0; b < n && !marks; ++b)
         if (task_ids[b] < 0)
             refuse("task id -1 names no instance");
 
@@ -774,7 +903,19 @@ BatchSearchStarts HostBatchSearch::starts(u32 n, const i32* task_ids, StateBatch
         [&](u32 b, u32)
         {
             BatchSearchStart& s = out.searches[b];
+            u64* row = out.rows.data() + usize{b} * R;
+            if (marks && status[b])
+            {
+                suite.initial_row(pad_instance, row, W, NN);
+                s.instance = static_cast<i32>(pad_instance);
+                s.status = status_code(SearchStatus::Failed);
+                s.reason = static_cast<u32>(Failure::Start);
+                s.goal_node = -1;
+                s.hash = row_hash(row, R);
+                return;
+            }
             const u32 instance = static_cast<u32>(task_ids[b]);
+            s.instance = task_ids[b];
             auto mask = [&](const StateBatchView& from, u64* to)
             { std::copy_n(from.row(b), std::min(from.words, W), to); };
             if (goals)
@@ -783,7 +924,6 @@ BatchSearchStarts HostBatchSearch::starts(u32 n, const i32* task_ids, StateBatch
                 mask(goals->neg, out.goal_neg.data() + usize{b} * W);
             }
 
-            u64* row = out.rows.data() + usize{b} * R;
             std::copy_n(starts.row(b), std::min(starts.words, W), row);
             std::copy_n(starts.row(b) + starts.words, std::min(starts.numeric_words, NN), row + W);
             const Task& task = *suite.task(instance);
@@ -794,6 +934,17 @@ BatchSearchStarts HostBatchSearch::starts(u32 n, const i32* task_ids, StateBatch
             s.g = c.scores == Scores::Policy ? 0.0 : g0;
             s.path_cost = g0;
             s.hash = row_hash(row, R);
+            if (m->iw)  // the first selection ends a search whose start satisfies the goal
+            {
+                if (!goals && task.compiled().goal.unsatisfiable && c.stop_at_goal)
+                    s.status = status_code(SearchStatus::Unsolvable);
+                else if (holds[b])
+                {
+                    s.flags = k_node_goal;
+                    s.goal_node = 0;
+                }
+                return;
+            }
             s.flags = c.algorithm == Algorithm::Beam ? u8{k_new | k_candidate} : k_open;
             if (!goals && task.compiled().goal.unsatisfiable)
             {
@@ -816,11 +967,11 @@ BatchSearchStarts HostBatchSearch::starts(u32 n, const i32* task_ids, StateBatch
 }
 
 void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, StateBatchView starts,
-                           const RowGoalMasks* goals)
+                           const RowGoalMasks* goals, Invalid invalid)
 {
     const BatchSearchConfig& c = m->c;
     const u32 n = a.searches, W = m->W, R = m->R, L = m->L;
-    const BatchSearchStarts from = this->starts(n, task_ids, starts, goals, a.pad_instance);
+    const BatchSearchStarts from = this->starts(n, task_ids, starts, goals, a.pad_instance, invalid);
 
     m->each(
         n,
@@ -847,7 +998,9 @@ void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, Stat
                 clear(a.flags, 1);
                 clear(a.path_cost, 1);
                 clear(a.cheaper, 1);
-                std::memset(a.table + usize{b} * m->H, 0, m->H * sizeof(u64));
+                clear(a.pruned, 1);
+                if (a.table)
+                    std::memset(a.table + usize{b} * m->H, 0, m->H * sizeof(u64));
                 if (a.stale_g)
                 {
                     std::memset(a.stale_g + first, 0, usize{c.max_states} * sizeof(f64));
@@ -855,13 +1008,19 @@ void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, Stat
                     std::memset(a.stale_node + first, 0, usize{c.max_states} * sizeof(i32));
                 }
             }
+            // IW: the parents of the nodes that are not stored are -1 (arrays of their first call hold zeros)
+            if (m->iw)
+                std::fill_n(a.parent + first, used ? used : c.max_states, -1);
             std::memset(&s.word(k_status), 0, k_control_words * sizeof(u32));
             std::memset(a.frontier + s.slot(0), 0, usize{c.width} * sizeof(i32));
-            std::memset(a.frontier_g + s.slot(0), 0, usize{c.width} * sizeof(f64));
-            std::memset(a.frontier_depth + s.slot(0), 0, usize{c.width} * sizeof(i32));
+            if (!m->iw)
+            {
+                std::memset(a.frontier_g + s.slot(0), 0, usize{c.width} * sizeof(f64));
+                std::memset(a.frontier_depth + s.slot(0), 0, usize{c.width} * sizeof(i32));
+            }
 
             const BatchSearchStart& start = from.searches[b];
-            a.task_ids[b] = task_ids[b];
+            a.task_ids[b] = start.instance;
             a.has_goals[b] = from.has_goals;
             std::copy_n(from.goal_pos.data() + usize{b} * W, W, a.goal_pos + usize{b} * W);
             std::copy_n(from.goal_neg.data() + usize{b} * W, W, a.goal_neg + usize{b} * W);
@@ -869,17 +1028,28 @@ void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, Stat
             a.parent[first] = a.index[first] = a.schema[first] = -1;
             std::fill_n(a.binding + first * L, L, -1);
             a.depth[first] = 0;
-            a.g[first] = start.g;
+            if (!m->iw)
+            {
+                a.g[first] = start.g;
+                a.h[first] = 0;
+                a.seq[first] = 0;
+            }
             if (a.path_cost)
                 a.path_cost[first] = start.path_cost;
-            a.h[first] = 0;
-            a.seq[first] = 0;
-            a.table[usize{b} * m->H + (start.hash & (m->H - 1))] = table_slot(start.hash, 0);
+            if (a.table)
+                a.table[usize{b} * m->H + (start.hash & (m->H - 1))] = table_slot(start.hash, 0);
             a.flags[first] = static_cast<u8>(start.flags);
             s.word(k_nodes) = 1;
             s.word(k_goal_node) = static_cast<u32>(start.goal_node);
             s.word(k_status) = start.status;
             s.word(k_pending) = start.pending;
+            s.word(k_reason) = start.reason;
+            if (m->iw)
+            {
+                std::copy_n(s.row(0), W, a.seen + usize{b} * W);
+                if (s.running())
+                    m->select_nodes(s);
+            }
         });
     std::memset(a.batch_control, 0, k_batch_words * sizeof(u32));
     a.count[0] = 0;
@@ -901,7 +1071,7 @@ void HostBatchSearch::advance(const BatchSearchArrays& a)
             {
                 const Impl::Search s{*m, a, b};
                 // a round is finished once it is expanded and valued; one that max_expanded cuts needs no values
-                if (s.running() && s.word(k_frontier_next) == s.word(k_frontier_count) &&
+                if (!m->iw && s.running() && s.word(k_frontier_next) == s.word(k_frontier_count) &&
                     (s.word(k_cut) || s.word(k_pending) >= m->valued_end(s)))
                     m->commit(s, m->selections[t]);
             });
@@ -966,6 +1136,9 @@ void HostBatchSearch::advance(const BatchSearchArrays& a)
     {
         const Impl::Search s{*m, a, b};
         const u32 begin = s.word(k_batch_begin), take = s.word(k_batch_take);
+        // IW: only the successors of the start go into the table (the start is the only node of its first step)
+        const bool table = !m->iw || (c.root_successors && take && a.frontier[s.slot(s.word(k_frontier_next))] == 0);
+        const u64 most = table ? room : k_no_limit;
         u64 rows = 0;
         u32 accepted = 0;
         Failure why = Failure::None;
@@ -976,13 +1149,13 @@ void HostBatchSearch::advance(const BatchSearchArrays& a)
                 why = Failure::Successors;
             if (why != Failure::None || p >= fit)
                 break;
-            if (mine > room && accepted == 0)  // taken alone, see expand_parent
+            if (mine > most && accepted == 0)  // taken alone, see expand_parent
             {
                 why = Failure::Table;
                 accepted = 1;
                 break;
             }
-            if (rows + mine > room)
+            if (rows + mine > most)
                 break;
             rows += mine;
             ++accepted;
@@ -1030,10 +1203,19 @@ void HostBatchSearch::advance(const BatchSearchArrays& a)
                 const Impl::Search s{*m, a, b};
                 const u32 begin = s.word(k_batch_begin), take = s.word(k_batch_take);
                 for (u32 p = begin; p < begin + take && s.running(); ++p)
-                    m->expand_parent(s, p, nullptr);
+                {
+                    if (m->iw)
+                        m->expand_node(s, p);
+                    else
+                        m->expand_parent(s, p, nullptr);
+                }
                 if (s.running() && s.word(k_fail_next))
                     s.fail(static_cast<Failure>(s.word(k_fail_next)));
+                if (m->iw && s.running() && s.word(k_frontier_next) == s.word(k_frontier_count))
+                    m->select_nodes(s);
             });
+    if (m->iw)
+        return m->count_running(a);
 
     // The states that wait for their value, search after search. A round is valued once all its parents are expanded,
     // as the host searches do it: a goal of beam search, a full store and max_expanded end a search before that, so
@@ -1071,6 +1253,8 @@ void HostBatchSearch::advance(const BatchSearchArrays& a)
 
 void HostBatchSearch::supply(const BatchSearchArrays& a, const f32* values, bool overflow)
 {
+    if (m->iw)
+        refuse("an IW lookahead takes no values");
     if (a.batch_control[k_halted])
         return;
     if (overflow)

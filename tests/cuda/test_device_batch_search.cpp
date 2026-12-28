@@ -6,7 +6,9 @@
 //   - every expansion budget, the replaced open-list entries of A* too;
 //   - beam search, GBFS and A* with values of states, of actions and policies, unit and action costs;
 //   - failing values, too few successors, table room, parents and evaluations; goals given as masks;
-//   - tasks whose expansion needs the host (advance_sync); arrays that a search used before; the plans.
+//   - tasks whose expansion needs the host (advance_sync); arrays that a search used before; the plans;
+//   - IW lookaheads: the sequential novelty rule under parallel insertion (steps of many parents whose rows share atoms
+//     that no node has, over random parents and successor capacities), and starts from device memory, invalid ones too.
 
 #include "../cpp/support/distance_rows.hpp"
 #include "mymyr/core/hash.hpp"
@@ -84,12 +86,15 @@ struct Options
     bool bad = false;     // some values are NaN
     bool goals = false;   // goals are given: the atoms of the instance's goal, in another order of the searches
     u32 again = 1;        // how often the searches start in the same arrays
+    bool walk = false;    // IW: later starts are states of the trees of the run before
+    bool on_device = false;  // IW: the starts are read from device memory (DeviceBatchSearch::start)
+    bool invalid = false;    // IW, on_device: some task ids and rows are invalid
 };
 
 /// What the runs of a test did (to check that they cover what they are meant to).
 struct Seen
 {
-    u64 steps = 0, reopened = 0, stale = 0, sync = 0;
+    u64 steps = 0, reopened = 0, stale = 0, sync = 0, nodes = 0, generated = 0;
     std::map<u32, u32> status, reason;
 };
 
@@ -137,12 +142,55 @@ public:
         const cuda::DeviceBuffer dvalues(context(), values.size() * sizeof(f32), context()->stream());
         const cudaStream_t s = context()->stream();
 
+        const bool iw = c.algorithm == bs::Algorithm::Iw;
+        SplitMix64 rng(n + c.parents);
         for (u32 again = 0; again < o.again; ++again)
         {
-            const rl::StateBatchView from{starts.data(), n, W, R, NN};
-            m_host.init(m_a, ids.data(), from, o.goals ? &goals : nullptr);
-            m_device.init(m_d, m_scratch, ids.data(), from, o.goals ? &goals : nullptr, s);
-            ASSERT_NO_FATAL_FAILURE(compare(what + " after init", per_state));
+            if (o.walk && again)
+                for (u32 b = 0; b < n; ++b)  // any node of the search's tree
+                {
+                    const u64 node = rng.bounded(word(b, bs::k_nodes));
+                    std::copy_n(m_a.states + (usize{b} * c.max_states + node) * R, R, starts.data() + usize{b} * R);
+                }
+            std::vector<i32> given = ids;
+            std::vector<u64> rows = starts;
+            if (o.invalid)
+                for (u32 b = 0; b < n; ++b)
+                    switch (rng.bounded(5))
+                    {
+                        case 0: given[b] = -1; break;
+                        case 1: given[b] = static_cast<i32>(m_suite->size() + rng.bounded(3)); break;
+                        case 2: rows[usize{b} * R + W - 1] |= u64{1} << 63; break;  // past the instance's atoms
+                        default: break;
+                    }
+            const rl::StateBatchView from{rows.data(), n, W, R, NN};
+            m_host.init(m_a, given.data(), from, o.goals ? &goals : nullptr,
+                        o.invalid ? rl::Invalid::Mark : rl::Invalid::Throw);
+            const cuda::DeviceBuffer dids(context(), n * sizeof(i32), s), drows(context(), rows.size() * 8, s),
+                dpos(context(), pos.size() * 8, s), dneg(context(), neg.size() * 8, s);
+            if (o.on_device)
+            {
+                copy(dids.data(), given.data(), n * sizeof(i32), cudaMemcpyHostToDevice);
+                copy(drows.data(), rows.data(), rows.size() * 8, cudaMemcpyHostToDevice);
+                copy(dpos.data(), pos.data(), pos.size() * 8, cudaMemcpyHostToDevice);
+                copy(dneg.data(), neg.data(), neg.size() * 8, cudaMemcpyHostToDevice);
+                cuda::searchk::StartRows in;
+                in.task_ids = static_cast<const i32*>(dids.data());
+                in.states = static_cast<const u64*>(drows.data());
+                in.words = W;
+                if (o.goals)
+                {
+                    in.goal_pos = static_cast<const u64*>(dpos.data());
+                    in.goal_neg = static_cast<const u64*>(dneg.data());
+                    in.goal_words = W;
+                }
+                ASSERT_EQ(m_device.start_unsupported(o.goals), "") << what;
+                m_device.start(m_d, m_scratch, in, s);
+                cuda::check(cudaStreamSynchronize(s), "cudaStreamSynchronize");
+            }
+            else
+                m_device.init(m_d, m_scratch, ids.data(), from, o.goals ? &goals : nullptr, s);
+            ASSERT_NO_FATAL_FAILURE(compare(what + " after init " + std::to_string(again), per_state));
             for (u32 step = 0; m_a.batch_control[bs::k_running]; ++step, ++seen.steps)
             {
                 ASSERT_LT(step, 100'000u) << what;
@@ -156,6 +204,8 @@ public:
                 else
                     m_device.advance(m_d, m_scratch, o.goals, s);
                 ASSERT_NO_FATAL_FAILURE(compare(at + " after advance", per_state));
+                if (iw)
+                    continue;
 
                 std::ranges::fill(values, std::numeric_limits<f32>::quiet_NaN());  // past the live rows: never read
                 const u32 rows = static_cast<u32>(m_a.count[0]);
@@ -182,6 +232,8 @@ public:
                 ++seen.reason[word(b, bs::k_reason)];
                 seen.reopened += word(b, bs::k_reopened);
                 seen.stale += word(b, bs::k_stale);
+                seen.nodes += word(b, bs::k_nodes);
+                seen.generated += word(b, bs::k_generated);
             }
             ASSERT_NO_FATAL_FAILURE(compare_paths(what));
         }
@@ -515,4 +567,60 @@ TEST(DeviceBatchSearch, TablesThatWaitForTheHostAndOthersAsTheHost)
                     ASSERT_NO_FATAL_FAILURE(check_pair(k.tasks, c, {.modulus = 9}, seen, k.name));
                 }
     EXPECT_GT(seen.sync, 0u);
+}
+
+TEST(DeviceBatchSearch, LookaheadsKeepTheSequentialNoveltyRuleUnderParallelInsertion)
+{
+    SKIP_WITHOUT_GPU();
+    Seen seen;
+    SplitMix64 rng(5);
+    const std::vector<Domain> tables{
+        {"blocks", instances("blocks", {"probBLOCKS-8-0.pddl", "smedium.pddl"})},
+        {"gripper", instances("gripper", {"p02.pddl"})},
+        {"logistics00", instances("logistics00", {"probLOGISTICS-6-1.pddl"})},
+        {"visitall", instances("visitall", {"test_problem.pddl"})},
+        {"counters", instances("counters", {"p02.pddl"})},
+        {"philosophers", instances("philosophers", {"p03-phil4.pddl"})}};
+    for (const Domain& k : tables)
+        for (const bool root_successors : {true, false})
+            for (u32 round = 0; round < 10; ++round)
+            {
+                const u32 searches = 1 + static_cast<u32>(rng.bounded(40));
+                const u32 max_states = round % 4 == 0 ? 1 + static_cast<u32>(rng.bounded(8))
+                                                      : 2 + static_cast<u32>(rng.bounded(700));
+                rl::BatchSearchConfig c =
+                    config(bs::Algorithm::Iw, 1 + static_cast<u32>(rng.bounded(200)), max_states, searches);
+                c.root_successors = root_successors;
+                // rounds 0 to 4: whole trees in few steps; else parents and successor rows that cut steps anywhere
+                c.parents = round < 5 ? searches * c.width : 1 + static_cast<u32>(rng.bounded(searches * 8));
+                c.successors = round < 3 ? 1u << 16 : 40 + static_cast<u32>(rng.bounded(4000));
+                c.evaluations = 1;
+                c.stop_at_goal = round % 3 != 0;
+                if (round % 5 == 4)
+                    c.max_depth = static_cast<u32>(rng.bounded(5));
+                ASSERT_NO_FATAL_FAILURE(check_pair(
+                    k.tasks, c, {.goals = round % 4 == 1, .again = 3, .walk = true, .on_device = round % 2 == 1},
+                    seen, k.name));
+            }
+    // most generated states are not novel: the steps' rows share their atoms
+    EXPECT_GT(seen.generated, 3 * seen.nodes);
+    EXPECT_GT(seen.status[out_of_states], 0u);
+    EXPECT_GT(seen.status[solved], 0u);
+}
+
+TEST(DeviceBatchSearch, LookaheadsMarkInvalidStartsFromDeviceMemoryAsTheHost)
+{
+    SKIP_WITHOUT_GPU();
+    Seen seen;
+    for (const Domain& k : domains())
+        for (const bool root_successors : {true, false})
+            for (const bool goals : {false, true})
+            {
+                rl::BatchSearchConfig c = config(bs::Algorithm::Iw, 7, 50, 40);
+                c.root_successors = root_successors;
+                c.evaluations = 1;
+                ASSERT_NO_FATAL_FAILURE(check_pair(
+                    k.tasks, c, {.goals = goals, .again = 2, .on_device = true, .invalid = true}, seen, k.name));
+            }
+    EXPECT_GT(seen.reason[static_cast<u32>(bs::Failure::Start)], 0u);
 }

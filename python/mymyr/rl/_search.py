@@ -34,13 +34,13 @@ def _error(message: str) -> ValueError:
     return ValueError(f"mymyr: BatchSearch: {message}")
 
 
-def _whole(value: Any, name: str, least: int, most: int = _MOST) -> int:
+def _whole(value: Any, name: str, least: int, most: int = _MOST, of: str = "BatchSearch") -> int:
     try:
         number = operator.index(value)
     except TypeError:
-        raise TypeError(f"mymyr: BatchSearch: {name} must be an int, not {type(value).__name__}") from None
+        raise TypeError(f"mymyr: {of}: {name} must be an int, not {type(value).__name__}") from None
     if not least <= number <= most:
-        raise _error(f"{name} must be in [{least}, {most}], not {number}")
+        raise ValueError(f"mymyr: {of}: {name} must be in [{least}, {most}], not {number}")
     return number
 
 
@@ -267,6 +267,8 @@ class BatchSearch:
     that gives a row the same value in every batch. ``pool`` (a ``rl.ThreadPool``) runs the searches of a step in
     parallel. An object is used from one thread at a time."""
 
+    _error = staticmethod(_error)  # the ValueError of this class
+
     def __init__(self, table: Any, algorithm: str, *, searches: int = 1024, width: int = 64, max_states: int = 32768,
                  scores: str = "state", weight: float = 1.0, reopen: bool = True, max_expanded: Optional[int] = None,
                  max_depth: Optional[int] = None, costs: str = "auto", observation: Any = None,
@@ -300,7 +302,7 @@ class BatchSearch:
             max_expanded = _whole(max_expanded, "max_expanded", 0, 2**63 - 1)
         if not isinstance(table, (rl.TaskSuite, rl.TaskTable)):
             table = rl.as_table(table)
-        options = (weight, bool(reopen), max_expanded, max_depth, costs == "unit")
+        options = (weight, bool(reopen), max_expanded, max_depth, costs == "unit", True, True)
         if parents is None:
             parents = self._fit_parents(table, algorithm, scores, searches, width, max_states,
                                         min(searches * width, _PARENTS), options)
@@ -325,13 +327,18 @@ class BatchSearch:
         self._rows = evaluations if scores == "state" else parents  # the rows of a batch
         arguments = (table, algorithm, scores, searches, width, max_states, parents, successors, evaluations,
                      *options)
+        self._setup(arguments, pool, observation, obs_capacities)
+
+    def _setup(self, arguments: tuple, pool: Any, observation: Any, obs_capacities: Any) -> None:
+        """The engine, its arrays and the domains' parts, from checked options (the arguments of the engine)."""
+        table = arguments[0]
         self._make_engine(arguments, pool)
         self._domains = self._domain_parts(table, observation)
         self._default_capacities(obs_capacities)
         self._allocate()
         self._parts: list[_Part] = []  # the domains that the current searches have instances of
-        self._order = np.arange(searches)  # the search of each place in the arrays
-        self._places = np.arange(searches)  # and the place of each search
+        self._order = np.arange(self.searches)  # the search of each place in the arrays
+        self._places = np.arange(self.searches)  # and the place of each search
         self._has_goals = False
         self._generation = 0
         self._lock = threading.Lock()
@@ -450,7 +457,7 @@ class BatchSearch:
     @contextlib.contextmanager
     def _exclusive(self):
         if not self._lock.acquire(blocking=False):
-            raise _error("the object is in use (by another thread, or by the function of a step)")
+            raise self._error("the object is in use (by another thread, or by the function of a step)")
         try:
             yield
         finally:
@@ -467,29 +474,30 @@ class BatchSearch:
         B = self.searches
         if task_ids is None:
             if len(self.table) != 1:
-                raise _error(f"a table of {len(self.table)} instances needs task_ids, one per search")
+                raise self._error(f"a table of {len(self.table)} instances needs task_ids, one per search")
             ids = np.zeros(B, np.int32)
         else:
             ids = np.asarray(task_ids)
             if ids.shape != (B,) or ids.dtype.kind not in "iu":
-                raise _error(f"task_ids must be integers [{B}], one per search, not {ids.dtype} {list(ids.shape)}")
+                raise self._error(f"task_ids must be integers [{B}], one per search, not {ids.dtype} "
+                                  f"{list(ids.shape)}")
             bad = np.flatnonzero((ids < 0) | (ids >= len(self.table)))
             if len(bad):
-                raise _error(f"task id {int(ids[bad[0]])} of search {int(bad[0])} is outside the table's "
-                             f"{len(self.table)} instances")
+                raise self._error(f"task id {int(ids[bad[0]])} of search {int(bad[0])} is outside the table's "
+                                  f"{len(self.table)} instances")
             ids = ids.astype(np.int32)
         if states is not None:
             if not isinstance(states, (list, tuple)):
                 states = np.asarray(states)
             if len(states) != B:
-                raise _error(f"states must have one row per search, {B}, not {len(states)}")
+                raise self._error(f"states must have one row per search, {B}, not {len(states)}")
         if goals is not None:
             if not isinstance(goals, (list, tuple)) or len(goals) != 2:
-                raise _error("goals must be a pair (goal_pos, goal_neg) of masks over the fluent atoms")
+                raise self._error("goals must be a pair (goal_pos, goal_neg) of masks over the fluent atoms")
             goals = tuple(np.asarray(g) for g in goals)
             for g in goals:
                 if g.ndim != 2 or len(g) != B:
-                    raise _error(f"each goal mask must be [{B}, words], not {list(g.shape)}")
+                    raise self._error(f"each goal mask must be [{B}, words], not {list(g.shape)}")
 
         suite = isinstance(self.table, TaskSuite)
         domain = np.asarray(self.table.domain_of, np.int64)[ids] if suite else np.zeros(B, np.int64)
@@ -524,7 +532,7 @@ class BatchSearch:
 
     def _started(self) -> None:
         if not self._parts:
-            raise _error("no searches were started: call reset or run first")
+            raise self._error("no searches were started: call reset or run first")
 
     @property
     def running(self) -> int:
@@ -561,12 +569,12 @@ class BatchSearch:
         self._engine.supply(part.arrays, np.array(values.reshape(size), np.float32), False)
 
     def _domain_rows(self, part: _Part, rows: np.ndarray) -> np.ndarray:
-        """The rows of the suite's width as rows of the domain's table."""
-        suite_words = rows.shape[1] - self.table.numeric_words
+        """The rows [..., R] of the suite's width as rows of the domain's table."""
+        suite_words = rows.shape[-1] - self.table.numeric_words
         words, numeric = part.table.words, part.table.numeric_words
         if words == suite_words and numeric == self.table.numeric_words:
             return _readonly(rows)
-        return _readonly(np.concatenate([rows[:, :words], rows[:, suite_words:suite_words + numeric]], axis=1))
+        return _readonly(np.concatenate([rows[..., :words], rows[..., suite_words:suite_words + numeric]], axis=-1))
 
     def _batch(self, part: _Part) -> Optional[SearchBatch]:
         """The batch of the part's step; None when its observation did not fit (part.halted says why)."""

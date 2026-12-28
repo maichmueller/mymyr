@@ -53,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -327,15 +328,20 @@ InitArgs init_args(const ffi::RemainingArgs& ops)
     return out;
 }
 
-/// Starts the searches of `args`, whose arrays are in host memory, through init(ids, starts, masks).
+[[nodiscard]] bool lookahead(const SearchEntry& e) { return e.host->config().algorithm == bs::Algorithm::Iw; }
+
+/// Starts the searches of `args`, whose arrays are in host memory, through init(ids, starts, masks). With `marks` (IW)
+/// an unknown task id is left to init, which marks the search.
 template<class Init>
 void with_start_views(const rl::TaskSuite& suite, u32 domain, const InitArgs& args, const void* ids_data,
-                      const void* states, const void* pos, const void* neg, Init&& init)
+                      const void* states, const void* pos, const void* neg, bool marks, Init&& init)
 {
     const u32 n = args.searches;
     const i32* ids = static_cast<const i32*>(ids_data);
     for (u32 b = 0; b < n; ++b)
     {
+        if (marks && (ids[b] < 0 || ids[b] >= static_cast<i64>(suite.size())))
+            continue;
         if (ids[b] < 0 || ids[b] >= static_cast<i64>(suite.size()))
             fail("task id " + std::to_string(ids[b]) + " is outside the " + suite.noun() + "'s " +
                  std::to_string(suite.size()) + " instances");
@@ -357,7 +363,8 @@ void with_start_views(const rl::TaskSuite& suite, u32 domain, const InitArgs& ar
     {
         initial.resize(usize{n} * (W + NN));
         for (u32 b = 0; b < n; ++b)
-            suite.initial_row(static_cast<u32>(ids[b]), initial.data() + usize{b} * (W + NN), W, NN);
+            if (ids[b] >= 0 && ids[b] < static_cast<i64>(suite.size()))
+                suite.initial_row(static_cast<u32>(ids[b]), initial.data() + usize{b} * (W + NN), W, NN);
         starts.data = initial.data();
     }
     rl::RowGoalMasks masks;
@@ -475,10 +482,15 @@ ffi::Error search_init_cpu(CpuSearchCall* call, ffi::Dictionary, ffi::RemainingA
             }
             std::lock_guard lock(e.host_mutex);
             ++e.cpu_calls;
+            // an IW search marks an invalid start, as on CUDA, where the call cannot read it
+            const bool marks = lookahead(e);
             with_start_views(*e.host->suite(), call->domain, args, args.ids, args.states.untyped_data(),
-                             args.pos.untyped_data(), args.neg.untyped_data(),
+                             args.pos.untyped_data(), args.neg.untyped_data(), marks,
                              [&](const i32* ids, rl::StateBatchView starts, const rl::RowGoalMasks* masks)
-                             { e.host->init(a, ids, starts, masks); });
+                             {
+                                 e.host->init(a, ids, starts, masks,
+                                              marks ? rl::Invalid::Mark : rl::Invalid::Throw);
+                             });
         });
 }
 
@@ -707,6 +719,38 @@ ffi::Error search_paths_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call,
         });
 }
 
+/// The starts of IW searches from the call's device buffers (the arrays are zero): the call waits for nothing.
+void start_on_device(SearchEntry& e, SearchEntry::Device& d, CudaSearchCall& call, const InitArgs& args,
+                     const DeviceArrays& x, cudaStream_t st)
+{
+    const rl::TaskSuite& suite = *e.host->suite();
+    const u32 NN = suite.numeric_words();
+    cuda::searchk::StartRows from;
+    from.task_ids = args.ids;
+    if (args.states.element_count())
+    {
+        const u32 row = static_cast<u32>(args.states.dimensions()[1] / 2);
+        if (row < NN || row > suite.words() + NN)
+            fail("'states' must have at most the table's " + std::to_string(suite.words()) + " atom words and its " +
+                 std::to_string(NN) + " numeric words per row");
+        from.states = static_cast<const u64*>(args.states.untyped_data());
+        from.words = row - NN;
+    }
+    if (args.pos.element_count())
+    {
+        if (args.pos.dimensions()[1] != args.neg.dimensions()[1])
+            fail("'goal_pos' and 'goal_neg' must have the same words per row");
+        from.goal_pos = static_cast<const u64*>(args.pos.untyped_data());
+        from.goal_neg = static_cast<const u64*>(args.neg.untyped_data());
+        from.goal_words = static_cast<u32>(args.pos.dimensions()[1] / 2);
+    }
+    std::lock_guard lock(d.mutex);
+    ++e.cuda_calls;
+    Engine& shared = *d.engines.at(call.domain);
+    const EndOfCall<cuda::DeviceBatchSearch> end{&shared, st};
+    shared.tables->start(x.a, x.d, from, st);
+}
+
 /// The inputs are copied to the host, where the start states are computed: the call waits.
 ffi::Error search_init_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, ffi::Dictionary,
                             ffi::RemainingArgs ops, ffi::RemainingRets rets)
@@ -714,8 +758,10 @@ ffi::Error search_init_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, 
     return guarded(
         [&]
         {
-            const cuda::WaitScope scope("BatchSearch.init", "the start states");
             SearchEntry& e = *call->entry;
+            std::optional<cuda::WaitScope> scope;
+            if (!lookahead(e))
+                scope.emplace("BatchSearch.init", "the start states");
             const auto d = e.device(ordinal);
             const cuda::DeviceGuard guard(ordinal);
             const InitArgs args = init_args(ops);
@@ -740,6 +786,11 @@ ffi::Error search_init_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, 
                 else
                     (void)cuda::DeviceBatchSearch::assign_scratch(x.d, s.name, out.untyped_data());
             }
+            const bool goals = args.pos.element_count() != 0;
+            if (lookahead(e) && d->engines.at(call->domain)->tables->start_unsupported(goals).empty())
+                return start_on_device(e, *d, *call, args, x, st);
+            if (!scope)  // the goals of an IW start that the device does not evaluate
+                scope.emplace("BatchSearch.init", "the start states");
             // the inputs in host memory, in u64 words
             const auto words = [](const ffi::AnyBuffer& b) { return (b.size_bytes() + 7) / 8; };
             ffi::AnyBuffer ids_buffer = operand(ops, 0);
@@ -764,6 +815,7 @@ ffi::Error search_init_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, 
             const EndOfCall<cuda::DeviceBatchSearch> end{&shared, st};
             cuda::DeviceBatchSearch& engine = *shared.tables;
             with_start_views(*e.host->suite(), call->domain, args, ids.data(), states.data(), pos.data(), neg.data(),
+                             false,
                              [&](const i32* task_ids, rl::StateBatchView starts, const rl::RowGoalMasks* masks)
                              { engine.init(x.a, x.d, task_ids, starts, masks, st); });
         });

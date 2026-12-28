@@ -21,6 +21,7 @@ struct Config
     u32 algorithm = 0, scores = 0;                 // rl::batch_search::Algorithm, Scores
     u32 reopen = 1, stale = 0, path_costs = 0, unit_costs = 0;
     u32 cheaper = 0;  // policy with costs: the searches keep `cheaper`
+    u32 root_successors = 0, stop_at_goal = 0;  // IW
     u32 max_depth = ~u32{0};
     u64 H = 0;  // slots of the table of one search
     u64 max_expanded = ~u64{0};
@@ -33,6 +34,7 @@ struct Tables
     const u64* initial_rows = nullptr;  // [I, R]
     const i32* local_ids = nullptr;     // [I]: the instance's number in its domain
     costs::Program program{};           // the action costs of the domain (unused with unit_costs)
+    const u8* bits = nullptr;           // [I], IW: 1 of an instance of the domain, +2 with a goal that never holds
     u32 instances = 0;
 };
 
@@ -90,6 +92,11 @@ struct Scratch
     u32* arg = nullptr;           // [M]: and the first row that has it
     i32* ids = nullptr;           // [P]: the parents' instances as their domain numbers them
     u32* status = nullptr;        // [1]: the expansion's status
+    u32* atoms = nullptr;         // [B, 64 W], IW: ~r of the first row r of the step with an atom that no node has
+    u8* holds = nullptr;          // [B], IW: the start satisfies its goal
+    u8* invalid = nullptr;        // [B], IW: the start's instance is unknown
+    u8* row_status = nullptr;     // [B], IW: the status of the start row (rl::RowStatus)
+    u8* goals = nullptr;          // IW: the scratch of the goals' evaluation (RowGoals::Scratch)
     void* scan = nullptr;         // cub::DeviceScan's temporary storage
     u64 scan_bytes = 0;
 };
@@ -127,13 +134,32 @@ struct Starts
     const i32* goal_node = nullptr; // [S]
     const u32* pending = nullptr;   // [S]
     const u32* flags = nullptr;     // [S]
+    const u32* reason = nullptr;    // [S]
     u32 has_goals = 0;
+};
+
+/// The starts of IW lookaheads in device memory (null states: the initial states; null masks: the instances' goals).
+struct StartRows
+{
+    const i32* task_ids = nullptr;  // [S] (null: instance 0)
+    const u64* states = nullptr;    // [S, words + the suite's numeric words]
+    u32 words = 0;                  // atom words of a row
+    const u64* goal_pos = nullptr;  // [S, goal_words]
+    const u64* goal_neg = nullptr;
+    u32 goal_words = 0;
 };
 
 /// The bytes of cub::DeviceScan's temporary storage for `n` elements.
 [[nodiscard]] u64 scan_bytes(u64 n);
 
 cudaError_t launch_init(const Args& x, const Starts& from, cudaStream_t s);
+
+// IW from start states in device memory, in this order, with the goals of the starts (RowGoals, into d.holds and
+// d.row_status) between the two
+/// Clears the searches and writes their start rows, task ids and goal masks.
+cudaError_t launch_iw_rows(const Args& x, const StartRows& from, cudaStream_t s);
+/// The searches of those rows, with their first selection.
+cudaError_t launch_iw_start(const Args& x, bool has_goals, cudaStream_t s);
 
 // advance, in this order
 cudaError_t launch_begin(const Args& x, cudaStream_t s);
@@ -150,6 +176,8 @@ cudaError_t launch_action_batch(const Args& x, cudaStream_t s);
 /// Inserts the successors of the accepted parents (`values`: of the rows, null for state scores) and ends the searches
 /// that they end.
 cudaError_t launch_apply(const Args& x, const f32* values, cudaStream_t s);
+/// IW: inserts the successors of the accepted parents, ends the searches that they end and selects the next parents.
+cudaError_t launch_iw_apply(const Args& x, cudaStream_t s);
 /// State scores: the batch of the states that wait for their value.
 cudaError_t launch_collect(const Args& x, cudaStream_t s);
 cudaError_t launch_count_running(const Args& x, cudaStream_t s);

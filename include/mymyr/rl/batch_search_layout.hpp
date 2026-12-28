@@ -16,6 +16,8 @@ enum class Algorithm : u8
     Beam,
     Gbfs,
     Astar,
+    Iw,  // width-1 lookahead (rl.IwLookahead): nodes are expanded in the order of their numbers and only novel
+         // successors become nodes
 };
 enum class Scores : u8
 {
@@ -35,12 +37,13 @@ enum Control : u32
     k_nodes,           // stored states; node 0 is the start
     k_frontier_count,  // states of the round
     k_frontier_next,   // the first of them that is not expanded yet
-    k_pending,         // nodes [pending, nodes) wait for their value (state scores; valued once the round is expanded)
+    k_pending,         // nodes [pending, nodes) wait for their value (state scores; valued once the round is expanded);
+                       // IW: the first node that is not popped
     k_expanded,
     k_generated,
     k_evaluations,
     k_reopened,
-    k_goal_node,     // i32: the goal node, -1 without one
+    k_goal_node,     // i32: the goal node, -1 without one; IW: the first node that satisfies the goal
     k_cut,           // max_expanded ends the search after this round
     k_batch_take,    // the parents of the search that this step expands
     k_batch_begin,   // their first row in the expansion batch
@@ -68,11 +71,16 @@ enum class Failure : u32
     Successors,    // a state with more than `successors` successors
     Table,         // a state with more successors than the table has room for, which did not fill the store
     NegativeCost,  // A*: a transition lowered g
+    Start,         // IW: a start state, task id or goal mask that the instance does not have (inputs read on a device
+                   // or under jax.jit, which a call cannot refuse)
 };
 
 /// The bits of a node's flags (the low two: its state in the search).
 inline constexpr u8 k_new = 0, k_open = 1, k_closed = 2, k_dead_end = 3, k_status_mask = 3;
 inline constexpr u8 k_goal_flag = 4, k_evaluated = 8, k_candidate = 16;
+
+/// The bits of a node's flags in an IW lookahead: those of search::TreeNodeFlag.
+inline constexpr u8 k_node_expanded = 1, k_node_goal = 2, k_node_skipped = 4;
 
 /// Slots of the table of one search: the least power of two that is at least max(2 * max_states, max_states + 4096).
 /// A step takes at most slots - max_states successor rows of one search, so an insertion always finds a slot; of a
@@ -162,6 +170,9 @@ struct BatchSearchArrays
     u64* goal_pos = nullptr;        // [B, W]: the goal masks, with goals given to init
     u64* goal_neg = nullptr;        // [B, W]
     u32* has_goals = nullptr;       // [B]: 1 with goals given to init
+    // IW
+    u64* seen = nullptr;    // [B, W]: the atoms of the nodes
+    u8* pruned = nullptr;   // [B, N], with root_successors: 1 for a successor of the start that is not novel
     // A* with max_expanded: the open-list entries that a cheaper path replaced and no selection has passed yet, which
     // still count against the budget. At most N are kept: of the kept ones and a further one, the entry with the
     // largest g is given up (the further one unless its g is smaller; among kept ones of that g, the first in the

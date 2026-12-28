@@ -5,6 +5,7 @@
 // would link. Compiled by nvcc as C++23 without fused multiply-add.
 
 #include "mymyr/cuda/batch_search_kernels.hpp"
+#include "mymyr/rl/row_status.hpp"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/block/block_reduce.cuh>
@@ -65,6 +66,16 @@ __device__ __forceinline__ void copy_words(u64* to, const u64* from, u32 n)
         to[w] = from[w];
 }
 
+__device__ __forceinline__ bool lookahead(const Args& x) { return x.c.algorithm == static_cast<u32>(bs::Algorithm::Iw); }
+
+/// Whether the rows of the parents that search b expands next go into its table, which then bounds them (IW: only
+/// those of the start, which is alone in its step).
+__device__ __forceinline__ bool into_table(const Args& x, u32 b, const u32* c)
+{
+    return !lookahead(x) ||
+           (x.c.root_successors && x.a.frontier[u64{b} * x.c.K + c[bs::k_frontier_next]] == 0);
+}
+
 // ------------------------------------------------------------------------------------------------ init
 
 __global__ void k_init(Args x, Starts from)
@@ -88,16 +99,21 @@ __global__ void k_init(Args x, Starts from)
             for (u32 l = 0; l < L; ++l)
                 x.a.binding[n * L + l] = 0;
             x.a.depth[n] = 0;
-            x.a.g[n] = 0;
-            x.a.h[n] = 0;
-            x.a.seq[n] = 0;
+            if (!lookahead(x))
+            {
+                x.a.g[n] = 0;
+                x.a.h[n] = 0;
+                x.a.seq[n] = 0;
+            }
+            else if (x.c.root_successors)
+                x.a.pruned[n] = 0;
             x.a.flags[n] = 0;
             if (x.c.path_costs)
                 x.a.path_cost[n] = 0;
             if (x.c.cheaper)
                 x.a.cheaper[n] = 0;
         }
-        for (u64 i = t; i < x.c.H; i += k_block)
+        for (u64 i = t; x.a.table && i < x.c.H; i += k_block)
             x.a.table[u64{b} * x.c.H + i] = 0;
         if (x.c.stale)
             for (u64 i = t; i < N; i += k_block)
@@ -107,11 +123,17 @@ __global__ void k_init(Args x, Starts from)
                 x.a.stale_node[first + i] = 0;
             }
     }
+    if (lookahead(x))  // the parents of the nodes that are not stored are -1
+        for (u64 i = t; i < (used ? used : N); i += k_block)
+            x.a.parent[first + i] = -1;
     for (u32 k = t; k < K; k += k_block)
     {
         x.a.frontier[u64{b} * K + k] = 0;
-        x.a.frontier_g[u64{b} * K + k] = 0;
-        x.a.frontier_depth[u64{b} * K + k] = 0;
+        if (!lookahead(x))
+        {
+            x.a.frontier_g[u64{b} * K + k] = 0;
+            x.a.frontier_depth[u64{b} * K + k] = 0;
+        }
     }
     for (u32 w = t; w < W; w += k_block)
     {
@@ -130,17 +152,24 @@ __global__ void k_init(Args x, Starts from)
     for (u32 l = 0; l < L; ++l)
         x.a.binding[first * L + l] = -1;
     x.a.depth[first] = 0;
-    x.a.g[first] = from.g[b];
+    if (!lookahead(x))
+    {
+        x.a.g[first] = from.g[b];
+        x.a.h[first] = 0;
+        x.a.seq[first] = 0;
+    }
+    else
+        copy_words(x.a.seen + u64{b} * W, from.rows + u64{b} * R, W);
     if (x.c.path_costs)
         x.a.path_cost[first] = from.path_cost[b];
-    x.a.h[first] = 0;
-    x.a.seq[first] = 0;
-    x.a.table[u64{b} * x.c.H + (from.hash[b] & (x.c.H - 1))] = bs::table_slot(from.hash[b], 0);
+    if (x.a.table)
+        x.a.table[u64{b} * x.c.H + (from.hash[b] & (x.c.H - 1))] = bs::table_slot(from.hash[b], 0);
     x.a.flags[first] = static_cast<u8>(from.flags[b]);
     c[bs::k_nodes] = 1;
     c[bs::k_goal_node] = static_cast<u32>(from.goal_node[b]);
     c[bs::k_status] = from.status[b];
     c[bs::k_pending] = from.pending[b];
+    c[bs::k_reason] = from.reason[b];
 }
 
 __global__ void k_init_set(Args x)
@@ -664,11 +693,12 @@ __global__ void k_accept(Args x)
         u32* c = control(x, static_cast<u32>(b));
         const u32 begin = c[bs::k_batch_begin], take = c[bs::k_batch_take];
         const i64 first = take ? i64{offset_of(offsets, begin + 1)} - offset_of(offsets, begin) : 0;
+        const i64 most = take && into_table(x, static_cast<u32>(b), c) ? room : i64{1} << 40;
         u32 accepted = 0;
         bs::Failure why = bs::Failure::None;
         if (take && begin == 0 && first > static_cast<i64>(x.c.M))
             why = bs::Failure::Successors;
-        else if (take && begin < fit && first > room)  // taken alone: its first rows can still fill the store
+        else if (take && begin < fit && first > most)  // taken alone: its first rows can still fill the store
         {
             why = bs::Failure::Table;
             accepted = 1;
@@ -676,7 +706,7 @@ __global__ void k_accept(Args x)
         else if (take)
         {
             const u32 end = begin + take < fit ? begin + take : fit;
-            accepted = begin < end ? fitting(offsets, begin, end, offset_of(offsets, begin) + room) : 0;
+            accepted = begin < end ? fitting(offsets, begin, end, offset_of(offsets, begin) + most) : 0;
         }
         c[bs::k_batch_take] = accepted;
         if (why != bs::Failure::None)
@@ -755,7 +785,8 @@ __global__ void k_apply_search(Args x)
         if (st.active)
         {
             st.first = static_cast<u32>(x.a.offsets[st.begin]);
-            const u64 all = static_cast<u32>(x.a.offsets[st.begin + st.take]), most = st.first + (x.c.H - x.c.N);
+            const u64 all = static_cast<u32>(x.a.offsets[st.begin + st.take]);
+            const u64 most = into_table(x, static_cast<u32>(b), c) ? st.first + (x.c.H - x.c.N) : all;
             st.end = static_cast<u32>(all < most ? all : most);
             st.stop = st.first;
             st.nodes0 = c[bs::k_nodes];
@@ -784,15 +815,57 @@ __device__ __forceinline__ u64 frontier_at(const Args& x, u32 b, u32 p)
     return u64{b} * x.c.K + control(x, b)[bs::k_frontier_next] + (p - x.d.steps[b].begin);
 }
 
-/// The values of the rows of the accepted parents, g through each row, and its state in its search's table: a stored
-/// node, or the first row of this step with that state.
+/// The state of row r in the table of search b (d.slot): a stored node, or the first row of this step with that state.
+__device__ __forceinline__ void insert_row(const Args& x, u32 b, u64 r)
+{
+    const u32 R = x.c.R;
+    const u64* row = x.a.succ + r * R;
+    const u64 h = bs::row_hash(row, R), tag = h & k_tag, mine = tag | k_pending_ref | r;
+    unsigned long long* table = reinterpret_cast<unsigned long long*>(x.a.table + u64{b} * x.c.H);
+    for (u64 j = h & (x.c.H - 1);; j = (j + 1) & (x.c.H - 1))
+    {
+        u64 s = __ldcg(table + j);
+        if (s == 0)
+        {
+            s = atomicCAS(table + j, 0ull, static_cast<unsigned long long>(mine));
+            if (s == 0)
+            {
+                x.d.slot[r] = static_cast<u32>(j);
+                break;
+            }
+        }
+        if ((s & k_tag) != tag)
+            continue;
+        const u32 ref = static_cast<u32>(s);
+        const u64* other = ref & k_pending_ref ? x.a.succ + u64{ref & ~k_pending_ref} * R
+                                               : x.a.states + (u64{b} * x.c.N + ref - 1) * R;
+        u64 differ = 0;
+        for (u32 w = 0; w < R; ++w)
+            differ |= row[w] ^ other[w];
+        if (differ)
+            continue;
+        // a slot of pending rows only ever changes to a smaller row of the same state
+        if (ref & k_pending_ref)
+            atomicMin(table + j, static_cast<unsigned long long>(mine));
+        x.d.slot[r] = static_cast<u32>(j);
+        break;
+    }
+}
+
+/// Whether row r is the first row of this step with its state, which is not stored (after insert_row of every row).
+__device__ __forceinline__ bool first_of_state(const Args& x, u32 b, u64 r)
+{
+    return static_cast<u32>(x.a.table[u64{b} * x.c.H + x.d.slot[r]]) == (k_pending_ref | static_cast<u32>(r));
+}
+
+/// The values of the rows of the accepted parents, g through each row, and its state in its search's table (insert_row).
 __global__ void k_rows_in(Args x, const f32* values)
 {
     if (halted(x))
         return;
     const bool policy = x.c.scores == static_cast<u32>(bs::Scores::Policy);
     const bool astar = x.c.algorithm == static_cast<u32>(bs::Algorithm::Astar);
-    const u32 R = x.c.R, L = x.c.L, total = x.d.words[k_total];
+    const u32 L = x.c.L, total = x.d.words[k_total];
     MYMYR_FOR_ITEMS(r, total)
     {
         const u32 p = static_cast<u32>(x.a.succ_parent[r]);
@@ -832,37 +905,7 @@ __global__ void k_rows_in(Args x, const f32* values)
         if (astar && g < gp)
             atomicMin(&st.neg, static_cast<u32>(r));
 
-        const u64* row = x.a.succ + r * R;
-        const u64 h = bs::row_hash(row, R), tag = h & k_tag, mine = tag | k_pending_ref | r;
-        unsigned long long* table = reinterpret_cast<unsigned long long*>(x.a.table + u64{b} * x.c.H);
-        for (u64 j = h & (x.c.H - 1);; j = (j + 1) & (x.c.H - 1))
-        {
-            u64 s = __ldcg(table + j);
-            if (s == 0)
-            {
-                s = atomicCAS(table + j, 0ull, static_cast<unsigned long long>(mine));
-                if (s == 0)
-                {
-                    x.d.slot[r] = static_cast<u32>(j);
-                    break;
-                }
-            }
-            if ((s & k_tag) != tag)
-                continue;
-            const u32 ref = static_cast<u32>(s);
-            const u64* other = ref & k_pending_ref ? x.a.succ + u64{ref & ~k_pending_ref} * R
-                                                   : x.a.states + (u64{b} * x.c.N + ref - 1) * R;
-            u64 differ = 0;
-            for (u32 w = 0; w < R; ++w)
-                differ |= row[w] ^ other[w];
-            if (differ)
-                continue;
-            // a slot of pending rows only ever changes to a smaller row of the same state
-            if (ref & k_pending_ref)
-                atomicMin(table + j, static_cast<unsigned long long>(mine));
-            x.d.slot[r] = static_cast<u32>(j);
-            break;
-        }
+        insert_row(x, b, r);
     }
 }
 
@@ -888,8 +931,7 @@ __global__ void k_winners(Args x)
         u32 p, b, winner = 0;
         if (!stop && row_of(x, r, p, b))
         {
-            const u64 s = x.a.table[u64{b} * x.c.H + x.d.slot[r]];
-            winner = static_cast<u32>(s) == (k_pending_ref | static_cast<u32>(r));
+            winner = first_of_state(x, b, r);
             if (winner)
                 x.d.goal[r] = is_goal(x, b, r);
         }
@@ -905,9 +947,9 @@ __global__ void k_events(Args x)
         SearchStep& st = x.d.steps[b];
         if (!st.active)
             continue;
-        if (st.nodes0 < x.c.N)
+        if (st.nodes0 < x.c.N || lookahead(x))  // IW with max_nodes=1: the first successor that would be a node
         {
-            const u32 need = x.c.N - st.nodes0, before = x.d.rank[st.first];
+            const u32 need = st.nodes0 < x.c.N ? x.c.N - st.nodes0 : 1, before = x.d.rank[st.first];
             if (x.d.rank[st.end] - before >= need)
             {
                 u32 from = st.first, to = st.end;  // the first r with rank[r + 1] - before >= need
@@ -925,6 +967,8 @@ __global__ void k_events(Args x)
         const u32 bad = st.bad == k_none ? k_none : static_cast<u32>(x.a.offsets[st.bad]);
         u32 limit = bad < st.neg ? bad : st.neg;
         st.limit = limit < st.full ? limit : st.full;
+        if (lookahead(x) && st.full != k_none)  // IW: the node that fills the tree may be its goal node
+            st.limit = st.full + 1;
     }
 }
 
@@ -1406,6 +1450,332 @@ __global__ void k_end_step(Args x)
     }
 }
 
+// ------------------------------------------------------------------------------------------------ IW lookahead
+
+__device__ __forceinline__ bool expandable(const Args& x, u64 n)
+{
+    return !(x.c.root_successors && x.a.pruned[n]) && static_cast<u32>(x.a.depth[n]) < x.c.max_depth;
+}
+
+/// The searches of start rows in device memory: cleared, and node 0, the task id and the goal masks written; d.invalid
+/// marks an unknown instance (the goals' evaluation then adds the status of the row).
+__global__ void k_iw_rows(Args x, StartRows from)
+{
+    const u32 b = blockIdx.x, t = threadIdx.x;
+    u32* c = control(x, b);
+    const u32 N = x.c.N, R = x.c.R, L = x.c.L, K = x.c.K, W = x.c.W;
+    const u64 first = u64{b} * N;
+    const u32 used = c[bs::k_nodes];
+    __syncthreads();
+    // (the arrays of a first call may hold anything)
+    for (u64 i = t; i < (used ? used : N); i += k_block)
+    {
+        const u64 n = first + i;
+        for (u32 w = 0; w < R; ++w)
+            x.a.states[n * R + w] = 0;
+        x.a.parent[n] = -1;
+        x.a.index[n] = 0;
+        x.a.schema[n] = 0;
+        for (u32 l = 0; l < L; ++l)
+            x.a.binding[n * L + l] = 0;
+        x.a.depth[n] = 0;
+        x.a.flags[n] = 0;
+        if (x.c.root_successors)
+            x.a.pruned[n] = 0;
+    }
+    if (used && x.c.root_successors)
+        for (u64 i = t; i < x.c.H; i += k_block)
+            x.a.table[u64{b} * x.c.H + i] = 0;
+    for (u32 k = t; k < K; k += k_block)
+        x.a.frontier[u64{b} * K + k] = 0;
+    for (u32 w = t; w < W; w += k_block)
+    {
+        const bool given = from.goal_pos && w < from.goal_words;
+        x.a.goal_pos[u64{b} * W + w] = given ? from.goal_pos[u64{b} * from.goal_words + w] : 0;
+        x.a.goal_neg[u64{b} * W + w] = given ? from.goal_neg[u64{b} * from.goal_words + w] : 0;
+    }
+    __syncthreads();
+    if (t != 0)
+        return;
+    const i32 id = from.task_ids ? from.task_ids[b] : 0;
+    const bool known = id >= 0 && static_cast<u32>(id) < x.t.instances && x.t.bits[id];
+    const u32 instance = known ? static_cast<u32>(id) : x.a.pad_instance;
+    x.a.task_ids[b] = static_cast<i32>(instance);
+    x.d.invalid[b] = known ? 0 : rl::k_row_task_id;
+    u64* root = x.a.states + first * R;
+    if (!known || !from.states)
+        copy_words(root, x.t.initial_rows + u64{instance} * R, R);
+    else
+    {
+        const u64* row = from.states + u64{b} * (from.words + x.c.NN);
+        for (u32 w = 0; w < W; ++w)
+            root[w] = w < from.words ? row[w] : 0;
+        for (u32 w = 0; w < x.c.NN; ++w)
+            root[W + w] = row[from.words + w];
+    }
+}
+
+/// The searches of the rows of k_iw_rows: node 0 and the control words. d.holds: the start satisfies its goal;
+/// `status`: the status of its row (rl::RowStatus).
+__global__ void k_iw_root(Args x, u32 has_goals, const u8* status)
+{
+    const u32 N = x.c.N, R = x.c.R, L = x.c.L, W = x.c.W;
+    MYMYR_FOR_ITEMS(b, x.a.searches)
+    {
+        u32* c = control(x, static_cast<u32>(b));
+        const u64 first = b * N;
+        const bool invalid = x.d.invalid[b] || status[b];
+        u64* root = x.a.states + first * R;
+        if (invalid)
+        {
+            x.a.task_ids[b] = static_cast<i32>(x.a.pad_instance);
+            copy_words(root, x.t.initial_rows + u64{x.a.pad_instance} * R, R);
+            for (u32 w = 0; w < W; ++w)
+                x.a.goal_pos[b * W + w] = x.a.goal_neg[b * W + w] = 0;
+        }
+        const u32 task = static_cast<u32>(x.a.task_ids[b]);
+        const bool unsatisfiable = !has_goals && (x.t.bits[task] & 2);
+        const bool goal = !invalid && x.d.holds[b] && !unsatisfiable;
+        x.a.has_goals[b] = has_goals;
+        for (u32 w = 0; w < bs::k_control_words; ++w)
+            c[w] = 0;
+        c[bs::k_nodes] = 1;
+        c[bs::k_goal_node] = static_cast<u32>(goal ? 0 : -1);
+        if (invalid)
+        {
+            c[bs::k_status] = bs::status_code(SearchStatus::Failed);
+            c[bs::k_reason] = static_cast<u32>(bs::Failure::Start);
+        }
+        else if (unsatisfiable && x.c.stop_at_goal)
+            c[bs::k_status] = bs::status_code(SearchStatus::Unsolvable);
+        x.a.parent[first] = x.a.index[first] = x.a.schema[first] = -1;
+        for (u32 l = 0; l < L; ++l)
+            x.a.binding[first * L + l] = -1;
+        x.a.depth[first] = 0;
+        x.a.flags[first] = goal ? bs::k_node_goal : u8{0};
+        if (x.c.root_successors)
+        {
+            x.a.pruned[first] = 0;
+            const u64 h = bs::row_hash(root, R);
+            x.a.table[b * x.c.H + (h & (x.c.H - 1))] = bs::table_slot(h, 0);
+        }
+        copy_words(x.a.seen + b * W, root, W);
+    }
+}
+
+/// The next nodes of the searches that run and whose selected nodes are all expanded, or their end: one block per
+/// search (HostBatchSearch::Impl::select_nodes).
+__global__ void k_iw_select(Args x)
+{
+    using Scan = cub::BlockScan<u32, k_block>;
+    __shared__ typename Scan::TempStorage temp;
+    const u32 b = blockIdx.x, t = threadIdx.x;
+    u32* c = control(x, b);
+    const bool selects = !halted(x) && running(c) && c[bs::k_frontier_next] == c[bs::k_frontier_count];
+    const i32 goal = static_cast<i32>(c[bs::k_goal_node]);
+    const bool cut_at_goal = x.c.stop_at_goal && goal >= 0;
+    const u32 cut = cut_at_goal ? static_cast<u32>(goal) : c[bs::k_nodes], popped = c[bs::k_pending];
+    __syncthreads();
+    if (!selects)
+        return;
+    const u64 first = u64{b} * x.c.N;
+    const u32 K = x.c.K;
+    u32 taken = 0;
+    for (u32 base = popped; base < cut && taken < K; base += k_block)
+    {
+        const u32 i = base + t, eligible = i < cut && expandable(x, first + i);
+        u32 before = 0, more = 0;
+        Scan(temp).ExclusiveSum(eligible, before, more);
+        if (eligible && taken + before < K)
+            x.a.frontier[u64{b} * K + taken + before] = static_cast<i32>(i);
+        taken = taken + more < K ? taken + more : K;
+        __syncthreads();
+    }
+    if (taken == 0)
+        for (u32 i = popped + t; i < cut; i += k_block)
+            x.a.flags[first + i] |= bs::k_node_skipped;
+    __syncthreads();
+    if (t != 0)
+        return;
+    c[bs::k_frontier_count] = taken;
+    c[bs::k_frontier_next] = 0;
+    if (taken)
+        return;
+    if (cut > popped)
+    {
+        c[bs::k_expanded] += cut - popped;
+        c[bs::k_pending] = cut;
+    }
+    finish(c, cut_at_goal ? SearchStatus::Solved : SearchStatus::Exhausted);
+}
+
+/// The search of row r and its parent in the batch; false for a row that the step does not apply.
+__device__ __forceinline__ bool iw_row(const Args& x, u64 r, u32& p, u32& b)
+{
+    if (r >= x.d.words[k_total])
+        return false;
+    p = static_cast<u32>(x.a.succ_parent[r]);
+    b = static_cast<u32>(x.a.parent_search[p]);
+    const SearchStep& st = x.d.steps[b];
+    return st.active && p - st.begin < st.take && r < st.end;
+}
+
+/// Whether parent p of search b is its start, whose successors the root rule takes (root_successors).
+__device__ __forceinline__ bool from_start(const Args& x, u32 b, u32 p)
+{
+    return x.c.root_successors && x.a.frontier[frontier_at(x, b, p)] == 0;
+}
+
+/// The position of the lowest bit of a word that is not zero.
+__device__ __forceinline__ u32 lowest_bit(u64 word)
+{
+    return static_cast<u32>(__ffsll(static_cast<long long>(word)) - 1);
+}
+
+/// The rows of the start's successors into the table, and per atom that no node has the first row that has it.
+__global__ void k_iw_rows_in(Args x)
+{
+    if (halted(x))
+        return;
+    const u32 W = x.c.W;
+    MYMYR_FOR_ITEMS(r, x.d.words[k_total])
+    {
+        u32 p, b;
+        if (!iw_row(x, r, p, b))
+            continue;
+        if (from_start(x, b, p))
+            insert_row(x, b, r);
+        const u64* row = x.a.succ + r * x.c.R;
+        const u64* seen = x.a.seen + u64{b} * W;
+        u32* first = x.d.atoms + u64{b} * 64 * W;
+        for (u32 w = 0; w < W; ++w)
+            for (u64 atoms = row[w] & ~seen[w]; atoms; atoms &= atoms - 1)
+                atomicMax(first + 64 * w + lowest_bit(atoms), ~static_cast<u32>(r));
+    }
+}
+
+/// The rows that become nodes: a row is novel if it is the first one with an atom that no node has, which is the
+/// sequential rule; a successor of the start (root_successors) becomes a node if it is the first of its state.
+__global__ void k_iw_admit(Args x)
+{
+    const bool stop = halted(x);
+    const u32 W = x.c.W;
+    MYMYR_FOR_ITEMS(r, u64{x.c.M} + 1)
+    {
+        u32 p, b, admitted = 0;
+        if (!stop && iw_row(x, r, p, b))
+        {
+            const u64* row = x.a.succ + r * x.c.R;
+            const u64* seen = x.a.seen + u64{b} * W;
+            const u32* first = x.d.atoms + u64{b} * 64 * W;
+            bool novel = false;
+            for (u32 w = 0; w < W && !novel; ++w)
+                for (u64 atoms = row[w] & ~seen[w]; atoms && !novel; atoms &= atoms - 1)
+                    novel = first[64 * w + lowest_bit(atoms)] == ~static_cast<u32>(r);
+            admitted = from_start(x, b, p) ? first_of_state(x, b, r) : novel;
+            if (admitted)
+            {
+                x.d.goal[r] = is_goal(x, b, r);
+                x.d.node[r] = novel;
+            }
+        }
+        x.d.flags[r] = admitted;
+    }
+}
+
+__global__ void k_iw_outcomes(Args x)
+{
+    MYMYR_FOR_ITEMS(b, x.a.searches)
+    {
+        SearchStep& st = x.d.steps[b];
+        if (!st.active)
+            continue;
+        const bool full = st.full != k_none;
+        st.outcome = static_cast<u32>(full ? Outcome::Full : Outcome::None);
+        st.stop = full ? st.full + 1 : st.end;
+        st.np = full ? static_cast<u32>(x.a.succ_parent[st.full]) - st.begin + 1 : st.take;
+        st.added = st.nodes0 < x.c.N ? x.d.rank[st.stop] - x.d.rank[st.first] : 0;
+    }
+}
+
+/// The new nodes, and their atoms.
+__global__ void k_iw_nodes(Args x)
+{
+    if (halted(x))
+        return;
+    const u32 R = x.c.R, L = x.c.L, W = x.c.W;
+    MYMYR_FOR_ITEMS(r, x.d.words[k_total])
+    {
+        if (!x.d.flags[r])
+            continue;
+        const u32 p = static_cast<u32>(x.a.succ_parent[r]);
+        const u32 b = static_cast<u32>(x.a.parent_search[p]);
+        const SearchStep& st = x.d.steps[b];
+        if (r >= st.stop || st.nodes0 >= x.c.N)
+            continue;
+        const u32 node = st.nodes0 + (x.d.rank[r] - x.d.rank[st.first]);
+        const u64 first = u64{b} * x.c.N, n = first + node;
+        const u64* row = x.a.succ + r * R;
+        const i32 parent = x.a.frontier[frontier_at(x, b, p)];
+        copy_words(x.a.states + n * R, row, R);
+        x.a.parent[n] = parent;
+        x.a.schema[n] = x.a.succ_schema[r];
+        for (u32 l = 0; l < L; ++l)
+            x.a.binding[n * L + l] = x.a.succ_binding[r * L + l];
+        x.a.index[n] = static_cast<i32>(r - static_cast<u32>(x.a.offsets[p]));
+        x.a.depth[n] = x.a.depth[first + parent] + 1;
+        if (from_start(x, b, p))
+        {
+            x.a.table[u64{b} * x.c.H + x.d.slot[r]] = bs::table_slot(bs::row_hash(row, R), node);
+            x.a.pruned[n] = !x.d.node[r];
+        }
+        unsigned long long* seen = reinterpret_cast<unsigned long long*>(x.a.seen + u64{b} * W);
+        for (u32 w = 0; w < W; ++w)
+            if (row[w])
+                atomicOr(seen + w, static_cast<unsigned long long>(row[w]));
+        x.a.flags[n] = x.d.goal[r] ? bs::k_node_goal : u8{0};
+        x.d.node[r] = node;
+    }
+}
+
+/// Ends the step of each search: its counts, the flags of the nodes that it popped, its first goal node and its end.
+/// One block per search.
+__global__ void k_iw_end(Args x)
+{
+    if (halted(x))
+        return;
+    const u32 b = blockIdx.x, t = threadIdx.x;
+    u32* c = control(x, b);
+    const SearchStep& st = x.d.steps[b];
+    if (st.active && st.np)  // the nodes up to the last expanded parent are popped
+    {
+        const u64 first = u64{b} * x.c.N;
+        const u32 last = static_cast<u32>(x.a.frontier[u64{b} * x.c.K + c[bs::k_frontier_next] + st.np - 1]);
+        const u32 popped = c[bs::k_pending];
+        for (u32 i = popped + t; i <= last; i += k_block)
+            x.a.flags[first + i] |= expandable(x, first + i) ? bs::k_node_expanded : bs::k_node_skipped;
+        __syncthreads();
+        if (t == 0)
+        {
+            c[bs::k_expanded] += last + 1 - popped;
+            c[bs::k_pending] = last + 1;
+        }
+    }
+    __syncthreads();
+    if (t != 0 || !st.active)
+        return;
+    c[bs::k_frontier_next] += st.np;
+    c[bs::k_generated] += st.stop - st.first;
+    c[bs::k_nodes] += st.added;
+    if (st.goal_row != k_none && st.goal_row < st.stop && st.nodes0 < x.c.N &&
+        static_cast<i32>(c[bs::k_goal_node]) < 0)
+        c[bs::k_goal_node] = x.d.node[st.goal_row];
+    if (st.outcome == static_cast<u32>(Outcome::Full))
+        finish(c, SearchStatus::OutOfStates);
+    else if (running(c) && c[bs::k_fail_next])
+        fail(c, static_cast<bs::Failure>(c[bs::k_fail_next]));
+}
+
 // ------------------------------------------------------------------------------------------------ the batch of states
 
 __global__ void k_want_values(Args x)
@@ -1658,7 +2028,50 @@ cudaError_t launch_init(const Args& x, const Starts& from, cudaStream_t s)
     if (x.a.searches)
         MYMYR_LAUNCH(k_init<<<x.a.searches, k_block, 0, s>>>(x, from));
     MYMYR_LAUNCH(k_init_set<<<1, 1, 0, s>>>(x));
+    if (x.a.searches && x.c.algorithm == static_cast<u32>(bs::Algorithm::Iw))
+        MYMYR_LAUNCH(k_iw_select<<<x.a.searches, k_block, 0, s>>>(x));
     return launch_count_running(x, s);
+}
+
+cudaError_t launch_iw_rows(const Args& x, const StartRows& from, cudaStream_t s)
+{
+    if (x.a.searches)
+        MYMYR_LAUNCH(k_iw_rows<<<x.a.searches, k_block, 0, s>>>(x, from));
+    return cudaSuccess;
+}
+
+cudaError_t launch_iw_start(const Args& x, bool has_goals, cudaStream_t s)
+{
+    if (x.a.searches)
+        MYMYR_LAUNCH(k_iw_root<<<grid_for(x.a.searches), k_block, 0, s>>>(x, has_goals, x.d.row_status));
+    MYMYR_LAUNCH(k_init_set<<<1, 1, 0, s>>>(x));
+    if (x.a.searches)
+        MYMYR_LAUNCH(k_iw_select<<<x.a.searches, k_block, 0, s>>>(x));
+    return launch_count_running(x, s);
+}
+
+cudaError_t launch_iw_apply(const Args& x, cudaStream_t s)
+{
+    const unsigned rows = grid_for(x.c.M), rows1 = grid_for(u64{x.c.M} + 1), searches = grid_for(x.a.searches);
+    MYMYR_LAUNCH(k_scratch_control<<<1, 1, 0, s>>>(x));
+    MYMYR_LAUNCH(k_apply_search<<<searches, k_block, 0, s>>>(x));
+    if (const cudaError_t e = cudaMemsetAsync(x.d.atoms, 0, u64{x.a.searches} * 64 * x.c.W * sizeof(u32), s);
+        e != cudaSuccess)
+        return e;
+    MYMYR_LAUNCH(k_iw_rows_in<<<rows, k_block, 0, s>>>(x));
+    MYMYR_LAUNCH(k_iw_admit<<<rows1, k_block, 0, s>>>(x));
+    if (const cudaError_t e = scan(x, x.d.flags, x.d.rank, u64{x.c.M} + 1, s); e != cudaSuccess)
+        return e;
+    MYMYR_LAUNCH(k_events<<<searches, k_block, 0, s>>>(x));
+    MYMYR_LAUNCH(k_goal_rows<<<rows, k_block, 0, s>>>(x));
+    MYMYR_LAUNCH(k_iw_outcomes<<<searches, k_block, 0, s>>>(x));
+    MYMYR_LAUNCH(k_iw_nodes<<<rows, k_block, 0, s>>>(x));
+    if (x.a.searches)
+    {
+        MYMYR_LAUNCH(k_iw_end<<<x.a.searches, k_block, 0, s>>>(x));
+        MYMYR_LAUNCH(k_iw_select<<<x.a.searches, k_block, 0, s>>>(x));
+    }
+    return cudaSuccess;
 }
 
 cudaError_t launch_begin(const Args& x, cudaStream_t s)

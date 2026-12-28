@@ -191,11 +191,13 @@ described(const std::vector<rl::BatchSearchArray>& layout)
 
 rl::BatchSearchConfig config_of(const std::string& algorithm, const std::string& scores, u32 searches, u32 width,
                                 u32 max_states, u32 parents, u32 successors, u32 evaluations, double weight,
-                                bool reopen, const IntArg& max_expanded, const IntArg& max_depth, bool unit_costs)
+                                bool reopen, const IntArg& max_expanded, const IntArg& max_depth, bool unit_costs,
+                                bool root_successors, bool stop_at_goal)
 {
     rl::BatchSearchConfig c;
     c.algorithm = algorithm == "beam"   ? bs::Algorithm::Beam
                   : algorithm == "gbfs" ? bs::Algorithm::Gbfs
+                  : algorithm == "iw"   ? bs::Algorithm::Iw
                                         : bs::Algorithm::Astar;
     c.scores = scores == "state"    ? bs::Scores::State
                : scores == "action" ? bs::Scores::Action
@@ -213,6 +215,8 @@ rl::BatchSearchConfig config_of(const std::string& algorithm, const std::string&
     if (!max_depth.is_none())
         c.max_depth = int_arg<u32>(max_depth, "max_depth", 0);
     c.unit_costs = unit_costs;
+    c.root_successors = root_successors;
+    c.stop_at_goal = stop_at_goal;
     return c;
 }
 
@@ -346,14 +350,14 @@ private:
     Item* m_head = nullptr;
 };
 
-/// The graph that the stream captures keeps the engine until its last launch completes.
-void retain(const PyDeviceSearch& self, std::intptr_t stream)
+/// The graph that the stream captures keeps the engine until its last launch completes; false if it captures none.
+bool retain_if_capturing(const PyDeviceSearch& self, std::intptr_t stream)
 {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     cudaGraph_t graph = nullptr;
     cuda::check(cudaStreamGetCaptureInfo(cuda_stream(stream), &status, nullptr, &graph), "cudaStreamGetCaptureInfo");
     if (status != cudaStreamCaptureStatusActive)
-        throw nb::value_error("mymyr: BatchSearch: the stream captures no graph");
+        return false;
     (void)Reclaimer::get();
     auto item = std::make_unique<Reclaimer::Item>();
     item->engine = self.engine;
@@ -367,6 +371,13 @@ void retain(const PyDeviceSearch& self, std::intptr_t stream)
     if (retained != cudaSuccess)
         (void)cudaUserObjectRelease(object);
     cuda::check(retained, "cudaGraphRetainUserObject");
+    return true;
+}
+
+void retain(const PyDeviceSearch& self, std::intptr_t stream)
+{
+    if (!retain_if_capturing(self, stream))
+        throw nb::value_error("mymyr: BatchSearch: the stream captures no graph");
 }
 
 template<class T>
@@ -384,11 +395,12 @@ void bind_device(nb::module_& m)
             "__init__",
             [](PyDeviceSearch* self, SuiteArg table, const std::string& algorithm, const std::string& scores,
                u32 searches, u32 width, u32 max_states, u32 parents, u32 successors, u32 evaluations, double weight,
-               bool reopen, IntArg max_expanded, IntArg max_depth, bool unit_costs, u32 domain, int device)
+               bool reopen, IntArg max_expanded, IntArg max_depth, bool unit_costs, bool root_successors,
+               bool stop_at_goal, u32 domain, int device)
             {
                 const rl::BatchSearchConfig c =
                     config_of(algorithm, scores, searches, width, max_states, parents, successors, evaluations, weight,
-                              reopen, max_expanded, max_depth, unit_costs);
+                              reopen, max_expanded, max_depth, unit_costs, root_successors, stop_at_goal);
                 SuiteRef ref = suite_of(table);
                 std::shared_ptr<cuda::DeviceBatchSearch> engine;
                 run(
@@ -401,7 +413,7 @@ void bind_device(nb::module_& m)
             },
             "table"_a, "algorithm"_a, "scores"_a, "searches"_a, "width"_a, "max_states"_a, "parents"_a, "successors"_a,
             "evaluations"_a, "weight"_a, "reopen"_a, "max_expanded"_a.none(), "max_depth"_a.none(), "unit_costs"_a,
-            "domain"_a, "device"_a)
+            "root_successors"_a, "stop_at_goal"_a, "domain"_a, "device"_a)
         .def("layout", [](const PyDeviceSearch& self) { return described(self.engine->host().layout()); })
         .def("scratch_layout", [](const PyDeviceSearch& self) { return described(self.engine->scratch_layout()); })
         .def("async_unsupported", [](const PyDeviceSearch& self, u64 rows)
@@ -422,6 +434,26 @@ void bind_device(nb::module_& m)
                             { run([&] { self.engine->init(x.a, x.d, ids, starts, masks, cuda_stream(stream)); }); });
             },
             "arrays"_a, "task_ids"_a, "states"_a.none(), "goals"_a.none(), "stream"_a)
+        .def("start_unsupported",
+             [](const PyDeviceSearch& self, bool goals) { return self.engine->start_unsupported(goals); }, "goals"_a,
+             "IW: why start() cannot run (empty: it can).")
+        .def(
+            "start",
+            [](PyDeviceSearch& self, PyDeviceArrays& x, std::uintptr_t task_ids, std::uintptr_t states, u32 words,
+               std::uintptr_t goal_pos, std::uintptr_t goal_neg, u32 goal_words, std::intptr_t stream)
+            {
+                cuda::searchk::StartRows from;
+                from.task_ids = at<const i32>(task_ids);
+                from.states = at<const u64>(states);
+                from.words = words;
+                from.goal_pos = at<const u64>(goal_pos);
+                from.goal_neg = at<const u64>(goal_neg);
+                from.goal_words = goal_words;
+                run([&] { self.engine->start(x.a, x.d, from, cuda_stream(stream)); });
+                (void)retain_if_capturing(self, stream);
+            },
+            "arrays"_a, "task_ids"_a, "states"_a, "words"_a, "goal_pos"_a, "goal_neg"_a, "goal_words"_a, "stream"_a,
+            "IW: starts the searches from device memory (0: the default) without a wait.")
         .def(
             "advance",
             [](PyDeviceSearch& self, PyDeviceArrays& x, bool goals, bool sync, std::intptr_t stream)
@@ -485,11 +517,12 @@ void bind_rl_search(nb::module_& parent)
             "__init__",
             [](PyBatchSearch* self, SuiteArg table, const std::string& algorithm, const std::string& scores,
                u32 searches, u32 width, u32 max_states, u32 parents, u32 successors, u32 evaluations, double weight,
-               bool reopen, IntArg max_expanded, IntArg max_depth, bool unit_costs, PoolArg pool)
+               bool reopen, IntArg max_expanded, IntArg max_depth, bool unit_costs, bool root_successors,
+               bool stop_at_goal, PoolArg pool)
             {
                 const rl::BatchSearchConfig c =
                     config_of(algorithm, scores, searches, width, max_states, parents, successors, evaluations, weight,
-                              reopen, max_expanded, max_depth, unit_costs);
+                              reopen, max_expanded, max_depth, unit_costs, root_successors, stop_at_goal);
                 PyPool* p = pool_arg(pool);
                 SuiteRef ref = suite_of(table);
                 std::shared_ptr<rl::HostBatchSearch> engine;
@@ -499,7 +532,7 @@ void bind_rl_search(nb::module_& parent)
             },
             "table"_a, "algorithm"_a, "scores"_a, "searches"_a, "width"_a, "max_states"_a, "parents"_a, "successors"_a,
             "evaluations"_a, "weight"_a, "reopen"_a, "max_expanded"_a.none(), "max_depth"_a.none(), "unit_costs"_a,
-            "pool"_a.none())
+            "root_successors"_a, "stop_at_goal"_a, "pool"_a.none())
         .def(
             "layout", [](const PyBatchSearch& self) { return described(self.engine->layout()); },
             "(name, dtype, shape, scope) of every array; scope 'search' arrays have one row per search.")

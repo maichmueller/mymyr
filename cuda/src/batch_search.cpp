@@ -4,6 +4,7 @@
 
 #include "cost_program_build.hpp"
 #include "mymyr/cuda/expand.hpp"
+#include "mymyr/cuda/row_goals.hpp"
 #include "mymyr/cuda/waits.hpp"
 
 #include "mymyr/rl/step_costs.hpp"
@@ -24,8 +25,9 @@ struct DeviceBatchSearch::Impl
     u32 domain = 0;
     std::unique_ptr<rl::HostBatchSearch> host;
     std::unique_ptr<DeviceExpander> expander;
+    std::unique_ptr<RowGoals> row_goals;  // IW: the goals of the starts
     costs::Programs programs;
-    DeviceBuffer initial_rows, local_ids;
+    DeviceBuffer initial_rows, local_ids, bits;
     searchk::Config c;
     u32 numeric = 0;  // the numeric words of the domain's table
 
@@ -35,6 +37,7 @@ struct DeviceBatchSearch::Impl
         x.c = c;
         x.t.initial_rows = static_cast<const u64*>(initial_rows.data());
         x.t.local_ids = static_cast<const i32*>(local_ids.data());
+        x.t.bits = static_cast<const u8*>(bits.data());
         x.t.program = programs.view;
         x.t.instances = suite->size();
         x.a = a;
@@ -43,6 +46,8 @@ struct DeviceBatchSearch::Impl
         return x;
     }
     u64 scan_size = 0;
+
+    [[nodiscard]] bool lookahead() const noexcept { return c.algorithm == static_cast<u32>(bs::Algorithm::Iw); }
 
     static void ran(cudaError_t e) { check(e, "BatchSearch"); }
 
@@ -72,7 +77,8 @@ struct DeviceBatchSearch::Impl
     void before(const searchk::Args& x, cudaStream_t s) const
     {
         ran(searchk::launch_begin(x, s));
-        ran(searchk::launch_select(x, s));
+        if (!lookahead())  // (IW selects its next parents at the end of a step)
+            ran(searchk::launch_select(x, s));
         if (c.stale)
             ran(searchk::launch_compact_stale(x, s));
         ran(searchk::launch_gather(x, s));
@@ -83,7 +89,9 @@ struct DeviceBatchSearch::Impl
         if (numeric != 0 && numeric < c.NN)
             ran(searchk::launch_widen(x, d.wide, numeric, s));
         ran(searchk::launch_accept(x, s));
-        if (c.scores != static_cast<u32>(bs::Scores::State))
+        if (lookahead())
+            ran(searchk::launch_iw_apply(x, s));
+        else if (c.scores != static_cast<u32>(bs::Scores::State))
             ran(searchk::launch_action_batch(x, s));
         else
         {
@@ -130,6 +138,8 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     c.path_costs = config.scores == bs::Scores::Policy || (!astar && !config.unit_costs);
     c.unit_costs = config.unit_costs;
     c.cheaper = config.scores == bs::Scores::Policy && !config.unit_costs;
+    c.root_successors = config.root_successors;
+    c.stop_at_goal = config.stop_at_goal;
     c.max_depth = config.max_depth;
     c.max_expanded = config.max_expanded;
     c.weight = config.weight;
@@ -142,18 +152,26 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     std::vector<u64> rows(usize{t.size()} * c.R, 0);
     std::vector<i32> local(t.size());
     std::vector<const Task*> tasks(table->size());
+    std::vector<u8> own(t.size(), 0);  // Tables::bits
     for (u32 g = 0; g < t.size(); ++g)
     {
         t.initial_row(g, rows.data() + usize{g} * c.R, c.W, c.NN);
         local[g] = static_cast<i32>(t.local_id(g));
         if (t.domain_of(g) == domain)
+        {
             tasks[t.local_id(g)] = t.task(g).get();
+            own[g] = t.task(g)->compiled().goal.unsatisfiable ? 3 : 1;
+        }
     }
+    if (config.algorithm == bs::Algorithm::Iw)
+        I.row_goals = std::make_unique<RowGoals>(I.ctx, I.suite);
     const HostWait wait("the upload of the searches' tables");  // (pageable sources)
     I.initial_rows = DeviceBuffer(I.ctx, rows.size() * sizeof(u64), s);
     wait.copy(I.initial_rows.data(), rows.data(), rows.size() * sizeof(u64), cudaMemcpyHostToDevice, s);
     I.local_ids = DeviceBuffer(I.ctx, local.size() * sizeof(i32), s);
     wait.copy(I.local_ids.data(), local.data(), local.size() * sizeof(i32), cudaMemcpyHostToDevice, s);
+    I.bits = DeviceBuffer(I.ctx, own.size(), s);
+    wait.copy(I.bits.data(), own.data(), own.size(), cudaMemcpyHostToDevice, s);
     if (!config.unit_costs)
     {
         const rl::StepCosts costs(I.suite);
@@ -197,6 +215,21 @@ std::vector<rl::BatchSearchArray> DeviceBatchSearch::scratch_layout() const
     add("dev_rank", U32, {M + 1});
     add("dev_slot", U32, {M});
     add("dev_node", U32, {M});
+    if (m->lookahead())
+    {
+        add("dev_goal", U8, {M});
+        add("dev_atoms", U32, {B, 64 * static_cast<i64>(c.W)});
+        add("dev_holds", U8, {B});
+        add("dev_invalid", U8, {B});
+        add("dev_row_status", U8, {B});
+        add("dev_goals", U8, {static_cast<i64>(m->row_goals->scratch_bytes(static_cast<u64>(B)))});
+        add("dev_ids", I32, {P});
+        add("dev_status", U32, {1});
+        add("dev_scan", U8, {static_cast<i64>(m->scan_size)});
+        if (m->numeric != 0 && m->numeric < c.NN)
+            add("dev_wide", U64, {M, static_cast<i64>(c.W + m->numeric)});
+        return out;
+    }
     add("dev_g", F64, {M});
     if (c.path_costs)
         add("dev_cost", F64, {M});
@@ -239,6 +272,11 @@ bool DeviceBatchSearch::assign_scratch(BatchSearchScratch& d, std::string_view n
     MYMYR_SCRATCH(arg)
     MYMYR_SCRATCH(ids)
     MYMYR_SCRATCH(status)
+    MYMYR_SCRATCH(atoms)
+    MYMYR_SCRATCH(holds)
+    MYMYR_SCRATCH(invalid)
+    MYMYR_SCRATCH(row_status)
+    MYMYR_SCRATCH(goals)
     MYMYR_SCRATCH(scan)
 #undef MYMYR_SCRATCH
     if (name == "dev_wide")
@@ -281,7 +319,7 @@ void DeviceBatchSearch::init(const rl::BatchSearchArrays& a, const BatchSearchSc
 
     // one upload: the u64 arrays, then the f64, then the 32-bit words
     std::vector<u64> wide(usize{n} * (R + 2 * usize{W} + 3));
-    std::vector<u32> narrow(usize{n} * 5);
+    std::vector<u32> narrow(usize{n} * 6);
     u64* rows = wide.data();
     u64* pos = rows + usize{n} * R;
     u64* neg = pos + usize{n} * W;
@@ -297,11 +335,12 @@ void DeviceBatchSearch::init(const rl::BatchSearchArrays& a, const BatchSearchSc
         hash[b] = x.hash;
         std::memcpy(g + b, &x.g, sizeof(f64));
         std::memcpy(path_cost + b, &x.path_cost, sizeof(f64));
-        narrow[b] = static_cast<u32>(task_ids[b]);
+        narrow[b] = static_cast<u32>(x.instance);
         narrow[usize{n} + b] = x.status;
         narrow[usize{n} * 2 + b] = static_cast<u32>(x.goal_node);
         narrow[usize{n} * 3 + b] = x.pending;
         narrow[usize{n} * 4 + b] = x.flags;
+        narrow[usize{n} * 5 + b] = x.reason;
     }
 
     DeviceGuard guard(I.ctx->device());
@@ -324,8 +363,35 @@ void DeviceBatchSearch::init(const rl::BatchSearchArrays& a, const BatchSearchSc
     in.goal_node = reinterpret_cast<const i32*>(dnarrow + usize{n} * 2);
     in.pending = dnarrow + usize{n} * 3;
     in.flags = dnarrow + usize{n} * 4;
+    in.reason = dnarrow + usize{n} * 5;
     in.has_goals = from.has_goals;
     Impl::ran(searchk::launch_init(I.args(a, d), in, s));
+}
+
+std::string DeviceBatchSearch::start_unsupported(bool goals) const
+{
+    if (!m->lookahead())
+        return "only IW lookaheads start from device memory";
+    return goals ? std::string() : m->row_goals->unsupported();
+}
+
+void DeviceBatchSearch::start(const rl::BatchSearchArrays& a, const BatchSearchScratch& d,
+                              const searchk::StartRows& from, cudaStream_t s)
+{
+    Impl& I = *m;
+    const bool goals = from.goal_pos != nullptr;
+    if (const std::string why = start_unsupported(goals); !why.empty())
+        throw std::invalid_argument("mymyr: IwLookahead: " + why);
+    DeviceGuard guard(I.ctx->device());
+    const searchk::Args x = I.args(a, d);
+    Impl::ran(searchk::launch_iw_rows(x, from, s));
+    const RowGoals::Batch batch{a.states, a.searches, I.c.W, u64{I.c.N} * I.c.R, a.task_ids};
+    const RowGoals::Masks masks{from.goal_pos, from.goal_neg, a.searches, from.goal_words};
+    rl::RowGoalOutputs out;
+    out.holds = d.d.holds;
+    out.status = d.d.row_status;
+    I.row_goals->run(batch, goals ? &masks : nullptr, out, d.d.goals, s);
+    Impl::ran(searchk::launch_iw_start(x, goals, s));
 }
 
 void DeviceBatchSearch::advance(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, bool goals,

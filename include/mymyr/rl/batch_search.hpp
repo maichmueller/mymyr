@@ -38,6 +38,13 @@
 // the least cost of the rows of the parent's expansion that lead to the node (policy: of those of nonzero
 // probability; `cheaper` records which action that is).
 //
+// IW (Algorithm::Iw, rl.IwLookahead): B width-1 lookaheads, whose trees are those of search.iw(max_width=1) (with
+// root_successors) or search.iw_pass(1) node by node. A search expands its nodes in the order of their numbers, ends at
+// the first node that satisfies the goal (stop_at_goal), and takes as a node every successor with an atom that no node
+// has; with root_successors it takes every distinct successor of the start but the start itself, and expands of those
+// only the novel ones. Nodes of depth max_depth are not expanded. There are no values: advance() does everything and
+// supply() is not called.
+//
 // Limit. With max_expanded, A* keeps at most max_states replaced open-list entries (stale_g); with more, it can go on
 // where search::astar_eager ends with OutOfStates.
 //
@@ -75,6 +82,9 @@ struct BatchSearchConfig
     u64 max_expanded = ~u64{0};  // expansions of one search
     u32 max_depth = ~u32{0};     // beam and GBFS: states of this depth are not expanded
     bool unit_costs = false;     // every action costs 1
+    // IW (rl.IwLookahead; max_states is its max_nodes, width the parents of one search in one step)
+    bool root_successors = true;  // every distinct successor of the start becomes a node, the optimized IW(1) rule
+    bool stop_at_goal = true;     // a search ends at the first node that satisfies the goal
 };
 
 /// One array of BatchSearchArrays: how to allocate it.
@@ -102,6 +112,8 @@ struct BatchSearchStart
     i32 goal_node = -1;
     u32 pending = 0;    // the control word k_pending
     u32 flags = 0;      // the node's flags
+    i32 instance = 0;   // the search's instance
+    u32 reason = 0;     // the control word k_reason (IW: an invalid start that was not refused)
 };
 
 /// The searches that init starts, computed on the host.
@@ -135,11 +147,14 @@ public:
     /// Starts the a.searches searches: search b of instance task_ids[b] from row b of `starts` (rows of the suite, the
     /// atom words possibly narrower), with goal masks of its own (rows of atom words) or the instances' goals. The
     /// arrays are zero before the first call; later calls may reuse them. Throws std::invalid_argument for an invalid
-    /// task id, state row or goal before anything is written.
-    void init(const BatchSearchArrays& a, const i32* task_ids, StateBatchView starts, const RowGoalMasks* goals);
+    /// task id, state row or goal before anything is written. IW with Invalid::Mark does not throw for those: the search
+    /// has status Failed (Failure::Start) and the initial state of the pad instance as its only node.
+    void init(const BatchSearchArrays& a, const i32* task_ids, StateBatchView starts, const RowGoalMasks* goals,
+              Invalid invalid = Invalid::Throw);
     /// What init writes for each of n searches, with its checks and exceptions.
     [[nodiscard]] BatchSearchStarts starts(u32 n, const i32* task_ids, StateBatchView starts,
-                                           const RowGoalMasks* goals, u32 pad_instance) const;
+                                           const RowGoalMasks* goals, u32 pad_instance,
+                                           Invalid invalid = Invalid::Throw) const;
     /// Closes the finished rounds, expands the next parents, removes duplicates and collects the batch. Does nothing
     /// while batch_control[k_halted] is set.
     void advance(const BatchSearchArrays& a);

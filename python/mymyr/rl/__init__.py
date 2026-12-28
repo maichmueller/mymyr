@@ -162,6 +162,10 @@ Searches in a batch: :class:`BatchSearch` runs many beam, greedy best-first or w
 the host, and calls a function of yours once per step for the values of all of them (heuristic values of states, or
 action values or a policy over the successors of the expanded states).
 
+Lookaheads in a batch: :class:`IwLookahead` builds the IW(1) trees of many states at once, the trees of
+:func:`mymyr.search.iw`, for a network to choose a node in each; ``trees.horizon()`` encodes them and
+``trees.paths(node, max_length)`` gives the actions to the chosen nodes.
+
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
 :func:`initial_states`, ``task.device_arrays()``, :func:`decode` (table rows to States) and
@@ -227,6 +231,7 @@ from mymyr.rl._rows import (
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._search import BatchPaths, BatchSearch, BatchSearchResult, SearchBatch
 from mymyr.rl._state import EnvSnapshot
+from mymyr.rl._lookahead import IwLookahead, IwTrees
 from mymyr.rl._segments import (
     PaddedSegments,
     gae,
@@ -268,6 +273,8 @@ __all__ = [
     "match_first",
     "HerBatch",
     "InstanceSampler",
+    "IwLookahead",
+    "IwTrees",
     "PaddedExpansion",
     "Outcome",
     "PathStep",
