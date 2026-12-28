@@ -1,5 +1,6 @@
 """Steps along a path of actions: what ``step_path`` of the environments returns, and the checks of its arguments."""
 
+import numbers
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -39,12 +40,11 @@ class PathStep(NamedTuple):
 
 
 def check_gamma(call: str, gamma: Any) -> float:
-    """``gamma`` as a float; TypeError for another value than a number (a traced value of ``jax.jit`` is none)."""
-    if not isinstance(gamma, (str, bytes)):
-        try:
-            return float(gamma)
-        except TypeError:
-            pass
+    """``gamma`` as a float; TypeError for another value than a Python or NumPy number. A tensor or a JAX array is
+    none: reading it would wait for its device, and a traced value has no number yet."""
+    if isinstance(gamma, numbers.Real) or (isinstance(gamma, np.ndarray) and gamma.ndim == 0
+                                           and gamma.dtype.kind in "iuf"):
+        return float(gamma)
     raise TypeError(f"mymyr: {call}: gamma must be a number that is static under jit and torch.compile, not "
                     f"{type(gamma).__name__}")
 

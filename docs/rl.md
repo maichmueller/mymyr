@@ -858,7 +858,8 @@ An episode ends at most once along a path, so `EpisodeStats.update(path)` counts
 `env.observation()` (JAX: `env.observation(state)`).
 
 A loop that looks ahead, chooses a path per environment and steps along it. The lookahead here walks down the successor
-with the fewest unsatisfied goals and chooses the first state on the walk with the lowest count:
+with the fewest unsatisfied goals and chooses the first state on the walk with the lowest count, even one that is no
+better than the present state:
 
 ```python needs-torch
 import torch
@@ -869,7 +870,7 @@ from mymyr.rl.torch import BatchedEnv
 def lookahead(env, depth):
     """Per environment the path of a greedy walk up to its best state: (index [N, depth], length [N])."""
     states, task_ids, N = env.states, env.task_ids, env.num_envs
-    best = rl.num_unsatisfied_goals(env.table, states, task_ids)
+    best = torch.full((N,), 2**30, dtype=torch.int32, device=env.device)  # the lowest count on the walk
     index = torch.full((N, depth), -1, dtype=torch.int64, device=env.device)
     length = torch.ones(N, dtype=torch.int64, device=env.device)
     for d in range(depth):
@@ -900,8 +901,9 @@ print(stats.totals().episodes)
   the lengths, so the call costs as much as `T` steps and `T` snapshots (on the CPU a `BatchedEnv` stops once no path
   goes on). Arrays of a larger `T` than needed cost time.
 - **Devices and traces.** It waits for nothing that a step does not wait for. On a device's fast path it captures into a
-  CUDA graph, also together with the lookahead and the encoding, and it traces under `torch.compile`.
-- **JAX** returns `(state, path)` and runs under `jit`, `vmap` and `lax.scan`; `gamma` is a Python number.
+  CUDA graph, also together with the lookahead and the encoding, and it traces under `torch.compile`. `gamma` is a
+  Python or NumPy number: a tensor, which would have to be read from its device, raises TypeError.
+- **JAX** returns `(state, path)` and runs under `jit`, `vmap` and `lax.scan`.
 - **`CpuEnvPool`** steps only the environments whose paths go on; `env_ids` selects environments, and `path.batch` is a
   `PoolBatch` of their observations after the paths, as `reset` returns them. The providers of a pool are an object of
   their own: `inputs=` takes the pool's `rl.HostInputs`, which then follows every step.

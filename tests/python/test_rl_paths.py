@@ -308,8 +308,18 @@ def test_arguments_are_checked(backend):
             call(index=index.astype(np.float32))
     with pytest.raises(TypeError, match="'length' must have integers"):
         call(length=length > 0)
-    with pytest.raises(TypeError, match="gamma must be a number"):
-        call(gamma="1")
+    not_numbers = ["1"]
+    if kind(backend) == "jax":
+        import jax
+
+        not_numbers.append(jax.numpy.float32(GAMMA))
+    elif backend != "pool-1":
+        not_numbers.append(env.torch.tensor(GAMMA))  # (a device's would be read with a wait)
+    for gamma in not_numbers:
+        with pytest.raises(TypeError, match="gamma must be a number"):
+            call(gamma=gamma)
+    for gamma in (np.float32(GAMMA), np.array(GAMMA), 1):
+        call(length=np.zeros(N, np.int64), gamma=gamma)
     with pytest.raises(ValueError, match="task id 3 of row"):
         call(next_task_ids=np.full(N, 3, np.int32))
     if kind(backend) == "pool":
