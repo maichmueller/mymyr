@@ -321,7 +321,7 @@ def test_iw_tree_pickle_rejects_corrupt_arrays_and_fingerprint():
     assert len(order) >= 2
     for field, bad in [(5, np.full(t.num_nodes, 100, dtype=np.int32)),
                        (10, np.full(len(order), order[0], dtype=np.int32)),
-                       (10, np.append(order, t.num_nodes).astype(np.int32)),
+                       (10, np.concatenate((order, [t.num_nodes]), dtype=np.int32)),
                        (10, order[:-1].copy()),
                        (11, np.array([0, 100], dtype=np.int64)),
                        (14, np.full(t.num_transitions, -1, dtype=np.int32)),
