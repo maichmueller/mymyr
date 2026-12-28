@@ -565,8 +565,8 @@ Choose the path by where rows arrive:
   ragged action sets of a batch, and compute advantages, on the current stream without waiting.
 - Jitted JAX code: the [XLA FFI encoder](encoding.md#encoding-inside-jax) uses XLA's stream and fixed capacity shapes,
   with the [actions](rl.md#jax-expansions) of the rows too and [horizons and
-  transitions](encoding.md#horizons-and-transitions-inside-jax), tables with numeric functions and the Simple graph;
-  it takes no shared statics.
+  transitions](encoding.md#horizons-and-transitions-inside-jax), tables with numeric functions, the Simple graph and
+  shared statics.
 
 Torch operations use the current stream. Order cross-stream producers and consumers with events or `wait_stream`.
 Create rings, collators and encoder contexts before capture; keep the required owners through completion of the last

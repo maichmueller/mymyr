@@ -44,15 +44,17 @@ the library as it is.
   `applicable_schemas`, `applicable_objects` and `is_applicable` under `jit`, `vmap` and `scan`, on the CPU and on CUDA.
 - [`rl.match_first` and `rl.her_relabel_lifted`](rl.md#lifted-matching-and-relabelling-in-jax) take JAX arrays, under
   `jit`, `vmap` and `scan`, on the CPU and on CUDA, with the results of the NumPy and torch calls.
-- [`mymyr.encoding.jax.encode`](encoding.md#the-simple-graph) encodes the Simple graph, alone and beside the relations,
-  with the arrays of the host and torch batches, so the observations of the JAX `Env` and `BatchSearch` and
-  `encoding.wl` take it too.
+- [`mymyr.encoding.jax.encode`](encoding.md#encoding-inside-jax) encodes the [Simple graph](encoding.md#the-simple-graph),
+  alone and beside the relations, and [shared statics](encoding.md#shared-statics), with the arrays of the host and torch
+  batches, so the observations of the JAX `Env` and `BatchSearch` and `encoding.wl` take them too.
 
 ### What is fixed
 
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path
   lengths in them; steps flagged such indices `invalid`.
 - `rl.jax.expand` and `expand_flat` take task ids in unsigned NumPy arrays, which raised an `OverflowError`.
+- A `BatchSearch` whose observations of shared statics do not fit `static_instances` or `static_args` names the capacity
+  and the size it needs, on every backend.
 
 ## 0.5.0
 

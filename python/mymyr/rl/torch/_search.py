@@ -20,7 +20,7 @@ from . import _ops, _search_ops
 
 __all__ = ["BatchSearch", "CapturedBatchSearch"]
 
-_SIZE_WORDS = ("entities", "tuples", "args", "targets", "history", "overflow")
+_OVERFLOW_WORD = 5  # the overflow flags among the size words (base._size_names)
 
 
 def scores_of_targets(batch: SearchBatch, values: Any) -> Tensor:
@@ -136,7 +136,7 @@ class BatchSearch(base.BatchSearch):
         for part in self._domains:
             part.set_arrays = {name: zeros(dtype, shape) for name, dtype, shape, scope in layout if scope == "set"}
             # the size words of the first observation that did not fit: a step on a device does not read them
-            part.kept_sizes = (torch.zeros(len(_SIZE_WORDS), dtype=torch.int64, device=self.device)
+            part.kept_sizes = (torch.zeros(len(base._size_names(part.encoder)), dtype=torch.int64, device=self.device)
                                if self._cuda and part.encoder is not None else None)
         if isinstance(self.table, mymyr.rl.TaskSuite):
             self._local_ids = to_device("BatchSearch", "the suite's local ids",
@@ -217,7 +217,7 @@ class BatchSearch(base.BatchSearch):
         for part, (halted, _) in zip(self._parts, read):
             if halted and self._cuda:
                 sizes = to_numpy(call, "the sizes of an observation", part.kept_sizes)
-                sizes = dict(zip(_SIZE_WORDS, (int(x) for x in sizes)))
+                sizes = dict(zip(base._size_names(part.encoder), (int(x) for x in sizes)))
                 sizes["overflow"] = bool(sizes["overflow"])
                 raise ValueError(self._too_small(part, sizes))
         return int(read[:, 1].sum())
@@ -252,15 +252,20 @@ class BatchSearch(base.BatchSearch):
             return
         with torch.no_grad():
             values = self._values(fn(batch))
-        sizes = batch.obs.device_sizes if self._cuda and batch.obs is not None else None
+        sizes = None
+        if self._cuda and batch.obs is not None:
+            sizes = batch.obs.device_sizes[:_OVERFLOW_WORD + 1]
+            if batch.obs.device_static_sizes is not None:
+                sizes = torch.cat((sizes, batch.obs.device_static_sizes))
         if sizes is not None:
             # a batch without rows is all padding, whose instance may be larger than the searched ones: it fits
             sizes = torch.where(part.set_arrays["count"][:1] > 0, sizes, 0)
-        _search_ops.batch_search_supply(handle, tensors, values, None if sizes is None else sizes[5:6])
+        overflow = None if sizes is None else sizes[_OVERFLOW_WORD:_OVERFLOW_WORD + 1]
+        _search_ops.batch_search_supply(handle, tensors, values, overflow)
         if sizes is not None:
             # the sizes of the first observation that did not fit
-            part.kept_sizes.copy_(torch.where(part.kept_sizes[5:6] != 0, part.kept_sizes,
-                                              sizes[:len(_SIZE_WORDS)]))
+            part.kept_sizes.copy_(torch.where(part.kept_sizes[_OVERFLOW_WORD:_OVERFLOW_WORD + 1] != 0,
+                                              part.kept_sizes, sizes))
 
     def _values(self, values: Any) -> Tensor:
         size = self.evaluations if self.scores == "state" else self.successors

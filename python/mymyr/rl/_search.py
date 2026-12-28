@@ -129,6 +129,15 @@ class BatchPaths(NamedTuple):
     length: np.ndarray
 
 
+def _size_names(encoder: Any) -> tuple:
+    """The names of the size words that a search on a device keeps of the observations of ``encoder`` (None: no
+    observation): those of ``device_sizes`` and, with shared statics, of ``device_static_sizes``."""
+    names = ("entities", "tuples", "args", "targets", "history", "overflow")
+    if encoder is None or encoder.options["statics"] != "shared":
+        return names
+    return (*names, "static_instances", "static_tuples", "static_args")
+
+
 class BatchSearchResult:
     """The results of a :class:`BatchSearch`, search by search in the order of ``task_ids``: NumPy arrays [B].
 
@@ -620,7 +629,7 @@ class BatchSearch:
 
     def _too_small(self, part: _Part, sizes: Mapping[str, Any]) -> str:
         over = [f"{key}={sizes[key]} (obs_capacities has {part.capacities[key]})"
-                for key in ("entities", "tuples", "args", "targets")
+                for key in ("entities", "tuples", "args", "targets", "static_instances", "static_args")
                 if isinstance(part.capacities.get(key), int) and sizes[key] > part.capacities[key]]
         what = ", ".join(over) if over else f"more than obs_capacities allows (sizes {dict(sizes)})"
         where = f" of domain {part.domain}" if len(self._domains) > 1 else ""

@@ -837,6 +837,26 @@ def test_an_observation_that_does_not_fit_halts_until_the_capacities_are_larger(
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_static_capacities_that_do_not_fit_are_named(device):
+    """An observation with shared statics: the error names the capacity of the static blocks and the size needed."""
+    device = device_of(device)
+    table = rl.TaskTable([load("gripper", "p01")])  # (its statics are the types of its objects)
+    search = rt.BatchSearch(table, "beam", device=device, searches=2, width=4, max_states=100,
+                            observation=encoding.FlatRelationEncoder(table, statics="shared"))
+    want = results_of(search, search.run(hashed))
+    large = search.obs_capacities
+    search.obs_capacities = dict(large, static_args=1)
+    search.reset()
+    with pytest.raises(ValueError, match=r"needs static_args=\d+ \(obs_capacities has 1\)"):
+        while search.running:
+            search.step(hashed)
+    search.obs_capacities = large
+    while search.running:
+        search.step(hashed)
+    assert results_of(search, search.result()) == want
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_a_batch_without_rows_fits_every_capacity(device):
     """Its rows are all padding, which here needs more than the searched instance does."""
     device = device_of(device)

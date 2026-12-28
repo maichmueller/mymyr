@@ -294,15 +294,15 @@ class Env:
     and a step with ``final=True`` the encoding of the reached states before the autoreset, with the instances
     and goal masks they were reached in (``info["final_obs"]``; the observation's encoding without autoreset). The goal
     relations hold the per-env goal masks with ``goals=True``. ``obs_capacities`` (``dict(entities=, args=)``, plus
-    ``targets=`` if it has targets and ``graphs=``, by default the number of environments) gives the arrays static
-    shapes, which ``jax.jit`` and ``lax.scan`` need; the true sizes are in ``encoding.device_sizes``, and a batch that
-    does not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives
-    one per domain. Without capacities the encodings are exact (eager calls only). An encoder whose batches JAX does
-    not hold raises ValueError when the environment is made: one with the Simple graph of numeric relations, with
-    ``statics='shared'``, with ``index_dtype='int64'`` or
-    ``numeric_dtype='float64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA backend and whatever the
-    environments' device, one that reads derived atoms whose axioms the device cannot evaluate: the environments pass
-    no derived words.
+    ``targets=`` if it has targets, ``static_instances=, static_args=`` with shared statics and ``graphs=``, by default
+    the number of environments) gives the arrays static shapes, which ``jax.jit`` and ``lax.scan`` need; the true sizes
+    are in ``encoding.device_sizes`` (with shared statics also ``encoding.device_static_sizes``), and a batch that does
+    not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives one
+    per domain. Without capacities the encodings are exact (eager calls only). An encoder whose batches JAX does not
+    hold raises ValueError when the environment is made: one with the Simple graph of numeric relations, with
+    ``index_dtype='int64'`` or ``numeric_dtype='float64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA
+    backend and whatever the environments' device, one that reads derived atoms whose axioms the device cannot
+    evaluate: the environments pass no derived words.
 
     ``obs_actions=True`` adds the action relations of the observed states, for an encoder with ``include_actions``, and
     their expansion comes along as ``Observation.actions`` (:class:`ActionRows`: labels, successor hashes and no-op

@@ -1013,22 +1013,6 @@ def test_unsupported_calls_raise_value_error_when_traced(cases):
             jax.jit(lambda r: ej.encode(enc, r, capacities=caps))(halves(table.rows))
 
 
-def test_shared_statics_are_refused_before_tracing_on_every_platform(cases):
-    case = cases["gripper"]
-    rows = halves(case.rows)
-    encoder = encoding.FlatRelationEncoder(case.source, statics="shared")
-    caps = exact_capacities(host_encode(encoding.FlatRelationEncoder(case.source), case))
-    message = r"^mymyr: encoding: the JAX FFI does not encode shared statics"
-    with pytest.raises(ValueError, match=message):
-        ej.register(encoder)
-    assert ej.registered(encoder) is None
-    with pytest.raises(ValueError, match=message):
-        ej.encode(encoder, rows, capacities=caps)
-    with pytest.raises(ValueError, match=message):
-        jax.jit(lambda r: ej.encode(encoder, r, capacities=caps))(rows)
-    assert ej.registered(encoder) is None
-
-
 def test_a_suite_encoder_is_refused_before_tracing_on_every_platform(cases):
     """The operands of a call are the rows of one domain; the message names the encoder of a domain."""
     case = cases["gripper"]
@@ -1046,8 +1030,8 @@ def test_a_suite_encoder_is_refused_before_tracing_on_every_platform(cases):
 
 
 def test_what_a_jitted_call_refuses_the_encoders_take_as_jax_arrays(cases):
-    """The refusals of horizons without a definition and of shared statics name encoder.encode, which takes JAX arrays
-    outside jax.jit; so do the Simple graph and the encoders whose actions the call takes."""
+    """The refusals of horizons without a definition name encoder.encode, which takes JAX arrays outside jax.jit; so do
+    the Simple graph, shared statics and the encoders whose actions the call takes."""
     case = cases["gripper"]
     task, rows = case.source, jnp.asarray(halves(case.rows))
     encoder = encoding.FlatRelationEncoder(task)

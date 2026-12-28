@@ -178,7 +178,6 @@ def test_refusals(gripper, sets):  # noqa: F811
 def test_an_encoder_whose_batches_jax_does_not_hold_is_refused_at_construction(gripper, suite):
     """The environment names the option when it is made, not at the first reset; the suite's encoder too."""
     refused = [
-        (encoding.FlatRelationEncoder(gripper, statics="shared"), "does not encode shared statics.*statics="),
         (encoding.FlatRelationEncoder(gripper, index_dtype="int64"), "index_dtype='int64' needs .*jax_enable_x64"),
     ]
     for encoder, message in refused:

@@ -409,7 +409,7 @@ def _lookup_handle(encoder: Any) -> int:
     with _lock:
         handle = _lookups.get(encoder)
         if handle is None:
-            handle = _lookups[encoder] = _encoding_jax.register(encoder, True)
+            handle = _lookups[encoder] = _encoding_jax.register(encoder)
             weakref.finalize(encoder, _encoding_jax.unregister, handle).atexit = False
     return handle
 

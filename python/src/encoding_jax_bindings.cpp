@@ -1,5 +1,5 @@
 // mymyr._core._encoding_jax: the native side of mymyr.encoding.jax.
-//   register(encoder, literals_only) -> handle
+//   register(encoder) -> handle
 //                                enters a FlatRelationEncoder into the FFI handle registry (ffi_registry.hpp), where
 //                                it stays until unregister(handle) (mymyr.encoding.jax: when the encoder is collected)
 //   info(handle), scratch_bytes(handle, graphs, device, derived, args), call_scratch_bytes(handle, present, extents,
@@ -1837,22 +1837,13 @@ void bind_encoding_jax(nb::module_& parent)
                                                           "(mymyr.encoding.jax)");
     m.def(
         "register",
-        [](Arg<ann::Any> encoder, bool literals_only) {
-            auto flat = flat_encoder_of(encoder);
-            if (literals_only)
-                return ffi_registry().add(std::make_shared<EncoderEntry>(std::move(flat)));
-            if (flat->schema().shared_statics())
-                throw nb::value_error("mymyr: encoding: the JAX FFI does not encode shared statics: "
-                                      "its fixed result layout has no static block arrays "
-                                      "(statics='repeat' is what it encodes)");
-            auto e = std::make_shared<EncoderEntry>(std::move(flat));
-            return ffi_registry().add(std::move(e));
+        [](Arg<ann::Any> encoder) {
+            return ffi_registry().add(std::make_shared<EncoderEntry>(flat_encoder_of(encoder)));
         },
-        "encoder"_a, "literals_only"_a = false,
+        "encoder"_a,
         "Enters a FlatRelationEncoder into the FFI handle registry and returns its handle (a new one per call). The "
         "registry keeps the encoder until unregister(handle) (mymyr.encoding.jax calls it when the encoder is "
-        "collected). literals_only: for mymyr_literal_slots alone, which takes any flat encoder; without it an encoder "
-        "that the encode targets do not take raises ValueError.");
+        "collected).");
     m.def(
         "unregister",
         [](i64 handle) {

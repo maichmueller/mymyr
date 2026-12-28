@@ -1784,8 +1784,12 @@ The rest of the batch follows the same rules as a repeated one:
 - **Validation.** The C++ `validate` also checks the blocks: the instances, the offsets, the entities against the
   instance's objects and the sort order of the tuples.
 - **Refusals.** Horizons, the Simple graph and the HGraph view refuse shared statics (their graphs hold the static
-  tuples among their own), and so does the JAX FFI. The device encodes them
+  tuples among their own). The device and the encoder in JAX encode them
   ([What the device encodes](#what-the-device-encodes)).
+- **In JAX** ([encoding inside JAX](#encoding-inside-jax)) the batch has the five arrays under the same names, and
+  `device_static_sizes`, uint32 `[3, 2]`, holds the sizes of its blocks (instances, static tuples and static arguments
+  as uint32 halves, low first) beside `device_sizes`; `sizes` has them as `static_instances`, `static_tuples` and
+  `static_args`.
 
 ## Capacities and buffer reuse
 
@@ -2690,7 +2694,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
 | Numeric relations and values | Yes | Yes; `numeric_dtype='float64'` needs `jax_enable_x64` |
 | Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Yes; refused as on the device |
-| Shared static blocks | Yes, including streams and collation | Refused |
+| Shared static blocks | Yes, including streams and collation | Yes |
 | Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output; on numeric tables `actions=True` waits for the host and takes no capacities; the rows of an expansion also in device row streams | Yes, for the same tables |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Yes, as the [definitions](#rows-that-refer-to-each-other) of their options over padded trees; predicate virtual nodes and `repeated_literals` other than `"every"` with subgoal levels refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
@@ -3210,8 +3214,8 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   input. The lookup of literals is the FFI target `mymyr_literal_slots`, which takes any flat encoder, also one that the
   encode targets refuse. `literal_masks` needs an explicit `num_layers` with `layers` and makes masks with
   `fixed='decide'`; constant literals are made on the host.
-- **What it encodes.** What [the device encodes](#what-the-device-encodes) but shared statics, on both platforms: the
-  rows with their goals, subgoal layers, history steps and actions (without `actions=` the action relations have
+- **What it encodes.** What [the device encodes](#what-the-device-encodes), on both platforms: the rows with their
+  goals, subgoal layers, history steps and actions (without `actions=` the action relations have
   no tuples), and [horizons and transitions](#horizons-and-transitions-inside-jax). A call encodes the
   rows of one domain, so a `SuiteEncoder` raises `ValueError`: encode a domain's rows with
   `suite_encoder.encoders[d]`, or give the suite encoder to `mymyr.rl.jax.Env(observation=)`, which groups the rows. A
@@ -3219,8 +3223,7 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   instance of the table has axioms the device cannot evaluate, a call with rows but without `derived` raises
   `ValueError` when traced, whichever its rows (the torch path flags those rows in `invalid_input` instead). Otherwise
   the device evaluates missing derived words, as the CPU encoder does. In a mymyr built without the CUDA backend, only
-  the CPU target exists, and no device refusal applies, except those of the Simple graph (above) and that an encoder with
-  shared statics (`statics='shared'`) has no form on either target: registering it raises `ValueError`.
+  the CPU target exists, and no device refusal applies, except those of the Simple graph (above).
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place
   of the encoder, so a function can hold the integer only). The registration lasts while the encoder lives: the

@@ -1989,8 +1989,8 @@ state words: pass `observation=` a `mymyr.encoding.FlatRelationEncoder` of the e
 `SimpleEncoder`. Every step then encodes the rows after the step and the autoreset, on the environments'
 device: the device encoder on CUDA, the host encoder on the CPU, with the same arrays bit for bit as `encoder.encode` of
 those rows on the host. A `mymyr.rl.jax.Env` raises `ValueError` when it is made with an encoder whose batches have [no
-form in JAX](encoding.md#encoding-inside-jax): shared statics, the Simple graph with numeric relations,
-`index_dtype='int64'` or `numeric_dtype='float64'` without `jax_enable_x64`, or, in a mymyr built with the CUDA backend and on every JAX device,
+form in JAX](encoding.md#encoding-inside-jax): the Simple graph with numeric relations, `index_dtype='int64'` or
+`numeric_dtype='float64'` without `jax_enable_x64`, or, in a mymyr built with the CUDA backend and on every JAX device,
 derived atoms whose axioms the device encoder cannot evaluate (an environment does not pass `derived=`).
 
 - **What is encoded.** The next observation's states, instances and, with `goals=True`, the per-environment goal
@@ -1998,8 +1998,9 @@ derived atoms whose axioms the device encoder cannot evaluate (an environment do
   encoded too, with the instances and goal masks they were reached in: torch `StepResult.final_obs` (with
   `final=True`) and JAX `info["final_obs"]` (with `final=True`), for bootstrapping truncated episodes. Without
   autoreset the final observation is the observation itself.
-- **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for a schema with targets; `graphs=` defaults
-  to the number of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
+- **Capacities.** `obs_capacities=dict(entities=, args=)` (plus `targets=` for a schema with targets and
+  `static_instances=, static_args=` with [shared statics](encoding.md#shared-statics); `graphs=` defaults to the number
+  of environments) gives every array a fixed size, so nothing waits for the device and the encoding is
   captured with the step (`CapturedRollout`, `torch.cuda.graph`, `torch.compile`, `jax.jit`, `lax.scan`). The true
   sizes are in the batch's `device_sizes` (`sizes` reads them on the host); a batch that does not fit is all zero with
   its overflow flag set (a torch [`Rollout`](#rollouts-with-a-policy) stacks these words in `obs_sizes`). Without

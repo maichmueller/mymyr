@@ -31,7 +31,6 @@ from wl_support import (
     PLACES,
     SIMPLE_ON_DEVICES,
     Except,
-    No,
     assert_colors,
     cases,
     device_or_skip,
@@ -154,20 +153,11 @@ def test_the_tables_of_the_docs():
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_every_kind_of_batch(kind, kinds, place):
-    """The batch that the encoder makes of the arrays of a framework, or the error that it raises."""
+    """The batch that the encoder makes of the arrays of a framework, and its colours."""
     _, host, case = kinds(kind)
-    no = BATCHES[KINDS[kind][0]].get(place.framework)
-    no = None if isinstance(no, Except) else no
-    if no is not None:
-        with pytest.raises(ValueError, match=no.error):
-            place.encode(case)
-        batch = case.encode(place.put)  # the encoder itself takes the arrays, outside of compiled functions
-    else:
-        batch = place.encode(case)
-    if place.framework != "NumPy" and not type(batch).__name__ == "JaxFlatBatch":
+    batch = place.encode(case)
+    if place.framework == "torch":
         assert isinstance(batch, encoding.DeviceFlatBatch if place.platform == "CUDA" else encoding.FlatBatch)
-    if no is not None and place.framework == "JAX" and place.platform == "CUDA":
-        return  # a batch of tensors on the device, as for the arrays of torch
     if "relations" in batch.schema.options["outputs"]:
         assert len(wl.stable(batch).tuple) == len(encoding.tuple_relation(batch))
     limit = {"max_entities": max(64, int(np.diff(host.entity_offsets).max(initial=0)))}
@@ -183,8 +173,6 @@ def test_every_kind_of_batch(kind, kinds, place):
 def test_the_hierarchy_of_every_kind_of_batch(kind, kinds, place):
     """Of exact arrays and of arrays with room for more, with the same classes, counts and pairs as in host memory."""
     encoder, host, _ = kinds(kind)
-    if place.framework == "JAX" and isinstance(BATCHES[KINDS[kind][0]].get("JAX"), No):
-        pytest.skip("JAX has no such batches")
     batches = [place.of(encoder, host)]
     if place.framework != "NumPy":
         batches += [place.of(encoder, host, spare=7), place.of(encoder, host, spare=0, live=False)]

@@ -46,10 +46,6 @@ class Except(NamedTuple):
 ON_THE_HOST = No("How many steps, classes or pairs there are depends on the colours, and the result is on the host. "
                  "Take `refine` or `stable` there, and make this call on their colours or on the batch outside.",
                  "^mymyr: wl: {call} counts classes on the host, .* so it cannot be part of ")
-NOT_IN_JAX = {
-    "shared": No("The encoder in JAX has no arrays for the blocks of the instances.",
-                 "the JAX FFI .*(static|shared)"),
-}
 SIMPLE_ON_DEVICES = Except("The encoder does not make the Simple graph with numeric functions or of a horizon on a "
                            "device or in JAX.", "the device does not encode Simple")
 
@@ -80,7 +76,7 @@ BATCHES = {
     "horizons and transitions": {},
     "numeric functions": {},
     "the Simple graph, alone and beside the relations": {"torch": SIMPLE_ON_DEVICES, "JAX": SIMPLE_ON_DEVICES},
-    "shared statics": {"JAX": NOT_IN_JAX["shared"]},
+    "shared statics": {},
     "suites": {},
 }
 

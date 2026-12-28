@@ -22,7 +22,7 @@ from ._expand import _cuda_index, _device_of
 
 __all__ = ["BatchSearch", "SearchState"]
 
-_SIZE_WORDS = ("entities", "tuples", "args", "targets", "history", "overflow")
+_OVERFLOW_WORD = 5  # the overflow flags among the size words (base._size_names)
 # the arrays whose elements are 64 bits: uint32 pairs (low word first), as the JAX environment holds them
 _HALVES = ("uint64", "float64")
 _DTYPES = {"uint8": jnp.uint8, "int32": jnp.int32, "uint32": jnp.uint32, "float32": jnp.float32,
@@ -70,7 +70,7 @@ class SearchState:
         self.trees = trees  # per domain: the arrays of its searches, one row per search
         self.sets = sets  # per domain: the arrays of its set of searches
         self.scratch = scratch  # the arrays of a step, shared by the domains
-        self.sizes = sizes  # per domain: uint32 [6, 2], the sizes of the first observation that did not fit
+        self.sizes = sizes  # per domain: uint32 [words, 2], the sizes of the first observation that did not fit
         self.order = order  # int32 [B]: the search of each place in the trees
         self.places = places  # int32 [B]: the place of each search
         self.meta = meta
@@ -368,7 +368,7 @@ class BatchSearch(base.BatchSearch):
             trees.append(tuple(own["search", name] for name, _, _ in self._layout["search"]))
             sets.append(tuple(own["set", name] for name, _, _ in self._layout["set"]))
             scratch = tuple(own["scratch", name] for name, _, _ in self._layout["scratch"])
-            sizes.append(self._placed(np.zeros((len(_SIZE_WORDS), 2), np.uint32)))
+            sizes.append(self._placed(np.zeros((len(base._size_names(self._domains[d].encoder)), 2), np.uint32)))
         places = np.argsort(order, kind="stable")
         return SearchState(tuple(trees), tuple(sets), scratch, tuple(sizes), self._placed(order.astype(np.int32)),
                            self._placed(places.astype(np.int32)), meta)
@@ -492,9 +492,11 @@ class BatchSearch(base.BatchSearch):
             # a batch without rows is all padding, whose instance may be larger than the searched ones: it fits
             live = batch.count[0] > 0
             overflow = jnp.stack([jnp.where(live, batch.obs.overflow, 0), jnp.zeros((), jnp.uint32)])
-            found = batch.obs.device_sizes[:len(_SIZE_WORDS)]
-            kept = jnp.where(sizes[i][_SIZE_WORDS.index("overflow"), 0] != 0, sizes[i], found)
-            kept = jnp.where(live & (found[_SIZE_WORDS.index("overflow"), 0] != 0), kept, sizes[i])
+            found = batch.obs.device_sizes[:_OVERFLOW_WORD + 1]
+            if batch.obs.device_static_sizes is not None:
+                found = jnp.concatenate([found, batch.obs.device_static_sizes])
+            kept = jnp.where(sizes[i][_OVERFLOW_WORD, 0] != 0, sizes[i], found)
+            kept = jnp.where(live & (found[_OVERFLOW_WORD, 0] != 0), kept, sizes[i])
             sizes = (*sizes[:i], kept, *sizes[i + 1:])
         trees, sets, scratch = self._supply_call(domain, goals)(trees, (sets, scratch), values, overflow)
         return state._replace(trees=(*state.trees[:i], trees, *state.trees[i + 1:]),
@@ -589,7 +591,7 @@ class BatchSearch(base.BatchSearch):
             if halted:
                 domain = state.meta.parts[i][0]
                 sizes = to_numpy(call, "the sizes of an observation", state.sizes[i])
-                sizes = dict(zip(_SIZE_WORDS, (int(x) for x in sizes[:, 0])))
+                sizes = dict(zip(base._size_names(self._domains[domain].encoder), (int(x) for x in sizes[:, 0])))
                 sizes["overflow"] = bool(sizes["overflow"])
                 text = self._too_small(self._domains[domain], sizes)
                 raise ValueError(text.replace("set search.obs_capacities to larger ones and call step again",

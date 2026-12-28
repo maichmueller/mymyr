@@ -322,9 +322,7 @@ Where the calls run, with every option and the same results:
 - (b) How many steps, classes or pairs there are depends on the colours, and the result is on the host. Take `refine` or
   `stable` there, and make this call on their colours or on the batch outside.
 
-And the batches that they take. Whatever an encoder makes has colours, so a "no" here is one of the encoder in JAX.
-Outside of compiled functions `encoder.encode` takes JAX arrays for those rows, and gives a `FlatBatch`, or for arrays
-on a CUDA device a batch of torch tensors.
+And the batches that they take: whatever an encoder makes has colours.
 
 | Batch | NumPy | torch | JAX |
 |---|---|---|---|
@@ -339,11 +337,10 @@ on a CUDA device a batch of torch tensors.
 | horizons and transitions | yes | yes | yes |
 | numeric functions | yes | yes | yes |
 | the Simple graph, alone and beside the relations | yes | yes (a) | yes (a) |
-| shared statics | yes | yes | no (b) |
+| shared statics | yes | yes | yes |
 | suites | yes | yes | yes |
 
 - (a) The encoder does not make the Simple graph with numeric functions or of a horizon on a device or in JAX.
-- (b) The encoder in JAX has no arrays for the blocks of the instances.
 
 **Waits.** A CUDA call of `refine` or `stable` enqueues its kernels, on torch's current stream or on XLA's, and returns.
 It [waits](cuda.md#host-waits) for the device in two cases:
