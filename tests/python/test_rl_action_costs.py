@@ -249,6 +249,153 @@ def test_objectives_without_step_costs_are_refused_with_costs_only(backend):
         rl.action_costs(task, states, x.schema, x.binding, parent=x.parent)
 
 
+# the schemas of the lake domains (go: 0, dry: 1) whose costs depend on the state
+STATE_DEPENDENT = {"static": (), "conditional": (0,), "fluent": (0,), "metric": (0, 1)}
+
+
+def elsewhere(name):
+    """The actions of the expansion of a batch, each asked for in another state of its instance, where some are not
+    applicable: (states, ids, schema, binding, parent) and the costs that the calls give."""
+    table = TABLES[name]()
+    states, ids = batches(name)[1]
+    x = rl.expand(table, states, ids, costs=True)
+    other = np.arange(len(states))  # per state the next one of its instance
+    for i in np.unique(ids):
+        at = np.flatnonzero(ids == i)
+        other[at] = np.roll(at, -1)
+    parent = other[x.parent].astype(np.int32)
+    applicable = rl.is_applicable(table, states[parent], x.schema, x.binding, ids[parent])
+    cost_in = {(int(p), int(s), tuple(b.tolist())): c for p, s, b, c in zip(x.parent, x.schema, x.binding, x.cost)}
+    dependent = np.isin(x.schema, STATE_DEPENDENT[name])
+    want = np.float32([cost_in[int(p), int(s), tuple(b.tolist())] if ok else np.nan if depends else own
+                       for p, s, b, ok, depends, own in
+                       zip(parent, x.schema, x.binding, applicable, dependent, x.cost)])
+    assert applicable.any() and not applicable.all()
+    assert set(x.schema[dependent & ~applicable].tolist()) == set(STATE_DEPENDENT[name])
+    return (states, ids, np.array(x.schema), np.array(x.binding), parent), want
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("name", list(STATE_DEPENDENT))
+def test_actions_that_are_not_applicable_raise_nothing(name, backend):
+    """Where the cost depends on the action alone they have it, and where it depends on the state NaN."""
+    table = TABLES[name]()
+    arrays, want = elsewhere(name)
+
+    def call(states, ids, schema, binding, parent):
+        return rl.action_costs(table, states, schema, binding, ids, parent=parent)
+
+    given = [as_given(backend, a) for a in arrays]
+    np.testing.assert_array_equal(host(call(*given)), want)
+    if backend.startswith("jax"):
+        import jax
+
+        np.testing.assert_array_equal(np.asarray(jax.jit(call)(*given)), want)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_an_overflow_while_dropping_noops_has_no_costs(backend):
+    """Its rows are unspecified, some of them actions that are not applicable in their states: every cost is NaN, and
+    a capacity that holds the rows gives the costs."""
+    domain = mymyr.Domain.from_string("""(define (domain hops)
+      (:requirements :strips :typing :action-costs :conditional-effects)
+      (:types place)
+      (:predicates (at ?p - place) (wet ?p - place) (road ?a ?b - place))
+      (:functions (far ?a ?b - place) - number (total-cost) - number)
+      (:action fly :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b))
+        :effect (and (at ?b) (not (at ?a)) (when (wet ?b) (increase (total-cost) 2))
+                     (increase (total-cost) (far ?a ?b))))
+      (:action soak :parameters (?a - place) :precondition (at ?a)
+        :effect (and (wet ?a) (increase (total-cost) 1))))""")
+    far = " ".join(f"(= (far l{a} l{b}) {1 + 3 * a + b}) (road l{a} l{b})" for a in range(6) for b in range(6))
+    task = mymyr.Task(domain.instantiate_string(
+        f"(define (problem p) (:domain hops) (:objects {' '.join(f'l{i}' for i in range(6))} - place)"
+        f" (:init (at l1) (wet l1) (= (total-cost) 0) {far}) (:goal (at l2)) (:metric minimize (total-cost)))"),
+        atoms="dense")
+    rows = np.asarray(task.encode([task.initial_state]))
+    for _ in range(2):
+        rows = np.concatenate([rows, rl.expand(task, rows).succ])
+    states = as_given(backend, rows[:40])
+    full = rl.expand(task, states, costs=True, noops=True)
+    generated = len(host(full.cost))
+    assert host(full.noop).any()
+    pools = (None,) if cuda(backend) else (None, rl.ThreadPool(4))
+    for pool in pools:
+        for capacity in range(generated - 1, -1, -1 if backend == "numpy" else -7):
+            x = rl.expand(task, states, costs=True, drop_noops=True, capacity=capacity, pool=pool, k=64)
+            assert x.overflow
+            assert len(host(x.cost)) == capacity and np.isnan(host(x.cost)).all()
+            assert np.isnan(host(x.padded.cost)[host(x.padded.mask)]).all()
+        x = rl.expand(task, states, costs=True, drop_noops=True, capacity=generated, pool=pool)
+        assert not x.overflow
+        of_full = host(full.offsets)[host(x.parent)] + host(x.index)  # each kept row's place before the drop
+        np.testing.assert_array_equal(host(x.cost), host(full.cost)[of_full])
+
+
+@pytest.mark.parametrize("name", ["suite", "static", "conditional", "fluent", "metric"])
+def test_the_members_of_a_pool_share_the_costs(name):
+    table = TABLES[name]()
+    states, ids = batches(name)[1]
+    states, ids = np.tile(states, (64, 1)), np.tile(ids, 64)  # enough actions to be split
+    one = rl.expand(table, states, ids, costs=True)
+    assert len(one.cost) > 4096
+    for options in (dict(pool=rl.ThreadPool(4)), dict(threads=3)):
+        x = rl.expand(table, states, ids, costs=True, **options)
+        np.testing.assert_array_equal(x.cost.view(np.uint32), one.cost.view(np.uint32))
+
+
+@pytest.mark.parametrize("name", ["static", "conditional"])
+def test_the_members_of_a_pool_share_the_costs_of_a_lazy_task(name):
+    task = lake_task(5, [1, 3], name, *LAKES[name], atoms="lazy")
+    states = [task.initial_state, *(s for _, s in task.successors(task.initial_state))] * 500
+    one = rl.expand(task, states, costs=True)
+    x = rl.expand(task, states, costs=True, pool=rl.ThreadPool(4))
+    assert len(one.cost) > 4096
+    np.testing.assert_array_equal(x.cost, one.cost)
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_jax_actions_beyond_int32_stay_outside_their_instance(x64):
+    """They are not the actions that their low 32 bits name."""
+    jax = pytest.importorskip("jax")
+    table = TABLES["static"]()
+    states, ids = batches("static")[0]
+    x = rl.expand(table, states, ids, costs=True)
+    actions = dict(schema=x.schema, binding=x.binding, parent=x.parent)
+    given, task_ids = as_given("jax-cpu", states), as_given("jax-cpu", ids)
+    want = np.array(x.cost)
+    want[0] = np.nan
+    for name, dtype, add in [(n, d, a) for n in actions for d, a in ((np.int64, 2**32), (np.uint64, 2**32))] + [
+            ("schema", np.uint32, 2**32 - 1)]:
+        wide = {k: np.array(v) for k, v in actions.items()}
+        wide[name] = wide[name].astype(dtype)
+        wide[name].flat[0] = add if dtype == np.uint32 else wide[name].flat[0] + dtype(add)
+        with jax.enable_x64(x64):
+            arrays = {k: jax.numpy.asarray(v) if x64 else v for k, v in wide.items()}
+            if x64:  # arrays of JAX, traced
+                out = jax.jit(lambda s, i, a: rl.action_costs(table, s, a["schema"], a["binding"], i,
+                                                              parent=a["parent"]))(given, task_ids, arrays)
+            else:  # NumPy arrays in a compiled function, which JAX has not narrowed
+                out = jax.jit(lambda s, i: rl.action_costs(table, s, arrays["schema"], arrays["binding"], i,
+                                                           parent=arrays["parent"]))(given, task_ids)
+            np.testing.assert_array_equal(np.asarray(out), want, err_msg=f"{name} {dtype.__name__}")
+
+
+def test_the_first_costs_on_a_device_are_uploaded_in_any_mode():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    table = rl.TaskTable(TABLES["static"]().tasks)  # (nothing of it is on the device yet)
+    states, ids = batches("static")[1]
+    x = rl.expand(table, states, ids, costs=True)
+    given = [as_given("torch-cuda", a) for a in (states, x.schema, x.binding, ids, x.parent)]
+    before = cuda_module().sync_count()
+    with cuda_module().sync_debug_mode("error"):
+        out = rl.action_costs(table, *given[:4], parent=given[4])
+    assert cuda_module().sync_count() > before
+    np.testing.assert_array_equal(host(out), x.cost)
+
+
 # ------------------------------------------------------------------------------------------------ traces and graphs
 
 

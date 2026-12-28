@@ -634,10 +634,26 @@ ExpansionOut expand(SuiteArg table, StatesLike states, TaskIdsArg task_ids, Size
     if (priced)
     {
         nb::gil_scoped_release release;
-        // (marked, not refused: an expansion that overflowed while dropping no-ops has rows without a meaning)
-        priced->actions(in.view, ids.ptr,
-                        {f.at<i32>(f.off_parent), f.at<i32>(f.off_schema), f.at<i32>(f.off_binding), f.valid(), L},
-                        f.at<f32>(f.off_cost), rl::Invalid::Mark);
+        f32* cost = f.at<f32>(f.off_cost);
+        const rl::ActionLabels labels{f.at<i32>(f.off_parent), f.at<i32>(f.off_schema), f.at<i32>(f.off_binding),
+                                      f.valid(), L};
+        const auto evaluate = [&](ThreadPool* workers)
+        { priced->actions(in.view, ids.ptr, labels, cost, rl::Invalid::Mark, workers); };
+        // an expansion that overflowed while dropping no-ops has rows without a meaning, which have no costs
+        if (drop && f.generated > f.capacity)
+            std::fill_n(cost, f.valid(), std::numeric_limits<f32>::quiet_NaN());
+        else if (p)
+        {
+            std::lock_guard lock(p->mutex);
+            evaluate(p->pool.get());
+        }
+        else if (threads > 1)
+        {
+            ThreadPool tmp(threads);
+            evaluate(&tmp);
+        }
+        else
+            evaluate(nullptr);
     }
     PyExpansion e;
     e.flat = std::move(f);

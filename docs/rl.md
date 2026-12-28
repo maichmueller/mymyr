@@ -225,8 +225,8 @@ such as the fake tensors `torch.compile` traces with, raises `TypeError` there, 
 over is an error; compiled code calls the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch
 operations trace as they are: `rl.popcount`, the `rl.segment_*` functions and `rl.gae`. So do `rl.visited_mask` and the
 functions of rows, `rl.is_goal`, `rl.num_unsatisfied_goals`, `rl.row_status`, `rl.initial_states`, `rl.goal_masks`,
-`rl.object_offsets`, `rl.task_domains` and `rl.numeric_values`, which call their ops, and `torch.func.vmap` maps the
-functions of rows.
+`rl.object_offsets`, `rl.task_domains`, `rl.numeric_values` and [`rl.action_costs`](#costs-of-expanded-actions), which
+call their ops, and `torch.func.vmap` maps the functions of rows.
 
 ## Action masks without an expansion
 
@@ -655,7 +655,9 @@ tasks take the general path; the host evaluates them there.
 `rl.expand(..., costs=True)` gives every successor the cost of its action, the step cost of the environments:
 `Expansion.cost` float32 `[M]` and, with `k=`, `padded.cost` `[N, K]` (zeros in the padding). It takes NumPy arrays,
 torch tensors and JAX arrays, on the CPU and on CUDA, and raises ValueError for an objective without step costs. Without
-`costs=True` there is no `cost`.
+`costs=True` there is no `cost`. After an overflow of an expansion with `drop_noops=True`, whose rows are unspecified,
+every entry of `cost` is NaN. On the CPU the members of `pool=` or `threads=` share the costs as they share the
+expansion.
 
 `rl.action_costs(table, states, schema, binding, task_ids, parent=...)` gives the costs of actions that you have already:
 
@@ -683,7 +685,7 @@ from mymyr.rl import jax as rj
 
 @jax.jit
 def expansion_costs(states, ids):
-    flat = rj.expand_flat(counters, states, ids, capacity=64, device="cpu")
+    flat = rj.expand_flat(counters, states, ids, capacity=64)
     return rl.action_costs(counters, states, flat.schema, flat.binding, ids, parent=flat.parent)
 
 
@@ -694,7 +696,12 @@ print(expansion_costs(rl.initial_states(counters, ids), ids)[:8])
 On a CUDA device the costs that do not depend on the state are one kernel, which waits for nothing; the first use of a
 table there uploads its costs. Costs that depend on the state (conditional effects on `total-cost`, costs over numeric
 fluents, a metric over them) are evaluated on the host, as in the environments: the call waits for the device, and a
-CUDA graph capture refuses it. The actions are taken to be applicable in their states, as those of an expansion are.
+CUDA graph capture refuses it.
+
+The actions are taken to be applicable in their states, as those of an expansion are. `action_costs` raises for no
+other action, on any backend: where the cost of its schema does not depend on the state it gives the cost of the
+binding, and where it does, NaN. Ask [`rl.is_applicable`](#action-masks-without-an-expansion) which actions of a
+policy are applicable.
 
 ### Statistics per instance
 

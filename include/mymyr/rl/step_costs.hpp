@@ -15,6 +15,11 @@
 
 #include <vector>
 
+namespace mymyr
+{
+class ThreadPool;
+}
+
 namespace mymyr::rl
 {
 /// Actions that start in the states of a batch, as an expansion lists them.
@@ -43,7 +48,8 @@ public:
     /// fluents, a metric over them). Else every cost is a function of the instance, the schema and the binding.
     [[nodiscard]] bool needs_state() const noexcept { return m_needs_state; }
     /// The cost of the step of (global) instance `instance` from state `row` ([words | numeric words], `words` atom words)
-    /// by action (schema, binding [the schema's arity]), which is applicable there; schema < 0: 0 (no move).
+    /// by action (schema, binding [the schema's arity]); schema < 0: 0 (no move). The action is applicable there: for
+    /// another one the result is the cost of (schema, binding) where it does not depend on the state, else NaN.
     [[nodiscard]] f32 step(u32 instance, const u64* row, u32 words, i32 schema, const i32* binding) const;
     /// The same with a successor generator of the instance's task, whose prepared state it may change, and scratch.
     [[nodiscard]] f32 step(u32 instance, const u64* row, u32 words, i32 schema, const i32* binding, Successors& succ,
@@ -52,12 +58,17 @@ public:
     /// its state. 0 where there is no action: a negative schema or parent, or a state with instance -1. An action that
     /// its state's instance does not have (a parent past the states, an instance outside, a schema or an object outside
     /// the instance, fewer binding columns than the schema's arity) raises std::invalid_argument (Invalid::Throw) or
-    /// costs NaN (Invalid::Mark).
-    void actions(const StateBatchView& states, const i32* ids, const ActionLabels& labels, f32* out,
-                 Invalid invalid) const;
+    /// costs NaN (Invalid::Mark). An action that is not applicable in its state raises nothing and costs what step()
+    /// says. The members of `pool` share the actions (Invalid::Throw then names some refused action, not always the
+    /// first).
+    void actions(const StateBatchView& states, const i32* ids, const ActionLabels& labels, f32* out, Invalid invalid,
+                 ThreadPool* pool = nullptr) const;
 
 private:
     void add(TaskPtr task);
+    /// actions() of the labels [begin, end).
+    void actions_between(const StateBatchView& states, const i32* ids, const ActionLabels& labels, u64 begin, u64 end,
+                         f32* out, Invalid invalid) const;
 
     std::vector<TaskPtr> m_tasks;                  // per instance
     std::vector<heuristics::ActionCosts> m_costs;  // per instance

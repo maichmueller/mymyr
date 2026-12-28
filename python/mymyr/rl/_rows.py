@@ -132,9 +132,10 @@ def action_costs(table: TableLike, states: Any, schema: Any, binding: Any, task_
     (None: a source of one instance).
 
     A padding entry costs 0: a schema or a parent of -1, and every action of a state with task id -1. The actions are
-    taken to be applicable in their states; the cost of another action is unspecified. An action that its instance does
-    not have (a schema or an object outside it) and a parent past the states raise ValueError in host memory and cost
-    NaN on a CUDA device and in a compiled JAX function.
+    taken to be applicable in their states. Another action raises nothing: where the cost of its schema does not depend
+    on the state the call gives the cost of its binding, and where it does, NaN. An action that its instance does not
+    have (a schema or an object outside it) and a parent past the states raise ValueError in host memory and cost NaN on
+    a CUDA device and in a compiled JAX function.
 
     ValueError for an objective without step costs: a metric that is maximized or combines total-cost with other terms,
     and an action that changes total-cost other than by increasing it. CUDA tensors and JAX arrays on a GPU or in a trace

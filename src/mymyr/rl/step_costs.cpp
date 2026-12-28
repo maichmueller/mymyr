@@ -3,6 +3,7 @@
 #include "mymyr/rl/step_costs.hpp"
 
 #include "mymyr/core/bitset.hpp"
+#include "mymyr/core/thread_pool.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/task.hpp"
 #include "mymyr/task/workspace.hpp"
@@ -58,24 +59,45 @@ f32 StepCosts::step(u32 instance, const u64* row, u32 words, i32 schema, const i
     const Task& task = *m_tasks[instance];
     const u32 nn = task.numeric_words();
     const StateView from{row, bits::trimmed_size(row, std::min(words, task.words())), nn ? row + words : nullptr, nn};
-    return static_cast<f32>(
-        costs.step_cost(succ.apply_with_delta(from, ActionLabel{SchemaId{s}, label}, next), costs.value(from)));
+    succ.prepare(from);
+    Delta delta;
+    if (!succ.apply_prepared(from, ActionLabel{SchemaId{s}, label}, next, &delta))
+        return std::numeric_limits<f32>::quiet_NaN();
+    return static_cast<f32>(costs.step_cost(delta, costs.value(from)));
 }
 
 void StepCosts::actions(const StateBatchView& states, const i32* ids, const ActionLabels& labels, f32* out,
-                        Invalid invalid) const
+                        Invalid invalid, ThreadPool* pool) const
 {
     if (!labels.count)
         return;
     if (!labels.parent && (!states.rows || labels.count % states.rows != 0))
         throw std::invalid_argument("mymyr: action costs: " + std::to_string(labels.count) + " actions of " +
                                     std::to_string(states.rows) + " states without parents");
+    // (splitting fewer actions than this costs more than it saves)
+    constexpr u64 k_split_from = 1024;
+    if (!pool || pool->size() < 2 || labels.count < k_split_from)
+    {
+        actions_between(states, ids, labels, 0, labels.count, out, invalid);
+        return;
+    }
+    pool->run(
+        [&](u32 t)
+        {
+            const auto [begin, end] = ThreadPool::slice(labels.count, t, pool->size());
+            actions_between(states, ids, labels, begin, end, out, invalid);
+        });
+}
+
+void StepCosts::actions_between(const StateBatchView& states, const i32* ids, const ActionLabels& labels, u64 begin,
+                                u64 end, f32* out, Invalid invalid) const
+{
     const u64 per_state = labels.parent ? 1 : labels.count / states.rows;
     WorkspaceLease lease;  // of the instance of the last action
     u32 leased = 0;
     std::vector<ObjectId> label;
     StateBuilder next;
-    for (u64 i = 0; i < labels.count; ++i)
+    for (u64 i = begin; i < end; ++i)
     {
         const auto refuse = [&](const std::string& why)
         {

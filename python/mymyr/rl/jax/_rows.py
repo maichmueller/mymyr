@@ -387,10 +387,13 @@ def action_costs(table: Any, states: Any, schema: Any, binding: Any, task_ids: O
     states, ids = _rows_and_ids("action_costs", info, states, task_ids)
 
     def int32(x: Any, name: str) -> Any:
-        x = x if isinstance(x, jax.Array) else jnp.asarray(host_array(x, name))
+        if not isinstance(x, jax.Array):
+            x = host_array(x, name)
         if not jnp.issubdtype(x.dtype, jnp.integer):
             raise TypeError(f"mymyr: action_costs: '{name}' must hold integers, not {x.dtype}")
-        return x if x.dtype == jnp.int32 else x.astype(jnp.int32)
+        if x.dtype.itemsize > 4 or x.dtype == np.uint32:  # a value beyond int32 stays outside the instance
+            x = x.clip(0 if jnp.issubdtype(x.dtype, jnp.unsignedinteger) else -1, 0x7FFFFFFF)
+        return jnp.asarray(x if x.dtype == np.int32 else x.astype(np.int32))
 
     schema, binding = int32(schema, "schema"), int32(binding, "binding")
     parent = None if parent is None else int32(parent, "parent")

@@ -1093,7 +1093,13 @@ nb::object device_expand(const ExpandArgs& a)
                 break;
             W = x.words_needed;
         }
-        if (priced && f.valid())
+        // an expansion that overflowed while dropping no-ops has rows without a meaning, which have no costs (NaN)
+        if (priced && a.drop_noops && f.generated > f.capacity && f.valid())
+        {
+            cuda::DeviceGuard g(c->ctx->device());
+            cuda::check(cudaMemsetAsync(f.at<f32>(f.off_cost), 0xFF, f.valid() * sizeof(f32), os.s), "cudaMemsetAsync");
+        }
+        else if (priced && f.valid())
         {
             const rl::Expansion x = f.view();
             priced->run({w.data, w.rows, atom_words, w.stride, NN}, ids,

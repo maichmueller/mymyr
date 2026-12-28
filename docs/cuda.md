@@ -436,6 +436,8 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   committed and JAX's default device is the CPU), arrays on a GPU given to an environment on the CPU;
 - `rl.is_goal` and `rl.num_unsatisfied_goals` of rows on a device under the goals of a table with a goal over axioms
   that the device cannot evaluate (the [RL guide](rl.md) says which);
+- `rl.action_costs` of rows on a device over a table with costs that depend on the state, which the host evaluates
+  (`rl.expand(..., costs=True)` of device rows waits for its counts in any case);
 - `encoding.wl.hierarchy` and `encoding.wl.conflicts` of what is on a device, and `encoding.wl.refine` and
   `encoding.wl.stable` at the levels 2 and 3 of an exact batch that may have a graph above `max_entities`;
 - host values given to a call on a torch device: `task_ids`, masks, actions, goals, instance weights and the `index` of
@@ -454,8 +456,9 @@ A few cases are counted without being warned of or refused:
   `rl.initial_states`, `rl.goal_masks(table, task_ids)`, `rl.object_offsets`, `rl.task_domains`,
   `encoding.goal_masks_of(source, keys, task_ids)` or weighted `InstanceSampler.sample` with CUDA ids, the first
   `rl.numeric_values`, `rl.is_goal`, `rl.num_unsatisfied_goals` or `rl.row_status` of CUDA rows (one upload for the last
-  three), and the first `encoding.wl.refine` or `encoding.wl.stable` of a schema with an `ignore` and a `neighbors`. The
-  later ones do not wait. Make the first one before a CUDA graph capture, which it cannot be part of;
+  three), the first `rl.action_costs` or `rl.expand(..., costs=True)` of CUDA rows, which uploads the table's costs,
+  and the first `encoding.wl.refine` or `encoding.wl.stable` of a schema with an `ignore` and a `neighbors`. The later
+  ones do not wait. Make the first one before a CUDA graph capture, which it cannot be part of;
 - destruction, and the release of page-locked and managed host memory, which CUDA does not free while the device works;
 - the cleanup of a call that failed.
 
