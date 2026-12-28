@@ -27,7 +27,7 @@ struct DeviceBatchSearch::Impl
     costs::Programs programs;
     DeviceBuffer initial_rows, local_ids;
     searchk::Config c;
-    u32 words = 0, numeric = 0;  // of the domain's table
+    u32 numeric = 0;  // the numeric words of the domain's table
 
     [[nodiscard]] searchk::Args args(const rl::BatchSearchArrays& a, const BatchSearchScratch& d) const
     {
@@ -81,7 +81,7 @@ struct DeviceBatchSearch::Impl
     void after(const searchk::Args& x, const BatchSearchScratch& d, cudaStream_t s) const
     {
         if (numeric != 0 && numeric < c.NN)
-            ran(searchk::launch_widen(x, d.wide, words, numeric, s));
+            ran(searchk::launch_widen(x, d.wide, numeric, s));
         ran(searchk::launch_accept(x, s));
         if (c.scores != static_cast<u32>(bs::Scores::State))
             ran(searchk::launch_action_batch(x, s));
@@ -135,7 +135,6 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     c.H = bs::table_capacity(c.N);
 
     const rl::TaskTablePtr table = t.table(domain);
-    I.words = table->words();
     I.numeric = table->numeric_words();
     I.expander = std::make_unique<DeviceExpander>(I.ctx, table, s);
 

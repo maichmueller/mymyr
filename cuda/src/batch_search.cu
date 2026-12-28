@@ -184,7 +184,10 @@ struct Goal
 };
 struct FirstGoal
 {
-    __device__ __forceinline__ Goal operator()(const Goal& a, const Goal& b) const { return less(b.key, a.key) ? b : a; }
+    __device__ __forceinline__ Goal operator()(const Goal& a, const Goal& b) const
+    {
+        return less(b.key, a.key) ? b : a;
+    }
 };
 
 struct Stage
@@ -791,7 +794,8 @@ __global__ void k_rows_in(Args x, const f32* values)
             continue;
         if (values)
         {
-            const f32 v = values[r], most = policy ? 1e-5f : __builtin_inff(), least = policy ? -__builtin_inff() : 0.0f;
+            const f32 v = values[r], most = policy ? 1e-5f : __builtin_inff();
+            const f32 least = policy ? -__builtin_inff() : 0.0f;
             if (!(v >= least && v <= most))  // all rows of the parent, before any of them is applied
                 atomicMin(&st.bad, p);
         }
@@ -1215,9 +1219,9 @@ __device__ __forceinline__ void lower_path_cost(const Args& x, u64 n, f64 v)
         x.a.path_cost[n] = v;
 }
 
-/// What depends on the order of the parents runs in that order, one thread per search, as the host does it: the replaced
-/// open-list entries of A* with max_expanded, and path_cost where a state may get another parent twice or a parent may
-/// change within the step (A* with a path_cost).
+/// What depends on the order of the parents runs in that order, one thread per search, as the host does it: the
+/// replaced open-list entries of A* with max_expanded, and path_cost where a state may get another parent twice or a
+/// parent may change within the step (A* with a path_cost).
 __global__ void k_in_order(Args x)
 {
     if (halted(x))
@@ -1290,7 +1294,8 @@ __global__ void k_path_costs(Args x)
         unsigned long long old = __ldcg(at);
         while (v < __longlong_as_double(static_cast<long long>(old)))
         {
-            const unsigned long long seen = atomicCAS(at, old, static_cast<unsigned long long>(__double_as_longlong(v)));
+            const unsigned long long seen =
+                atomicCAS(at, old, static_cast<unsigned long long>(__double_as_longlong(v)));
             if (seen == old)
                 break;
             old = seen;
@@ -1543,11 +1548,11 @@ __global__ void k_paths(Args x, const i32* node, u32 steps, i32* schema, i32* bi
     }
 }
 
-__global__ void k_widen(Args x, const u64* in, u32 words, u32 numeric_words)
+__global__ void k_widen(Args x, const u64* in, u32 numeric_words)
 {
     if (halted(x))
         return;
-    const u32 used = x.d.words[k_used], width = words + numeric_words;
+    const u32 used = x.d.words[k_used], words = x.c.W, width = words + numeric_words;
     const u32 all = used ? static_cast<u32>(x.a.offsets[used]) : 0;
     MYMYR_FOR_ITEMS(r, all < x.c.M ? all : x.c.M)
     {
@@ -1555,7 +1560,7 @@ __global__ void k_widen(Args x, const u64* in, u32 words, u32 numeric_words)
         for (u32 w = 0; w < x.c.R; ++w)
             to[w] = 0;
         copy_words(to, in + r * width, words);
-        copy_words(to + x.c.W, in + r * width + words, numeric_words);
+        copy_words(to + words, in + r * width + words, numeric_words);
     }
 }
 
@@ -1571,8 +1576,9 @@ cudaError_t scan(const Args& x, const u32* in, u32* out, u64 n, cudaStream_t s)
 u64 scan_bytes(u64 n)
 {
     size_t bytes = 0;
-    if (cub::DeviceScan::ExclusiveSum(nullptr, bytes, static_cast<const u32*>(nullptr), static_cast<u32*>(nullptr), n) !=
-        cudaSuccess)
+    const u32* in = nullptr;
+    u32* out = nullptr;
+    if (cub::DeviceScan::ExclusiveSum(nullptr, bytes, in, out, n) != cudaSuccess)
         return 0;
     return bytes;
 }
@@ -1727,9 +1733,9 @@ cudaError_t launch_paths(const Args& x, const i32* node, u32 steps, i32* schema,
     return cudaGetLastError();
 }
 
-cudaError_t launch_widen(const Args& x, const u64* in, u32 words, u32 numeric_words, cudaStream_t s)
+cudaError_t launch_widen(const Args& x, const u64* in, u32 numeric_words, cudaStream_t s)
 {
-    k_widen<<<grid_for(x.c.M), k_block, 0, s>>>(x, in, words, numeric_words);
+    k_widen<<<grid_for(x.c.M), k_block, 0, s>>>(x, in, numeric_words);
     return cudaGetLastError();
 }
 }  // namespace mymyr::cuda::searchk

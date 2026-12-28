@@ -161,7 +161,7 @@ cudaError_t launch_supply_state(const Args& x, const f32* values, cudaStream_t s
 /// The actions to node[b] of each search (rl::HostBatchSearch::paths).
 cudaError_t launch_paths(const Args& x, const i32* node, u32 steps, i32* schema, i32* binding, i32* index, i32* length,
                          cudaStream_t s);
-/// The successors of a domain whose numeric rows are narrower than the arrays' (`in` [M, words + numeric_words], the
-/// atom words being W), at the arrays' width.
-cudaError_t launch_widen(const Args& x, const u64* in, u32 words, u32 numeric_words, cudaStream_t s);
+/// The successors of a domain whose numeric rows are narrower than the arrays' (`in` [M, W + numeric_words]), at the
+/// arrays' width.
+cudaError_t launch_widen(const Args& x, const u64* in, u32 numeric_words, cudaStream_t s);
 }  // namespace mymyr::cuda::searchk
