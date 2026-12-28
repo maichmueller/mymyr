@@ -149,6 +149,9 @@ struct BatchSearchArrays
     u32* seq = nullptr;         // [B, N]
     u8* flags = nullptr;        // [B, N]
     f64* path_cost = nullptr;   // [B, N]: the cheapest real cost of the path (beam and GBFS with costs; policy)
+    // Policy with costs: 0 where the plan takes the recorded action into a node, else 1 + the position, among the
+    // parent's successors, of a cheaper action of nonzero probability, which the plan takes instead.
+    i32* cheaper = nullptr;  // [B, N]
     // per search
     u64* table = nullptr;           // [B, H]
     u32* control = nullptr;         // [B, k_control_words]

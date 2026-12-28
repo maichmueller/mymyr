@@ -20,6 +20,7 @@ struct Config
     u32 W = 1, NN = 0, R = 1;                      // atom words, numeric words and words of a row
     u32 algorithm = 0, scores = 0;                 // rl::batch_search::Algorithm, Scores
     u32 reopen = 1, stale = 0, path_costs = 0, unit_costs = 0;
+    u32 cheaper = 0;  // policy with costs: the searches keep `cheaper`
     u32 max_depth = ~u32{0};
     u64 H = 0;  // slots of the table of one search
     u64 max_expanded = ~u64{0};
@@ -158,9 +159,9 @@ cudaError_t launch_count_running(const Args& x, cudaStream_t s);
 cudaError_t launch_halt(const Args& x, const i64* overflow, cudaStream_t s);
 cudaError_t launch_supply_state(const Args& x, const f32* values, cudaStream_t s);
 
-/// The actions to node[b] of each search (rl::HostBatchSearch::paths).
+/// The actions to node[b] of each search (rl::HostBatchSearch::paths); `replaced` may be null.
 cudaError_t launch_paths(const Args& x, const i32* node, u32 steps, i32* schema, i32* binding, i32* index, i32* length,
-                         cudaStream_t s);
+                         i32* replaced, cudaStream_t s);
 /// The successors of a domain whose numeric rows are narrower than the arrays' (`in` [M, W + numeric_words]), at the
 /// arrays' width.
 cudaError_t launch_widen(const Args& x, const u64* in, u32 numeric_words, cudaStream_t s);

@@ -68,7 +68,7 @@ public:
                 cudaStream_t s);
     /// rl::HostBatchSearch::paths, device arrays.
     void paths(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* node, u32 steps, i32* schema,
-               i32* binding, i32* index, i32* length, cudaStream_t s);
+               i32* binding, i32* index, i32* length, i32* replaced, cudaStream_t s);
 
     struct Impl;
 

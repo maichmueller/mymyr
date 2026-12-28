@@ -28,10 +28,15 @@
 // the goal. A NaN or negative value fails the search then. Action: one value per successor row of the expanded states;
 // a state keeps the value of the row that reached it first. Policy: one log-probability per row; the search minimizes
 // the sum of -log p along a path. A row with a bad value fails the search when its parent's rows are applied. In beam
-// search and GBFS a goal counts as reached whatever the value of the row that reached it.
+// search and GBFS with state or action values a goal counts as reached whatever the value of the row that reached it.
+//
+// An action of probability 0 (a policy row of value -inf) is never taken: its row counts in `generated` and does
+// nothing else. A state that only such rows lead to is not reached, a goal included: it is not stored, and a later row
+// of nonzero probability reaches it as a new state.
 //
 // path_cost (beam and GBFS with action costs; policy) is what the plan to a node costs: path_cost of the parent plus
-// the least cost of the rows of the parent's expansion that lead to the node.
+// the least cost of the rows of the parent's expansion that lead to the node (policy: of those of nonzero
+// probability; `cheaper` records which action that is).
 //
 // Limit. With max_expanded, A* keeps at most max_states replaced open-list entries (stale_g); with more, it can go on
 // where search::astar_eager ends with OutOfStates.
@@ -48,6 +53,7 @@
 #include "mymyr/successor/action.hpp"
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -143,15 +149,20 @@ public:
 
     /// The actions to node[b] (-1: none) of each search: schema [B, T], binding [B, T, L] and index [B, T], padded with
     /// -1, and length [B], the number of actions of the whole path (a path longer than T gives its first T actions).
+    /// `replaced` [B, T] (may be null): per step, the position among the successors of the action that plan() takes
+    /// instead of the recorded one (policy with costs: `cheaper`), else -1.
     void paths(const BatchSearchArrays& a, const i32* node, u32 steps, i32* schema, i32* binding, i32* index,
-               i32* length) const;
+               i32* length, i32* replaced = nullptr) const;
     /// The plan to the goal node of search b: the recorded actions, and in beam and GBFS searches each replaced by the
-    /// cheapest action between its two states, as the host searches report plans. Empty without a goal node.
+    /// cheapest action between its two states, as the host searches report plans (policy: the cheapest one of nonzero
+    /// probability). Empty without a goal node.
     [[nodiscard]] std::vector<Action> plan(const BatchSearchArrays& a, u32 b) const;
     /// plan() from the recorded actions to a goal (`actions`, from the start) of a search of `instance` whose start row
-    /// is `start` [R] and whose start state costs `start_cost` (the path_cost of node 0).
+    /// is `start` [R] and whose start state costs `start_cost` (the path_cost of node 0). Policy: `replaced` is that of
+    /// paths(), empty or one per action.
     [[nodiscard]] std::vector<Action> finish_plan(u32 instance, const u64* start, f64 start_cost,
-                                                  std::vector<Action> actions) const;
+                                                  std::vector<Action> actions,
+                                                  std::span<const i32> replaced = {}) const;
 
 private:
     struct Impl;

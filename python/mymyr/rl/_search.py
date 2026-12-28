@@ -189,7 +189,7 @@ class BatchSearchResult:
     def plans(self) -> list[list[Action]]:
         """The plan of every search as a list of actions, empty where the search did not solve its instance (and where
         the start is a goal). Beam search and GBFS report each step as the cheapest action between its two states, as
-        :mod:`mymyr.search` does."""
+        :mod:`mymyr.search` does; with a policy, as the cheapest one of nonzero probability."""
         self._current("plans")
         return self._search._plans(self.status)
 
@@ -241,14 +241,16 @@ class BatchSearch:
     * ``"policy"``: one log-probability per successor (at most 0; values up to 1e-5 count as 0). The search minimizes
       the sum of ``-log p`` along a path: beam search keeps the ``width`` most probable paths, ``"gbfs"`` expands the
       most probable open state first. Action costs are only added up for ``result.cost``. A* needs a cost-to-go and is
-      refused.
+      refused. A value of ``-inf`` masks an action: an action of probability 0 is never taken. A state that only such
+      actions lead to is not reached, a goal included; it is not stored, and a later action of nonzero probability
+      reaches it as a new state. No plan contains such an action.
 
     A NaN or negative value ends the search that got it with status ``FAILED`` (:meth:`BatchSearchResult.check`). With
     ``scores="state"`` the states of a round are valued once all its parents are expanded, as :mod:`mymyr.search` does:
     nothing is asked, and no value can fail a search, in a round that ends with a goal of beam search, a full store or
-    ``max_expanded``, and GBFS values only the states that it generated before its goal. In beam search and GBFS a goal
-    counts as reached whatever the value of the action that leads to it, ``inf`` or a probability of 0 included, while
-    other states that such an action reaches are not expanded.
+    ``max_expanded``, and GBFS values only the states that it generated before its goal. With state and action values a
+    goal of beam search and GBFS counts as reached whatever the value of the action that leads to it, ``inf`` included,
+    while other states that such an action reaches are not expanded.
 
     With ``max_expanded``, A* keeps up to ``max_states`` open-list entries that a cheaper path replaced, which count
     against the budget as in ``search.astar``; beyond that it gives up those of the largest g, and can then go on where

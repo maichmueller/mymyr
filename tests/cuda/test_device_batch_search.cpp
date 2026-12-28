@@ -247,16 +247,17 @@ private:
             node[b] = static_cast<i32>(word(b, bs::k_goal_node)) >= 0 ? static_cast<i32>(word(b, bs::k_goal_node))
                                                                      : static_cast<i32>(word(b, bs::k_nodes)) - 1;
         std::vector<i32> schema(usize{n} * steps), binding(usize{n} * steps * std::max(L, 1u)), index(schema.size()),
-            length(n);
-        m_host.paths(m_a, node.data(), steps, schema.data(), binding.data(), index.data(), length.data());
+            length(n), replaced(schema.size());
+        m_host.paths(m_a, node.data(), steps, schema.data(), binding.data(), index.data(), length.data(),
+                     replaced.data());
         const cudaStream_t s = context()->stream();
         const cuda::DeviceBuffer dnode(context(), n * sizeof(i32), s), dschema(context(), schema.size() * sizeof(i32), s),
             dbinding(context(), binding.size() * sizeof(i32), s), dindex(context(), index.size() * sizeof(i32), s),
-            dlength(context(), n * sizeof(i32), s);
+            dlength(context(), n * sizeof(i32), s), dreplaced(context(), replaced.size() * sizeof(i32), s);
         copy(dnode.data(), node.data(), n * sizeof(i32), cudaMemcpyHostToDevice);
         m_device.paths(m_d, m_scratch, static_cast<const i32*>(dnode.data()), steps, static_cast<i32*>(dschema.data()),
                        static_cast<i32*>(dbinding.data()), static_cast<i32*>(dindex.data()),
-                       static_cast<i32*>(dlength.data()), s);
+                       static_cast<i32*>(dlength.data()), static_cast<i32*>(dreplaced.data()), s);
         auto same = [&](const cuda::DeviceBuffer& d, const std::vector<i32>& h, u64 items, const char* name)
         {
             std::vector<i32> got(items);
@@ -267,6 +268,7 @@ private:
         same(dbinding, binding, usize{n} * steps * L, "binding");
         same(dindex, index, index.size(), "index");
         same(dlength, length, n, "length");
+        same(dreplaced, replaced, replaced.size(), "replaced");
     }
 
     rl::TaskSuitePtr m_suite;

@@ -94,6 +94,8 @@ __global__ void k_init(Args x, Starts from)
             x.a.flags[n] = 0;
             if (x.c.path_costs)
                 x.a.path_cost[n] = 0;
+            if (x.c.cheaper)
+                x.a.cheaper[n] = 0;
         }
         for (u64 i = t; i < x.c.H; i += k_block)
             x.a.table[u64{b} * x.c.H + i] = 0;
@@ -763,7 +765,8 @@ __global__ void k_apply_search(Args x)
     }
 }
 
-/// Row r of the step: its parent in the batch and its search; false for a row that the search does not apply.
+/// Row r of the step: its parent in the batch and its search; false for a row that the search does not apply (an
+/// action of probability 0 included, whose g is infinite).
 __device__ __forceinline__ bool row_of(const Args& x, u64 r, u32& p, u32& b)
 {
     if (r >= x.d.words[k_total])
@@ -771,7 +774,8 @@ __device__ __forceinline__ bool row_of(const Args& x, u64 r, u32& p, u32& b)
     p = static_cast<u32>(x.a.succ_parent[r]);
     b = static_cast<u32>(x.a.parent_search[p]);
     const SearchStep& st = x.d.steps[b];
-    return st.active && p - st.begin < st.take && r < st.end && st.nodes0 < x.c.N;
+    return st.active && p - st.begin < st.take && r < st.end && st.nodes0 < x.c.N &&
+           !(x.c.scores == static_cast<u32>(bs::Scores::Policy) && __builtin_isinf(x.d.g[r]));
 }
 
 /// The place in frontier arrays of parent p of search b.
@@ -823,6 +827,8 @@ __global__ void k_rows_in(Args x, const f32* values)
         x.d.g[r] = g;
         if (x.c.path_costs)
             x.d.cost[r] = cost;
+        if (policy && __builtin_isinf(g))  // an action of probability 0 is never taken
+            continue;
         if (astar && g < gp)
             atomicMin(&st.neg, static_cast<u32>(r));
 
@@ -1042,7 +1048,7 @@ __global__ void k_new_nodes(Args x, const f32* values)
         u8 flags = x.d.goal[r] ? bs::k_goal_flag : u8{0};
         f32 hv = 0;
         if (policy)
-            flags |= bs::k_evaluated | (__builtin_isinf(x.d.g[r]) ? bs::k_new : in_order);
+            flags |= bs::k_evaluated | in_order;
         else if (action)
         {
             hv = values[r];
@@ -1165,7 +1171,7 @@ __global__ void k_relax(Args x)
         };
         auto again = [&]  // a candidate of this layer without a new parent
         {
-            if (!(flags & bs::k_candidate) && !__builtin_isinf(x.a.g[n]))
+            if (!(flags & bs::k_candidate))
             {
                 x.a.seq[n] = st.gen0 + static_cast<u32>(r - st.first) + 1;
                 x.a.flags[n] = static_cast<u8>(flags | bs::k_candidate);
@@ -1304,6 +1310,52 @@ __global__ void k_path_costs(Args x)
                 break;
             old = seen;
         }
+    }
+}
+
+/// The node of an applied row whose parent is that node's parent: `cheaper` compares these rows.
+__device__ __forceinline__ bool of_parent(const Args& x, u64 r, u32& p, u64& n, i32& pid)
+{
+    u32 b;
+    if (!row_of(x, r, p, b) || r >= x.d.steps[b].stop)
+        return false;
+    n = u64{b} * x.c.N + x.d.node[r];
+    pid = x.a.frontier[frontier_at(x, b, p)];
+    return x.a.parent[n] == pid;
+}
+
+__global__ void k_cheaper_reset(Args x)
+{
+    if (halted(x))
+        return;
+    MYMYR_FOR_ITEMS(r, x.d.words[k_total])
+    {
+        u32 p;
+        u64 n;
+        i32 pid;
+        if (of_parent(x, r, p, n, pid))
+            x.a.cheaper[n] = 0x7FFFFFFF;
+    }
+}
+
+/// `cheaper` of those nodes: 0 where the recorded action has their path_cost, else 1 + the position of the first row
+/// that has it.
+__global__ void k_cheaper(Args x)
+{
+    if (halted(x))
+        return;
+    MYMYR_FOR_ITEMS(r, x.d.words[k_total])
+    {
+        u32 p;
+        u64 n;
+        i32 pid;
+        if (!of_parent(x, r, p, n, pid))
+            continue;
+        const u64 parent = n / x.c.N * x.c.N + static_cast<u32>(pid);
+        if (x.a.path_cost[parent] + x.d.cost[r] != x.a.path_cost[n])
+            continue;
+        const i32 position = static_cast<i32>(r - static_cast<u32>(x.a.offsets[p]));
+        atomicMin(x.a.cheaper + n, position == x.a.index[n] ? 0 : position + 1);
     }
 }
 
@@ -1518,7 +1570,8 @@ __global__ void k_end_values(Args x)
 
 // ------------------------------------------------------------------------------------------------ paths, widths
 
-__global__ void k_paths(Args x, const i32* node, u32 steps, i32* schema, i32* binding, i32* index, i32* length)
+__global__ void k_paths(Args x, const i32* node, u32 steps, i32* schema, i32* binding, i32* index, i32* length,
+                        i32* replaced)
 {
     const u32 L = x.c.L;
     MYMYR_FOR_ITEMS(b, x.a.searches)
@@ -1535,6 +1588,8 @@ __global__ void k_paths(Args x, const i32* node, u32 steps, i32* schema, i32* bi
         {
             schema[out + k] = -1;
             index[out + k] = -1;
+            if (replaced)
+                replaced[out + k] = -1;
             for (u32 l = 0; l < L; ++l)
                 binding[(out + k) * L + l] = -1;
         }
@@ -1549,6 +1604,8 @@ __global__ void k_paths(Args x, const i32* node, u32 steps, i32* schema, i32* bi
                 index[out + k] = x.a.index[n];
                 for (u32 l = 0; l < L; ++l)
                     binding[(out + k) * L + l] = x.a.binding[n * L + l];
+                if (replaced && x.c.cheaper)
+                    replaced[out + k] = x.a.cheaper[n] - 1;
             }
     }
 }
@@ -1690,6 +1747,11 @@ cudaError_t launch_apply(const Args& x, const f32* values, cudaStream_t s)
         }
         if (x.c.path_costs)
             MYMYR_LAUNCH(k_path_costs<<<rows, k_block, 0, s>>>(x));
+        if (x.c.cheaper)
+        {
+            MYMYR_LAUNCH(k_cheaper_reset<<<rows, k_block, 0, s>>>(x));
+            MYMYR_LAUNCH(k_cheaper<<<rows, k_block, 0, s>>>(x));
+        }
     }
     MYMYR_LAUNCH(k_end_step<<<searches, k_block, 0, s>>>(x));
     return cudaSuccess;
@@ -1732,9 +1794,9 @@ cudaError_t launch_supply_state(const Args& x, const f32* values, cudaStream_t s
 }
 
 cudaError_t launch_paths(const Args& x, const i32* node, u32 steps, i32* schema, i32* binding, i32* index, i32* length,
-                         cudaStream_t s)
+                         i32* replaced, cudaStream_t s)
 {
-    k_paths<<<grid_for(x.a.searches), k_block, 0, s>>>(x, node, steps, schema, binding, index, length);
+    k_paths<<<grid_for(x.a.searches), k_block, 0, s>>>(x, node, steps, schema, binding, index, length, replaced);
     return cudaGetLastError();
 }
 

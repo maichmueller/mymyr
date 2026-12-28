@@ -357,14 +357,15 @@ def reference(task, algorithm, width, score, *, policy=False, max_states=10**6, 
             counts["generated"] += 1
             seq = counts["generated"]
             value = float(np.float32(score(state, action)))
+            if policy and value == -math.inf:  # an action of probability 0 is never taken
+                continue
             g = g_parent + (max(0.0, -value) if policy else 1.0)
             key = row_of(successor)
             link = {"g": g, "seq": seq, "parent": (parent, action), "depth": depth + 1}
             node = nodes.get(key)
             if node is None:
                 goal = successor.is_goal()
-                dead = not policy and math.isinf(value)
-                status = "new" if policy and math.isinf(g) else "dead" if dead else "open"
+                status = "dead" if not policy and math.isinf(value) else "open"
                 nodes[key] = {"state": successor, "h": 0.0 if policy else value, "goal": goal, "status": status,
                               "candidate": status == "open", **link}
                 if len(nodes) >= max_states:
@@ -376,19 +377,19 @@ def reference(task, algorithm, width, score, *, policy=False, max_states=10**6, 
                 continue
             if algorithm == "beam":
                 # a state that no layer has kept competes again, with its earlier parent unless g got smaller
-                if node["status"] not in ("open", "new") or node["status"] == "dead":
+                if node["status"] != "open":
                     continue
                 if not policy and node["candidate"]:
                     continue
                 if g < node["g"]:
                     node.update(link, status="open")
-                elif node["candidate"] or math.isinf(node["g"]):
+                elif node["candidate"]:
                     continue
                 else:
                     node["seq"] = seq
                 node["candidate"] = True
             elif algorithm == "gbfs":
-                if policy and node["status"] in ("open", "new") and g < node["g"]:
+                if policy and node["status"] == "open" and g < node["g"]:
                     node.update(link, status="open")
             elif g < node["g"] and (node["status"] == "open" or (node["status"] == "closed" and reopen)):
                 counts["reopened"] += node["status"] == "closed"
@@ -901,36 +902,135 @@ def test_the_cost_of_a_policy_search_is_that_of_its_plan(algorithm):
 @pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
 def test_policy_searches_with_several_actions_between_two_states_cost_their_plans(algorithm):
     task = travel(side=3)
-    solved = 0
+    atom_words = rl.TaskTable([task]).words  # (the rows have the numeric words after these)
+    solved = replaced = 0
     for seed in range(40):
 
-        def fn(batch, seed=seed):
+        def value(words, schema, binding, seed=seed):
+            words = [*(int(w) for w in words), *[0] * atom_words][:atom_words]
+            key = random.Random(repr((seed, words, schema, binding))).randrange(16)
+            return -math.inf if key >= 12 else -0.25 * key
+
+        def fn(batch, value=value):
             out = np.full(len(batch.actions.schema), np.nan, np.float32)
             offsets = batch.actions.offsets
             for p in range(int(batch.count[0])):
                 for r in range(offsets[p], offsets[p + 1]):
-                    label = (seed, batch.states[p].tolist(), int(batch.actions.schema[r]),
-                             batch.actions.binding[r].tolist())
-                    out[r] = -0.25 * random.Random(repr(label)).randrange(12)
+                    binding = [int(o) for o in batch.actions.binding[r] if o >= 0]
+                    out[r] = value(batch.states[p, :atom_words].tolist(), int(batch.actions.schema[r]), binding)
             return out
 
         for width in (1, 3, 64):
-            result = rl.BatchSearch(task, algorithm, searches=1, width=width, max_states=400, scores="policy").run(fn)
-            if result.status[0] == result.SOLVED:
-                solved += 1
-                checked = search.validate_plan(task, result.plans()[0])
-                assert checked.valid and result.cost[0] == checked.cost, (seed, width)
-    assert solved > 30
+            result = rl.BatchSearch(task, algorithm, searches=1, width=width, max_states=2000, scores="policy").run(fn)
+            if result.status[0] != result.SOLVED:
+                continue
+            solved += 1
+            plan = result.plans()[0]
+            checked = search.validate_plan(task, plan)
+            assert checked.valid and result.cost[0] == checked.cost, (seed, width)
+            # every step of the plan is the cheapest action of nonzero probability between its two states
+            state = task.initial_state
+            for step, action in enumerate(plan):
+                successor = state.apply(action)
+                between = [a for a in state.applicable_actions() if state.apply(a) == successor]
+                allowed = [a for a in between
+                           if value(list(state.words), a.schema, list(a.binding)) != -math.inf]
+                cost = {str(a): search.validate_plan(task, [*plan[:step], a, *plan[step + 1:]]).cost for a in between}
+                assert str(action) in map(str, allowed), (seed, width, step)
+                assert cost[str(action)] == min(cost[str(a)] for a in allowed), (seed, width, step)
+                replaced += cost[str(action)] > min(cost.values())
+                state = successor
+    assert solved > 30 and replaced > 0  # some plans pass a cheaper action of probability 0
 
 
 @pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
-@pytest.mark.parametrize("scores, value", [("action", np.inf), ("policy", -np.inf)])
-def test_a_goal_counts_whatever_the_value_of_the_action_into_it(algorithm, scores, value):
+def test_a_goal_counts_whatever_the_action_value_of_the_action_into_it(algorithm):
     task = graph([("s", "g"), ("s", "a"), ("a", "b")])
-    result = rl.BatchSearch(task, algorithm, searches=1, width=2, max_states=20, scores=scores).run(
-        lambda b: np.full(len(b.actions.schema), value, np.float32))
+    result = rl.BatchSearch(task, algorithm, searches=1, width=2, max_states=20, scores="action").run(
+        lambda b: np.full(len(b.actions.schema), np.inf, np.float32))
     assert result.status[0] == result.SOLVED and names(result.plans()[0]) == ["(go s g)"]
     assert result.expanded[0] == 1
+
+
+def masked(task, logps):
+    """A policy over the actions of the go and roads domains: logps[(name, from, to)], else -1."""
+    objects = [str(o) for o in task.objects]
+    schemas = task.schemas
+
+    def fn(batch):
+        out = np.full(len(batch.actions.schema), np.nan, np.float32)
+        for r in range(batch.actions.offsets[batch.count[0]]):
+            binding = batch.actions.binding[r]
+            label = (schemas[batch.actions.schema[r]], objects[binding[0]], objects[binding[1]])
+            out[r] = logps.get(label, -1.0)
+        return out
+
+    return fn
+
+
+SMALL_STEPS = [{}, {"parents": 1}, {"successors": 3}, {"parents": 1, "successors": 3}]
+
+
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
+@pytest.mark.parametrize("edges, zero, plan, states, expanded, generated", [
+    # the only action into the goal has probability 0: the goal is not reached
+    ([("s", "g"), ("s", "a"), ("a", "b")], [("s", "g")], None, 3, 3, 3),
+    # every action has probability 0: nothing but the start is stored
+    ([("s", "g"), ("s", "a")], [("s", "g"), ("s", "a")], None, 1, 1, 2),
+    # a later action of another state reaches the goal
+    ([("s", "g"), ("s", "a"), ("a", "g")], [("s", "g")], ["(go s a)", "(go a g)"], 3, 2, 3),
+    # one of the same round, after the masked one
+    ([("s", "a"), ("s", "b"), ("a", "g"), ("b", "g")], [("a", "g")], ["(go s b)", "(go b g)"], 4, 3, 4),
+    # a state that is reached by a later action only is expanded from there
+    ([("s", "a"), ("s", "b"), ("b", "a"), ("a", "g")], [("s", "a")], ["(go s b)", "(go b a)", "(go a g)"], 4, 3, 4),
+])
+def test_an_action_of_probability_zero_is_never_used(algorithm, edges, zero, plan, states, expanded, generated):
+    task = graph(edges)
+    fn = masked(task, {("go", a, b): -math.inf for a, b in zero})
+    for options in SMALL_STEPS:
+        result = rl.BatchSearch(task, algorithm, searches=2, width=4, max_states=20, scores="policy", **options).run(fn)
+        for i in range(2):
+            assert result.status[i] == (result.EXHAUSTED if plan is None else result.SOLVED), options
+            assert names(result.plans()[i]) == (plan or []), options
+            assert (result.states[i], result.expanded[i], result.generated[i]) == (states, expanded, generated), options
+    # states that no action reaches take no room in the store
+    result = rl.BatchSearch(task, algorithm, searches=1, width=4, max_states=states + 1, scores="policy").run(fn)
+    assert result.status[0] == (result.EXHAUSTED if plan is None else result.SOLVED) and result.states[0] == states
+
+
+THREE_ROADS = """(define (domain roads) (:requirements :strips :action-costs) (:predicates (at ?l) (e ?a ?b))
+  (:functions (total-cost))
+  (:action cheap :parameters (?a ?b) :precondition (and (at ?a) (e ?a ?b))
+    :effect (and (not (at ?a)) (at ?b) (increase (total-cost) 1)))
+  (:action middle :parameters (?a ?b) :precondition (and (at ?a) (e ?a ?b))
+    :effect (and (not (at ?a)) (at ?b) (increase (total-cost) 3)))
+  (:action dear :parameters (?a ?b) :precondition (and (at ?a) (e ?a ?b))
+    :effect (and (not (at ?a)) (at ?b) (increase (total-cost) 5))))"""
+
+
+@pytest.mark.parametrize("algorithm", ["beam", "gbfs"])
+@pytest.mark.parametrize("cheap, middle, dear, taken, cost", [
+    (-3.0, -2.0, -1.0, "cheap", 1),  # the cheapest action, however improbable
+    (-math.inf, -2.0, -1.0, "middle", 3),  # but never one of probability 0
+    (-math.inf, -math.inf, -1.0, "dear", 5),
+    (-1.0, -math.inf, -2.0, "cheap", 1),
+    (-1.0, -2.0, -math.inf, "cheap", 1),
+])
+def test_plans_of_a_masked_policy_take_no_action_of_probability_zero(algorithm, cheap, middle, dear, taken, cost):
+    problem = """(define (problem p) (:domain roads) (:objects s a g)
+      (:init (at s) (= (total-cost) 0) (e s a) (e a g))
+      (:goal (at g)) (:metric minimize (total-cost)))"""
+    task = task_from_strings(THREE_ROADS, problem)
+    logps = {(name, a, b): value for a, b in (("s", "a"), ("a", "g"))
+             for name, value in (("cheap", cheap), ("middle", middle), ("dear", dear))}
+    result = rl.BatchSearch(task, algorithm, searches=2, width=2, max_states=20, scores="policy").run(
+        masked(task, logps))
+    for i in range(2):
+        assert names(result.plans()[i]) == [f"({taken} s a)", f"({taken} a g)"]
+        assert result.cost[i] == 2 * cost
+    # the recorded actions are the most probable ones
+    best = max(zip((cheap, middle, dear), range(3)), key=lambda x: (x[0], -x[1]))[1]
+    assert result.paths(2).schema.tolist() == [[best, best]] * 2
 
 
 def test_rows_that_repeat_an_action_have_probability_zero():

@@ -420,20 +420,22 @@ void bind_device(nb::module_& m)
         .def(
             "paths",
             [](PyDeviceSearch& self, PyDeviceArrays& x, std::uintptr_t node, u32 steps, std::uintptr_t schema,
-               std::uintptr_t binding, std::uintptr_t index, std::uintptr_t length, std::intptr_t stream)
+               std::uintptr_t binding, std::uintptr_t index, std::uintptr_t length, std::uintptr_t replaced,
+               std::intptr_t stream)
             {
                 run(
                     [&]
                     {
                         self.engine->paths(x.a, x.d, at<const i32>(node), steps, at<i32>(schema), at<i32>(binding),
-                                           at<i32>(index), at<i32>(length), cuda_stream(stream));
+                                           at<i32>(index), at<i32>(length), at<i32>(replaced), cuda_stream(stream));
                     });
             },
-            "arrays"_a, "node"_a, "steps"_a, "schema"_a, "binding"_a, "index"_a, "length"_a, "stream"_a)
+            "arrays"_a, "node"_a, "steps"_a, "schema"_a, "binding"_a, "index"_a, "length"_a, "replaced"_a,
+            "stream"_a)
         .def(
             "plan",
             [](const PyDeviceSearch& self, u32 instance, nb::handle start, double start_cost, nb::handle schema,
-               nb::handle binding)
+               nb::handle binding, nb::handle replaced)
             {
                 const rl::TaskSuite& suite = *self.engine->host().suite();
                 if (instance >= suite.size())
@@ -444,6 +446,7 @@ void bind_device(nb::module_& m)
                 const HostArray schemas = host_array(schema, "schema", rl::DType::I32, 0);
                 const usize n = schemas.size();
                 const HostArray bindings = host_array(binding, "binding", rl::DType::I32, n * L);
+                const HostArray others = host_array(replaced, "replaced", rl::DType::I32, n);
                 const auto* k = static_cast<const i32*>(schemas.data());
                 const auto* objects = static_cast<const ObjectId*>(bindings.data());
                 const std::vector<u32>& arities = suite.table_of(instance).schema_arities();
@@ -457,11 +460,13 @@ void bind_device(nb::module_& m)
                     [&]
                     {
                         const u64* first = static_cast<const u64*>(row.data());
-                        plan = self.engine->host().finish_plan(instance, first, start_cost, std::move(actions));
+                        plan = self.engine->host().finish_plan(
+                            instance, first, start_cost, std::move(actions),
+                            std::span<const i32>(static_cast<const i32*>(others.data()), n));
                     });
                 return actions_of(self.table, instance, plan);
             },
-            "instance"_a, "start"_a, "start_cost"_a, "schema"_a, "binding"_a)
+            "instance"_a, "start"_a, "start_cost"_a, "schema"_a, "binding"_a, "replaced"_a)
         .def("retain", [](const PyDeviceSearch& self, std::intptr_t stream) { retain(self, stream); }, "stream"_a,
              "The graph that the stream captures keeps this engine.");
 }
@@ -527,7 +532,7 @@ void bind_rl_search(nb::module_& parent)
         .def(
             "paths",
             [](PyBatchSearch& self, PyBatchArrays& arrays, nb::handle node, nb::handle schema, nb::handle binding,
-               nb::handle index, nb::handle length, u32 steps)
+               nb::handle index, nb::handle length, u32 steps, nb::handle replaced)
             {
                 const usize n = arrays.a.searches, L = self.engine->suite()->label_width();
                 const HostArray nodes = host_array(node, "node", rl::DType::I32, n);
@@ -535,15 +540,20 @@ void bind_rl_search(nb::module_& parent)
                 HostArray bind = host_array(binding, "binding", rl::DType::I32, n * steps * L);
                 HostArray i = host_array(index, "index", rl::DType::I32, n * steps);
                 HostArray len = host_array(length, "length", rl::DType::I32, n);
+                HostArray other;
+                if (!replaced.is_none())
+                    other = host_array(replaced, "replaced", rl::DType::I32, n * steps);
+                i32* others = replaced.is_none() ? nullptr : static_cast<i32*>(other.data());
                 run(
                     [&]
                     {
                         self.engine->paths(arrays.a, static_cast<const i32*>(nodes.data()), steps,
                                            static_cast<i32*>(s.data()), static_cast<i32*>(bind.data()),
-                                           static_cast<i32*>(i.data()), static_cast<i32*>(len.data()));
+                                           static_cast<i32*>(i.data()), static_cast<i32*>(len.data()), others);
                     });
             },
-            "arrays"_a, "node"_a, "schema"_a, "binding"_a, "index"_a, "length"_a, "steps"_a)
+            "arrays"_a, "node"_a, "schema"_a, "binding"_a, "index"_a, "length"_a, "steps"_a,
+            "replaced"_a.none() = nb::none())
         .def(
             "plan",
             [](PyBatchSearch& self, PyBatchArrays& arrays, u32 search)

@@ -931,8 +931,14 @@ of the model per new state, an action value one per expanded state: prefer `"act
 bottleneck.
 
 A NaN or negative value (a log-probability above 1e-5) ends the search that got it with status `FAILED`. A state with
-value `inf`, and with `"policy"` a state reached with probability 0, is not expanded. In beam search and GBFS a goal
-counts as reached whatever the value of the action that leads to it, `inf` or a probability of 0 included.
+value `inf` is not expanded. With `"state"` and `"action"` values a goal of beam search and GBFS counts as reached
+whatever the value of the action that leads to it, `inf` included.
+
+**Masked actions.** With `"policy"`, an action of log-probability `-inf` has probability 0 and is never taken. A state
+that only such actions lead to is not reached, a goal included: it is not stored, it does not count among the `states`,
+and a later action of nonzero probability that leads to it reaches it as a new state. No plan of a policy search
+contains an action of probability 0; where several actions lead from a state of the plan to the next one, `plans()`
+names the cheapest one of nonzero probability.
 
 The function gets an `rl.SearchBatch`. With an `observation` encoder (over a suite one per domain)
 `batch.obs` is the encoding of the rows, with `scores="action"` or `"policy"` together with their actions, which

@@ -61,7 +61,7 @@ struct HostBatchSearch::Impl
     std::vector<Selection> selections;  // per thread of the pool
     u32 W = 0, NN = 0, R = 0, L = 0;
     u64 H = 0;
-    bool path_costs = false, stale = false;
+    bool path_costs = false, cheaper = false, stale = false;
 
     /// The arrays of search b.
     struct Search
@@ -157,6 +157,7 @@ struct HostBatchSearch::Impl
     void select(const Search& s, Selection& buf) const;
     void commit(const Search& s, Selection& buf) const;
     void expand_parent(const Search& s, u32 p, const f32* values) const noexcept;
+    void cheapest_actions(const Search& s, u32 p, u32 first, u32 done, const f32* values) const noexcept;
     /// Row `at` of the batch of valued states or of parents, of which `rows` are live: pads the rest.
     void pad_batch(const BatchSearchArrays& a, u64* states, i32* ids, i32* search, u32 rows, u32 capacity) const
     {
@@ -395,6 +396,11 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
     for (u32 r = first; r < end; ++r)
     {
         const u32 seq = ++s.word(k_generated);
+        if (policy && std::isinf(values[r]))  // an action of probability 0 is never taken
+        {
+            done = r + 1;
+            continue;
+        }
         const i32 schema = a.succ_schema[r];
         const i32* binding = a.succ_binding + usize{r} * L;
         const f64 cost = step_cost(instance, schema, binding);
@@ -449,7 +455,7 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
             u8 flags = goal ? k_goal_flag : u8{0};
             f32 hv = 0;
             if (policy)
-                flags |= k_evaluated | (std::isinf(g) ? k_new : in_order);
+                flags |= k_evaluated | in_order;
             else if (action)
             {
                 hv = value;
@@ -480,7 +486,7 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
                 link();
                 moved = moved || other;
             }
-            else if (flags & k_candidate || std::isinf(a.g[n]))
+            else if (flags & k_candidate)
                 continue;
             else
                 a.seq[n] = seq;
@@ -509,6 +515,8 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
     if (moved && a.path_cost && costs)
         for (u32 r = first; r < done; ++r)
         {
+            if (policy && std::isinf(values[r]))
+                continue;
             const u64* row = a.succ + usize{r} * R;
             const usize n = s.at(static_cast<u32>(table[find_slot(s, row, row_hash(row, R))]) - 1);
             if (a.parent[n] == static_cast<i32>(pid))
@@ -516,10 +524,45 @@ void HostBatchSearch::Impl::expand_parent(const Search& s, u32 p, const f32* val
                                                               step_cost(instance, a.succ_schema[r],
                                                                         a.succ_binding + usize{r} * L));
         }
+    if (cheaper)
+        cheapest_actions(s, p, first, done, values);
     if (full)
         return s.finish(SearchStatus::OutOfStates);
     if (beam_goal >= 0 && end == all)
         s.solve(static_cast<u32>(beam_goal));
+}
+
+/// `cheaper` of the nodes that parent p (rows [first, done)) is the parent of: 0 where the recorded action has their
+/// path_cost, else 1 + the position of the first row that has it.
+void HostBatchSearch::Impl::cheapest_actions(const Search& s, u32 p, u32 first, u32 done,
+                                             const f32* values) const noexcept
+{
+    const BatchSearchArrays& a = s.a;
+    const i32 pid = a.frontier[s.slot(s.word(k_frontier_next) - 1)];
+    const u64* table = a.table + usize{s.b} * H;
+    // every row of nonzero probability of the parent, with the node that it leads to
+    auto each_row = [&](auto&& f)
+    {
+        for (u32 r = first; r < done; ++r)
+        {
+            if (std::isinf(values[r]))
+                continue;
+            const u64* row = a.succ + usize{r} * R;
+            const u32 found = static_cast<u32>(table[find_slot(s, row, row_hash(row, R))]);
+            if (found && a.parent[s.at(found - 1)] == pid)
+                f(r, s.at(found - 1));
+        }
+    };
+    each_row([&](u32, usize n) { a.cheaper[n] = std::numeric_limits<i32>::max(); });
+    each_row(
+        [&](u32 r, usize n)
+        {
+            const f64 cost = step_cost(s.instance(), a.succ_schema[r], a.succ_binding + usize{r} * L);
+            if (a.path_cost[s.at(static_cast<u32>(pid))] + cost != a.path_cost[n])
+                return;
+            const i32 position = static_cast<i32>(r) - a.offsets[p];
+            a.cheaper[n] = std::min(a.cheaper[n], position == a.index[n] ? 0 : position + 1);
+        });
 }
 
 HostBatchSearch::HostBatchSearch(TaskSuitePtr suite, const BatchSearchConfig& config, std::shared_ptr<ThreadPool> pool)
@@ -579,6 +622,7 @@ HostBatchSearch::HostBatchSearch(TaskSuitePtr suite, const BatchSearchConfig& co
     m->L = s.label_width();
     m->H = table_capacity(c.max_states);
     m->path_costs = c.scores == Scores::Policy || (c.algorithm != Algorithm::Astar && m->costs);
+    m->cheaper = c.scores == Scores::Policy && m->costs;
     m->stale = c.algorithm == Algorithm::Astar && c.max_expanded != k_no_limit;
     m->selections.resize(m->pool ? m->pool->size() : 1);
 }
@@ -609,6 +653,8 @@ std::vector<BatchSearchArray> HostBatchSearch::layout() const
     add("flags", U8, {B, N}, Scope::Search);
     if (m->path_costs)
         add("path_cost", F64, {B, N}, Scope::Search);
+    if (m->cheaper)
+        add("cheaper", I32, {B, N}, Scope::Search);
     add("table", U64, {B, H}, Scope::Search);
     add("control", U32, {B, k_control_words}, Scope::Search);
     add("frontier", I32, {B, K}, Scope::Search);
@@ -664,6 +710,7 @@ void HostBatchSearch::assign(BatchSearchArrays& a, std::string_view name, void* 
     MYMYR_ARRAY(seq)
     MYMYR_ARRAY(flags)
     MYMYR_ARRAY(path_cost)
+    MYMYR_ARRAY(cheaper)
     MYMYR_ARRAY(table)
     MYMYR_ARRAY(control)
     MYMYR_ARRAY(frontier)
@@ -799,6 +846,7 @@ void HostBatchSearch::init(const BatchSearchArrays& a, const i32* task_ids, Stat
                 clear(a.seq, 1);
                 clear(a.flags, 1);
                 clear(a.path_cost, 1);
+                clear(a.cheaper, 1);
                 std::memset(a.table + usize{b} * m->H, 0, m->H * sizeof(u64));
                 if (a.stale_g)
                 {
@@ -1093,7 +1141,7 @@ void HostBatchSearch::supply(const BatchSearchArrays& a, const f32* values, bool
 }
 
 void HostBatchSearch::paths(const BatchSearchArrays& a, const i32* node, u32 steps, i32* schema, i32* binding,
-                            i32* index, i32* length) const
+                            i32* index, i32* length, i32* replaced) const
 {
     const u32 L = m->L;
     std::vector<u32> chain;
@@ -1109,6 +1157,8 @@ void HostBatchSearch::paths(const BatchSearchArrays& a, const i32* node, u32 ste
         const usize out = usize{b} * steps;
         std::fill_n(schema + out, steps, -1);
         std::fill_n(index + out, steps, -1);
+        if (replaced)
+            std::fill_n(replaced + out, steps, -1);
         std::fill_n(binding + out * L, usize{steps} * L, -1);
         for (u32 k = 0; k < std::min<usize>(steps, chain.size()); ++k)
         {
@@ -1116,6 +1166,8 @@ void HostBatchSearch::paths(const BatchSearchArrays& a, const i32* node, u32 ste
             schema[out + k] = a.schema[n];
             index[out + k] = a.index[n];
             std::copy_n(a.binding + n * L, L, binding + (out + k) * L);
+            if (replaced && a.cheaper)
+                replaced[out + k] = a.cheaper[n] - 1;
         }
     }
 }
@@ -1130,21 +1182,64 @@ std::vector<Action> HostBatchSearch::plan(const BatchSearchArrays& a, u32 b) con
     const u32 instance = s.instance();
     const std::vector<u32>& arities = m->suite->table_of(instance).schema_arities();
     const u32 L = m->L;
+    std::vector<i32> replaced;
     for (i32 v = goal; a.parent[s.at(static_cast<u32>(v))] >= 0; v = a.parent[s.at(static_cast<u32>(v))])
     {
         const usize n = s.at(static_cast<u32>(v));
         const u32 schema = static_cast<u32>(a.schema[n]);
         const ObjectId* binding = reinterpret_cast<const ObjectId*>(a.binding + n * L);
         out.emplace_back(SchemaId{schema}, std::vector<ObjectId>(binding, binding + arities[schema]));
+        if (a.cheaper)
+            replaced.push_back(a.cheaper[n] - 1);
     }
     std::reverse(out.begin(), out.end());
-    return finish_plan(instance, s.row(0), a.path_cost ? a.path_cost[s.at(0)] : 0.0, std::move(out));
+    std::reverse(replaced.begin(), replaced.end());
+    return finish_plan(instance, s.row(0), a.path_cost ? a.path_cost[s.at(0)] : 0.0, std::move(out), replaced);
 }
 
 std::vector<Action> HostBatchSearch::finish_plan(u32 instance, const u64* row, f64 start_cost,
-                                                 std::vector<Action> out) const
+                                                 std::vector<Action> out, std::span<const i32> replaced) const
 {
     const Task& task = *m->suite->task(instance);
+    if (m->c.scores == Scores::Policy)
+    {
+        // the recorded actions, but for those that a cheaper action of nonzero probability replaces
+        if (std::ranges::none_of(replaced, [](i32 position) { return position >= 0; }))
+            return out;
+        const u32 W = m->W, NN = m->NN, R = m->R, L = m->L;
+        const State start(row, W, task.numeric_words() ? row + W : nullptr, task.numeric_words());
+        const WorkspaceLease lease = task.workspace();
+        State state = start;
+        StateBuilder next;
+        const i32 id = static_cast<i32>(instance);
+        for (usize i = 0; i < out.size() && i < replaced.size(); ++i)
+        {
+            if (replaced[i] >= 0)
+            {
+                std::vector<u64> in(R, 0);
+                std::copy_n(state.data(), std::min<usize>(state.size_words(), W), in.data());
+                std::copy_n(state.numeric().data(), std::min<usize>(state.numeric().size(), NN), in.data() + W);
+                const usize rows = static_cast<usize>(replaced[i]) + 1;
+                std::vector<i32> schema(rows), binding(rows * L);
+                Expansion expansion;
+                expansion.capacity = rows;
+                expansion.words = W;
+                expansion.numeric_words = NN;
+                expansion.label_width = L;
+                expansion.schema = schema.data();
+                expansion.binding = binding.data();
+                const ExpandOptions options{.canonical_order = true, .witness_pruning = false, .validate = false};
+                expand(*m->suite, StateBatchView{in.data(), 1, W, 0, NN}, &id, expansion, options);
+                const u32 k = static_cast<u32>(schema[rows - 1]);
+                const ObjectId* objects = reinterpret_cast<const ObjectId*>(binding.data() + (rows - 1) * L);
+                const u32 arity = m->suite->table_of(instance).schema_arities()[k];
+                out[i] = Action(SchemaId{k}, std::vector<ObjectId>(objects, objects + arity));
+            }
+            (void)lease->successors().apply_with_delta(state, out[i].label(), next);
+            state = next.build();
+        }
+        return out;
+    }
     if (m->c.algorithm != Algorithm::Astar && m->costs && !m->costs->of(instance).unit())
     {
         // the plan of a beam search or GBFS takes the cheapest action between its states, as the host searches do

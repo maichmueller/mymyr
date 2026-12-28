@@ -129,6 +129,7 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     c.stale = astar && config.max_expanded != ~u64{0};
     c.path_costs = config.scores == bs::Scores::Policy || (!astar && !config.unit_costs);
     c.unit_costs = config.unit_costs;
+    c.cheaper = config.scores == bs::Scores::Policy && !config.unit_costs;
     c.max_depth = config.max_depth;
     c.max_expanded = config.max_expanded;
     c.weight = config.weight;
@@ -383,11 +384,11 @@ void DeviceBatchSearch::supply(const rl::BatchSearchArrays& a, const BatchSearch
 }
 
 void DeviceBatchSearch::paths(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* node, u32 steps,
-                              i32* schema, i32* binding, i32* index, i32* length, cudaStream_t s)
+                              i32* schema, i32* binding, i32* index, i32* length, i32* replaced, cudaStream_t s)
 {
     Impl& I = *m;
     DeviceGuard guard(I.ctx->device());
     if (a.searches)
-        Impl::ran(searchk::launch_paths(I.args(a, d), node, steps, schema, binding, index, length, s));
+        Impl::ran(searchk::launch_paths(I.args(a, d), node, steps, schema, binding, index, length, replaced, s));
 }
 }  // namespace mymyr::cuda

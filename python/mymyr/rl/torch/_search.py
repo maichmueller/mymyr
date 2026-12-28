@@ -350,23 +350,25 @@ class BatchSearch(base.BatchSearch):
                                 column(base._REASON))
 
     def _part_paths(self, nodes: Tensor, steps: int) -> tuple:
-        """schema, binding, index [B, steps, ...] and length [B] of the paths to ``nodes`` [B], in the arrays' order."""
+        """schema, binding, index [B, steps, ...], length [B] and replaced [B, steps] (the actions that plans take
+        instead) of the paths to ``nodes`` [B], in the arrays' order."""
         B, L = self.searches, self._search_arrays["binding"].shape[2]
         schema = torch.zeros((B, steps), dtype=torch.int32, device=self.device)
         index = torch.zeros((B, steps), dtype=torch.int32, device=self.device)
         binding = torch.zeros((B, steps, L), dtype=torch.int32, device=self.device)
         length = torch.zeros(B, dtype=torch.int32, device=self.device)
+        replaced = torch.zeros((B, steps), dtype=torch.int32, device=self.device)
         for part in self._parts:
             handle, tensors = part.arrays
             block = slice(part.begin, part.end)
             _search_ops.batch_search_paths(handle, tensors, nodes[block].contiguous(), schema[block], binding[block],
-                                           index[block], length[block])
-        return schema, binding, index, length
+                                           index[block], length[block], replaced[block])
+        return schema, binding, index, length, replaced
 
     def _paths(self, goal_node: Tensor, steps: int) -> BatchPaths:
         with self._exclusive():
             nodes = goal_node.index_select(0, self._order_tensor).to(torch.int32)
-            schema, binding, index, length = self._part_paths(nodes, steps)
+            schema, binding, index, length, _ = self._part_paths(nodes, steps)
             places = self._places_tensor
             return BatchPaths(*(a.index_select(0, places) for a in (schema, binding, index, length)))
 
@@ -390,7 +392,7 @@ class BatchSearch(base.BatchSearch):
             nodes = torch.where(solved, control[:, base._GOAL_NODE], -1)
             length = self._part_paths(nodes, 0)[3]
             steps = int(to_numpy(call, why, length.max()))
-            schema, binding, _, length = (to_numpy(call, why, a) for a in self._part_paths(nodes, steps))
+            schema, binding, _, length, replaced = (to_numpy(call, why, a) for a in self._part_paths(nodes, steps))
             starts = to_numpy(call, why, self._search_arrays["states"][:, 0]).astype(np.uint64)
             costs = self._search_arrays.get("path_cost")
             start_costs = None if costs is None else to_numpy(call, why, costs[:, 0])
@@ -406,7 +408,8 @@ class BatchSearch(base.BatchSearch):
                 out.append(native.plan(int(ids[place]), np.ascontiguousarray(starts[place]),
                                        0.0 if start_costs is None else float(start_costs[place]),
                                        np.ascontiguousarray(schema[place, :n]),
-                                       np.ascontiguousarray(binding[place, :n])))
+                                       np.ascontiguousarray(binding[place, :n]),
+                                       np.ascontiguousarray(replaced[place, :n])))
             return out
 
     # ------------------------------------------------------------------------------------------ capture

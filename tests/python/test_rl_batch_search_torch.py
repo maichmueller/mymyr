@@ -47,8 +47,8 @@ def mixed(batch):
 
 def hashed(batch):
     h, live = mixed(batch)
-    if batch.scores == "policy":
-        values = -(h % 5).to(torch.float32) / 4
+    if batch.scores == "policy":  # now and then an action of probability 0
+        values = torch.where(h % 11 == 3, -torch.inf, -(h % 5).to(torch.float32) / 4)
     else:
         values = torch.where(h % 29 == 3, torch.inf, (h % 7).to(torch.float32))
     return torch.where(live, values, torch.nan)
@@ -856,7 +856,7 @@ def test_the_ops_pass_opcheck(device):
         return torch.zeros(shape, dtype=torch.int32, device=device)
 
     torch.library.opcheck(torch.ops.mymyr.batch_search_paths.default,
-                          (handle, tensors, zeros(2), zeros(2, 5), zeros(2, 5, L), zeros(2, 5), zeros(2)))
+                          (handle, tensors, zeros(2), zeros(2, 5), zeros(2, 5, L), zeros(2, 5), zeros(2), zeros(2, 5)))
     with pytest.raises(ValueError, match="the values must be a contiguous float32 tensor"):
         torch.ops.mymyr.batch_search_supply(handle, tensors, values[:-1])
     with pytest.raises(ValueError, match="takes the .* arrays of its searches"):

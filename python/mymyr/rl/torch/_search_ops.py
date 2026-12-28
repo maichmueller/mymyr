@@ -10,8 +10,9 @@ the arrays in place.
   expansion needs the host, tagged ``cudagraph_unsafe``.
 - ``mymyr::batch_search_supply(search, arrays, values, overflow=None)``: the values float32 of the batch; ``overflow``
   (int64 [1], an observation's overflow flags): not zero halts the searches, which then stay as they are.
-- ``mymyr::batch_search_paths(search, arrays, node, schema, binding, index, length)``: the actions to ``node`` int32
-  [B] of each search into ``schema`` and ``index`` int32 [B, T], ``binding`` int32 [B, T, L] and ``length`` int32 [B].
+- ``mymyr::batch_search_paths(search, arrays, node, schema, binding, index, length, replaced)``: the actions to
+  ``node`` int32 [B] of each search into ``schema`` and ``index`` int32 [B, T], ``binding`` int32 [B, T, L] and
+  ``length`` int32 [B]; ``replaced`` int32 [B, T]: the position of the action that a plan takes instead, else -1.
 """
 
 from typing import Any, List, Optional
@@ -120,9 +121,9 @@ def _(search, arrays, values, overflow=None):
     return None
 
 
-@_op("mymyr::batch_search_paths", mutates_args=("schema", "binding", "index", "length"))
+@_op("mymyr::batch_search_paths", mutates_args=("schema", "binding", "index", "length", "replaced"))
 def batch_search_paths(search: int, arrays: List[Tensor], node: Tensor, schema: Tensor, binding: Tensor,
-                       index: Tensor, length: Tensor) -> None:
+                       index: Tensor, length: Tensor, replaced: Tensor) -> None:
     """``mymyr::batch_search_paths``: the actions to one node of each search."""
     bound = lookup(search)
     native = bound.arrays(arrays)
@@ -130,7 +131,7 @@ def batch_search_paths(search: int, arrays: List[Tensor], node: Tensor, schema: 
     steps = schema.shape[1]
     L = binding.shape[2]
     for name, t, shape in (("node", node, (B,)), ("schema", schema, (B, steps)), ("binding", binding, (B, steps, L)),
-                           ("index", index, (B, steps)), ("length", length, (B,))):
+                           ("index", index, (B, steps)), ("length", length, (B,)), ("replaced", replaced, (B, steps))):
         if t.dtype != torch.int32 or t.device != bound.device or tuple(t.shape) != shape or not t.is_contiguous():
             raise ValueError(f"mymyr: BatchSearch: '{name}' must be a contiguous int32 tensor of shape {list(shape)} "
                              f"on {bound.device}")
@@ -138,11 +139,12 @@ def batch_search_paths(search: int, arrays: List[Tensor], node: Tensor, schema: 
         raise ValueError(f"mymyr: BatchSearch: 'binding' must have {bound.label_width} columns")
     if bound.device.type == "cuda":
         bound.engine.paths(native, node.data_ptr(), steps, schema.data_ptr(), binding.data_ptr(), index.data_ptr(),
-                           length.data_ptr(), _stream(bound.device))
+                           length.data_ptr(), replaced.data_ptr(), _stream(bound.device))
     else:
-        bound.engine.paths(native, node.numpy(), schema.numpy(), binding.numpy(), index.numpy(), length.numpy(), steps)
+        bound.engine.paths(native, node.numpy(), schema.numpy(), binding.numpy(), index.numpy(), length.numpy(), steps,
+                           replaced.numpy())
 
 
 @batch_search_paths.register_fake
-def _(search, arrays, node, schema, binding, index, length):
+def _(search, arrays, node, schema, binding, index, length, replaced):
     return None
