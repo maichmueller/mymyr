@@ -68,7 +68,21 @@ def _exercise_ops(task_path, traced=None):
             call = _call.template(encoder)
             operands = [None] * (len(call.names) + 1)
             operands[call.index["states"]] = states
+            search = rt.BatchSearch(table, "beam", device=device, searches=2, width=2, max_states=20)
+            search.reset(task_ids=[0, 0])
+            searching = search._parts[0].arrays  # (the handle of the engine and its arrays)
+            values = torch.zeros(search.evaluations, device=device)
+            label_width = table.label_width
+
+            def numbers(*shape, device=device):
+                return torch.zeros(shape, dtype=torch.int32, device=device)
+
             args = {
+                "batch_search_advance": (*searching, False),
+                "batch_search_advance_sync": (*searching, False),
+                "batch_search_supply": (*searching, values, None),
+                "batch_search_paths": (*searching, numbers(2), numbers(2, 5), numbers(2, 5, label_width),
+                                       numbers(2, 5), numbers(2)),
                 "reset": (env.handle, states, None, env.steps, env.episode_return, env.episode_cost, env.episode_over,
                           env.counts, env.views, None, None, env.count, env.at_goal, None, False, env.visited,
                           env.visited_count, env.visited_status),
