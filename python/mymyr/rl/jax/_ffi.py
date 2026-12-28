@@ -15,6 +15,11 @@ general path's refresh and step synchronize on the successor count: states witho
 others), which XLA runs outside command buffers. So does ``mymyr_expand_flat_sync``, the flat expansion of the tables
 and batches that the bounded ``mymyr_expand_flat`` cannot run without waiting
 (:func:`mymyr.rl.jax.expand_unsupported`).
+
+The searches of a batch (:class:`mymyr.rl.jax.BatchSearch`) update their arrays in place too:
+``mymyr_search_advance`` and ``mymyr_search_supply`` are command-buffer compatible, and
+``mymyr_search_advance_sync`` is the step of the tables whose expansion needs the host. ``mymyr_search_init`` computes
+the start states on the host and waits.
 """
 
 import threading
@@ -25,7 +30,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_rows_jax
+from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_rows_jax, _rl_search_jax
 
 __all__ = ["register", "registered", "TARGETS"]
 
@@ -48,6 +53,11 @@ TARGETS = (
     "mymyr_encode_flat_v2",
     "mymyr_wl_refine",
     "mymyr_wl_stable",
+    "mymyr_search_init",
+    "mymyr_search_advance",
+    "mymyr_search_advance_sync",
+    "mymyr_search_supply",
+    "mymyr_search_paths",
 )
 
 _lock = threading.Lock()
@@ -61,7 +71,7 @@ def register() -> None:
     with _lock:
         if _done:
             return
-        modules = (_rl_jax, _rl_rows_jax, _encoding_jax, _encoding_wl)
+        modules = (_rl_jax, _rl_rows_jax, _rl_search_jax, _encoding_jax, _encoding_wl)
         targets = [target for module in modules for target in module.ffi_targets()]
         if not targets:
             raise RuntimeError(
@@ -313,3 +323,33 @@ def expand_flat(
     )
     return call(states, task_ids, live, handle=np.int64(handle), canonical_order=bool(canonical_order),
                 witness_pruning=bool(witness_pruning), drop_noops=bool(drop_noops))
+
+
+def _aliased(name: str, arrays: tuple) -> Any:
+    """A call of the target ``name`` whose first results are ``arrays``, updated in place."""
+    return jax.ffi.ffi_call(name, tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays),
+                            input_output_aliases={i: i for i in range(len(arrays))})
+
+
+def search_init(shapes: list, attributes: dict, task_ids, states, goal_pos, goal_neg) -> Any:
+    """The arrays (of ``shapes``) of started searches. ``attributes``: handle, domain, pad and goals."""
+    return jax.ffi.ffi_call("mymyr_search_init", tuple(shapes))(task_ids, states, goal_pos, goal_neg, **attributes)
+
+
+def search_advance(attributes: dict, arrays: tuple, waits: bool) -> Any:
+    """``arrays`` after the first half of a step, in place; ``waits`` takes the target that reads the number of
+    successors back."""
+    name = "mymyr_search_advance_sync" if waits else "mymyr_search_advance"
+    return _aliased(name, arrays)(*arrays, **attributes)
+
+
+def search_supply(attributes: dict, arrays: tuple, values, overflow) -> Any:
+    """``arrays`` after the step's values (float32 [E] or [M]), in place; ``overflow`` (uint32 [2] or [0]) not zero:
+    the values are not taken and the searches halt."""
+    return _aliased("mymyr_search_supply", arrays)(*arrays, values, overflow, **attributes)
+
+
+def search_paths(attributes: dict, shapes: list, operands: tuple) -> Any:
+    """schema, binding, index, length and replaced of the paths to the nodes (the last operand) in the searches' arrays
+    (the others)."""
+    return jax.ffi.ffi_call("mymyr_search_paths", tuple(shapes))(*operands, **attributes)

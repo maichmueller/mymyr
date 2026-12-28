@@ -4,6 +4,7 @@
 
 namespace mymyr::cuda
 {
+class DeviceBatchSearch;
 class RowCosts;
 class RowGoals;
 class RowHeuristics;
@@ -21,6 +22,8 @@ void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowGoals>& g
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowHeuristics>& heuristics);
 /// The same for the costs of actions.
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowCosts>& costs);
+/// The same for the engine of a batch of searches.
+void release_completed(const ContextPtr& ctx, std::shared_ptr<DeviceBatchSearch>& search);
 
 /// Whether buffer destruction on this thread can bypass the original allocation streams.
 [[nodiscard]] bool completed_release_active() noexcept;

@@ -44,8 +44,7 @@
 
 #if defined(MYMYR_HAS_CUDA)
 #include "capture_scope.hpp"
-#include "completed_release.hpp"
-#include "deferred_release.hpp"
+#include "jax_device_tables.hpp"
 #include "mymyr/cuda/row_costs.hpp"
 #include "mymyr/cuda/row_goals.hpp"
 #include "mymyr/cuda/row_heuristics.hpp"
@@ -80,104 +79,6 @@ using namespace nb::literals;
 
 namespace
 {
-#if defined(MYMYR_HAS_CUDA)
-/// The tables of a registration on one CUDA device, which XLA's streams read.
-template<class Tables>
-struct DeviceTables
-{
-    cuda::ContextPtr ctx;
-    std::shared_ptr<const Tables> tables;
-    std::mutex mutex;
-    std::vector<std::unique_ptr<cuda::Event>> last_uses;  // the ends of the calls outside captures
-    std::atomic<bool> failed{false};
-
-    DeviceTables() = default;
-    DeviceTables(const DeviceTables&) = delete;
-    DeviceTables& operator=(const DeviceTables&) = delete;
-
-    /// The end of a call on `s`: XLA may destroy the stream before the tables go.
-    void record(cudaStream_t s) noexcept
-    {
-        try
-        {
-            std::lock_guard lock(mutex);
-            const cuda::detail::RelaxedCaptureScope capture_mode;
-            std::erase_if(last_uses, [](const auto& e) { return e->done(); });
-            auto end = std::make_unique<cuda::Event>();
-            end->record(s);
-            last_uses.push_back(std::move(end));
-        }
-        catch (...)
-        {
-            failed.store(true);
-        }
-    }
-
-    /// The tables on their way to the worker that frees them.
-    struct Retiring
-    {
-        cuda::ContextPtr ctx;
-        std::shared_ptr<const Tables> tables;
-
-        Retiring() = default;
-        Retiring(const Retiring&) = delete;
-        Retiring& operator=(const Retiring&) = delete;
-        void keep() noexcept { (void)new std::shared_ptr<const Tables>(std::move(tables)); }
-        ~Retiring()
-        {
-            try
-            {
-                cuda::detail::release_completed(ctx, tables);
-            }
-            catch (...)
-            {
-                keep();
-            }
-        }
-    };
-
-    /// Gives the tables up without waiting: a worker frees them after the recorded calls. (Command buffers that
-    /// captured them have ended: XLA keeps an executable until its runs are complete.) On a device that has failed,
-    /// or that is gone at the end of the process, their memory stays allocated.
-    ~DeviceTables()
-    {
-        if (!tables)
-            return;
-        const Detached detached;
-        const cuda::detail::RelaxedCaptureScope capture_mode;
-        const auto retiring = std::make_shared<Retiring>();
-        retiring->ctx = ctx;
-        retiring->tables = std::move(tables);
-        try
-        {
-            if (failed.load())
-                throw std::runtime_error("mymyr: a call of a row target failed on the device");
-            const cuda::DeviceGuard guard(ctx->device());
-            for (const auto& end : last_uses)
-                end->wait_on(ctx->stream());
-            cuda::detail::release_after(ctx, retiring);
-        }
-        catch (...)
-        {
-            retiring->keep();
-        }
-    }
-};
-
-/// Records the end of an execute on its stream, outside captures.
-template<class Tables>
-struct EndOfCall
-{
-    DeviceTables<Tables>* device;
-    cudaStream_t s;
-    ~EndOfCall()
-    {
-        if (device)
-            device->record(s);
-    }
-};
-#endif
-
 /// A registered suite, and its goals on each CUDA device that a call ran on.
 struct RowsEntry : FfiEntry
 {
@@ -187,7 +88,7 @@ struct RowsEntry : FfiEntry
     std::string host_axioms;          // cuda::RowGoals::unsupported
     cuda::RowGoals::Scratch scratch;  // of a call under the goals of instances
 
-    using Device = DeviceTables<cuda::RowGoals>;
+    using Device = DeviceTables<const cuda::RowGoals>;
     std::mutex devices_mutex;
     std::map<int, std::shared_ptr<Device>> devices;
 
@@ -246,7 +147,7 @@ struct CostsEntry : FfiEntry
     std::shared_ptr<const rl::StepCosts> costs;
     std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
 #if defined(MYMYR_HAS_CUDA)
-    using Device = DeviceTables<cuda::RowCosts>;
+    using Device = DeviceTables<const cuda::RowCosts>;
     std::mutex devices_mutex;
     std::map<int, std::shared_ptr<Device>> devices;
 
@@ -299,7 +200,7 @@ struct HeuristicEntry : FfiEntry
     std::shared_ptr<RowHeuristicDevices> counters;  // of the RowHeuristic: what its uploads add to
     std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
 #if defined(MYMYR_HAS_CUDA)
-    using Device = DeviceTables<cuda::RowHeuristics>;
+    using Device = DeviceTables<const cuda::RowHeuristics>;
     std::mutex devices_mutex;
     std::map<int, std::shared_ptr<Device>> devices;
 
@@ -734,7 +635,7 @@ ffi::Error row_goals_on_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, const 
             const auto d = e.device(ordinal, !capturing);
             if (!d)
                 fail("the goals are not on cuda:" + std::to_string(ordinal) + " (the initialize stage uploads them)");
-            const EndOfCall<cuda::RowGoals> end{capturing ? nullptr : d.get(), s};
+            const EndOfCall<const cuda::RowGoals> end{capturing ? nullptr : d.get(), s};
             const cuda::RowGoals& goals = *d->tables;
             const cuda::RowGoals::Batch batch{a.states.data, a.states.rows,
                                               a.states.words - e.suite->numeric_words(), a.states.words, a.ids};
@@ -792,7 +693,7 @@ ffi::Error action_costs_cuda(cudaStream_t s, i32 ordinal, CudaCostsCall* call, f
             if (!d)
                 throw std::invalid_argument("mymyr: action costs: the cost programs are not on cuda:" +
                                             std::to_string(ordinal) + " (the initialize stage uploads them)");
-            const EndOfCall<cuda::RowCosts> end{capturing ? nullptr : d.get(), s};
+            const EndOfCall<const cuda::RowCosts> end{capturing ? nullptr : d.get(), s};
             d->tables->run(a.states, a.ids, a.labels, a.cost, s);
         });
 }
@@ -826,7 +727,7 @@ ffi::Error row_heuristic_cuda(cudaStream_t s, i32 ordinal, CudaHeuristicCall* ca
             if (!d)
                 throw std::invalid_argument("mymyr: row heuristic: the tables are not on cuda:" +
                                             std::to_string(ordinal) + " (the initialize stage uploads them)");
-            const EndOfCall<cuda::RowHeuristics> end{capturing ? nullptr : d.get(), s};
+            const EndOfCall<const cuda::RowHeuristics> end{capturing ? nullptr : d.get(), s};
             // XLA's scratch has 255 bytes to spare for this alignment
             const u64 skip = (256 - reinterpret_cast<std::uintptr_t>(a.scratch) % 256) % 256;
             if (!a.scratch || a.scratch_bytes < skip)

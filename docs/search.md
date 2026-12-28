@@ -878,7 +878,8 @@ edges are in.
 `rl.BatchSearch` runs many searches at once, over the instances of a table or suite, and calls a function of
 yours once per step for the values of all of them: one call of a model sees the states of a thousand searches, and no
 search is a Python object. It runs on the host and takes and returns NumPy arrays;
-[`mymyr.rl.torch.BatchSearch`](#searches-of-a-batch-with-torch) is the same search with torch tensors, on the CPU or a
+[`mymyr.rl.torch.BatchSearch`](#searches-of-a-batch-with-torch) is the same search with torch tensors, and
+[`mymyr.rl.jax.BatchSearch`](#searches-of-a-batch-with-jax) with JAX arrays as functions of a state, both on the CPU or a
 GPU.
 
 ```python
@@ -1064,3 +1065,84 @@ and branches are those of the capture. A suite needs a `reset` before `capture`;
 searches of a reset have the same number of instances of each domain and goals given or not, and until
 `obs_capacities` are set. Tables whose expansion needs the host are refused, as are more `parents` than one pass of
 the expansion takes: `run` steps them.
+
+### Searches of a batch with JAX
+
+`mymyr.rl.jax.BatchSearch` takes the arguments of `rl.BatchSearch` and `device=` (JAX's default device by default), and
+from the same values its searches, results and plans are the same, byte for byte, on every device. It holds no searches:
+`init` returns their state, a pytree, and `step`, `run`, `running` and `result` take it, inside `jax.jit` too. The
+function sees an `rl.SearchBatch` of JAX arrays, with `states` as uint32 halves `[rows, 2 W]` (the low half of each word
+first), and returns an array of values; `batch.scores_of_targets` takes and gives JAX arrays. No gradient passes through
+the values.
+
+```python needs-jax
+import functools
+import jax
+import jax.numpy as jnp
+from mymyr.rl.jax import BatchSearch
+
+
+def model(scale, b):
+    """A stand-in for a trained model with a parameter: a value per state."""
+    return jnp.bitwise_count(b.states).sum(1).astype(jnp.float32) * scale
+
+
+jax_search = BatchSearch(table, "gbfs", searches=64, width=4, max_states=5000)
+ids = np.arange(64, dtype=np.int32) % len(table)
+state = jax_search.init(ids)                              # the searches of the start states
+state = jax_search.run(state, functools.partial(model, 1.0))  # until no search runs
+result = jax_search.result(state)
+result.check()
+
+# the searches of rl.BatchSearch with the same values
+want = rl.BatchSearch(table, "gbfs", searches=64, width=4, max_states=5000).run(
+    lambda b: np.bitwise_count(b.states).sum(1).astype(np.float32), task_ids=ids)
+assert np.array_equal(np.asarray(result.expanded), want.expanded) and result.plans() == want.plans()
+
+
+# inside a compiled function, here with the parameters as its argument
+@jax.jit
+def solved(scale, state):
+    state = jax_search.run(state, functools.partial(model, scale))
+    return jax_search.result(state).status == want.SOLVED
+
+
+assert np.array_equal(np.asarray(solved(1.0, jax_search.init(ids))), want.status == want.SOLVED)
+```
+
+**The loops.** `run(state, fn)` is a `lax.while_loop` over `step`, and `run(state, fn, max_steps=R)` a `lax.scan` of `R`
+steps, whose steps after the last search ended change no result. `step(state, fn)` makes one step of every running
+search, for a loop of your own. Outside of a compiled function `run` compiles its loop on every call: wrap it in
+`jax.jit` to run it repeatedly. A compiled function runs on the device that its inputs are on, which has to be the
+search's `device`.
+
+**What a state is.** The arrays of the searches: `nbytes` of them per object, as for `rl.BatchSearch`, in the order that
+`init` gave them. A state is a value: a step returns a new one and the old one stays valid. The loops update the arrays of
+their state in place; a state passed into a compiled function is copied once, unless it is donated
+(`jax.jit(..., donate_argnums=...)`), and an eager `step` copies, too.
+
+**Differences to `rl.BatchSearch`** follow from the steps of compiled loops:
+
+- A step calls the function once per domain on every step, also for a batch without a row to value (`batch.count` is 0).
+- A suite splits the searches by domain when the state is made, so `task_ids` must be concrete there; over a table of one
+  domain they may be traced. `jax.vmap` is refused: `searches` is the batch.
+- An observation that does not fit `obs_capacities` raises nothing in `step`. The searches of its domain halt and stay as
+  they are: eager `running` and `run` raise the ValueError, and so does `result(state).check()`, while a compiled loop
+  ends with them still running. Set larger capacities, call `state = search.resume(state)` and step on.
+- `result(state)` is a pytree of JAX arrays; `cost` is float32, with the exact float64 bits in `cost_bits`.
+
+On a CUDA device the searches and their trees stay on the device, XLA may record the steps in its command buffers, and a
+step waits for nothing:
+
+| Call on a CUDA device | Waits for the device |
+|---|---|
+| `step`, `result()`, `result().paths(T)` | no |
+| the first runs of a compiled function | yes: its command buffers get a device engine of their own |
+| `init` | yes: it computes the start states on the host |
+| `run` without `max_steps` | XLA reads in every iteration whether searches still run |
+| eager `running`, and eager `run` with an observation encoder | yes: they read the control words |
+| `result().plans()`, `result().check()` | yes |
+| `step` over a table whose expansion needs the host (numeric fluents, CPU-fallback schemas) | yes, in every step |
+
+The default `parents` is cut to what one pass of the expansion takes. A larger `parents=` is kept: every step then waits
+for the number of successors, outside command buffers. `pool=` is for the CPU.

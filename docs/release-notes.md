@@ -11,7 +11,9 @@ the library as it is.
   with one call of your function per step for the values of all of them (heuristic values of states, action values or a
   policy), over the instances of a table or suite, with NumPy arrays on the host.
   [`mymyr.rl.torch.BatchSearch`](search.md#searches-of-a-batch-with-torch) runs them with torch tensors on the CPU or on
-  CUDA, with equal results; on a GPU a step waits for nothing and `capture` runs steps as one CUDA graph. A policy
+  CUDA, with equal results; on a GPU a step waits for nothing and `capture` runs steps as one CUDA graph.
+  [`mymyr.rl.jax.BatchSearch`](search.md#searches-of-a-batch-with-jax) runs them as functions of a state with JAX
+  arrays, in `lax.while_loop` and `lax.scan` and inside `jax.jit`. A policy
   [masks actions](search.md#searches-in-a-batch) with a log-probability of `-inf`: no plan contains a masked action.
 - [`encode(actions=)`](encoding.md#actions) of host rows takes action labels with the successor states beside
   them (`succ`), for a definition that reads the states after the actions.

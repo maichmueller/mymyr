@@ -23,6 +23,9 @@
   chose, and sums up its steps (:class:`PathStep`).
   ``restore(state, source, index=...)`` continues environments from rows of another state (branches of one state,
   environments that go back), ``state_dict`` and ``load_state_dict`` save a state and load it on another device.
+- :class:`BatchSearch`: B beam, greedy best-first or A* searches with a learned function for their values, as functions
+  over a pytree of the searches (:class:`SearchState`): ``init``, ``step``, ``run``, ``result``
+  (:class:`mymyr.rl.BatchSearch`).
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once
   (:func:`mymyr.rl.evaluate`).
 - :class:`EpisodeStats`: the sums of the finished episodes per instance, a pytree that ``info`` updates in the carry
@@ -56,10 +59,12 @@ from ._flashbax import transition_example, transition_item, transition_spec
 from ._mctx import goal_count_value, mctx_recurrent_fn, mctx_root
 from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from ._rollout import Rollout
+from ._search import BatchSearch, SearchState
 from . import rng
 
 __all__ = [
     "ActionRows",
+    "BatchSearch",
     "Env",
     "EnvState",
     "EpisodeStats",
@@ -71,6 +76,7 @@ __all__ = [
     "PathStep",
     "RingState",
     "Rollout",
+    "SearchState",
     "SuiteObservation",
     "as_words",
     "evaluate",

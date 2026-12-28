@@ -4,6 +4,7 @@
 #include "completed_release.hpp"
 #include "deferred_release.hpp"
 
+#include "mymyr/cuda/batch_search.hpp"
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
 #include "mymyr/cuda/waits.hpp"
@@ -701,6 +702,14 @@ void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowCosts>& c
         return;
     CompletedRelease release(ctx);
     costs.reset();
+}
+
+void release_completed(const ContextPtr& ctx, std::shared_ptr<DeviceBatchSearch>& search)
+{
+    if (!search)
+        return;
+    CompletedRelease release(ctx);
+    search.reset();
 }
 }  // namespace detail
 

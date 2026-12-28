@@ -141,7 +141,7 @@ def main(argv: list[str]) -> int:
 
     import mymyr
     import mymyr.cuda
-    from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_rows_jax
+    from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_rows_jax, _rl_search_jax
 
     versions = (mymyr.__version__, importlib.metadata.version("mymyr"))
     if versions != (args.version, args.version):
@@ -159,6 +159,7 @@ def main(argv: list[str]) -> int:
     if missing:
         errors.append(f"no SASS for {', '.join(f'sm_{a}' for a in missing)} (the build has {' '.join(sorted(code))})")
     for name, module in (("mymyr.rl.jax", _rl_jax), ("the goals of rows", _rl_rows_jax),
+                         ("the searches of a batch", _rl_search_jax),
                          ("mymyr.encoding.jax", _encoding_jax), ("mymyr.encoding.wl", _encoding_wl)):
         platforms = {target[1] for target in module.ffi_targets()}
         if platforms != {"cpu", "CUDA"}:

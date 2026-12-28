@@ -22,6 +22,7 @@ nanobind_add_module(_core FREE_THREADED NB_STATIC
     src/rl_row_bindings.cpp
     src/rl_row_jax_bindings.cpp
     src/rl_search_bindings.cpp
+    src/rl_search_jax_bindings.cpp
     src/search_bindings.cpp
     src/evaluator_bindings.cpp
     src/landmarks_bindings.cpp

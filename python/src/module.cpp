@@ -11,6 +11,8 @@
 //   - _rl_ops: novelty rewards, prefix masks and hindsight relabels (rl_ops_bindings.cpp; mymyr.rl);
 //   - _rl_rows: functions of batches of state rows (rl_row_bindings.cpp; mymyr.rl);
 //   - _rl_rows_jax: their XLA FFI targets (rl_row_jax_bindings.cpp; mymyr.rl.jax);
+//   - _rl_search: the engines of the searches of a batch (rl_search_bindings.cpp; mymyr.rl);
+//   - _rl_search_jax: their XLA FFI targets (rl_search_jax_bindings.cpp; mymyr.rl.jax);
 //   - _search: the search family and heuristics (search_bindings.cpp);
 //   - _datasets: state spaces, generalized state spaces, samplers, tuple graphs, knowledge bases
 //     (datasets_bindings.cpp);
@@ -53,6 +55,7 @@ void bind_rl_ops(nb::module_& parent);
 void bind_rl_rows(nb::module_& parent);
 void bind_rl_rows_jax(nb::module_& parent);
 void bind_rl_search(nb::module_& parent);
+void bind_rl_search_jax(nb::module_& parent);
 void bind_encoding(nb::module_& parent);
 void bind_encoding_jax(nb::module_& parent);
 void bind_encoding_wl(nb::module_& parent);
@@ -209,6 +212,7 @@ NB_MODULE(_core, m)
     mymyr::python::bind_rl_rows(m);
     mymyr::python::bind_rl_rows_jax(m);
     mymyr::python::bind_rl_search(m);
+    mymyr::python::bind_rl_search_jax(m);
     mymyr::python::bind_encoding(m);
     mymyr::python::bind_encoding_jax(m);
     mymyr::python::bind_encoding_wl(m);

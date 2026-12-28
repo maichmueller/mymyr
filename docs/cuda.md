@@ -447,6 +447,10 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   copies them; give device tensors to a call that must not wait. A Python integer (a seed, a count) is no copy;
 - `mymyr.rl.torch.BatchSearch`: `reset`, `running` (and so `run`), `result().plans()` and `result().check()`, and every
   step over a table whose expansion needs the host ([searches in a batch](search.md#searches-of-a-batch-with-torch));
+- `mymyr.rl.jax.BatchSearch`: `init`, eager `running` and, with an observation encoder, eager `run`, `result().plans()`
+  and `result().check()`, and every step over a table whose expansion needs the host
+  ([searches in a batch](search.md#searches-of-a-batch-with-jax)). The first runs of a compiled function with a search
+  step, as of an encoder, size a device engine for its command buffers and wait;
 - `BatchedEnv.capture`, `BatchSearch.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins
   with an idle device.
 
