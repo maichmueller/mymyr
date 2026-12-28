@@ -255,6 +255,7 @@ These functions take a Task, TaskTable or TaskSuite and the same state inputs as
 arrays, a State, or a list of States. Outputs use the state array's framework (States produce NumPy arrays).
 Calls release the GIL, accept `pool=ThreadPool(T)` and support concurrent callers. CUDA state arrays run on their
 device with the same results (see [Action masks and label steps on the device](#action-masks-and-label-steps-on-the-device)).
+Inside `jax.jit`, `jax.vmap` and `lax.scan`, use the [masks of `mymyr.rl.jax`](#action-masks-and-label-steps-in-jax).
 
 The masks equal `schema_masks(rl.expand(...))` and `prefix_masks(rl.expand(...), ...)` with witness pruning off.
 Full-label checks equal membership in that expansion's labels, including derived and numeric preconditions and
@@ -267,19 +268,53 @@ visiting the full applicable set when a witness can be found early.
 
 ### Stepping by label
 
-`mymyr.rl.torch.BatchedEnv(table, N, actions="label")` accepts
-`env.step((schema, binding))`: `schema` is int32 `[N]` and `binding` is int32 `[N, L]`, with at least the suite's
-largest schema arity (`label_width`). Schema ids belong to each row's domain and object ids to its instance; columns past an
-action's arity are ignored. The result's `schema` and `binding` report the applied action, with `-1` padding and
-all `-1` for a row that did not move. An inapplicable or malformed label in a nonterminal state with applicable
-actions leaves the state unchanged, sets `invalid`, and earns `step_reward`.
+With `actions="label"` the environments take labels as actions:
+
+| Environment | A step |
+|---|---|
+| `mymyr.rl.torch.BatchedEnv(table, N, actions="label")` | `env.step((schema, binding))`, int32 tensors on the environments' device |
+| `rl.CpuEnvPool(table, N, actions="label")` | `pool.step(actions=(schema, binding))`, `send` likewise, integer arrays |
+| `mymyr.rl.jax.Env(table, actions="label")` | `env.step(key, state, (schema, binding))`, integer arrays, under `jit` too |
+
+`schema` is `[N]` and `binding` is `[N, L]`, with at least the suite's largest schema arity (`label_width`) columns. A
+pool's `send` and `step` take a row per env id they are given. Schema ids belong to each row's domain and object ids to
+its instance; columns past an action's arity are ignored. The result's `schema` and `binding` report the applied
+action, with `-1` padding and all `-1` for a row that did not move. An inapplicable or malformed label in a nonterminal
+state with applicable actions leaves the state unchanged, sets `invalid`, and earns `step_reward`. The same labels give
+the same states and results, bit for bit, in all three.
 
 Label mode checks and applies the chosen action directly. Its `count` is int32 0/1: whether the observation has
 any applicable action, found with witness pruning. This also applies to reset, refresh, and `core.initial_counts`.
-Dead ends, absorbing goals, rewards, truncation, goal masks, `next_task_ids`, same-step autoreset, and
-`final_states` have the same semantics as `actions="index"` (the default). Labels include every applicable binding,
-regardless of `witness_pruning` and `canonical_order`. `step(None)` and `random_actions()` raise `ValueError` in
-label mode, since a uniform random action requires enumerating the action space.
+Dead ends, absorbing goals, rewards, costs, truncation, goal masks, visited tables, input providers,
+`next_task_ids` and instance sampling, same-step autoreset, episode records and `final_states` have the same semantics
+as `actions="index"` (the default), and so have [`step_path`](#stepping-along-a-path), with `schema` `[N, T]` and
+`binding` `[N, T, L]`, saved states and snapshots (which load into environments of the same `actions`). Labels include
+every applicable binding, regardless of `witness_pruning` and `canonical_order`, and so do the action rows of
+`obs_actions` and the JAX environment's `expand`. A step without labels and `random_actions()` raise `ValueError` in
+label mode, since a uniform random action requires enumerating the action space; for the same reason a rollout and
+[`evaluate`](#evaluating-a-policy) need a policy, which returns `(schema, binding)`. The mctx adapter searches over
+successor slots and takes `actions="index"` only.
+
+A policy gets its labels from an expansion, or parameter by parameter from the
+[action masks](#action-masks-without-an-expansion):
+
+```python
+from pathlib import Path
+
+import numpy as np
+import mymyr
+from mymyr import rl
+
+data = Path("tests/data/pddl/blocks")
+task = mymyr.Task.from_pddl(data / "domain.pddl", data / "probBLOCKS-8-0.pddl")
+pool = rl.CpuEnvPool(task, 4, actions="label", max_steps=8)
+batch = pool.reset()
+expansion = rl.expand(task, batch.states)
+first = expansion.offsets[:-1]  # the first action of each row
+result = pool.step(actions=(expansion.schema[first], expansion.binding[first]))
+assert not result.invalid.any() and np.array_equal(result.schema, expansion.schema[first])
+assert (pool.step(actions=(np.full(4, -1), result.binding)).invalid).all()  # no schema: nothing moves
+```
 
 `label_width` is the largest schema arity, so a table or suite whose schemas are all nullary (for instance once
 [unused parameters collapse](parsing-and-tasks.md#unused-parameters)) has `label_width` 0, and every binding array has zero columns:
@@ -287,9 +322,11 @@ label mode, since a uniform random action requires enumerating the action space.
 label steps take `binding` `[N, 0]`, captured steps alike), the JAX env (`info["binding"]` `[N, 0]`, `expand`
 `[N, K, 0]`, `expand_flat` `[M, 0]`), the plan rows of `mymyr.datasets` and the labels of state spaces and their files.
 
-Label stepping runs on the host and torch CPU, including `torch.compile`, and on a CUDA device (see
-[Action masks and label steps on the device](#action-masks-and-label-steps-on-the-device)). The C++ API selects `EnvConfig::actions = rl::ActionSpace::Label` and passes
-`rl::Labels{schema, binding, stride}` to `HostEnv::step`; `stride` is the binding row width in int32 elements.
+Label stepping runs on the host (NumPy, torch and JAX on the CPU, including `torch.compile` and `jax.jit`) and on a
+CUDA device (see [Action masks and label steps on the device](#action-masks-and-label-steps-on-the-device)). The C++
+API selects `EnvConfig::actions = rl::ActionSpace::Label` and passes `rl::Labels{schema, binding, stride}` to
+`HostEnv::step`, `CpuEnvPool::send`, `step` and `step_path`, and `cuda::DeviceEnv::step`; `stride` is the binding row
+width in int32 elements.
 Index mode uses `rl::ActionSpace::Index` and `rl::Actions`.
 
 ## Derived words
@@ -1835,6 +1872,61 @@ conditional effects whose schemas have at most 16 parameters.
 `mymyr.rl.torch.fast_unsupported(table, actions="label")` explains why a table does not qualify, and the constructor
 raises `ValueError` for it.
 
+#### Action masks and label steps in JAX
+
+`mymyr.rl.jax.applicable_schemas(table, states, task_ids=None)`,
+`applicable_objects(table, states, schema, prefix, depth, task_ids=None, num_objects=None)` and
+`is_applicable(table, states, schema, binding, task_ids=None)` take uint32 state rows `[N, 2 row_words]` (an
+observation's `states`) and return `(mask, status)`, with the status bits of the torch ops. They run under `jax.jit`,
+`jax.vmap` and `lax.scan`; `depth` and `num_objects` are Python ints. On a CUDA device they wait for nothing and compile
+into command buffers. Over tables the kernels do not run, the rows are copied to the host and computed there, which
+waits and raises. On the CPU they are the host functions, whose errors the call raises.
+
+`Env(table, actions="label", device="cuda")` steps labels on the device as `BatchedEnv` does, in command buffers, with
+the states and results of the CPU environment; it needs the same tables, and the constructor raises `ValueError` for
+others. This rollout chooses the schema and then each argument at random among those that the masks allow, on a GPU
+(`device="cuda"`) as on the CPU:
+
+```python needs-jax
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import mymyr
+from mymyr.rl import jax as rj
+
+data = Path("tests/data/pddl/blocks")
+task = mymyr.Task.from_pddl(data / "domain.pddl", data / "probBLOCKS-8-0.pddl")
+env = rj.Env(task, actions="label", max_steps=8, device="cpu")  # or device="cuda"
+arity = jnp.asarray([schema.arity for schema in task.formalism.schemas])
+
+
+def choose(mask, key):
+    """A set column of each row of a bool mask [N, C], at random; -1 for a row without one."""
+    scores = jnp.where(mask, jax.random.uniform(key, mask.shape), -1.0)
+    return jnp.where(mask.any(axis=1), scores.argmax(axis=1), -1).astype(jnp.int32)
+
+
+def policy(obs, key):
+    keys = jax.random.split(key, env.label_width + 1)
+    schemas, _ = rj.applicable_schemas(env.table, obs.states, obs.task_ids)
+    schema = choose(schemas, keys[0])
+    binding = jnp.full((schema.shape[0], env.label_width), -1, jnp.int32)
+    for depth in range(env.label_width):  # each argument among the objects with an applicable completion
+        selected = jnp.where(arity[schema] > depth, schema, -1)  # rows whose schema has this parameter
+        objects, _ = rj.applicable_objects(env.table, obs.states, selected, binding, depth, obs.task_ids)
+        binding = binding.at[:, depth].set(choose(objects, keys[depth + 1]))
+    return schema, binding
+
+
+state, _ = env.reset(0, 16)
+collect = jax.jit(lambda key, state: env.rollout(key, state, 32, policy))
+state, rollout = collect(jax.random.key(1), state)
+assert not rollout.invalid.any() and (rollout.action_schema >= 0).all()
+```
+
+#### Decoding one label in torch
+
 The example decodes one applicable label per row from the masks and steps it:
 
 ```python skip-if-no-cuda
@@ -2343,11 +2435,11 @@ assert scores.shape == (2,) and set(report.as_dict()) >= {"coverage", "mean_cost
 | `mymyr.rl.jax.evaluate` | `policy(obs, key)`, as `Env.rollout` | `Env` (`device=`) |
 
 It returns the actions, indices into the successors, or `(actions, extras)`, whose extras are ignored; `None` is the
-random policy of `seed`. With `actions="label"`, which only `mymyr.rl.torch.evaluate` takes, it returns the labels
-`(schema, binding)`. `observation` and `obs_actions` give the policy encodings; the NumPy observation has the
-exact sizes, so `obs_capacities` is for torch and JAX. In JAX, encoded observations need `obs_capacities`. An
-observation that exceeds them raises ValueError. The options that `evaluate` chooses itself (`autoreset`, `sampler`,
-`task_ids`) are refused.
+random policy of `seed`. With `actions="label"`, which all three take, it returns the labels
+[`(schema, binding)`](#stepping-by-label), and there is no random policy. `observation` and `obs_actions` give the
+policy encodings; the NumPy observation has the exact sizes, so `obs_capacities` is for torch and JAX. In JAX, encoded
+observations need `obs_capacities`. An observation that exceeds them raises ValueError. The options that `evaluate`
+chooses itself (`autoreset`, `sampler`, `task_ids`) are refused.
 
 The NumPy loop and the other two take [`track_visited`](#revisit-avoidance): with `obs_actions` and an encoder that
 lists targets, `obs.action_visited` marks the actions whose successor the episode has visited. For an

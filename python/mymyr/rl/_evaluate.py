@@ -261,6 +261,17 @@ def _actions(acted: Any, n: int) -> np.ndarray:
     return actions.astype(np.int64)
 
 
+def _labels(acted: Any) -> tuple:
+    """The labels (schema [N], binding [N, L]) that a NumPy policy returned in label mode (its extras are ignored); the
+    pool checks the arrays."""
+    if isinstance(acted, tuple) and len(acted) == 2 and isinstance(acted[1], Mapping):
+        acted = acted[0]
+    if not isinstance(acted, tuple) or len(acted) != 2:
+        raise ValueError("mymyr: evaluate: a label mode policy returns (schema, binding), or ((schema, binding), "
+                         f"extras) with a dict of extras, not {type(acted).__name__}")
+    return acted
+
+
 def _checked_encoders(table: Any, observation: Any, actions: bool) -> list:
     """The encoders of ``observation``, one per domain, checked as the torch and JAX environments check them."""
     from mymyr._core._encoding import FlatRelationEncoder
@@ -327,7 +338,9 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
     Pairs that start in a goal are solved with an empty plan.
 
     ``policy(pool, obs)`` gets a :class:`PoolObservation` of all environments and returns their actions, int64 [N]
-    indices into the successors, or ``(actions, extras)`` (the extras are ignored). ``None`` is the random policy.
+    indices into the successors, or with ``actions="label"`` their labels ``(schema [N], binding [N, L])``; in both
+    cases also with a dict of extras, ``(actions, extras)``, which is ignored. ``None`` is the random policy, which
+    label mode does not have.
     Environments without a pair left still appear in the batch; what the policy returns for them is ignored.
     ``max_steps``: the steps of an episode, one limit or one per instance. ``observation``: an encoder of the table
     (``FlatRelationEncoder``; a ``SuiteEncoder`` over a suite), whose encoding of the rows is ``obs.encoding``, with
@@ -341,7 +354,7 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
     ``docs/rl.md``, "Evaluating a policy"."""
     from mymyr import rl
 
-    for name in ("actions", "framework", "words", "obs_capacities"):
+    for name in ("framework", "words", "obs_capacities"):
         if name in options:
             raise ValueError(f"mymyr: evaluate: the NumPy loop does not take {name}; mymyr.rl.torch.evaluate takes the "
                              "options of a BatchedEnv")
@@ -356,7 +369,8 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
         raise ValueError("mymyr: obs_actions, obs_drop_noops and obs_inputs need an observation encoder")
     if obs_drop_noops and not obs_actions:
         raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
-    if obs_actions and not options.get("canonical_order", True):
+    labelled = options.get("actions", "index") == "label"
+    if obs_actions and not labelled and not options.get("canonical_order", True):
         raise ValueError("mymyr: obs_actions lists the actions in canonical order: leave canonical_order=True")
     words = int(table.words)
     pool = rl.CpuEnvPool(table, n, max_steps=max_steps, seed=seed, costs=costs, autoreset=False, sampler=None,
@@ -390,7 +404,7 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
                 given["goals"] = (obs["goal_pos"], obs["goal_neg"])
             if obs_actions:
                 expand_options = dict(hashes=True, noops=True, drop_noops=obs_drop_noops,
-                                      witness_pruning=pool.witness_pruning)
+                                      witness_pruning=pool.witness_pruning and not labelled)
                 if hasattr(observation, "encoders"):
                     given["actions"] = _suite_expansions(observation, obs["states"], obs["task_ids"], expand_options)
                 else:
@@ -415,7 +429,8 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
     while not pairs.done:
         action = None
         if policy is not None:
-            action = _actions(policy(pool, observe()), n)
+            acted = policy(pool, observe())
+            action = _labels(acted) if labelled else _actions(acted, n)
         step = pool.step(None, action)
         if provided is not None:
             provided.step(step)

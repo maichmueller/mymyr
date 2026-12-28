@@ -129,7 +129,8 @@ def by_steps(env, key, state, steps, policy=None, *, final=False, next_task_ids=
     return state, rj.Rollout(
         action, reward, terminated, truncated, *(info.get(name) for name in names), seen.count, seen.states,
         seen.task_ids, seen.goal_pos, seen.goal_neg, seen.at_goal, seen.encoding, info.get("final_obs"),
-        info["revisited"], seen.actions, seen.action_visited, initial, seen.inputs, info.get("final_inputs"), extras,
+        info["revisited"], None, None, seen.actions, seen.action_visited, initial, seen.inputs,
+        info.get("final_inputs"), extras,
         None if bootstrap is None else bootstrap(obs), sizes)
 
 

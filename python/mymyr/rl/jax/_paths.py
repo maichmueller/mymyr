@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from mymyr.rl._labels import NARROW_BINDING
 from mymyr.rl._ops import host_array
 from mymyr.rl._paths import PathStep, check_gamma, factor, path_length
 
@@ -17,22 +18,33 @@ if TYPE_CHECKING:
 __all__: list[str] = []
 
 
-def step_path(env: "Env", state: "EnvState", index: Any, length: Any, gamma: Any, next_task_ids: Any,
-              instance_thresholds: Any, final: bool) -> tuple["EnvState", PathStep]:
+def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: Any, length: Any, gamma: Any,
+              next_task_ids: Any, instance_thresholds: Any, final: bool) -> tuple["EnvState", PathStep]:
     """The body of :meth:`Env.step_path`."""
     from ._env import _actions
 
     call = "Env.step_path"
     gamma, final = check_gamma(call, gamma), bool(final)
     n = state.task_ids.shape[0]
-    index, length = (x if x is None or isinstance(x, jax.Array) else host_array(x, name)
-                     for x, name in ((index, "index"), (length, "length")))
-    T = path_length(call, n, False, None, None, index, length)
+    labelled = env.actions == "label"
+    if labelled:  # the arrays of the other mode are not read
+        index = None
+    else:
+        schema = binding = None
+    schema, binding, index, length = (x if x is None or isinstance(x, jax.Array) else host_array(x, name)
+                                      for x, name in ((schema, "schema"), (binding, "binding"), (index, "index"),
+                                                      (length, "length")))
+    T = path_length(call, n, labelled, schema, binding, index, length)
+    if labelled and binding.shape[2] < env.label_width:
+        raise ValueError(NARROW_BINDING)
     env._one_of(instance_thresholds, next_task_ids, "next_task_ids")
     traced = any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(
-        (state, index, length, next_task_ids, instance_thresholds)))
+        (state, schema, binding, index, length, next_task_ids, instance_thresholds)))
     with env._dev():
-        actions = _actions(index)
+        if labelled:
+            schema, binding = _actions(schema, "schema"), _actions(binding, "binding")
+        else:
+            index = _actions(index)
         if isinstance(length, np.ndarray):
             length = np.clip(length, 0, T).astype(np.int32)
         length = jnp.clip(jnp.asarray(length), 0, T).astype(jnp.int32)
@@ -58,8 +70,12 @@ def step_path(env: "Env", state: "EnvState", index: Any, length: Any, gamma: Any
             """One step of every environment; those whose path is over keep their rows."""
             state, sums = carry
             moving = ~sums["over"] & (length > k)
+            if labelled:
+                action = (jnp.where(moving, schema[:, k], -1), binding[:, k])
+            else:
+                action = jnp.where(moving, index[:, k], -1)
             stepped, _, reward, terminated, truncated, info = env._step(
-                0, state, jnp.where(moving, actions[:, k], -1), next_task_ids, instance_thresholds, None, final,
+                0, state, action, next_task_ids, instance_thresholds, None, final,
                 encode=False, encode_final=False, observe=False)  # (the key draws nothing for given actions)
             state = _state.restore(env, stepped, state, None, ~moving, True)
 

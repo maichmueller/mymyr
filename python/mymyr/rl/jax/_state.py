@@ -105,7 +105,7 @@ def restore(env: "Env", state: "EnvState", source: "EnvState", index: Any, mask:
 
 
 def _layout(env: "Env") -> dict[str, Any]:
-    return layout_of(env.native, goals=env.goals, actions="index", visited=env.visited_capacity,
+    return layout_of(env.native, goals=env.goals, actions=env.actions, visited=env.visited_capacity,
                      inputs=inputs_layout(env.input_attachments))
 
 

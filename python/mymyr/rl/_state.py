@@ -111,7 +111,7 @@ def row_index(index: Any) -> Optional[np.ndarray]:
 
 
 def _pool_layout(pool: Any) -> dict[str, Any]:
-    return layout_of(pool, goals=pool.goals, actions="index", visited=pool.visited_capacity)
+    return layout_of(pool, goals=pool.goals, actions=pool.actions, visited=pool.visited_capacity)
 
 
 def _pool_cache(pool: Any) -> dict[str, Any]:

@@ -20,11 +20,13 @@
 //   mymyr_env_refresh  (states, task_ids, counts, views) -> count, counts, views: the cache and counts of written
 //                      states
 //   mymyr_env_step     (states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, reset_counts,
-//                      env_id, seed, sampling_seed, action, next_task_ids)
+//                      env_id, seed, sampling_seed, action, binding, next_task_ids)
 //                      -> states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, reset_counts,
 //                         reward, terminated, truncated, goal, invalid, schema, binding, final_states
 //                      action int32 [N] indexes the canonical successor order; an empty action array is the random
-//                      policy (Philox of (seed[i], env_id[i], draws[i]), rl/rng.hpp); next_task_ids int32 [N] (empty:
+//                      policy (Philox of (seed[i], env_id[i], draws[i]), rl/rng.hpp). An environment with
+//                      actions="label" takes the labels instead: action holds the schemas, binding int32 [N, L] their
+//                      objects (else it is [0, 0]); next_task_ids int32 [N] (empty:
 //                      none) names the instances autoresetting rows restart in, else they restart in their next
 //                      sampled instances (the env's sampler: the draw of (sampling_seed[i], env_id[i],
 //                      reset_counts[i]), rl/sampling.hpp); every autoreset advances its row's reset_counts (uint32
@@ -879,7 +881,7 @@ ffi::Error env_refresh_cpu(i64 handle, ffi::AnyBuffer states, ffi::AnyBuffer tas
 
 /// The operands and results of a step by position: the environment state's arrays, each result updated in place from
 /// its operand (state_results); the operands of step_inputs and the results of step_results; those of step_providers.
-constexpr usize k_step_state = 17, k_step_inputs = 5, k_step_outputs = 15;
+constexpr usize k_step_state = 17, k_step_inputs = 6, k_step_outputs = 15;
 
 /// The first `n` buffers of a call's operands or results.
 template<class Buffer, class Remaining>
@@ -963,26 +965,36 @@ rl::StepOutputs make_outputs(const StepBufs& o)
     return out;
 }
 
-/// The per-row inputs of a step: env ids, seeds, sampling seeds, the action (empty: the random policy) and the next task
-/// ids (empty: none).
+/// The per-row inputs of a step: env ids, seeds, sampling seeds, the action (successor indices, empty: the random
+/// policy; in label mode the schemas, with their bindings) and the next task ids (empty: none).
 struct StepInputs
 {
-    View env_id, seed, sampling_seed, action, next;
+    View env_id, seed, sampling_seed, action, binding, next;
 };
 
-StepInputs step_inputs(u64 N, const ffi::AnyBuffer* args)
+StepInputs step_inputs(const Entry& e, u64 N, const ffi::AnyBuffer* args)
 {
     StepInputs in;
     in.env_id = view(args[0], "env_id", ffi::DataType::U32, true);
     in.seed = view(args[1], "seed", ffi::DataType::U32, false, 2);
     in.sampling_seed = view(args[2], "sampling_seed", ffi::DataType::U32, false, 2);
     in.action = view(args[3], "action", ffi::DataType::S32, true);
-    in.next = view(args[4], "next_task_ids", ffi::DataType::S32, true);
+    in.binding = view(args[4], "binding", ffi::DataType::S32, false);
+    in.next = view(args[5], "next_task_ids", ffi::DataType::S32, true);
     expect_rows(in.sampling_seed, N, "sampling_seed");
     expect_rows(in.env_id, N, "env_id");
     expect_rows(in.seed, N, "seed");
     if (in.action.count)
         expect_rows(in.action, N, "action");
+    if (in.binding.count)
+        expect_rows(in.binding, N, "binding");
+    if (e.cfg.actions == rl::ActionSpace::Label && N)
+    {
+        if (!in.action.count)
+            fail("label mode needs the schemas of the actions");
+        if (e.L && (!in.binding.count || in.binding.cols < e.L))
+            fail("'binding' needs at least " + std::to_string(e.L) + " columns (the largest schema arity)");
+    }
     if (in.next.count)
         expect_rows(in.next, N, "next_task_ids");
     return in;
@@ -1129,7 +1141,7 @@ StepCall step_call(const Entry& e, ffi::Span<const i64> capacities, const ffi::R
     StepCall c;
     c.s = state_results(e, out.data(), in.data(), Fields{true, true, true, true}, copy);
     c.N = c.s.states.rows;
-    c.in = step_inputs(c.N, in.data() + k_step_state);
+    c.in = step_inputs(e, c.N, in.data() + k_step_state);
     c.o = step_results(e, c.N, out.data() + k_step_state);
     c.provided = step_providers(e, c, capacities, args, rets, copy);
     return c;
@@ -1147,6 +1159,20 @@ std::pair<rl::EnvBatch, rl::StepOutputs> step_batch(const Entry& e, const StepCa
     return {b, out};
 }
 
+/// The step of the environment `env` (rl::HostEnv or cuda::DeviceEnv) with the call's actions.
+template<class Env>
+void step_env(const Entry& e, Env& env, rl::EnvBatch& b, const rl::StepOutputs& out, const StepCall& c)
+{
+    const i32* next = e.multi() ? c.in.next.as<i32>() : nullptr;
+    if (e.cfg.actions == rl::ActionSpace::Label)
+        env.step(b, out,
+                 rl::Labels{c.in.action.as<i32>(), c.in.binding.as<i32>(),
+                            c.in.binding.count ? static_cast<u32>(c.in.binding.cols) : e.L},
+                 next);
+    else
+        env.step(b, out, rl::Actions{nullptr, c.in.action.as<i32>()}, next);
+}
+
 ffi::Error env_step_cpu(i64 handle, ffi::Span<const i64> capacities, ffi::RemainingArgs args, ffi::RemainingRets rets)
 {
     return guarded([&] {
@@ -1155,10 +1181,19 @@ ffi::Error env_step_cpu(i64 handle, ffi::Span<const i64> capacities, ffi::Remain
         require_host_cache(c.s);
         auto [b, out] = step_batch(*e, c);
         std::lock_guard lock(e->host_mutex);
-        e->host->step(b, out, rl::Actions{nullptr, c.in.action.as<i32>()}, e->multi() ? c.in.next.as<i32>() : nullptr);
+        step_env(*e, *e->host, b, out, c);
         if (c.provided)
             rl::apply_inputs(*c.provided);
     });
+}
+
+/// The order of the environment's expansions, that of its actions: labels name every applicable binding, whatever the
+/// environment's options.
+void set_order(const Entry& e, rl::ExpandOptions& opt)
+{
+    const bool labels = e.cfg.actions == rl::ActionSpace::Label;
+    opt.canonical_order = labels || e.cfg.canonical_order;
+    opt.witness_pruning = !labels && e.cfg.witness_pruning;
 }
 
 /// rl::expand of the states into the entry's host scratch (all successors): the offsets and the kept total.
@@ -1168,8 +1203,7 @@ u64 host_expand(Entry& e, const View& st, const i32* ids, bool derived, bool has
 {
     const rl::StateBatchView in{st.as<u64>(), st.rows, e.W, 0, e.NN};
     rl::ExpandOptions opt;
-    opt.canonical_order = e.cfg.canonical_order;
-    opt.witness_pruning = e.cfg.witness_pruning;
+    set_order(e, opt);
     e.scratch_offsets.assign(st.rows + 1, 0);
     rl::Expansion x;
     x.words = e.W;
@@ -1948,7 +1982,7 @@ ffi::Error env_step_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::Span<con
         cuda::DeviceEnv& env = device_env(*e, *d, c.s);
         env.set_stream(st);
         auto [b, out] = step_batch(*e, c);
-        env.step(b, out, rl::Actions{nullptr, c.in.action.as<i32>()}, e->multi() ? c.in.next.as<i32>() : nullptr);
+        step_env(*e, env, b, out, c);
         if (c.provided)
             cuda::check(cuda::envk::launch_inputs(*c.provided, st), "launch_inputs");
     });
@@ -1967,8 +2001,7 @@ rl::Expansion device_expand(Entry& e, Entry::Device& d, const View& st, const i3
 {
     cuda::SuiteExpander& x0 = device_expander(e, d, s);
     rl::ExpandOptions opt;
-    opt.canonical_order = e.cfg.canonical_order;
-    opt.witness_pruning = e.cfg.witness_pruning;
+    set_order(e, opt);
     opt.drop_noops = drop;
     const u64 N = st.rows;
     const u64 total = x0.count(rl::StateBatchView{st.as<u64>(), N, e.W, 0, e.NN}, ids, opt);
@@ -2425,7 +2458,10 @@ void bind_rl_jax(nb::module_& parent)
             [](PyJaxEnv* self, SuiteArg table, Arg<int> device, ContextArg ctx, Arg<ann::StepLimits> max_steps,
                f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end, f32 dead_end_reward,
                bool dead_end_terminal, bool autoreset, bool canonical, bool witness, Arg<ann::EnvPath> path, Arg<std::variant<bool, int>> track_visited,
-               Arg<ann::InstanceSampler> sampler, bool costs) {
+               Arg<ann::InstanceSampler> sampler, bool costs, Arg<ann::ActionSpace> actions) {
+                const std::string action_space = nb::cast<std::string>(actions);
+                if (action_space != "index" && action_space != "label")
+                    throw nb::value_error("mymyr: actions must be 'index' or 'label'");
                 rl::EnvConfig c;
                 c.instance_thresholds = thresholds_of(sampler);
                 c.max_steps = step_limits_arg(max_steps, suite_of(table).suite->size(), "Env");
@@ -2438,13 +2474,15 @@ void bind_rl_jax(nb::module_& parent)
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
                 c.costs = costs;
+                c.actions = action_space == "label" ? rl::ActionSpace::Label : rl::ActionSpace::Index;
                 new (self) PyJaxEnv(std::move(table), std::move(device), std::move(ctx), c, nb::cast<std::string>(path),
                                     visited_capacity_arg(track_visited, c.largest_limit()));
             },
             "table"_a, nb::kw_only(), "device"_a = nb::none(), "ctx"_a = nb::none(), "max_steps"_a = nb::none(),
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
-            "path"_a = "auto", "track_visited"_a = false, "sampler"_a = nb::none(), "costs"_a = false)
+            "path"_a = "auto", "track_visited"_a = false, "sampler"_a = nb::none(), "costs"_a = false,
+            "actions"_a = "index")
         .def_prop_ro("visited_capacity", [](const PyJaxEnv& e) { return e.entry().H; })
         .def_prop_ro("handle", &PyJaxEnv::handle, "The FFI attribute `handle` of this environment's calls.")
         .def_prop_ro("table", [](const PyJaxEnv& e) { return SuiteArg(e.ref().obj); })

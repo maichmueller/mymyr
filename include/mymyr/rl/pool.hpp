@@ -224,6 +224,9 @@ public:
     /// a distribution, else their own). Returns the send's ticket.
     /// Throws for an unknown or repeated env id, or one with a step in flight.
     u64 send(const u32* env_ids, u64 n, Actions actions, const i32* next_task_ids);
+    /// send() of a pool in Label mode (EnvConfig::actions): env p of the call takes the label schema[p],
+    /// binding[p * stride ...] in its domain and instance (read during the call). There is no random policy.
+    u64 send(const u32* env_ids, u64 n, Labels labels, const i32* next_task_ids);
     /// The results of the oldest pending sends, in send order: at least `min_rows` rows (0: exactly one send),
     /// whole sends only. Blocks until they are done. Throws if fewer rows are pending, or rethrows a step's error.
     PoolBatch recv(u64 min_rows = 0);
@@ -231,6 +234,7 @@ public:
     PoolBatch recv_ticket(u64 ticket);
     /// send + recv_ticket.
     PoolBatch step(const u32* env_ids, u64 n, Actions actions, const i32* next_task_ids);
+    PoolBatch step(const u32* env_ids, u64 n, Labels labels, const i32* next_task_ids);
     /// Steps envs `env_ids` [n] (null: every env) along paths of actions: row p takes actions index[p * T + k] for
     /// k < min(length[p], T), each step a step() of the envs whose paths go on, and stops after the step that ends its
     /// episode or got an inapplicable action. The reward of step k counts gamma^k times. `next_task_ids` [n]: as in
@@ -239,6 +243,10 @@ public:
     /// used by other calls while this one runs. `each`: takes the batch of every step after it (of the envs whose paths
     /// go on).
     PoolPath step_path(const u32* env_ids, u64 n, const i64* index, u64 T, const i64* length, double gamma,
+                       const i32* next_task_ids, bool final, const std::function<void(PoolBatch&&)>& each = {});
+    /// step_path() of a pool in Label mode: step k of row p takes the label labels.schema[p * T + k],
+    /// labels.binding[(p * T + k) * labels.stride ...].
+    PoolPath step_path(const u32* env_ids, u64 n, Labels labels, u64 T, const i64* length, double gamma,
                        const i32* next_task_ids, bool final, const std::function<void(PoolBatch&&)>& each = {});
     /// Hands a batch back once its arrays are no longer needed: later calls fill their results into its arrays instead
     /// of allocating fresh ones (optional; it saves the allocations and the page faults of new arrays). Thread-safe.
@@ -249,6 +257,12 @@ public:
     struct Impl;
 
 private:
+    /// send() of the actions or of the labels (the other is empty).
+    u64 enqueue(const u32* env_ids, u64 n, Actions actions, const Labels* labels, const i32* next_task_ids);
+    /// step_path() over successor indices or labels (the other is null).
+    PoolPath walk(const u32* env_ids, u64 n, const i64* index, const Labels* labels, u64 T, const i64* length,
+                  double gamma, const i32* next_task_ids, bool final, const std::function<void(PoolBatch&&)>& each);
+
     std::unique_ptr<Impl> m_impl;
 };
 }  // namespace mymyr::rl

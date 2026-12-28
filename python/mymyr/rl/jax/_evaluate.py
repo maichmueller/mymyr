@@ -22,8 +22,9 @@ def evaluate(table: Any, policy: Optional[Callable[[Observation, Any], Any]], *,
     """:func:`mymyr.rl.evaluate` in the functional environment :class:`Env`, on the CPU or a CUDA device (``device=``):
     every pair (instance, episode) exactly once.
 
-    ``policy(obs, key)`` is that of :meth:`Env.rollout`: it returns the actions, with or without extras (ignored);
-    ``None`` is the random policy. The key of step t is ``fold_in(key(seed), t)``. ``observation``, ``obs_capacities``
+    ``policy(obs, key)`` is that of :meth:`Env.rollout`: it returns the actions, with ``actions="label"`` the labels
+    (schema, binding), with or without extras (ignored); ``None`` is the random policy (not with labels). The key of
+    step t is ``fold_in(key(seed), t)``. ``observation``, ``obs_capacities``
     (required with an observation: the steps are compiled), ``obs_actions`` and the other ``options`` are those of
     :class:`Env`, and ``first_env`` that of :meth:`Env.reset`. ``inputs`` holds the arrays of external inputs, those of
     :meth:`Env.rollout`: the same in every step, row ``i`` for environment ``i`` whatever pair it runs. ``chunk`` steps
@@ -34,10 +35,9 @@ def evaluate(table: Any, policy: Optional[Callable[[Observation, Any], Any]], *,
     chunk = int(chunk)
     if chunk < 1:
         raise ValueError(f"mymyr: evaluate: chunk must be at least 1, not {chunk}")
-    for name in ("actions", "labels"):
-        if name in options:
-            raise ValueError(f"mymyr: evaluate: the JAX environment takes successor indices and has no {name}= "
-                             "(mymyr.rl.torch.evaluate takes labels)")
+    if "labels" in options:
+        raise ValueError("mymyr: evaluate: the result records the labels of the actions and takes no labels=; leave "
+                         "it out")
     first_env = options.pop("first_env", 0)
     pairs = core.Pairs(table, episodes, max_steps, num_envs, costs, options)
     n = pairs.num_envs
@@ -60,7 +60,7 @@ def evaluate(table: Any, policy: Optional[Callable[[Observation, Any], Any]], *,
                 overflow = jnp.stack([words[5, 0] != 0 for words in _sizes(obs.encoding)]).any().astype(jnp.int32)
             action = None
             if policy is not None:
-                action = _acted(policy(obs, jax.random.fold_in(policy_key, t)), n)[0]
+                action = _acted(env, policy(obs, jax.random.fold_in(policy_key, t)), n, "evaluate")[0]
             state, _, _, _, _, info = env._step(seed, state, action, None, None, given, False, False, False)
             record = jnp.stack([
                 pair, info["outcome"].astype(jnp.int32), info["schema"], info["final_steps"],

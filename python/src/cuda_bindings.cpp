@@ -16,6 +16,7 @@
 #include "capture_scope.hpp"
 #include "cuda_stream.hpp"
 #include "device_hooks.hpp"
+#include "mask_call.hpp"
 #include "dlpack.hpp"
 #include "py_table.hpp"
 #include "py_row_heuristic.hpp"
@@ -1458,27 +1459,6 @@ std::shared_ptr<const cuda::DeviceMasks> table_masks(const SuiteRef& ref, const 
     return m;
 }
 
-/// An action-mask call over device rows: the arguments of DeviceMasks plus the numeric words the host functions read.
-struct MaskCall
-{
-    MaskKind kind = MaskKind::Schemas;
-    cuda::DeviceMasks::Batch b;
-    u32 numeric_words = 0;
-    cuda::DeviceMasks::Schemas schema;
-    const i32* labels = nullptr;  // the prefix (objects) or the binding (applicable), [rows, width]
-    u32 width = 0;
-    u32 depth = 0;
-    u32 num_objects = 0;
-    u8* out = nullptr;
-    u64* views = nullptr;  // [rows, view_words] (schemas and objects on the device)
-    u32* status = nullptr;
-
-    [[nodiscard]] u64 columns(const rl::TaskSuite& suite) const
-    {
-        return kind == MaskKind::Schemas ? suite.max_schemas() : kind == MaskKind::Objects ? num_objects : 1;
-    }
-};
-
 /// The host functions' checks that read no rows, with their errors.
 void check_mask_call(const MaskCall& m, const rl::TaskSuite& suite)
 {
@@ -1519,14 +1499,7 @@ void host_masks(const rl::TaskSuite& suite, const MaskCall& m, cudaStream_t s)
         rl::schema_masks(suite, view, id, out.data(), nullptr);
         break;
     case MaskKind::Objects:
-        suite.check_task_ids(id, n);
-        if (id || suite.size() == 1)
-            for (u64 i = 0; i < n; ++i)
-            {
-                const auto& plans = suite.task_of(id, i).compiled().schemas;
-                if (schema[i] >= 0 && static_cast<u32>(schema[i]) < plans.size() && m.depth >= plans[schema[i]].arity)
-                    throw std::invalid_argument("mymyr: depth must be below the schema arity");
-            }
+        rl::check_mask_depth(suite, id, n, schema.data(), m.depth);
         rl::parameter_masks(suite, view, id, schema.data(), lab, m.width, m.depth, out.data(), m.num_objects, nullptr);
         break;
     case MaskKind::Applicable:
@@ -1806,6 +1779,12 @@ using ArrayPair = nb::typed<nb::tuple, ann::Any, ann::Any>;
 using ArrayDict = nb::typed<nb::dict, std::string, ann::Any>;
 using ActionList = nb::typed<nb::list, PyAction>;
 }  // namespace
+
+void run_mask_call(const rl::TaskSuite& suite, const cuda::DeviceMasks* dm, const std::string& why, const MaskCall& m,
+                   cudaStream_t s)
+{
+    run_masks(suite, dm, why, m, s, false);
+}
 
 namespace
 {

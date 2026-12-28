@@ -37,6 +37,9 @@
   ``mymyr.rl`` versions.
 - The functions of rows of :mod:`mymyr.rl` (``is_goal``, ``num_unsatisfied_goals``, ``row_status``, ``initial_states``,
   ``numeric_values``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too.
+- :func:`applicable_schemas`, :func:`applicable_objects`, :func:`is_applicable`: the action masks of :mod:`mymyr.rl`
+  without an expansion, as ``(mask, status)``, under ``jit``, ``vmap`` and ``scan``: what a policy of an environment
+  with ``actions="label"`` chooses its labels with.
 - The policy helpers of :mod:`mymyr.rl` (``segment_log_softmax``, ``segment_sample``, ``segment_take``,
   ``segment_pad``, ``gae``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too; ``segment_sample`` takes an
   environment's key, ``state.env_ids`` and ``state.draws``.
@@ -52,6 +55,7 @@ from ._evaluate import evaluate
 from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat, expand_unsupported
 from ._ffi import register, registered
 from ._inputs import InputState, RingState
+from ._masks import applicable_objects, applicable_schemas, is_applicable
 from ._flashbax import transition_example, transition_item, transition_spec
 from ._mctx import goal_count_value, mctx_recurrent_fn, mctx_root
 from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
@@ -72,6 +76,8 @@ __all__ = [
     "RingState",
     "Rollout",
     "SuiteObservation",
+    "applicable_objects",
+    "applicable_schemas",
     "as_words",
     "evaluate",
     "expand",
@@ -79,6 +85,7 @@ __all__ = [
     "expand_unsupported",
     "goal_count_value",
     "her_relabel",
+    "is_applicable",
     "key_seed",
     "mctx_recurrent_fn",
     "mctx_root",

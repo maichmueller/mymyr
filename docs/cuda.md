@@ -505,11 +505,12 @@ context uploads the table and later calls allocate nothing beyond their outputs 
 fluents or axioms, schemas of more than 16 parameters, or conditional `total-cost` effects that may lack a value are
 computed on the host from copies of the rows.
 
-`BatchedEnv(..., actions="label", device="cuda")` (C++: `DeviceEnv` with `rl::EnvConfig::actions =
-rl::ActionSpace::Label` and `DeviceEnv::step(batch, outputs, rl::Labels{schema, binding, stride})`) applies each row's
-label where it is applicable. It then tests the moved rows for an applicable action with the existence matchers and
-finishes like the fast path: goal tests, rewards, truncation and same-step autoresets. A step does not synchronize and
-can be captured into a CUDA graph. Label mode needs tasks the masks run whose schemas have no conditional effects.
+`BatchedEnv(..., actions="label", device="cuda")` and the JAX `Env(..., actions="label", device="cuda")` (C++:
+`DeviceEnv` with `rl::EnvConfig::actions = rl::ActionSpace::Label` and
+`DeviceEnv::step(batch, outputs, rl::Labels{schema, binding, stride})`) apply each row's label where it is applicable.
+They then test the moved rows for an applicable action with the existence matchers and finish like the fast path: goal
+tests, rewards, truncation and same-step autoresets. A step does not synchronize and can be captured into a CUDA graph.
+Label mode needs tasks the masks run whose schemas have no conditional effects.
 
 ```python skip-if-no-cuda
 from pathlib import Path

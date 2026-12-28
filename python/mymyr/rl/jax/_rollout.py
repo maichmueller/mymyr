@@ -34,12 +34,15 @@ class Rollout(NamedTuple):
     and so is ``initial.encoding``: ``states``, ``task_ids``, the goal masks and ``inputs`` encode again to the same
     arrays.
 
+    With ``actions="label"`` the policy's labels are ``action_schema`` and ``action_binding`` (with as many columns as
+    the policy returns) and ``action`` is None; ``schema`` and ``binding`` are those of the steps taken.
+
     With an observation encoder, ``obs_sizes`` holds the size words of the K + 1 observations' encodings, recorded or
     not, as ``JaxFlatBatch.device_sizes`` has them: row 0 for ``initial``, row k + 1 for the observation after step k.
     ``obs_sizes[:, 5, 0]`` are the overflow flags: a nonzero one says that the policy (or ``bootstrap``) saw an all-zero
     batch. The row of an observation that neither of them reads and that is not recorded is zero."""
 
-    action: Any  # int32 [K, N]: the policy's actions (None: the random policy)
+    action: Any  # int32 [K, N]: the policy's actions (None: the random policy, or label mode)
     reward: Any  # float32 [K, N]
     terminated: Any  # bool [K, N]
     truncated: Any  # bool [K, N]
@@ -63,6 +66,8 @@ class Rollout(NamedTuple):
     obs: Any = None  # the encoded observations after the steps
     final_obs: Any = None  # the encoded final observations (final=True)
     revisited: Any = None  # bool [K, N]: false when visit tracking is disabled
+    action_schema: Any = None  # int32 [K, N]: the policy's labels in label mode
+    action_binding: Any = None  # int32 [K, N, L]: their bindings (L: the policy's binding columns)
     obs_actions: Any = None  # the observations' action rows (obs_actions=True)
     action_visited: Any = None  # Observation.action_visited after each step (track_visited, obs_actions)
     initial: Any = None  # the Observation before step 0
@@ -121,22 +126,37 @@ def _described(value: Any) -> str:
     return type(value).__name__ if shape is None else f"{value.dtype} {list(shape)}"
 
 
-def _acted(acted: Any, n: int) -> tuple[Any, Optional[dict]]:
-    """The actions (int32 [N]) and the extras (None: none) that a policy returned, checked."""
+def _acted(env: "Env", acted: Any, n: int, call: str) -> tuple[Any, Optional[dict]]:
+    """The actions (int32 [N]; in label mode the labels (schema [N], binding [N, L])) and the extras (None: none) that
+    a policy returned, checked."""
     from ._env import _actions
 
     action, extras = acted, {}
     if isinstance(acted, tuple) and len(acted) == 2 and isinstance(acted[1], Mapping):
         action, extras = acted
-    if isinstance(action, (tuple, list, Mapping)) or action is None:
-        raise ValueError("mymyr: Env.rollout: the policy returns its actions, or (actions, extras) with a dict of "
-                         f"extras, not {_described(action)}")
-    action = _actions(action)
-    if action.shape != (n,):
-        raise ValueError(f"mymyr: Env.rollout: the policy's actions must have shape [{n}], not {list(action.shape)}")
+    if env.actions == "label":
+        if not isinstance(action, tuple) or len(action) != 2:
+            raise ValueError(f"mymyr: {call}: a label mode policy returns (schema, binding), or ((schema, binding), "
+                             f"extras) with a dict of extras, not {_described(action)}")
+        schema, binding = _actions(action[0], "schema"), _actions(action[1], "binding")
+        if schema.shape != (n,):
+            raise ValueError(f"mymyr: {call}: the policy's schema must have shape [{n}], not {list(schema.shape)}")
+        if binding.ndim != 2 or binding.shape[0] != n:
+            raise ValueError(f"mymyr: {call}: the policy's binding must have shape [{n}, L], not {list(binding.shape)}")
+        if binding.shape[1] < env.label_width:
+            raise ValueError(f"mymyr: {call}: the policy's binding must have at least the {env.label_width} columns of "
+                             f"the largest schema arity, not {binding.shape[1]}")
+        action = (schema, binding)
+    else:
+        if isinstance(action, (tuple, list, Mapping)) or action is None:
+            raise ValueError(f"mymyr: {call}: the policy returns its actions, or (actions, extras) with a dict of "
+                             f"extras, not {_described(action)}")
+        action = _actions(action)
+        if action.shape != (n,):
+            raise ValueError(f"mymyr: {call}: the policy's actions must have shape [{n}], not {list(action.shape)}")
     for name, value in extras.items():
         if jnp.shape(value)[:1] != (n,):
-            raise ValueError(f"mymyr: Env.rollout: the policy's extra {name!r} must be an array of shape [{n}, ...], "
+            raise ValueError(f"mymyr: {call}: the policy's extra {name!r} must be an array of shape [{n}, ...], "
                              f"not {_described(value)}")
     return action, {name: jnp.asarray(value) for name, value in extras.items()} or None
 
@@ -156,6 +176,9 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
         raise ValueError(f"mymyr: {call}: steps must be positive, not {steps}")
     env._one_of(instance_thresholds, next_task_ids, "next_task_ids")
     acting, n = policy is not None, state.task_ids.shape[0]
+    labels = env.actions == "label"
+    if labels and not acting:
+        raise ValueError(f"mymyr: {call}: label mode has no random policy; pass a policy returning (schema, binding)")
     encoders = env.observation_encoders
     if encoders is not None and env.obs_capacities is None and (record_obs or acting or bootstrap is not None):
         raise ValueError(f"mymyr: {call}: encoded observations need obs_capacities (a scan has arrays of fixed shapes)")
@@ -174,12 +197,15 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
             k, own_ids = x
             action = extras = None
             if acting:
-                action, extras = _acted(policy(obs, jax.random.fold_in(policy_key, k)), n)
+                action, extras = _acted(env, policy(obs, jax.random.fold_in(policy_key, k)), n, call)
             if ids_of_steps is None:
                 own_ids = ids
             state, obs, reward, terminated, truncated, info = env._step(
                 key, state, action, own_ids, instance_thresholds, inputs, final, encode, record_obs)
-            out = dict(info, action=action, extras=extras, reward=reward, terminated=terminated, truncated=truncated)
+            out = dict(info, action=None if labels else action, extras=extras, reward=reward, terminated=terminated,
+                       truncated=truncated)
+            if labels:
+                out["action_schema"], out["action_binding"] = action
             out["observation"] = obs if record_obs else obs._replace(encoding=None, actions=None, action_visited=None)
             if encode and encoders is not None:
                 out["sizes"] = _sizes(obs.encoding)
@@ -214,6 +240,7 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
               "final_task_ids", "final_steps", "final_return", "cost", "final_cost")
     return state, Rollout(
         out["action"], *(out.get(name) for name in fields), obs.count, obs.states, obs.task_ids, obs.goal_pos,
-        obs.goal_neg, obs.at_goal, obs.encoding, out.get("final_obs"), out["revisited"], obs.actions,
-        obs.action_visited, first, obs.inputs, out.get("final_inputs"), out["extras"], value, sizes,
+        obs.goal_neg, obs.at_goal, obs.encoding, out.get("final_obs"), out["revisited"], out.get("action_schema"),
+        out.get("action_binding"), obs.actions, obs.action_visited, first, obs.inputs, out.get("final_inputs"),
+        out["extras"], value, sizes,
     )  # fmt: skip

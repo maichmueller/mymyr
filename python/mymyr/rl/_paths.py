@@ -1,11 +1,12 @@
 """Steps along a path of actions: what ``step_path`` of the environments returns, and the checks of its arguments."""
 
 import numbers
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
 from mymyr._waits import on_device
+from mymyr.rl._labels import NARROW_BINDING, int32_labels
 from mymyr.rl._ops import host_array
 
 __all__ = ["PathStep"]
@@ -84,17 +85,28 @@ def path_length(call: str, n: int, labels: bool, schema: Any, binding: Any, inde
     return T
 
 
-def pool_paths(rows: int, index: Any, length: Any, gamma: Any, num_envs: int,
-               inputs: Any) -> tuple[np.ndarray, np.ndarray, float]:
-    """``index`` [rows, T] and ``length`` [rows] of ``CpuEnvPool.step_path`` as contiguous int64 NumPy arrays and
-    ``gamma`` as a float, after a check of them and of its providers ``inputs``."""
+def pool_paths(rows: int, label_width: Optional[int], schema: Any, binding: Any, index: Any, length: Any, gamma: Any,
+               num_envs: int, inputs: Any) -> tuple[np.ndarray, Optional[np.ndarray], np.ndarray, float]:
+    """The arguments of ``CpuEnvPool.step_path`` after a check of them and of its providers ``inputs``: the actions of
+    the paths, ``index`` [rows, T] as int64 or, with labels (``label_width`` not None), ``schema`` [rows, T] and
+    ``binding`` [rows, T, L] as int32, then ``length`` [rows] as int64 and ``gamma`` as a float. The arrays are
+    contiguous NumPy arrays; the binding is None without labels."""
     call = "CpuEnvPool.step_path"
     gamma = check_gamma(call, gamma)
     if inputs is not None and inputs.num_envs != num_envs:
         raise ValueError(f"mymyr: {call}: 'inputs' keeps {inputs.num_envs} environments, the pool has {num_envs}")
-    if on_device(index) or on_device(length):
-        raise TypeError(f"mymyr: {call}: 'index' and 'length' must be host arrays")
-    index = None if index is None else host_array(index, "index")
-    length = None if length is None else host_array(length, "length")
-    path_length(call, rows, False, None, None, index, length)
-    return np.ascontiguousarray(index, np.int64), np.ascontiguousarray(length, np.int64), gamma
+    names = ("index", "length") if label_width is None else ("schema", "binding", "length")
+    arrays = {"index": index, "length": length, "schema": schema, "binding": binding}
+    if any(on_device(arrays[name]) for name in names):
+        listed = " and ".join(f"'{name}'" for name in names)
+        raise TypeError(f"mymyr: {call}: {listed} must be host arrays")
+    for name in names:
+        arrays[name] = None if arrays[name] is None else host_array(arrays[name], name)
+    path_length(call, rows, label_width is not None, arrays["schema"], arrays["binding"], arrays["index"],
+                arrays["length"])
+    length = np.ascontiguousarray(arrays["length"], np.int64)
+    if label_width is None:
+        return np.ascontiguousarray(arrays["index"], np.int64), None, length, gamma
+    if arrays["binding"].shape[2] < label_width:
+        raise ValueError(NARROW_BINDING)
+    return int32_labels(arrays["schema"], "schema"), int32_labels(arrays["binding"], "binding"), length, gamma

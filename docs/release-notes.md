@@ -28,6 +28,10 @@ the library as it is.
   made and the episode's record.
 - [`rl.expand(..., costs=True)`](rl.md#costs-of-expanded-actions) gives the cost of every action beside its successor,
   and `rl.action_costs` those of actions at hand, the environments' step costs, on every backend.
+- [`actions="label"`](rl.md#stepping-by-label) of `CpuEnvPool` and the JAX `Env`, as of the torch `BatchedEnv`: steps by
+  schema and objects, checked and applied without an expansion, with `step_path`, rollouts and `evaluate`; the C++
+  `CpuEnvPool` takes `rl::Labels`. [`mymyr.rl.jax`](rl.md#action-masks-and-label-steps-in-jax) has the action masks
+  `applicable_schemas`, `applicable_objects` and `is_applicable` under `jit`, `vmap` and `scan`, on the CPU and on CUDA.
 
 ## 0.5.0
 

@@ -28,7 +28,9 @@ struct Job
     u64 ticket = 0;
     bool all = false;          // every env, in order (env_ids is empty)
     std::vector<u32> env_ids;
-    std::vector<i64> actions;  // empty: the random policy
+    std::vector<i64> actions;  // empty: the random policy (Label mode: always)
+    bool labelled = false;     // Label mode: the rows' labels, schema [rows] and binding [rows, label width]
+    std::vector<i32> schema, binding;
     std::vector<i32> next;     // empty: autoresets sample (sample) or keep the instance
     bool sample = false;       // autoresets restart in the envs' next sampled instances (next is empty)
     std::shared_ptr<const std::vector<u32>> thresholds;  // sample: the distribution when the send was made
@@ -360,7 +362,8 @@ struct CpuEnvPool::Impl
 
     void run_rows(Job& j, u64 lo, u64 hi, HostEnv::Scratch& s)
     {
-        const bool random = j.actions.empty();
+        const bool random = !j.labelled && j.actions.empty();
+        const u32 width = env.suite()->label_width();
         EnvBatch b = batch;  // with the send's sampling: an env that finishes draws its next instance and counts the reset
         b.reset_counts = j.count_resets ? resets.data() : nullptr;
         b.instance_thresholds = j.sample ? j.thresholds->data() : nullptr;
@@ -368,7 +371,10 @@ struct CpuEnvPool::Impl
         {
             const u32 e = j.all ? static_cast<u32>(p) : j.env_ids[p];
             const i32 next = j.next.empty() ? -1 : j.next[p];
-            env.step_row(b, e, j.so, p, random ? 0 : j.actions[p], random, next, s);
+            if (j.labelled)
+                env.step_row(b, e, j.so, p, j.schema[p], width ? j.binding.data() + p * width : nullptr, next, s);
+            else
+                env.step_row(b, e, j.so, p, random ? 0 : j.actions[p], random, next, s);
             count[e] = j.out.count[p];
             observe(e, j.out, p);
         }
@@ -824,6 +830,21 @@ PoolBatch CpuEnvPool::load(const PoolState& from, u64 seed, std::span<const u32>
 
 u64 CpuEnvPool::send(const u32* env_ids, u64 n, Actions actions, const i32* next_task_ids)
 {
+    if (m_impl->env.config().actions != ActionSpace::Index)
+        throw std::invalid_argument(
+            "mymyr: env: label mode requires explicit labels; the random policy is unavailable");
+    return enqueue(env_ids, n, actions, nullptr, next_task_ids);
+}
+
+u64 CpuEnvPool::send(const u32* env_ids, u64 n, Labels labels, const i32* next_task_ids)
+{
+    if (m_impl->env.config().actions != ActionSpace::Label)
+        throw std::invalid_argument("mymyr: env: explicit labels require actions=Label");
+    return enqueue(env_ids, n, {}, &labels, next_task_ids);
+}
+
+u64 CpuEnvPool::enqueue(const u32* env_ids, u64 n, Actions actions, const Labels* labels, const i32* next_task_ids)
+{
     Impl& I = *m_impl;
     if (actions.v64 && actions.v32)
         throw std::invalid_argument("mymyr: CpuEnvPool.send: actions given as int64 and as int32");
@@ -838,6 +859,18 @@ u64 CpuEnvPool::send(const u32* env_ids, u64 n, Actions actions, const i32* next
         job->actions.resize(B);
         for (u64 p = 0; p < B; ++p)
             job->actions[p] = actions.at(p);
+    }
+    if (labels)
+    {
+        if (B && (!labels->schema || (I.L && !labels->binding)))
+            throw std::invalid_argument("mymyr: env: label mode needs schema and binding arrays");
+        if (labels->stride < I.L)
+            throw std::invalid_argument("mymyr: env: label binding stride is below the suite's largest schema arity");
+        job->labelled = true;
+        job->schema.assign(labels->schema, labels->schema + B);
+        job->binding.resize(B * I.L);
+        for (u64 p = 0; I.L && p < B; ++p)
+            std::copy_n(labels->binding + p * labels->stride, I.L, job->binding.data() + p * I.L);
     }
     if (next_task_ids)
         job->next.assign(next_task_ids, next_task_ids + B);
@@ -956,8 +989,33 @@ PoolBatch CpuEnvPool::step(const u32* env_ids, u64 n, Actions actions, const i32
     return recv_ticket(send(env_ids, n, actions, next_task_ids));
 }
 
+PoolBatch CpuEnvPool::step(const u32* env_ids, u64 n, Labels labels, const i32* next_task_ids)
+{
+    return recv_ticket(send(env_ids, n, labels, next_task_ids));
+}
+
 PoolPath CpuEnvPool::step_path(const u32* env_ids, u64 n, const i64* index, u64 T, const i64* length, double gamma,
                                const i32* next_task_ids, bool final, const std::function<void(PoolBatch&&)>& each)
+{
+    if (m_impl->env.config().actions != ActionSpace::Index)
+        throw std::invalid_argument(
+            "mymyr: env: label mode requires explicit labels; the random policy is unavailable");
+    return walk(env_ids, n, index, nullptr, T, length, gamma, next_task_ids, final, each);
+}
+
+PoolPath CpuEnvPool::step_path(const u32* env_ids, u64 n, Labels labels, u64 T, const i64* length, double gamma,
+                               const i32* next_task_ids, bool final, const std::function<void(PoolBatch&&)>& each)
+{
+    if (m_impl->env.config().actions != ActionSpace::Label)
+        throw std::invalid_argument("mymyr: env: explicit labels require actions=Label");
+    if (labels.stride < m_impl->L)
+        throw std::invalid_argument("mymyr: env: label binding stride is below the suite's largest schema arity");
+    return walk(env_ids, n, nullptr, &labels, T, length, gamma, next_task_ids, final, each);
+}
+
+PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Labels* labels, u64 T, const i64* length,
+                          double gamma, const i32* next_task_ids, bool final,
+                          const std::function<void(PoolBatch&&)>& each)
 {
     Impl& I = *m_impl;
     const std::vector<u32> ids = I.env_list(env_ids, n);
@@ -996,26 +1054,39 @@ PoolPath CpuEnvPool::step_path(const u32* env_ids, u64 n, const i64* index, u64 
     std::vector<u64> rows;       // the rows of a step, and their envs, actions and next task ids
     std::vector<u32> moving;
     std::vector<i64> actions;
-    std::vector<i32> next;
+    std::vector<i32> schema, binding, next;
     for (u64 k = 0; k < T; ++k)
     {
         rows.clear();
         moving.clear();
         actions.clear();
+        schema.clear();
+        binding.clear();
         next.clear();
         for (u64 p = 0; p < B; ++p)
             if (!over[p] && static_cast<i64>(k) < length[p])
             {
                 rows.push_back(p);
                 moving.push_back(ids[p]);
-                actions.push_back(index[p * T + k]);
+                if (labels)
+                {
+                    schema.push_back(labels->schema[p * T + k]);
+                    if (I.L)
+                    {
+                        const i32* at = labels->binding + (p * T + k) * labels->stride;
+                        binding.insert(binding.end(), at, at + I.L);
+                    }
+                }
+                else
+                    actions.push_back(index[p * T + k]);
                 if (next_task_ids)
                     next.push_back(next_task_ids[p]);
             }
         if (rows.empty())
             break;  // no row starts to move again
-        PoolBatch b = step(moving.data(), moving.size(), Actions{.v64 = actions.data()},
-                           next_task_ids ? next.data() : nullptr);
+        const i32* into = next_task_ids ? next.data() : nullptr;
+        PoolBatch b = labels ? step(moving.data(), moving.size(), Labels{schema.data(), binding.data(), I.L}, into)
+                             : step(moving.data(), moving.size(), Actions{.v64 = actions.data()}, into);
         const f32 factor = static_cast<f32>(std::pow(gamma, static_cast<double>(k)));
         for (u64 j = 0; j < rows.size(); ++j)
         {
