@@ -187,7 +187,14 @@ class BatchSearch(base.BatchSearch):
 
             if isinstance(goals, (list, tuple)):
                 goals = tuple(host(g) for g in goals)
-            super()._reset(host(task_ids), host(states), goals)
+            before = set(self._handles)
+            try:
+                super()._reset(host(task_ids), host(states), goals)
+            except BaseException:  # the arrays bound for a start that failed
+                for handle in self._handles - before:
+                    _ops.unregister(handle)
+                self._handles &= before
+                raise
             self._order_tensor = to_device("BatchSearch.reset", "the order of the searches",
                                            np.asarray(self._order, np.int64), self.device)
             self._places_tensor = to_device("BatchSearch.reset", "the order of the searches",

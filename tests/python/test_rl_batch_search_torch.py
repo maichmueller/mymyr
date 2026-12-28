@@ -877,6 +877,13 @@ def test_arguments_and_values_are_checked(device):
                 torch.zeros(search.evaluations, dtype=torch.bool, device=device)):
         with pytest.raises(ValueError, match="mymyr: BatchSearch: the function must return a tensor"):
             search.step(lambda batch, bad=bad: bad)
+    held = len(search._handles)
+    for _ in range(3):  # starts that are refused leave nothing registered, and searches that start again
+        with pytest.raises(ValueError, match="mymyr: "):
+            search.reset(task_ids=[0, 1], states=np.zeros((2, table.words + 1), np.uint64))
+        assert len(search._handles) < held + 1
+    search.reset(task_ids=[0, 1])
+    assert len(search._handles) == held
     # integers and a column are values too
     search.step(lambda batch: torch.ones((search.evaluations, 1), dtype=torch.int64, device=device))
     if device.type == "cpu":

@@ -11,7 +11,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import no_host_waits
+from conftest import cuda_graph, no_host_waits
 from test_rl_episodes import ends
 from test_rl_state import BACKENDS, CASES, N, equal, host, open_env, run, visible, walks
 
@@ -420,7 +420,7 @@ def test_a_whole_loop_is_one_cuda_graph(actions):
             env.restore(saved)
             torch.cuda.synchronize(dev)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             out = torch_loop(torch, rt, env, handle, enc, noise)
 
         def replay():

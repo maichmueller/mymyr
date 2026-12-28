@@ -16,7 +16,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from mymyr.rl._inputs import attach
-from conftest import no_host_waits
+from conftest import cuda_graph, no_host_waits
 from python_children import run_code
 from test_rl_costs import lakes, suite
 from test_rl_episodes import walks
@@ -765,7 +765,7 @@ def test_a_captured_graph_goes_back_and_branches(case):
 
     saved, others = env.snapshot(), twin.snapshot()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with cuda_graph(graph):
         out = search(env, saved)
     for _ in range(3):
         graph.replay()

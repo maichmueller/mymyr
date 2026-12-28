@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from mymyr import datasets, rl
-from conftest import no_host_waits, text_task
+from conftest import cuda_graph, no_host_waits, text_task
 from heuristic_rows import heuristic_rows, wanted
 from perfect_rows import outside_rows, padded_rows, perfect_rows
 from row_tasks import in_framework
@@ -149,7 +149,7 @@ def test_a_captured_graph_reads_the_rows_of_each_replay():
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     with no_host_waits():
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             out = h(w, i)
             given = h(w, i, goals=(pos, neg))
     for order in (torch.arange(len(ids)), torch.arange(len(ids) - 1, -1, -1), torch.arange(len(ids))):
@@ -167,7 +167,7 @@ def test_the_first_use_in_a_capture_raises():
     c, words, ids = rows()
     h = rl.RowHeuristic(c.suite, "max")
     graph, marker = torch.cuda.CUDAGraph(), torch.zeros(1, device="cuda")
-    with torch.cuda.graph(graph):
+    with cuda_graph(graph):
         marker.add_(1)  # (so that the graph is not empty)
         with pytest.raises(ValueError, match="capture"):
             h(words, ids)
@@ -259,14 +259,14 @@ def test_perfect_in_a_captured_graph():
     want = torch.from_numpy(c.auto.copy())
     w, i = words.clone(), ids.clone()
     graph, marker = torch.cuda.CUDAGraph(), torch.zeros(1, device="cuda")
-    with torch.cuda.graph(graph):
+    with cuda_graph(graph):
         marker.add_(1)
         with pytest.raises(ValueError, match="capture"):
             h(w, i)
     h(w, i)
     graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
     with no_host_waits():
-        with torch.cuda.graph(graph, stream=stream):
+        with cuda_graph(graph, stream=stream):
             out = h(w, i)
     for order in (torch.arange(len(ids)), torch.arange(len(ids) - 1, -1, -1), torch.arange(len(ids))):
         order = order.cuda()

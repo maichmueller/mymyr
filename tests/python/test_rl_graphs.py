@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from mymyr import rl
-from conftest import no_host_waits, text_task
+from conftest import cuda_graph, no_host_waits, text_task
 from test_rl_table import MASK_SETS, ROT, SETS, env_arrays, gpu_device, host_rollout, sets, step_arrays  # noqa: F401
 
 torch = pytest.importorskip("torch")
@@ -151,7 +151,7 @@ def test_torch_cuda_graph_around_env_calls():
     b = rt.BatchedEnv(task, n, device=dev, seed=2, autoreset=False, max_steps=5)
     done = torch.zeros(n, dtype=torch.bool, device=dev)
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with cuda_graph(g):
         a.reset(done)
         r = a.step(a.random_actions(5))
         done.copy_(r.terminated | r.truncated)
