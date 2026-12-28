@@ -11,11 +11,13 @@ mask rows they concern are unspecified:
 - 2: a row sets atom slots its instance does not have;
 - 4: the rows have fewer atom words than some row's instance;
 - 8: ``depth`` is not below a selected schema's arity (``applicable_objects``);
-- 16: the binding has fewer columns than a selected schema's arity (``is_applicable``).
+- 16: the binding has fewer columns than a selected schema's arity (``is_applicable``);
+- 128: the successor of an applicable action has a numeric value that is not an int32 (a numeric table with i32
+  storage), where the host functions raise OverflowError.
 
-The device kernels run tables without numeric fluents and axioms whose schemas have at most 16 parameters; over other
-tables the ops copy the rows to the host and run the host functions there (they wait, raise their errors, and cannot
-be captured). On the CPU the ops are the host functions (status 0).
+The device kernels run tables without axioms whose schemas have at most 16 parameters and, over numeric tables, states
+of at most 64 words, at most 512 objects and no schema on the CPU fallback; over other tables the ops copy the rows to
+the host and run the host functions there (they wait, raise their errors, and cannot be captured). On the CPU the ops are the host functions (status 0).
 
 Tensors, on the states' device and contiguous: ``states`` int64 [N, W] (the atom words, then the table's numeric
 words), ``task_ids`` int32 [N] (None over a table of one instance), ``schema`` int32 [N], ``prefix`` int32
@@ -71,14 +73,15 @@ def _masks(kind: int, table: int, states: Tensor, task_ids: Optional[Tensor], sc
     ids = _ptr(task_ids, "task_ids", 1, n, dev)
     sch = _ptr(schema, "schema", 1, n, dev)
     lab = _ptr(labels, "prefix" if kind == _OBJECTS else "binding", 2, n, dev)
-    view_words, _, S, O = _cuda._masks_info(obj, dev.index)
+    view_words, _, S, O, applicable_view_words = _cuda._masks_info(obj, dev.index)
     O = O if num_objects is None else num_objects
     shape = (n, S) if kind == _SCHEMAS else (n, O) if kind == _OBJECTS else (n,)
     out = torch.empty(shape, dtype=torch.bool, device=dev)
     status = torch.empty((), dtype=torch.int32, device=dev)
     views = None
-    if kind != _APPLICABLE and view_words:
-        views = torch.empty((n, view_words), dtype=torch.int64, device=dev)
+    words = applicable_view_words if kind == _APPLICABLE else view_words
+    if words:
+        views = torch.empty((n, words), dtype=torch.int64, device=dev)
     _cuda._masks_ptrs(obj, kind, dev.index, _stream(states), n, states.shape[1], states.data_ptr(), ids, sch, -1, lab,
                       0 if labels is None else labels.shape[1], depth, out.data_ptr(), O if kind == _OBJECTS else 0,
                       0 if views is None else views.data_ptr(), status.data_ptr())

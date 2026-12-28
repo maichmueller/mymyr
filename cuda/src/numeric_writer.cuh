@@ -28,6 +28,7 @@ struct ActionWriter
     u32 schema, parent;
     u32* error;
     u32 atoms = 0;  // the atom words of the successor rows: out.words rows are [atoms | one double per slot]
+    u32 overflow_bit = 1;  // OR-ed into *error for a successor value that is not an int32
     u64 values[k_max_words];
     u8 family[k_max_words];
     u8 touched[k_max_words];
@@ -176,7 +177,10 @@ struct ActionWriter
                 const f64 value = numeric_canonical(t.numeric, numeric_value(values, i));
                 if (t.numeric.storage &&
                     (!(value >= -2147483648.0 && value <= 2147483647.0) || value != std::nearbyint(value)))
-                    atomicOr(error, 1u);
+                {
+                    if (error)
+                        atomicOr(error, overflow_bit);
+                }
                 values[i] = numeric_bits(value);
             }
         return true;
@@ -232,6 +236,35 @@ struct ActionWriter
             dst[atoms + w] = values[w];
     }
 };
+
+/// The row x (words atom words followed by the numeric words) of an instance with numeric values, as the numeric
+/// matchers and ActionWriter read it: y is [the instance's atom words (returned) | one double per slot], at most
+/// k_max_words words together (the callers refuse wider instances).
+__device__ __forceinline__ u32 device_row(const TaskView& t, const u64* x, u32 words, u64* y)
+{
+    const u32 nw = words < t.state_words ? words : t.state_words;
+    for (u32 w = 0; w < nw; ++w)
+        y[w] = x[w];
+    for (u32 slot = 0; slot < t.numeric.slots; ++slot)
+        y[nw + slot] = numeric_bits(t.numeric.storage
+                                        ? static_cast<f64>(static_cast<i32>(static_cast<u32>(
+                                              x[words + (slot >> 1)] >> ((slot & 1) * 32))))
+                                        : numeric_value(x + words, slot));
+    return nw;
+}
+
+/// Whether the numeric preconditions of schema k (those of its matcher without witness pruning) hold for bind.
+__device__ __forceinline__ bool numeric_preconditions(const TaskView& t, u32 k, const u64* drow, u32 nw,
+                                                      const u32* bind)
+{
+    const u32* matcher = t.numeric.matcher + u64{t.schema[u64{k} * k_sc_count + k_sc_pre1]} * 8;
+    bool ok = true;
+    for (u32 j = 0; j < matcher[1] && ok; ++j)
+        ok = numeric_holds(t.numeric, matcher[0] + j, drow + nw, bind, t.num_objects);
+    for (u32 j = 0; j < matcher[3] && ok; ++j)
+        ok = numeric_holds(t.numeric, matcher[2] + j, drow + nw, bind, t.num_objects);
+    return ok;
+}
 
 /// The successors of `schema` from the row `parent` (segment parent * S + schema): their number into counts, or (Write)
 /// their labels and rows at offsets[segment], in the canonical order where the matcher binds out of it.

@@ -1858,8 +1858,10 @@ refused step or rollout has not moved the environments ([Host waits](cuda.md#hos
 atom words and then the numeric words of each row). `task_ids`, a per-row `schema`, `prefix` and `binding` are then
 int32 CUDA arrays on the same device; a scalar schema stays an integer. The masks equal the host's bit for bit and
 come back as device arrays of the states' framework. These calls wait for the device and raise the host's errors.
-The kernels run tasks without numeric fluents and axioms whose schemas have at most 16 parameters. Rows of other
-tasks are copied to the host, computed there and copied back.
+The kernels run tasks without axioms whose schemas have at most 16 parameters. Over numeric values they evaluate the
+numeric preconditions and the applicability rules of numeric effects (conflicting effects, undefined values, division
+by zero) as the host does, for states of at most 64 words, at most 512 objects and no schema on the CPU fallback. Rows
+of other tasks are copied to the host, computed there and copied back.
 
 The torch custom ops `mymyr.rl.torch.applicable_schemas(handle, states, task_ids=None)`,
 `applicable_objects(handle, states, schema, prefix, depth, task_ids=None, num_objects=None)` and
@@ -1868,8 +1870,9 @@ return `(mask, status)`. On a device they run on torch's current stream and do n
 outputs and scratch, so they trace under `torch.compile` (fake implementations) and capture into CUDA graphs once
 warmed. Instead of raising, they OR bits into the int32 `status` scalar: 1 for a task id outside the table, 2 for a
 row with atom slots its instance does not have, 4 for rows narrower than an instance's atom words, 8 for a depth not
-below a selected schema's arity, and 16 for a binding narrower than a selected schema's arity. The mask rows these
-inputs concern are unspecified. Over tasks the kernels do not run, the ops take the host path, which waits and
+below a selected schema's arity, 16 for a binding narrower than a selected schema's arity, and 128 for an applicable
+action whose successor has a numeric value that is not an int32 (i32 storage), where the host raises `OverflowError`.
+The mask rows these inputs concern are unspecified. Over tasks the kernels do not run, the ops take the host path, which waits and
 raises.
 
 `BatchedEnv(table, N, actions="label", device="cuda")` steps labels on the device without a host round trip, with the

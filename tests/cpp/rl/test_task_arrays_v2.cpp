@@ -101,7 +101,7 @@ TEST_P(TaskArraysV2, ValidatesAndMatchesThePlan)
     EXPECT_EQ(v.atom_total, C.layout.total);
     usize matchers = 0, ces = 0, axioms = 0;
     const bool masks = rl::exports_mask_matchers(*task);
-    EXPECT_EQ(masks, !task->numeric_slots() && !task->has_axioms() &&
+    EXPECT_EQ(masks, !task->has_axioms() &&
                          std::ranges::all_of(C.schemas, [](const plan::Schema& s) { return s.arity <= 16; }));
     for (const plan::Schema& s : C.schemas)
     {

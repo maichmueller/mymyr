@@ -200,6 +200,208 @@ def test_device_masks_errors_and_status():
     assert tuple(empty.shape) == (0, task.num_schemas) and empty.device == dev
 
 
+def against_expansion(table, rows, ids=None):
+    """The device's masks of numeric rows == the labels of an unpruned expansion of those rows."""
+    dev = gpu()
+    d_rows = torch.from_numpy(np.ascontiguousarray(np.asarray(rows).view(np.int64)).copy()).to(dev)
+    d_ids = None if ids is None else torch.from_numpy(np.asarray(ids, np.int32)).to(dev)
+    exp = rl.expand(table, np.asarray(rows).view(np.uint64), ids, witness_pruning=False)
+    offsets, schemas, bindings = np.asarray(exp.offsets), np.asarray(exp.schema), np.asarray(exp.binding)
+    n = len(offsets) - 1
+    with no_host_waits():
+        h = rt.register(table)
+    rl.applicable_schemas(table, d_rows, d_ids)  # (uploads the table)
+    with no_host_waits():
+        mask, status = rt.applicable_schemas(h, d_rows, d_ids)
+    assert int(status) == 0
+    np.testing.assert_array_equal(mask.cpu().numpy(), np.asarray(rl.schema_masks(exp)))
+    arity = row_arities(table, ids, n)
+    O = table.num_objects if isinstance(table, mymyr.Task) else table.max_objects
+    for s in range(mask.shape[1]):
+        have = [i for i in range(n) if s < len(arity[i])]
+        sch = torch.full((n,), s, dtype=torch.int32, device=dev)
+        for depth in range(min((arity[i][s] for i in have), default=0)):
+            prefix = np.zeros((n, depth), np.int32)
+            for i in have:
+                js = offsets[i] + np.flatnonzero(schemas[offsets[i]:offsets[i + 1]] == s)
+                prefix[i] = bindings[js[i % len(js)], :depth] if len(js) else i % O
+            pre = torch.from_numpy(prefix).to(dev) if depth else None
+            with no_host_waits():
+                got, status = rt.applicable_objects(h, d_rows, sch, pre, depth, d_ids)
+            assert int(status) == 0
+            want = np.asarray(rl.prefix_masks(exp, np.full(n, s, np.int32), prefix if depth else None, depth))
+            np.testing.assert_array_equal(got.cpu().numpy()[:, :want.shape[1]], want, err_msg=f"{s}/{depth}")
+    # every label of the expansion, and each with its objects shifted by one
+    of = np.repeat(np.arange(n), np.diff(offsets))
+    if not len(of):
+        return 0
+    labels = {(int(i), int(schemas[j]), tuple(bindings[j, :arity[i][schemas[j]]].tolist()))
+              for j, i in enumerate(of)}
+    for shift in (0, 1):
+        binding = np.where(bindings >= 0, (bindings + shift) % O, 0).astype(np.int32)
+        want = [(int(i), int(schemas[j]), tuple(binding[j, :arity[i][schemas[j]]].tolist())) in labels
+                for j, i in enumerate(of)]
+        take = torch.from_numpy(of).to(dev)
+        label_rows = d_rows[take]
+        label_ids = None if d_ids is None else d_ids[take]
+        sch = torch.from_numpy(schemas.astype(np.int32)).to(dev)
+        bound = torch.from_numpy(binding).to(dev)
+        rl.is_applicable(table, label_rows, sch, bound, label_ids)
+        with no_host_waits():
+            got, status = rt.is_applicable(h, label_rows, sch, bound, label_ids)
+        assert int(status) == 0
+        np.testing.assert_array_equal(got.cpu().numpy(), want)
+    return len(labels)
+
+
+RULES = """(define (domain rules)
+  (:requirements :typing :adl :numeric-fluents :action-costs)
+  (:types item) (:predicates (done ?x - item) (hot ?x - item) (next ?x ?y - item))
+  (:functions (f ?x - item) (g ?x - item) (divisor ?x - item) (total-cost))
+  (:action change :parameters (?x ?y - item)
+    :precondition (>= (f ?x) 0)
+    :effect (and (done ?x) (scale-down (f ?x) (divisor ?y))))
+  (:action conflict :parameters (?x ?y - item)
+    :precondition (next ?x ?y)
+    :effect (and (assign (f ?x) 1) (increase (f ?y) 2)))
+  (:action undefined :parameters (?x - item)
+    :precondition (not (done ?x))
+    :effect (and (done ?x) (increase (g ?x) 1)))
+  (:action spread :parameters (?x - item)
+    :precondition (<= (f ?x) 40)
+    :effect (and (hot ?x) (increase (total-cost) 1)
+                 (when (hot ?x) (assign (g ?x) (/ (f ?x) (divisor ?x))))
+                 (forall (?y - item) (when (next ?x ?y) (increase (f ?y) (f ?x)))))))"""
+RULES_PROBLEM = """(define (problem rules-p) (:domain rules) (:objects a b c d - item)
+  (:init (next a b) (next b c) (next c a) (next c c) (= (f a) 1) (= (f b) 2) (= (f c) 3) (= (g b) 1)
+         (= (divisor a) 0) (= (divisor b) 1) (= (divisor c) 2) (= (total-cost) 0))
+  (:goal (and (done a) (>= (f c) 5))) (:metric minimize (total-cost)))"""
+
+
+def rules_task(problem=RULES_PROBLEM):
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    return mymyr.Task(mymyr.Domain.from_string(RULES).instantiate_string(problem))
+
+
+@pytest.mark.parametrize("name", ["cs-counters", "cs-drone", "cs-sailing", "m-fo-counters", "cs-ext-plant-watering"])
+def test_device_numeric_masks_equal_expansion(name):
+    gpu()
+    task = mymyr.Task.from_text(str(ROOT / f"tests/data/numeric_tasks/{name}.txt"))
+    assert rt.fast_unsupported(task) == ""
+    assert against_expansion(task, task.encode(walk(task, steps=8, walks=3))) > 0
+
+
+def test_device_numeric_effect_rules():
+    """Conflicting effects, undefined values and divisions by zero, in conditional and universal effects too."""
+    gpu()
+    smaller = RULES_PROBLEM.replace("a b c d - item", "a b c - item").replace("(= (f c) 3)", "(= (f c) 4)")
+    table = rl.TaskTable([rules_task(), rules_task(smaller)])
+    for k in range(2):
+        states = walk(table[k], steps=6, walks=3)
+        assert compare(table[k], table[k].encode(states)) > 0
+        assert against_expansion(table[k], table[k].encode(states)) > 0
+    ids = np.arange(32, dtype=np.int32) % 2
+    env = rt.BatchedEnv(table, 32, task_ids=torch.from_numpy(ids), seed=5, max_steps=6)
+    for _ in range(5):
+        env.step()
+    assert compare(table, env.states.numpy(), env.task_ids.numpy()) > 0
+    assert against_expansion(table, env.states.numpy(), env.task_ids.numpy()) > 0
+    # beside a classical domain
+    suite = rl.TaskSuite.group([table[0], text_task("gripper__prob05")])
+    ids = np.arange(16, dtype=np.int32) % 2
+    env = rt.BatchedEnv(suite, 16, task_ids=torch.from_numpy(ids), seed=3, max_steps=8)
+    for _ in range(4):
+        env.step()
+    assert compare(suite, env.states.numpy(), env.task_ids.numpy()) > 0
+    assert against_expansion(suite, env.states.numpy(), env.task_ids.numpy()) > 0
+
+
+def test_jax_masks_of_numeric_rows():
+    """The masks of numeric rows under jit on the GPU, is_applicable's scratch for conditional effects included."""
+    gpu()
+    jax = pytest.importorskip("jax")
+    rj = pytest.importorskip("mymyr.rl.jax")
+    try:
+        device = jax.devices("gpu")[0]
+    except RuntimeError:
+        pytest.skip("JAX sees no GPU")
+    task = rules_task()
+    rows = np.ascontiguousarray(np.asarray(task.encode(walk(task, steps=6, walks=3))))
+    n = len(rows)
+    exp = rl.expand(task, rows, witness_pruning=False)
+    offsets = np.asarray(exp.offsets)
+    of = np.repeat(np.arange(n), np.diff(offsets))
+    states = jax.device_put(rows.view(np.uint32).reshape(n, -1), device)
+    schemas, status = jax.jit(lambda x: rj.applicable_schemas(task, x))(states)
+    assert int(status) == 0
+    np.testing.assert_array_equal(np.asarray(schemas), np.asarray(rl.schema_masks(exp)))
+    for s in range(task.num_schemas):
+        got, status = jax.jit(lambda x: rj.applicable_objects(task, x, s, None, 0))(states)
+        assert int(status) == 0
+        want = np.asarray(rl.prefix_masks(exp, np.full(n, s, np.int32), None, 0))
+        np.testing.assert_array_equal(np.asarray(got), want)
+    binding = np.asarray(exp.binding)
+    call = jax.jit(lambda x, s, b: rj.is_applicable(task, x, s, b))
+    for shift in (0, 1):
+        moved = np.where(binding >= 0, (binding + shift) % task.num_objects, -1).astype(np.int32)
+        want = np.asarray(rl.is_applicable(task, rows[of], np.asarray(exp.schema, np.int32), moved))
+        got, status = call(states[of], np.asarray(exp.schema, np.int32), moved)
+        assert int(status) == 0
+        np.testing.assert_array_equal(np.asarray(got), want)
+    assert len(of)
+
+
+COUNTS = """(define (domain counts)
+  (:requirements :typing :numeric-fluents)
+  (:types item) (:functions (f ?x - item))
+  (:action add :parameters (?x - item) :precondition (>= (f ?x) 0) :effect (increase (f ?x) 1000)))"""
+
+
+@pytest.mark.parametrize("values", [(0, 2147483000), (2147483000, 0), (0, 0)])
+def test_device_masks_of_values_beyond_int32(values):
+    """A successor value that is not an int32 (i32 storage): the device reports it where the host raises, which is
+    where the host's search meets such an action before one that applies."""
+    dev = gpu()
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    problem = f"""(define (problem counts-p) (:domain counts) (:objects a b - item)
+      (:init (= (f a) {values[0]}) (= (f b) {values[1]})) (:goal (>= (f a) 5000)))"""
+    task = mymyr.Task(mymyr.Domain.from_string(COUNTS).instantiate_string(problem), numeric_storage="i32")
+    host = np.ascontiguousarray(np.asarray(task.encode([task.initial_state])).view(np.int64)).copy()
+    rows = torch.from_numpy(host).to(dev)
+    h = rt.register(task)
+    zero, sch = np.zeros(1, np.int32), torch.zeros(1, dtype=torch.int32, device=dev)
+    calls = {
+        "schemas": (lambda x: rl.applicable_schemas(task, x), lambda x: rt.applicable_schemas(h, x)),
+        "objects": (lambda x: rl.applicable_objects(task, x, sch if x is rows else zero, None, 0),
+                    lambda x: rt.applicable_objects(h, x, sch, None, 0)),
+    }
+    for o in range(2):
+        label = np.full((1, 1), o, np.int32)
+        bound = torch.from_numpy(label).to(dev)
+        calls[f"label {o}"] = (lambda x, label=label, bound=bound:
+                               rl.is_applicable(task, x, sch if x is rows else zero, bound if x is rows else label),
+                               lambda x, bound=bound: rt.is_applicable(h, x, sch, bound))
+    raised = []
+    for name, (function, op) in calls.items():
+        try:
+            want = np.asarray(function(host))
+        except OverflowError:
+            raised.append(name)
+            with pytest.raises(OverflowError, match="int32"):
+                function(rows)
+            assert int(op(rows)[1]) == 128, name
+            continue
+        np.testing.assert_array_equal(function(rows).cpu().numpy(), want, err_msg=name)
+        mask, status = op(rows)
+        assert int(status) == 0, name
+        np.testing.assert_array_equal(mask.cpu().numpy(), want, err_msg=name)
+    big = [o for o in range(2) if values[o] > 0]
+    assert [f"label {o}" in raised for o in range(2)] == [o in big for o in range(2)]
+    assert ("objects" in raised) == bool(big)
+
+
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
 def test_mask_ops_compile_and_capture():

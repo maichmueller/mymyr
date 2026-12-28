@@ -263,8 +263,8 @@ inline constexpr u32 k_section_plan_version = 3;  // compiled plans (task_arrays
 /// The rows of the per-state view of device_arrays' plan section (plan_view_rows), without the export.
 [[nodiscard]] u32 device_view_rows(const Task& task);
 /// Whether device_arrays' plan section holds the mask matchers of the task's schemas (plan_schema k_sc_masks; else
-/// k_sc_masks is k_none): tasks without numeric fluents and axioms whose schemas have at most dev::k_max_matcher_depth
-/// parameters, the tasks the device masks (cuda/masks.hpp) run.
+/// k_sc_masks is k_none): tasks without axioms whose schemas have at most dev::k_max_matcher_depth parameters, among
+/// which are the tasks the device masks (cuda/masks.hpp) run.
 [[nodiscard]] bool exports_mask_matchers(const Task& task);
 
 /// The work of the device's two matchers of one plan matcher: its fixed-order search and its fail-first forward

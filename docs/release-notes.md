@@ -55,6 +55,9 @@ the library as it is.
   truncation, autoresets, visited tables, `step_path`, snapshots and observations included, and `capture` runs their
   steps as one CUDA graph. A successor value that is not an int32 (i32 storage) is then reported by `check_errors()`.
   The JAX `Env` of a numeric table takes JAX's default device, as that of a classical one, where it took the CPU.
+- The action masks `applicable_schemas`, `applicable_objects` and `is_applicable` run on CUDA over numeric tables, with
+  the numeric preconditions and the applicability rules of numeric effects of the host, without a wait in torch and JAX.
+  A successor value that is not an int32 sets status bit 128.
 
 ### What is fixed
 

@@ -13,6 +13,12 @@
 // suite takes one launch per width class present. Rows with a task id outside [0, instances) are skipped as well
 // (launch_check reports them).
 //
+// Rows of instances with numeric values have kernels of their own (cuda/src/masks_numeric.cu; the launch_numeric_*
+// functions), which the classical ones skip: one thread per (row, schema) or per row, over the row converted to one
+// double per numeric slot. A binding counts where its action applies under the rules of its numeric effects, as on the
+// host; a search looks at the bindings in the host's order (that of the plan's matcher), so that it meets a successor
+// value that is not an int32 where the host does (k_overflow).
+//
 // Device-code subset: included by .cu files compiled by nvcc as C++23; POD, raw pointers and cudaStream_t.
 
 #include "mymyr/rl/row_status.hpp"
@@ -26,6 +32,7 @@ namespace mymyr::cuda::maskk
 /// rows (rl::RowStatus k_row_task_id, k_row_slots and k_row_narrow) and those of the arguments.
 inline constexpr u32 k_bad_depth = 8;        // the depth is not below a selected schema's arity (object masks)
 inline constexpr u32 k_narrow_binding = 16;  // the binding columns are fewer than a selected schema's arity
+inline constexpr u32 k_overflow = 128;       // a successor's numeric value is not an int32 (i32 storage)
 
 /// The rows of a launch: state words [rows, stride] (atom words only), row i of instance task_ids[i] (null: 0), whose
 /// device view is views[k] (device memory).
@@ -89,4 +96,18 @@ cudaError_t launch_applicable(const Rows& r, SchemaArg schema, const i32* bindin
 cudaError_t launch_any(const Rows& r, ViewRows v, u32 ow, u32 num_schemas, const u8* skip, u32* out, u64 stride,
                        cudaStream_t s);
 cudaError_t launch_any_clear(u64 rows, const u8* skip, u32* out, u64 stride, cudaStream_t s);
+
+/// The kernels over the rows of instances with numeric values (of width class `ow`, 1..8): the same outputs as their
+/// classical counterparts, from rows of r.words atom words followed by the numeric words.
+cudaError_t launch_numeric_schema_masks(const Rows& r, ViewRows v, u32 ow, u32 num_schemas, u8* out, u32* status,
+                                        cudaStream_t s);
+cudaError_t launch_numeric_object_masks(const Rows& r, ViewRows v, u32 ow, const ObjectMasks& m, u32* status,
+                                        cudaStream_t s);
+/// v: needed only by schemas with conditional effects (else v.data may be null).
+cudaError_t launch_numeric_applicable(const Rows& r, ViewRows v, u32 ow, SchemaArg schema, const i32* binding,
+                                      u32 width, u8* out, u32* status, cudaStream_t s);
+/// Ends at the first schema with an applicable action, as the host; error (may be null): OR-ed with 1 where that
+/// action's successor has a numeric value that is not an int32.
+cudaError_t launch_numeric_any(const Rows& r, ViewRows v, u32 ow, const u8* skip, u32* out, u64 stride, u32* error,
+                               cudaStream_t s);
 }  // namespace mymyr::cuda::maskk

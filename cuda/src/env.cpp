@@ -141,6 +141,8 @@ std::string label_why(const rl::TaskSuite& suite)
 {
     if (std::string why = DeviceMasks::unsupported(suite); !why.empty())
         return why;
+    if (suite.numeric_words())
+        return "numeric fluents (the label-mode step applies no numeric effects)";
     for (u32 g = 0; g < suite.size(); ++g)
         if (suite.task(g)->compiled().has_conditional_effects)
             return (suite.size() > 1 ? "instance " + std::to_string(g) + ": " : std::string()) +

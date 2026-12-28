@@ -22,7 +22,7 @@ struct MaskCall
     u32 depth = 0;
     u32 num_objects = 0;
     u8* out = nullptr;
-    u64* views = nullptr;  // [rows, view_words] (schemas and objects on the device)
+    u64* views = nullptr;  // [rows, view_words] on the device: schemas, objects, and applicable where DeviceMasks takes it
     u32* status = nullptr;
 
     [[nodiscard]] u64 columns(const rl::TaskSuite& suite) const

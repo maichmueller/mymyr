@@ -527,8 +527,16 @@ one matcher per parameter, with the parameters before it bound from the prefix. 
 parameters after it. Schema masks take a thread per (row, schema) and stop at the first binding. Object masks take a
 warp per row whose lanes split the candidates of the asked parameter. Label checks take a thread per row. The results
 equal the host's bit for bit. The mask matchers are part of the device task layout, so the first call per table and
-context uploads the table and later calls allocate nothing beyond their outputs and scratch. Tasks with numeric
-fluents or axioms, schemas of more than 16 parameters, or conditional `total-cost` effects that may lack a value are
+context uploads the table and later calls allocate nothing beyond their outputs and scratch.
+
+Rows with numeric values have kernels of their own, one thread per row (schema masks: per (row, schema)), that convert
+the row to one double per numeric slot and count a binding where its action applies: the numeric preconditions and the
+rules of the numeric effects, run by the writer of the numeric expansion. They search the bindings in the host's
+order, so they meet a successor value that is not an int32 (i32 storage) where the host functions raise, and report it
+in the status (`OverflowError` from the calls that raise).
+
+Tasks with axioms, schemas of more than 16 parameters, classical tasks with conditional `total-cost` effects that may
+lack a value, and numeric tasks with states above 64 words, more than 512 objects or a schema on the CPU fallback are
 computed on the host from copies of the rows.
 
 `BatchedEnv(..., actions="label", device="cuda")` and the JAX `Env(..., actions="label", device="cuda")` (C++:

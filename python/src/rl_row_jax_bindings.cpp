@@ -36,8 +36,8 @@
 //               take none); labels int32 [N, L] (the prefix of the object masks, the binding of is_applicable) or
 //               [0, 0]
 //   attributes  handle; kind (int64): 0 applicable schemas, 1 applicable objects, 2 applicability; depth (int64)
-//   results     mask pred [N, S], [N, O] or [N]; status int32 []; on CUDA, for the first two kinds, a uint32 scratch
-//               [N, 2 V] (ActionMasks.view_words)
+//   results     mask pred [N, S], [N, O] or [N]; status int32 []; on CUDA, for the first two kinds (and the third
+//               where ActionMasks.applicable_view_words is not 0), a uint32 scratch [N, 2 V] (ActionMasks.view_words)
 // The status is 0 on the CPU, where the call raises the host function's errors. The first target runs the device's
 // kernels, which report errors as status bits and wait for nothing. The second is for the suites they do not run
 // (ActionMasks.host): the host evaluates the masks, so XLA runs it outside command buffers.
@@ -274,6 +274,7 @@ struct MasksEntry : FfiEntry
 {
     rl::TaskSuitePtr suite;
     u64 view_words = 1;  // of the device masks' scratch, per row
+    bool applicable_views = false;  // is_applicable takes it too (numeric instances with conditional effects)
     std::string host;    // cuda::DeviceMasks::unsupported
     std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
 #if defined(MYMYR_HAS_CUDA)
@@ -305,6 +306,9 @@ struct MasksEntry : FfiEntry
         for (u32 g = 0; host.empty() && g < suite->size(); ++g)
             view_words = std::max(view_words,
                                   u64{rl::device_view_rows(*suite->task(g))} * suite->task(g)->compiled().ow);
+        for (u32 g = 0; host.empty() && g < suite->size(); ++g)
+            applicable_views = applicable_views || (suite->task(g)->numeric_slots() &&
+                                                    suite->task(g)->compiled().has_conditional_effects);
 #endif
     }
 };
@@ -875,7 +879,7 @@ ffi::Error action_masks_cuda(cudaStream_t s, i32 ordinal, CudaMasksCall* call, f
             m.num_objects = call->kind == MaskKind::Objects ? a.columns : 0;
             m.out = a.mask;
             m.status = reinterpret_cast<u32*>(a.status);
-            if (d && call->kind != MaskKind::Applicable)
+            if (d && (call->kind != MaskKind::Applicable || d->tables->applicable_view_words()))
             {
                 if (a.view_bytes < a.states.rows * d->tables->view_words() * sizeof(u64) ||
                     reinterpret_cast<std::uintptr_t>(a.views) % alignof(u64) != 0)
@@ -1251,6 +1255,9 @@ void bind_rl_rows_jax(nb::module_& parent)
         .def_prop_ro("max_objects", [](const PyActionMasks& r) { return r.entry().suite->max_objects(); })
         .def_prop_ro("view_words", [](const PyActionMasks& r) { return r.entry().view_words; },
                      "u64 words per row of the device scratch of the schema and object masks.")
+        .def_prop_ro("applicable_view_words",
+                     [](const PyActionMasks& r) { return r.entry().applicable_views ? r.entry().view_words : u64{0}; },
+                     "u64 words per row of the device scratch of is_applicable (0: it takes none).")
         .def_prop_ro("host", [](const PyActionMasks& r) { return r.entry().host; },
                      "Why a CUDA device does not evaluate the masks of this table's instances (empty: it does): "
                      "mymyr_action_masks_sync runs them on the host.")
