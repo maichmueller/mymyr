@@ -951,8 +951,8 @@ void bind_rl_torch(nb::module_& parent)
     nb::class_<PyEnv>(m, "Env",
                       "N planning environments over a TaskSuite or a TaskTable (or a Task), stepped in lockstep on "
                       "caller-owned arrays (see mymyr.rl.torch). device=None runs them on the CPU (rl::HostEnv), a "
-                      "CUDA device index on that device (cuda::DeviceEnv, numeric tables on its general path); both "
-                      "give the same results bit for bit. Over several instances every call takes the rows' "
+                      "CUDA device index on that device (cuda::DeviceEnv); both give the same results bit for bit. "
+                      "Over several instances every call takes the rows' "
                       "task_ids [N] int32 (global ids over a suite).")
         .def(
             "__init__",

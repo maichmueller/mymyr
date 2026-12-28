@@ -460,8 +460,8 @@ struct DeviceExpander::Impl
             m.ow = plan.ows[gi];
             if (slots)
             {
-                check(numeric::launch_count_multi(m, p, v, opt.witness_pruning, opt.canonical_order, cnt, numeric_error,
-                                                  fan.lane(s, gi)),
+                check(numeric::launch_count_multi(m, p, v, opt.witness_pruning, opt.canonical_order, cnt,
+                                                  m.num_schemas, numeric_error, fan.lane(s, gi)),
                       "numeric count");
                 continue;
             }

@@ -251,12 +251,18 @@ assert batch.plan(0) == reference.plan
 assert batch.expanded[0] == sum(p.expanded for p in reference.passes)
 ```
 
-Numeric environments use the general path rather than the environment fast path and capture no CUDA graph, because
-that path synchronizes for counts, lazy atoms and overflow checks. Expansion with `status=`, the
-[searches of a batch](search.md#searches-of-a-batch-with-torch) and [lookaheads](search.md#lookaheads-with-iw1) over
-numeric tables wait for nothing and capture.
-Environments with `costs=True` stay on the path of their tables. Where the costs of a step depend on its state, which
-only tasks of the general path have, that path also copies the rows to the host, which evaluates the costs.
+Environments over numeric tables take the fast path as classical ones do: a step counts the applicable actions,
+selects, applies, tests the goals with their numeric conditions and resets without a wait, and it captures into CUDA
+graphs. So do expansion with `status=`, the [searches of a batch](search.md#searches-of-a-batch-with-torch) and
+[lookaheads](search.md#lookaheads-with-iw1) over them. The general path, which synchronizes, is left for tables with a
+schema on the CPU fallback, axioms beyond the device's evaluator (numeric comparisons among them), numeric rows of more
+than 64 words, an instance without a numeric value beside instances that have values, canonical-order keys wider than
+64 bits, and suites of several domains with a numeric domain; `fast_unsupported(table)` names the reason. On the fast
+path a successor value that is not an int32 (i32 storage) is a sticky error that `check_errors()` raises as
+`OverflowError`; the CPU environments raise it in the step.
+Environments with `costs=True` stay on the path of their tables. Costs that depend on the state come from numeric
+fluents and conditional effects: the step over a numeric table computes them on the device, and the general path copies
+the rows to the host, which evaluates them.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
 up to 32 words). Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows of any width that fits memory.
 Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks; successors are built

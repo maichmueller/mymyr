@@ -2,6 +2,7 @@
 // Numeric lifted successors. Parents expose atom words followed by one canonical double per fluent slot; successor
 // rows contain out_words - numeric.slots atom words followed by the same numeric block.
 
+#include "mymyr/cuda/cost_program.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/kernels.hpp"
 
@@ -35,10 +36,10 @@ cudaError_t launch_convert(rl::dev::TaskView task, const u64* src, u64 src_strid
 // matcher of each instance's schemas). Device rows are [parents.words atom words | one double per slot], the slots of
 // the widest instance; an instance reads and writes its own slots.
 
-/// The successors of every (row, schema) of m.ow into counts[row * m.num_schemas + schema] (entries of other rows and
-/// of schemas that never apply are not written). *error is set where a value of i32 storage is not an int32.
+/// The successors of every (row, schema) of m.ow into counts[row * count_stride + schema] (entries of other rows are
+/// not written; schemas that never apply count 0). *error is set where a value of i32 storage is not an int32.
 cudaError_t launch_count_multi(const lifted::Multi& m, lifted::Parents parents, lifted::Views views, bool witness,
-                               bool canonical, u32* counts, u32* error, cudaStream_t stream);
+                               bool canonical, u32* counts, u64 count_stride, u32* error, cudaStream_t stream);
 /// Labels and successor rows [atoms | the doubles] of the rows of m.ow, at offsets[row * S + schema], as launch_write.
 cudaError_t launch_write_multi(const lifted::Multi& m, lifted::Parents parents, lifted::Views views, bool witness,
                                bool canonical, const u32* offsets, lifted::Labels labels, lifted::SuccessorRows out,
@@ -53,6 +54,34 @@ cudaError_t launch_convert_multi(const rl::dev::TaskView* views, u32 instances, 
 cudaError_t launch_goals_multi(const rl::dev::TaskView* views, u32 instances, const i32* ids, const u64* states,
                                u64 stride, u32 words, u64 rows, const u64* derived, u32 derived_words, u8* flags,
                                const u32* live, cudaStream_t stream);
+/// The moves of an environment step over rows of several instances (cuda/env.hpp): of each row li with a picked
+/// schema (schema[li] not k_none), the successor number rank[li] of that schema in the order the CPU lists the schema's
+/// successors. The successor replaces the row in `parents` (the device's format) and, in the CPU encoding, in
+/// `states`; its label goes to out_schema and out_binding.
+struct Pick
+{
+    lifted::Multi m;            // views, inst (the instance of each row), fc_of, ow (no launch order)
+    lifted::Parents parents;    // the rows to move, [atom words | one double per slot]
+    lifted::Views views;        // of the rows before the move
+    const u32* schema = nullptr;  // [rows]: the picked schema (k_none: the row stays)
+    const u32* rank = nullptr;    // [rows]: the successor's number among that schema's
+    bool witness = false, canonical = true;
+    u64* states = nullptr;        // [rows, row_words]: atom words, then numeric words
+    u32 row_words = 0;
+    i32* out_schema = nullptr;    // [rows] or null; rows that stay are not written
+    i32* out_binding = nullptr;   // [rows, label_width] or null; -1 past the schema's arity
+    u32 label_width = 0;
+    // the costs of the moves (null cost: none): of the schemas with dynamic[k * m.num_schemas + schema] from the
+    // instance's metric over the two rows, of the others by the instance's program at the label
+    f32* cost = nullptr;
+    const u8* dynamic = nullptr;
+    const Metric* metrics = nullptr;  // [instances]
+    const costs::Program* programs = nullptr;
+    u32* words_needed = nullptr;  // the atom words of a successor wider than the rows' (atomic max)
+    u32* error = nullptr;         // bit 2: a pick found no successor (counts that are not the row's)
+    u32* numeric_error = nullptr;  // a value of i32 storage that is not an int32
+};
+cudaError_t launch_pick_multi(const Pick& pick, cudaStream_t stream);
 /// The status word of an expansion with a successor value that is not an int32 (*error): bits 1 and 2, and *live = 0
 /// (the batch writes nothing). A batch that is invalid already (bit 1) keeps its status.
 cudaError_t launch_status(const u32* error, u32* live, u32* status, cudaStream_t stream);

@@ -156,7 +156,7 @@ void put(std::vector<u8>& bytes, const std::vector<T>& v, u64& at)
 }  // namespace
 
 Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
-               std::span<const heuristics::ActionCosts* const> costs, cudaStream_t s)
+               std::span<const heuristics::ActionCosts* const> costs, cudaStream_t s, bool partial)
 {
     Programs out;
     if (tasks.empty() || tasks.size() != costs.size())
@@ -172,7 +172,7 @@ Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
         const heuristics::ActionCosts& c = *costs[i];
         if (T.schemas.size() != S)
             throw std::invalid_argument("mymyr: device action costs: the instances' schemas differ");
-        if (c.step_needs_state())
+        if (c.step_needs_state() && !partial)
         {
             out.why = "action costs that depend on the state";
             return out;
@@ -181,6 +181,13 @@ Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
         add_values(T, c.kind() != heuristics::ActionCosts::Kind::TotalCost, F, h);
         for (u32 x = 0; x < S; ++x)
         {
+            if (c.step_needs_state(x))
+            {
+                h.code.push_back({k_op_num, static_cast<u32>(h.nums.size()), 0, 0});
+                h.nums.push_back(std::numeric_limits<f64>::quiet_NaN());
+                h.begin.push_back(static_cast<u32>(h.code.size()));
+                continue;
+            }
             // the sum of the schema's increases, or its constant
             const std::vector<u32>& terms = c.cost_terms(x);
             if (terms.empty())
@@ -231,7 +238,8 @@ Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
     return out;
 }
 
-SuitePrograms build_suite(const ContextPtr& ctx, const rl::TaskSuite& suite, const rl::StepCosts& costs, cudaStream_t s)
+SuitePrograms build_suite(const ContextPtr& ctx, const rl::TaskSuite& suite, const rl::StepCosts& costs, cudaStream_t s,
+                          bool partial)
 {
     const u32 D = suite.num_domains();
     std::vector<std::vector<const Task*>> tasks(D);
@@ -247,7 +255,7 @@ SuitePrograms build_suite(const ContextPtr& ctx, const rl::TaskSuite& suite, con
     SuitePrograms out;
     std::vector<Program> views;
     for (u32 d = 0; d < D; ++d)
-        views.push_back(out.programs.emplace_back(build(ctx, tasks[d], priced[d], s)).view);
+        views.push_back(out.programs.emplace_back(build(ctx, tasks[d], priced[d], s, partial)).view);
     const HostWait wait("the cost programs' upload");  // (the host views go)
     out.views = DeviceBuffer(ctx, std::max<u64>(D, 1) * sizeof(Program), s);
     wait.copy(out.views.data(), views.data(), views.size() * sizeof(Program), cudaMemcpyHostToDevice, s);

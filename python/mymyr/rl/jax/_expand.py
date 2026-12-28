@@ -89,7 +89,7 @@ def _device_of(device: Any) -> jax.Device:
     if device is not None:
         from ._env import _jax_device
 
-        return _jax_device(device, False)
+        return _jax_device(device)
     default = jax.config.jax_default_device
     if default is None or isinstance(default, str):
         return jax.local_devices(backend=default)[0]

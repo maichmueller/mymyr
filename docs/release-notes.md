@@ -50,6 +50,11 @@ the library as it is.
   and 2 (value 6), which the searches and lookaheads report as an `OverflowError` from `check()`. CPU-fallback schemas,
   axioms with numeric comparisons, numeric rows of more than 64 words and tables with an instance that has numeric
   conditions or effects and no numeric value still wait.
+- CUDA environments over numeric tables step without a wait (the torch `BatchedEnv`, the JAX `Env` and
+  `cuda::DeviceEnv`, of one or several instances): costs that depend on the state, goals with numeric conditions,
+  truncation, autoresets, visited tables, `step_path`, snapshots and observations included, and `capture` runs their
+  steps as one CUDA graph. A successor value that is not an int32 (i32 storage) is then reported by `check_errors()`.
+  The JAX `Env` of a numeric table takes JAX's default device, as that of a classical one, where it took the CPU.
 
 ### What is fixed
 

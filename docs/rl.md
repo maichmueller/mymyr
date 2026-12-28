@@ -691,8 +691,9 @@ for _ in range(50):
 
 On a CUDA device `costs=True` keeps an environment on the path that it takes without costs: the costs of the fast path
 and of label steps are functions of the instance and the action, which the step evaluates on the device, so it waits
-for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents, whose
-tasks take the general path; the host evaluates them there.
+for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents. The
+fast path of a numeric table computes them on the device as well; classical tables with such costs take the general
+path, where the host evaluates them.
 
 ### Costs of expanded actions
 
@@ -739,8 +740,8 @@ print(expansion_costs(rl.initial_states(counters, ids), ids)[:8])
 
 On a CUDA device the costs that do not depend on the state are one kernel, which waits for nothing; the first use of a
 table there uploads its costs. Costs that depend on the state (conditional effects on `total-cost`, costs over numeric
-fluents, a metric over them) are evaluated on the host, as in the environments: the call waits for the device, and a
-CUDA graph capture refuses it.
+fluents, a metric over them) are evaluated on the host: the call waits for the device, and a CUDA graph capture
+refuses it.
 
 The actions are taken to be applicable in their states, as those of an expansion are. `action_costs` raises for no
 other action, on any backend: where the cost of its schema does not depend on the state it gives the cost of the
@@ -1774,9 +1775,10 @@ shipping a list of ids.
 
 On CUDA, array exchange uses DLPack without copying and follows the producer/consumer stream protocol. Host and device
 environments and expansion support numeric fluents, preconditions, effects and goals, preserving the CPU I32/F64 row
-encoding. A table of numeric instances expands in one batch. Numeric environments use the general path, which
-synchronizes; the environment fast path and CUDA graph capture require tasks that path can run. mymyr supplies
-expansion, environment and interoperability primitives and [native classical encodings](encoding.md), not replay buffers.
+encoding. A table of numeric instances expands in one batch, and its environments step on the fast path, without a
+wait, as classical ones do (see [the CUDA guide](cuda.md) for the tables that take the general path, which
+synchronizes); CUDA graph capture requires the fast path. mymyr supplies expansion, environment and interoperability
+primitives and [native classical encodings](encoding.md), not replay buffers.
 
 The following JAX rollout uses CUDA and the JAX/CUDA package in the optional CUDA environment:
 

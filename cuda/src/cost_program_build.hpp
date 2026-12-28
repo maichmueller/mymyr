@@ -36,9 +36,11 @@ struct Programs
 
 /// The programs of instances `tasks` with their costs (one per task; `why` when a cost depends on the state,
 /// ActionCosts::step_needs_state; the instances have the same schemas), uploaded on stream s (the call
-/// waits for it).
+/// waits for it). `partial`: programs also then, NaN for the schemas whose costs depend on the state (the caller
+/// computes those from the states).
 [[nodiscard]] Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
-                             std::span<const heuristics::ActionCosts* const> costs, cudaStream_t s);
+                             std::span<const heuristics::ActionCosts* const> costs, cudaStream_t s,
+                             bool partial = false);
 
 /// The programs of every domain of a suite and the array of their views on the device (step_at's `programs`).
 struct SuitePrograms
@@ -47,8 +49,8 @@ struct SuitePrograms
     DeviceBuffer views;              // [domains] Program
 };
 
-/// The programs of the suite's instances with their step costs, which must not depend on the state; the call waits for
-/// the uploads.
+/// The programs of the suite's instances with their step costs, which must not depend on the state unless `partial`
+/// (build()); the call waits for the uploads.
 [[nodiscard]] SuitePrograms build_suite(const ContextPtr& ctx, const rl::TaskSuite& suite, const rl::StepCosts& costs,
-                                        cudaStream_t s);
+                                        cudaStream_t s, bool partial = false);
 }  // namespace mymyr::cuda::costs

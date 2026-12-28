@@ -2468,8 +2468,7 @@ void bind_rl_jax(nb::module_& parent)
                          "A planning environment over a TaskSuite or a TaskTable (or a Task) registered for the XLA FFI "
                          "targets "
                          "(mymyr.rl.jax.Env builds on it): its calls carry `handle`. device=None runs its calls on the "
-                         "CPU (rl::HostEnv), a CUDA device index there (cuda::DeviceEnv, numeric tables on its general "
-                         "path); the same results bit for bit.")
+                         "CPU (rl::HostEnv), a CUDA device index there (cuda::DeviceEnv); the same results bit for bit.")
         .def(
             "__init__",
             [](PyJaxEnv* self, SuiteArg table, Arg<int> device, ContextArg ctx, Arg<ann::StepLimits> max_steps,

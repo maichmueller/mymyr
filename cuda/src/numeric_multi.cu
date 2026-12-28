@@ -13,10 +13,10 @@ constexpr u32 multi_block = 128;
 unsigned multi_grid(u64 n) { return static_cast<unsigned>((n + multi_block - 1) / multi_block); }
 
 /// One thread per (launch position, schema), over the rows of m.ow: the row and its instance by multi_row, the
-/// instance's matcher of the schema by m.fc_of.
+/// instance's matcher of the schema by m.fc_of. The counts of row li are counts[li * stride + schema].
 template<u32 OW, bool Write>
 __global__ void successors_multi(Multi m, Parents p, Views v, u32 witness, u32 canonical, const u32* offsets,
-                                 u32* counts, Labels labels, SuccessorRows out, u32 atoms, u32* error)
+                                 u32* counts, u64 stride, Labels labels, SuccessorRows out, u32 atoms, u32* error)
 {
     const u64 at = u64{blockIdx.x} * blockDim.x + threadIdx.x;
     const u32 S = m.num_schemas, schema = static_cast<u32>(at % S);
@@ -28,9 +28,14 @@ __global__ void successors_multi(Multi m, Parents p, Views v, u32 witness, u32 c
     if (!multi_row<OW>(m, j, li, k))
         return;
     const u32 kind = m.fc_of[u64{k} * S + schema];
+    const u32 segment = static_cast<u32>(li * stride) + schema;
     if (kind > 1)
-        return;  // never applicable: its count stays 0
-    successors_of<OW, Write>(m.views[k], p, v, out, atoms, labels, li, schema, li * S + schema, kind == 1, witness != 0,
+    {
+        if constexpr (!Write)
+            counts[segment] = 0;  // never applicable
+        return;
+    }
+    successors_of<OW, Write>(m.views[k], p, v, out, atoms, labels, li, schema, segment, kind == 1, witness != 0,
                              canonical != 0, offsets, counts, error);
 }
 
@@ -93,7 +98,8 @@ __global__ void status_of(const u32* error, u32* live, u32* status)
 
 template<bool Write>
 cudaError_t launch_multi(const Multi& m, Parents p, Views v, bool witness, bool canonical, const u32* offsets,
-                         u32* counts, Labels labels, SuccessorRows out, u32 atoms, u32* error, cudaStream_t stream)
+                         u32* counts, u64 count_stride, Labels labels, SuccessorRows out, u32 atoms, u32* error,
+                         cudaStream_t stream)
 {
     if (!p.rows || !m.num_schemas) return cudaSuccess;
     const u64 n = u64{p.rows} * m.num_schemas;
@@ -101,8 +107,8 @@ cudaError_t launch_multi(const Multi& m, Parents p, Views v, bool witness, bool 
     {
 #define RUN(OW)                                                                                                     \
     case OW:                                                                                                        \
-        successors_multi<OW, Write><<<multi_grid(n), multi_block, 0, stream>>>(m, p, v, witness, canonical, offsets, \
-                                                                               counts, labels, out, atoms, error);  \
+        successors_multi<OW, Write><<<multi_grid(n), multi_block, 0, stream>>>(                                   \
+            m, p, v, witness, canonical, offsets, counts, count_stride, labels, out, atoms, error);                 \
         break
         RUN(1); RUN(2); RUN(3); RUN(4); RUN(5); RUN(6); RUN(7); RUN(8);
 #undef RUN
@@ -113,15 +119,16 @@ cudaError_t launch_multi(const Multi& m, Parents p, Views v, bool witness, bool 
 }  // namespace
 
 cudaError_t launch_count_multi(const Multi& m, Parents p, Views v, bool witness, bool canonical, u32* counts,
-                               u32* error, cudaStream_t stream)
+                               u64 count_stride, u32* error, cudaStream_t stream)
 {
-    return launch_multi<false>(m, p, v, witness, canonical, nullptr, counts, {}, {}, 0, error, stream);
+    return launch_multi<false>(m, p, v, witness, canonical, nullptr, counts, count_stride, {}, {}, 0, error, stream);
 }
 
 cudaError_t launch_write_multi(const Multi& m, Parents p, Views v, bool witness, bool canonical, const u32* offsets,
                                Labels labels, SuccessorRows out, u32 atoms, u32* error, cudaStream_t stream)
 {
-    return launch_multi<true>(m, p, v, witness, canonical, offsets, nullptr, labels, out, atoms, error, stream);
+    return launch_multi<true>(m, p, v, witness, canonical, offsets, nullptr, m.num_schemas, labels, out, atoms, error,
+                              stream);
 }
 
 cudaError_t launch_convert_multi(const TaskView* views, u32 instances, const i32* ids, const u64* src, u64 src_stride,

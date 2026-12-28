@@ -197,11 +197,13 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
             if (custom && !table->instance(0).goal_undecided.empty()) continue;  // no goal masks
             rl::EnvConfig cfg; cfg.autoreset = autoreset; cfg.max_steps = {7}; cfg.seed = 17;
             cfg.costs = test::has_step_costs(rl::TaskSuite::of(table));
-            cuda::DeviceEnv device(ctx, table, cfg);
-            if (task->numeric_slots())
+            const bool fast = cuda::DeviceEnv::fast_unsupported(*rl::TaskSuite::of(table), cfg).empty();
+            for (const auto path : {cuda::DeviceEnv::Path::Auto, cuda::DeviceEnv::Path::General})
             {
-                EXPECT_FALSE(device.fast());
-            }
+            if (path == cuda::DeviceEnv::Path::General && !fast) continue;  // (auto is the general path)
+            SCOPED_TRACE(path == cuda::DeviceEnv::Path::Auto ? "auto" : "general");
+            cuda::DeviceEnv device(ctx, table, cfg, path);
+            EXPECT_EQ(device.fast(), path == cuda::DeviceEnv::Path::Auto && fast);
             rl::HostEnv host(table, cfg);
             const std::vector<i32> ids(4, 0);
             test::HostEnvs h(*table, ids, custom, cfg.costs);
@@ -226,6 +228,7 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
                 test::expect_equal(d.snapshot(), h.v, step);
             }
             EXPECT_NO_THROW(device.check_errors());
+            }
         }
     for (u32 next : {3u, ~u32{0}})
     {
@@ -405,7 +408,11 @@ TEST_P(DeviceNumeric, EnvAndRolloutsEqualCpu)
     for (const auto storage : {TaskOptions::NumericStorageMode::Auto, TaskOptions::NumericStorageMode::F64})
     {
         TaskOptions options; options.numeric_storage = storage;
-        compare_env_and_rollouts(ctx, task_of(GetParam(), options));
+        const auto task = task_of(GetParam(), options);
+        // the fast path, but for schemas on the CPU fallback and axioms with numeric comparisons
+        const bool general = GetParam() == "cs-block-grouping" || GetParam() == "m-refuel-adl";
+        EXPECT_EQ(cuda::DeviceEnv::fast_unsupported(*rl::TaskTable::single(task), {}).empty(), !general);
+        compare_env_and_rollouts(ctx, task);
     }
 }
 
@@ -843,6 +850,85 @@ void mixed_expand(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, co
     }
 }
 }  // namespace
+
+// The environment over numeric tables against rl::HostEnv: several instances of one domain (their numbers of objects and
+// so of numeric values differ) and one instance, in a canonical and a matcher order, with and without witness pruning;
+// costs that depend on the state, goals, truncation and autoresets into other instances occur.
+TEST(DeviceNumericRules, EnvStepsOfNumericTablesEqualHost)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    for (const auto storage : {TaskOptions::NumericStorageMode::I32, TaskOptions::NumericStorageMode::F64})
+    {
+        const std::vector<rl::TaskTablePtr> tables{
+            rl::TaskTable::create({instance(2, storage, TaskOptions::Atoms::Dense),
+                                   instance(5, storage, TaskOptions::Atoms::Dense),
+                                   instance(3, storage, TaskOptions::Atoms::Dense)}),
+            rl::TaskTable::single(instance(4, storage, TaskOptions::Atoms::Dense))};
+        for (const auto& table : tables)
+            for (u32 variant = 0; variant < 4; ++variant)
+            {
+                SCOPED_TRACE(std::to_string(table->size()) + " instances, variant " + std::to_string(variant));
+                rl::EnvConfig cfg;
+                cfg.seed = 31 + variant;
+                cfg.max_steps = {9};
+                cfg.costs = true;
+                cfg.canonical_order = (variant & 1) == 0;
+                cfg.witness_pruning = (variant & 2) != 0;
+                cuda::DeviceEnv device(ctx, table, cfg);
+                ASSERT_TRUE(device.fast()) << cuda::DeviceEnv::fast_unsupported(*rl::TaskSuite::of(table), cfg);
+                EXPECT_EQ(device.capture_unsupported(), "");
+                rl::HostEnv host(table, cfg);
+                std::vector<i32> ids(384);
+                for (u32 i = 0; i < ids.size(); ++i)
+                    ids[i] = static_cast<i32>(i % table->size());
+                test::HostEnvs h(*table, ids, false, true);
+                test::DeviceEnvs d(ctx, device, ids, false);
+                host.reset(h.b, nullptr, h.v.count.data());
+                device.reset(d.b, nullptr, static_cast<i32*>(d.count.data()));
+                u64 goals = 0, truncated = 0, invalid = 0;
+                std::vector<i32> next(ids.size());
+                for (int step = 0; step < 24; ++step)
+                {
+                    const i32* host_next = nullptr;
+                    const i32* device_next = nullptr;
+                    if (step % 5 == 4)
+                    {
+                        for (u32 i = 0; i < next.size(); ++i)
+                            next[i] = static_cast<i32>((i + static_cast<u32>(step)) % table->size());
+                        test::upload(d.next.data(), next, d.s);
+                        host_next = next.data();
+                        device_next = static_cast<const i32*>(d.next.data());
+                    }
+                    if (step % 2)
+                    {
+                        const auto actions = test::actions(h.v.count, step);
+                        test::upload(d.action.data(), actions, d.s);
+                        host.step(h.b, h.out, rl::Actions{actions.data(), nullptr}, host_next);
+                        device.step(d.b, d.out, rl::Actions{static_cast<const i64*>(d.action.data()), nullptr}, device_next);
+                    }
+                    else
+                    {
+                        host.step(h.b, h.out, rl::Actions{}, host_next);
+                        device.step(d.b, d.out, rl::Actions{}, device_next);
+                    }
+                    test::expect_equal(d.snapshot(), h.v, step);
+                    if (::testing::Test::HasFatalFailure())
+                        return;
+                    for (u32 i = 0; i < ids.size(); ++i)
+                    {
+                        goals += h.v.goal[i];
+                        truncated += h.v.truncated[i];
+                        invalid += h.v.invalid[i];
+                    }
+                }
+                EXPECT_NO_THROW(device.check_errors());
+                EXPECT_GT(goals, 0u);
+                EXPECT_GT(truncated, 0u);
+                EXPECT_GT(invalid, 0u);
+            }
+    }
+}
 
 TEST(DeviceNumericRules, MixedTablesAndSuitesPreserveInstanceEncodings)
 {

@@ -12,11 +12,14 @@
 #include "mymyr/cuda/generator.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/masks.hpp"
+#include "mymyr/cuda/numeric_kernels.hpp"
 #include "mymyr/cuda/suite_expand.hpp"
 #include "mymyr/cuda/suite_kernels.hpp"
 #include "mymyr/cuda/waits.hpp"
 #include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/step_costs.hpp"
+#include "mymyr/heuristics/action_costs.hpp"
+#include "mymyr/task/task.hpp"
 #include "table_launch.hpp"
 
 #include <algorithm>
@@ -56,7 +59,7 @@ constexpr usize k_rank_steps = 3;
 
 // control words (device and pinned host)
 // (k_axioms_refused: the axiom kernels' flag for instances they cannot evaluate; the fast path has none)
-constexpr u32 k_err = 0, k_words_needed = 1, k_order_bad = 2, k_axioms_refused = 3, k_ctl_words = 4;
+constexpr u32 k_err = 0, k_words_needed = 1, k_order_bad = 2, k_axioms_refused = 3, k_numeric = 4, k_ctl_words = 5;
 
 rl::ExpandOptions expand_options(const rl::EnvConfig& c)
 {
@@ -80,8 +83,6 @@ std::string fast_why(const Task& task, const rl::EnvConfig& config)
 {
     if (const std::string why = ChunkGenerator::unsupported(task); !why.empty())
         return why;
-    if (task.numeric_slots())
-        return "numeric applicability and effects require the general expansion path";
     if (task.has_axioms())
         if (std::string why = ChunkGenerator::axioms_unsupported(task); !why.empty())
             return why;
@@ -147,9 +148,37 @@ std::string label_why(const rl::TaskSuite& suite)
     return {};
 }
 
+/// Why the fast path does not run a numeric table (empty: it does): its steps run the numeric kernels over several
+/// instances (numeric_multi.cu), whose picks number the successors by their packed bindings.
+std::string numeric_fast_why(const rl::TaskTable& table, const rl::EnvConfig& config)
+{
+    if (const std::string why = detail::multi_unsupported(table, true, true); !why.empty())
+        return why;
+    u32 slots = 0;
+    for (u32 i = 0; i < table.size(); ++i)
+        slots = std::max(slots, table.task(i)->numeric_slots());
+    if (lifted::wide_row(table.words() + slots))
+        return "numeric states of " + std::to_string(table.words() + slots) + " words (the numeric kernels take at most " +
+               std::to_string(lifted::k_max_words) + ")";
+    for (u32 i = 0; i < table.size(); ++i)
+    {
+        const std::string at = table.size() > 1 ? "instance " + std::to_string(i) + ": " : std::string();
+        const Task& task = *table.task(i);
+        if (!task.numeric_slots())
+            return at + "no numeric value, beside instances with values";
+        const plan::Compiled& C = task.compiled();
+        for (const plan::Schema& ps : C.schemas)
+            if (config.canonical_order && ps.arity > 1 && !lifted::pick_keys_fit(ps.arity, C.num_objects))
+                return at + "canonical-order keys wider than 64 bits";
+    }
+    return {};
+}
+
 /// Why the fast path does not run a table (empty: it does), for its first instance it does not run.
 std::string table_fast_why(const rl::TaskTable& table, const rl::EnvConfig& config)
 {
+    if (table.numeric())
+        return numeric_fast_why(table, config);
     for (u32 i = 0; i < table.size(); ++i)
         if (const std::string why = fast_why(*table.task(i), config); !why.empty())
             return table.size() > 1 ? "instance " + std::to_string(i) + ": " + why : why;
@@ -187,6 +216,13 @@ struct DeviceEnv::Impl
     DeviceBuffer label_views;
     u32 I = 1, D = 1, W = 1, L = 0, S = 0;  // instances (global), domains, row words, label width, segments per state
     u32 NN = 0;
+    // a numeric table on the fast path: the numeric kernels over its rows in the device's format [W atom words | one
+    // double per slot of the widest instance] (RD words), which the calls convert the batch's rows to
+    bool numeric = false;
+    u32 RD = 0;
+    DeviceBuffer num_rows, zero_ids;  // scratch: [rows, RD]; [rows] the task ids of a batch without any
+    // the costs that depend on the state (empty without): [I * S] u8 which schemas' costs do, and [I] the metrics
+    DeviceBuffer num_dynamic, num_metrics;
     u64 V = 0;   // words of a row of the views cache: the widest instance's view (VV words), then DW derived words
     u64 VV = 0;
     // axioms (fast path): the device's evaluator over the instances, the derived words of a row (the widest
@@ -241,8 +277,17 @@ struct DeviceEnv::Impl
     bool cap = false, captured = false;
     std::vector<DeviceBuffer> retired;
 
-    /// Several instances: the cached launch order (the counts' two order columns).
-    [[nodiscard]] bool multi() const noexcept { return I > 1; }
+    /// Where a step writes the labels of its moves: the caller's arrays or, for the costs, scratch.
+    struct MoveLabels
+    {
+        i32* schema = nullptr;
+        i32* binding = nullptr;
+        u32 width = 0;
+    };
+
+    /// Several instances: the cached launch order (the counts' two order columns). The numeric kernels launch over the
+    /// rows in batch order.
+    [[nodiscard]] bool multi() const noexcept { return I > 1 && !numeric; }
     [[nodiscard]] bool several() const noexcept { return D > 1; }
     /// Some launch of a step covers part of the keys (several domains, OW groups or, under the launch mode, buckets):
     /// the step's select writes the key starts for its range launches.
@@ -262,7 +307,8 @@ struct DeviceEnv::Impl
                                      &f_schema,    &f_binding,   &f_goal,      &f_offsets,  &f_offsets2,
                                      &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds, &weight_scratch,
                                      &max_steps, &priced_programs.views, &move_schema, &move_binding, &move_cost,
-                                     &closure_of.records, &closure_of.reads, &ax_der, &ax_views};
+                                     &closure_of.records, &closure_of.reads, &ax_der, &ax_views, &num_rows,
+                                     &zero_ids, &num_dynamic, &num_metrics};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
                 v.push_back(b);
@@ -322,10 +368,11 @@ struct DeviceEnv::Impl
         const HostWait wait("the errors of the calls so far");
         wait.copy(h, d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
         wait.stream(s);
-        const u32 err = h[k_err], wide = h[k_words_needed];
-        if (arguments_only ? !(err & (4u | 16u | 32u | 64u)) : !(err || wide))
+        const u32 err = h[k_err], wide = h[k_words_needed], overflow = h[k_numeric];
+        if (arguments_only ? !(err & (4u | 16u | 32u | 64u)) : !(err || wide || overflow))
             return;
         check(cudaMemsetAsync(d + k_err, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
+        check(cudaMemsetAsync(d + k_numeric, 0, sizeof(u32), s), "cudaMemsetAsync");
         if (err & 4u)
             throw std::invalid_argument("mymyr: device env: a task id outside the " + std::string(suite->noun()) + "'s " +
                                         std::to_string(I) + " instances (reset, a batch's task ids or next_task_ids)");
@@ -338,6 +385,9 @@ struct DeviceEnv::Impl
         if (err & 64u)
             throw std::invalid_argument("mymyr: device env: a restore index outside the rows to restore from (those "
                                         "environments stay as they were)");
+        if (overflow)
+            throw std::overflow_error("mymyr: a numeric value is not an int32; build the task with 64-bit float numeric "
+                                      "storage");
         if (err)
             throw std::logic_error("mymyr: device env: a step found a state whose cached counts do not belong to it "
                                    "(states written without refresh())");
@@ -445,13 +495,13 @@ struct DeviceEnv::Impl
     /// Axioms: rows [0, n) of `states` (task ids `ids`; one instance: null) closed under their instances' axioms
     /// (lifted::launch_encoding_axioms, the device's evaluator of the axiom strata): their derived words into der()
     /// [n, DW] and the tails of their `views` rows (words VV to V), and their matcher views (fluent and derived atoms)
-    /// into the rows' first words, on s.
-    void closure(const u64* states, u64 n, const i32* ids, u64* views)
+    /// into the rows' first words, on s. The rows are `stride` words apart (0: W).
+    void closure(const u64* states, u64 n, const i32* ids, u64* views, u64 stride = 0)
     {
         auto* d = grow<u64>(ax_der, n * DW);
         if (n == 0)
             return;
-        closure_of.run(states, W, W, n, ids, views, V, d, dctl() + k_axioms_refused, s);
+        closure_of.run(states, stride ? stride : W, W, n, ids, views, V, d, dctl() + k_axioms_refused, s);
         check(envk::launch_copy_words(views + VV, V, d, DW, DW, n, s), "launch_copy_words (derived words)");
     }
 
@@ -530,6 +580,108 @@ struct DeviceEnv::Impl
             check(lifted::launch_count_keys_multi(mm, p, v, fc, c, fixed.count == 0, ls), "launch_count_keys_multi (fc)");
     }
 
+    // ---------------------------------------------------------------------------------------------- numeric tables
+    /// The instance ids of a batch's rows as the kernels read them: the batch's, else zeros (a table of one instance).
+    [[nodiscard]] const u32* ids_of(const i32* task_ids, u64 n)
+    {
+        if (task_ids)
+            return reinterpret_cast<const u32*>(task_ids);
+        const void* before = zero_ids.data();
+        auto* z = grow<u32>(zero_ids, n);
+        if (z != before)
+            check(cudaMemsetAsync(z, 0, zero_ids.size(), s), "cudaMemsetAsync");
+        return z;
+    }
+
+    /// Rows [0, n) of `states` in the device's format, in the env's scratch.
+    [[nodiscard]] u64* device_rows(const u64* states, u64 n, const u32* ids)
+    {
+        auto* d = grow<u64>(num_rows, n * RD);
+        check(numeric::launch_convert_multi(parts[0].dt->device_views(), I, reinterpret_cast<const i32*>(ids), states,
+                                            W + NN, W, d, RD, W, n, true, s),
+              "numeric input");
+        return d;
+    }
+
+    /// Views and count caches of the numeric rows [0, n) in the device's format, in L2-sized chunks, on s.
+    void numeric_views_and_counts(const u64* rows, u64 n, u64* views, u32* counts, u64 stride, const u32* ids)
+    {
+        Part& P = parts[0];
+        if (ax)
+            closure(rows, n, reinterpret_cast<const i32*>(ids), views, RD);
+        const u64 per = chunk();
+        const auto groups = static_cast<u32>(P.plan.ows.size());
+        for (u64 b = 0; b < n; b += per)
+        {
+            const u64 m = std::min(per, n - b);
+            lifted::Multi mm = multi_of(P, ids, nullptr);
+            mm.first = b;
+            const lifted::Parents p{rows, RD, W, static_cast<u32>(m), der(), dw()};
+            const lifted::Views v{views, V};
+            if (!ax)
+                check(lifted::launch_view_multi(mm, p, v, s), "launch_view_multi");
+            P.fan.fork(s, groups);
+            for (u32 gi = 0; gi < groups; ++gi)
+            {
+                mm.ow = P.plan.ows[gi];
+                check(numeric::launch_count_multi(mm, p, v, cfg.witness_pruning, cfg.canonical_order, counts, stride,
+                                                  dctl() + k_numeric, P.fan.lane(s, gi)),
+                      "numeric count");
+            }
+            P.fan.join(s, groups);
+        }
+    }
+
+    /// The goal flags of the numeric rows [0, n) in the device's format (fluent, derived and numeric goal conditions),
+    /// in the env's scratch; rows without an instance are not written.
+    [[nodiscard]] const u8* numeric_goals(const u64* rows, u64 n, const u32* ids, const u64* derived)
+    {
+        auto* flags = grow<u8>(goal_flag, n);
+        check(numeric::launch_goals_multi(parts[0].dt->device_views(), I, reinterpret_cast<const i32*>(ids), rows, RD, W,
+                                          n, derived, derived ? DW : 0, flags, nullptr, s),
+              "numeric goals");
+        return flags;
+    }
+
+    /// The step's picks of numeric rows: the successors of the picked (schema, rank) over `rows` (the device's format,
+    /// whose moved rows they overwrite) and over the batch's rows, the launch groups' concurrently.
+    void numeric_picks(rl::EnvBatch& b, u64* rows, const u32* ids, const envk::Select& sel, const MoveLabels& labels,
+                       f32* cost)
+    {
+        Part& P = parts[0];
+        numeric::Pick pk;
+        pk.m = multi_of(P, ids, nullptr);
+        pk.parents = lifted::Parents{rows, RD, W, static_cast<u32>(b.rows), der(), dw()};
+        pk.views = lifted::Views{b.views, V};
+        pk.schema = sel.pick_schema;
+        pk.rank = sel.pick_rank;
+        pk.witness = cfg.witness_pruning;
+        pk.canonical = cfg.canonical_order;
+        pk.states = b.states;
+        pk.row_words = W + NN;
+        pk.out_schema = labels.schema;
+        pk.out_binding = labels.binding;
+        pk.label_width = labels.width;
+        if (cost)
+        {
+            pk.cost = cost;
+            pk.dynamic = static_cast<const u8*>(num_dynamic.data());
+            pk.metrics = static_cast<const numeric::Metric*>(num_metrics.data());
+            pk.programs = static_cast<const costs::Program*>(priced_programs.views.data());
+        }
+        pk.words_needed = dctl() + k_words_needed;
+        pk.error = dctl() + k_err;
+        pk.numeric_error = dctl() + k_numeric;
+        const auto groups = static_cast<u32>(P.plan.ows.size());
+        P.fan.fork(s, groups);
+        for (u32 gi = 0; gi < groups; ++gi)
+        {
+            pk.m.ow = P.plan.ows[gi];
+            check(numeric::launch_pick_multi(pk, P.fan.lane(s, gi)), "numeric pick");
+        }
+        P.fan.join(s, groups);
+    }
+
     /// Views and count caches of rows [0, n) of instances `ids` (a table's or the suite's ids; `ordered`: in the
     /// cached launch order; `ranged`: the counts in range launches, part_views_and_counts): a table's on s; several
     /// domains: in L2-sized chunks of launch positions, each chunk's views of every domain's rows in one launch (the
@@ -540,6 +692,12 @@ struct DeviceEnv::Impl
     void views_and_counts(const u64* states, u64 n, u64* views, u32* counts, u64 stride, const u32* ids,
                           const u32* dom_ids, u64 dom_stride, bool ordered, bool ranged)
     {
+        if (numeric)
+        {
+            const u32* of = ids_of(reinterpret_cast<const i32*>(ids), n);
+            numeric_views_and_counts(device_rows(states, n, of), n, views, counts, stride, of);
+            return;
+        }
         // axioms: the views and derived words of every row in batch order first (the counts read both)
         if (ax)
             closure(states, n, reinterpret_cast<const i32*>(ids), views);
@@ -663,10 +821,10 @@ struct DeviceEnv::Impl
         envk::Instances in;
         in.count = I;
         in.inst = inst;
-        in.views = label                ? masks->device_views()
-                   : fast && several() ? static_cast<const rl::dev::TaskView*>(all_views.data())
-                   : fast && multi()   ? parts[0].dt->device_views()
-                                       : nullptr;
+        in.views = label                              ? masks->device_views()
+                   : fast && several()               ? static_cast<const rl::dev::TaskView*>(all_views.data())
+                   : fast && (multi() || numeric)    ? parts[0].dt->device_views()
+                                                     : nullptr;
         in.init_row = static_cast<const u64*>(init_row.data());
         in.init_count = static_cast<const u32*>(init_counts.data());
         in.init_goal = static_cast<const u8*>(init_goal.data());
@@ -783,13 +941,6 @@ struct DeviceEnv::Impl
         return f;
     }
 
-    /// Where a step writes the labels of its moves: the caller's arrays or, for the costs, scratch.
-    struct MoveLabels
-    {
-        i32* schema = nullptr;
-        i32* binding = nullptr;
-        u32 width = 0;
-    };
     [[nodiscard]] MoveLabels move_labels(const rl::StepOutputs& out, u64 rows)
     {
         MoveLabels l{out.schema, out.binding, out.binding ? out.label_width : L};
@@ -853,16 +1004,34 @@ struct DeviceEnv::Impl
         return cost;
     }
 
-    /// The costs' constants: every domain's programs, or none when the host computes the costs.
+    /// The costs' constants: every domain's programs, or none when the host computes the costs. A numeric table on the
+    /// fast path computes the costs that depend on the state in its picks.
     void setup_costs()
     {
-        if (!step_costs || step_costs->needs_state())
+        const bool dynamic = step_costs && step_costs->needs_state();
+        if (!step_costs || (dynamic && !numeric))
         {
             if (step_costs && fast)
                 throw std::logic_error("mymyr: device env: costs that depend on the state on the fast path (internal error)");
             return;
         }
-        priced_programs = costs::build_suite(ctx, *suite, *step_costs, s);
+        priced_programs = costs::build_suite(ctx, *suite, *step_costs, s, dynamic);
+        if (dynamic)
+        {
+            std::vector<u8> by_state(u64{I} * std::max<u32>(S, 1), 0);
+            std::vector<numeric::Metric> metrics(I);
+            for (u32 g = 0; g < I; ++g)
+            {
+                const heuristics::ActionCosts& c = step_costs->of(g);
+                const auto& metric = suite->task(g)->compiled().num.metric;
+                metrics[g] = {static_cast<u32>(c.kind()), metric.begin, metric.end};
+                for (u32 x = 0; x < S && x < suite->task(g)->num_schemas(); ++x)
+                    by_state[u64{g} * S + x] = c.step_needs_state(x) ? 1 : 0;
+            }
+            num_dynamic = upload(ctx, by_state, s);
+            num_metrics = upload(ctx, metrics, s);
+            wait(s, "the cost programs' upload");  // the pageable sources
+        }
         if (several() && !dom_of.data())
         {
             std::vector<u32> dom(I), loc(I);
@@ -891,6 +1060,19 @@ struct DeviceEnv::Impl
         query.goal_neg = batch.goal_neg;
         query.in = instances(batch.task_ids);
         query.error = dctl() + k_err;
+        if (numeric && !batch.goals())
+        {
+            const u32* ids = ids_of(batch.task_ids, batch.rows);
+            const u64* rows = device_rows(batch.states, batch.rows, ids);
+            if (ax && !derived)
+            {
+                closure(rows, batch.rows, reinterpret_cast<const i32*>(ids), grow<u64>(ax_views, batch.rows * V), RD);
+                derived = der();
+            }
+            query.goal_flag = numeric_goals(rows, batch.rows, ids, derived);
+            check(envk::launch_goal(rl::dev::TaskView{}, query, goal, s), "launch_goal");
+            return;
+        }
         if (fast || batch.goals())
         {
             if (fast && ax && !mask_goals && !batch.goals())
@@ -974,7 +1156,7 @@ struct DeviceEnv::Impl
         std::vector<u64> wpos, wneg;
         std::vector<u32> off{0}, word;
         std::vector<u8> never(I);
-        mask_goals = true;
+        mask_goals = !numeric;  // numeric goal conditions: the numeric kernels' test
         for (u32 g = 0; g < I; ++g)
         {
             const rl::TaskTable::Instance& in = suite->instance(g);
@@ -1059,7 +1241,7 @@ struct DeviceEnv::Impl
             P.table = suite->table(d);
             P.dt = DeviceTaskTable::upload(ctx, P.table);
             P.dt->acquire(s);
-            P.multi = several() || P.table->size() > 1;
+            P.multi = several() || numeric || P.table->size() > 1;
         }
         const u32 wi = cfg.witness_pruning ? 0 : 1;
         std::vector<u64> ivw(I);
@@ -1084,7 +1266,7 @@ struct DeviceEnv::Impl
             const u32 Id = P.table->size();
             std::vector<u32> reg(u64{std::max<u32>(S, 1)} * Id, rl::dev::k_none), rank(reg.size(), rl::dev::k_none);
             std::vector<u32> tables;
-            for (u32 i = 0; i < Id; ++i)
+            for (u32 i = 0; i < Id && !numeric; ++i)  // (the numeric kernels record nothing)
             {
                 const plan::Compiled& CC = P.table->task(i)->compiled();
                 const rl::dev::TaskView tv = rl::task_view(P.dt->bundle(i));
@@ -1116,6 +1298,9 @@ struct DeviceEnv::Impl
                 throw std::length_error("mymyr: device env: the rank tables exceed 2^32 words");
             P.seg_cap = P.regions ? k_seg_cap : 0;
             P.region = upload(ctx, reg, s);
+            RD = W;
+            for (u32 i = 0; numeric && i < Id; ++i)
+                RD = std::max(RD, W + P.table->task(i)->numeric_slots());
             if (!tables.empty())
             {
                 P.rank = upload(ctx, rank, s);
@@ -1258,6 +1443,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         throw std::invalid_argument("mymyr: device env: the fast path cannot run this " + std::string(I.suite->noun()) +
                                     ": " + why);
     I.fast = path != Path::General && why.empty();
+    I.numeric = I.fast && !I.label && !I.several() && I.suite->table(0)->numeric();
     if (I.cfg.costs)
         I.step_costs = std::make_unique<const rl::StepCosts>(I.suite);
     DeviceGuard g(I.ctx->device());
@@ -1494,6 +1680,14 @@ void DeviceEnv::reserve(u64 rows)
         (void)I.grow<u64>(I.label_views, std::max<u64>(1, rows * I.masks->view_words()));
         return;
     }
+    if (I.numeric)
+    {
+        (void)I.grow<u64>(I.num_rows, rows * I.RD);
+        (void)I.grow<u8>(I.goal_flag, rows);
+        (void)I.ids_of(nullptr, rows);
+        if (I.num_dynamic.size())
+            (void)I.grow<f32>(I.move_cost, rows);
+    }
     if (I.fast)
     {
         (void)I.grow<u32>(I.pick_schema, rows);
@@ -1685,6 +1879,30 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
             }
         }
         check(envk::launch_select(sel, s), "launch_select");
+        if (I.numeric)
+        {
+            // 2. the picked successors over the rows (in the device's format and in the batch), with their labels and
+            //    the costs that depend on the state; 3. the reached states' views, counts and goal flags
+            const u32* ids = I.ids_of(b.task_ids, N);
+            u64* rows = I.device_rows(b.states, N, ids);
+            if (I.ax)
+                I.load_derived(b.views, N);
+            f32* cost = I.num_dynamic.size() ? I.grow<f32>(I.move_cost, N) : nullptr;
+            I.numeric_picks(b, rows, ids, sel, labels, cost);
+            I.numeric_views_and_counts(rows, N, b.views, b.counts, I.C, ids);
+            if (!b.goal_pos)
+                f.goal_flag = I.numeric_goals(rows, N, ids, I.der());
+            f.move_cost = cost;
+            f.counts = b.counts;
+            f.num_schemas = I.S;
+            f.count_stride = I.C;
+            f.cache_counts = b.counts;
+            f.views = b.views;
+            f.derived = I.der();
+            f.derived_words = I.dw();
+            check(envk::launch_finish(rl::dev::TaskView{}, f, s), "launch_finish");
+            return;
+        }
         // 2. the picked successors over the parents, with their labels. (Sorting the parents by schema first, so that
         //    a warp's lanes run one matcher, was tried: it cost more on some domains and gained little elsewhere; not
         //    kept.)

@@ -20,10 +20,19 @@
 //     into it by events), in the cached launch order (recomputed by reset(), refresh() and steps that may autoreset into other instances; a
 //     batch rearranged since then is detected and runs in batch order: the same results, slower). A step's select also
 //     finds where each instance's rows start in that order, so the step's launches take the positions of their own
-//     groups' rows only (range launches, lifted::Multi::starts). Needs: every
-//     instance runs completely on the fast kernels (no numeric fluents, CPU-fallback schemas or conditional effects, and
+//     groups' rows only (range launches, lifted::Multi::starts). Needs (classical tables): every
+//     instance runs completely on the fast kernels (no CPU-fallback schemas or conditional effects, and
 //     axioms only where the device evaluates them: ChunkGenerator::axioms_unsupported), frozen atom slots, and packed
-//     canonical-order keys within 64 bits (lifted::pick_keys_fit). Axioms: the views of a state hold its derived atoms
+//     canonical-order keys within 64 bits (lifted::pick_keys_fit). Numeric tables (one domain, one or several
+//     instances) run the numeric kernels of a table's instances (cuda/numeric_kernels.hpp) over the rows in the device's
+//     format [W atom words | one double per slot of the widest instance], converted in the env's scratch by each call:
+//     the count cache is the successor counts per schema alone (no fingerprint, records or launch order), a step's pick
+//     searches the picked schema's bindings again for the rank-th that applies (in canonical order), writes the
+//     successor, its label and, where a cost depends on the state, its cost, and the goal flags of the reached states
+//     cover numeric conditions. They need what detail::multi_unsupported names (conditional effects and axioms
+//     without numeric comparisons included), a numeric value in every instance, rows of at most lifted::k_max_words
+//     words, and canonical-order keys of every schema within 64 bits. A successor value that is not an int32 (i32
+//     storage), which the host raises in the step, is flagged on the device and raised by check_errors(). Axioms: the views of a state hold its derived atoms
 //     too, and each row of the views cache ends in the state's derived words (cache_view_words() counts them): the
 //     reached states' views and derived words come from the device's axiom evaluation (lifted::launch_encoding_axioms,
 //     every row in batch order before the counts), the picks' and counts' matchers read the derived words, and goals
@@ -34,8 +43,8 @@
 //     rows' positions only and run on a stream of their own (forked from the env's stream and joined back by events);
 //     select, the views (one launch over every domain's rows) and finish run once over the batch (the count cache is
 //     laid out with the suite's widest schema count, a domain's schemas past its own counting 0);
-//   - general: tables with numeric fluents, CPU-fallback schemas, conditional effects or axioms beyond the device's
-//     evaluator, and instances the
+//   - general: tables with CPU-fallback schemas, classical tables with conditional effects, axioms beyond the device's
+//     evaluator, suites of several domains with a numeric domain, and instances the
 //     device kernels cannot run at all (ChunkGenerator::unsupported: their rows are expanded on the host, the
 //     DeviceExpander's Host parts; the other instances stay on the device). A step expands the current states into
 //     internal flat buffers with SuiteExpander (a table's DeviceExpander, or one per domain; canonical order, goal
@@ -59,8 +68,9 @@
 // the status on the device (no host read). The keys are State::hash of the rows (an instance's own numeric words).
 // Costs (rl::EnvConfig::costs): a step's finish evaluates the cost program (mymyr/cuda/cost_program.hpp) of the row's
 // instance at the label of its move. A cost that depends on the state (conditional total-cost effects, costs or metrics
-// over numeric fluents: tasks of the general path) is computed on the host from the states before the move, for every
-// row of the batch; the costs never decide the path.
+// over numeric fluents) is computed by the pick of a numeric table on the fast path, from the states before and after
+// the move; on the general path on the host, from the states before the move, for every row of the batch. The costs
+// never decide the path.
 // The results do not depend on the path, the chunk sizes, the bucket launches or the launch configuration, and an
 // environment's trajectory does not depend on the batch it runs in (its RNG stream is its id, EnvBatch::first_env +
 // row, or env_ids[row]).
@@ -208,7 +218,8 @@ public:
     /// max_actions (~u32{0}: no limit), 0 where count[i] is 0.
     void random_actions(const u64* draws, const i32* count, u64 rows, u64 first_env, u32 max_actions, i64* out);
     /// Synchronizes the stream; throws std::logic_error if a fast-path step found a state whose cache did not match it
-    /// (states written without refresh()), std::invalid_argument for task ids outside the suite (reset, next_task_ids),
+    /// (states written without refresh()), std::overflow_error if a numeric table's fast path met a successor value that
+    /// is not an int32 (i32 storage), std::invalid_argument for task ids outside the suite (reset, next_task_ids),
     /// per-env goal masks outside their instance's fluent slots, invalid instance weights or restored rows outside
     /// their source. Not during a capture (the flags of replayed graphs accumulate until the next check). The general
     /// path's step() and refresh() synchronize anyway: they raise the flagged arguments first.
