@@ -880,8 +880,8 @@ def test_arguments_and_values_are_checked(device):
     held = len(search._handles)
     for _ in range(3):  # starts that are refused leave nothing registered, and searches that start again
         with pytest.raises(ValueError, match="mymyr: "):
-            search.reset(task_ids=[0, 1], states=np.zeros((2, table.words + 1), np.uint64))
-        assert len(search._handles) < held + 1
+            search.reset(task_ids=[0, 1], states=np.zeros((2, table.words - 1), np.uint64))
+        assert len(search._handles) <= held
     search.reset(task_ids=[0, 1])
     assert len(search._handles) == held
     # integers and a column are values too
