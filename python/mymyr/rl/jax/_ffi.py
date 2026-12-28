@@ -325,10 +325,10 @@ def expand_flat(
                 witness_pruning=bool(witness_pruning), drop_noops=bool(drop_noops))
 
 
-def _aliased(name: str, arrays: tuple) -> Any:
+def _aliased(name: str, arrays: tuple, **options: Any) -> Any:
     """A call of the target ``name`` whose first results are ``arrays``, updated in place."""
     return jax.ffi.ffi_call(name, tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays),
-                            input_output_aliases={i: i for i in range(len(arrays))})
+                            input_output_aliases={i: i for i in range(len(arrays))}, **options)
 
 
 def search_init(shapes: list, attributes: dict, task_ids, states, goal_pos, goal_neg) -> Any:
@@ -336,11 +336,12 @@ def search_init(shapes: list, attributes: dict, task_ids, states, goal_pos, goal
     return jax.ffi.ffi_call("mymyr_search_init", tuple(shapes))(task_ids, states, goal_pos, goal_neg, **attributes)
 
 
-def search_advance(attributes: dict, arrays: tuple, waits: bool) -> Any:
+def search_advance(attributes: dict, arrays: tuple, waits: bool, whole_step: bool = False) -> Any:
     """``arrays`` after the first half of a step, in place; ``waits`` takes the target that reads the number of
-    successors back."""
+    successors back. ``whole_step``: the call is all that a step does (a lookahead), so a loop may consist of it."""
     name = "mymyr_search_advance_sync" if waits else "mymyr_search_advance"
-    return _aliased(name, arrays)(*arrays, **attributes)
+    # XLA moves a call without side effects out of a while loop whose body and condition read only its results
+    return _aliased(name, arrays, has_side_effect=whole_step)(*arrays, **attributes)
 
 
 def search_supply(attributes: dict, arrays: tuple, values, overflow) -> Any:

@@ -26,6 +26,8 @@
 - :class:`BatchSearch`: B beam, greedy best-first or A* searches with a learned function for their values, as functions
   over a pytree of the searches (:class:`SearchState`): ``init``, ``step``, ``run``, ``result``
   (:class:`mymyr.rl.BatchSearch`).
+- :class:`IwLookahead`: the IW(1) trees of many states at once (:class:`mymyr.rl.IwLookahead`), a function of JAX
+  arrays; its :class:`IwTrees` are a pytree with ``paths`` and ``tree()``, the input of a horizon encoder.
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once
   (:func:`mymyr.rl.evaluate`).
 - :class:`EpisodeStats`: the sums of the finished episodes per instance, a pytree that ``info`` updates in the carry
@@ -59,12 +61,15 @@ from ._flashbax import transition_example, transition_item, transition_spec
 from ._mctx import goal_count_value, mctx_recurrent_fn, mctx_root
 from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from ._rollout import Rollout
+from ._lookahead import IwLookahead, IwTrees
 from ._search import BatchSearch, SearchState
 from . import rng
 
 __all__ = [
     "ActionRows",
     "BatchSearch",
+    "IwLookahead",
+    "IwTrees",
     "Env",
     "EnvState",
     "EpisodeStats",

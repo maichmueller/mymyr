@@ -171,6 +171,8 @@ class BatchSearch(base.BatchSearch):
     :meth:`run` raise ValueError, and so does ``result(state).check()``. Set larger ``obs_capacities``, call
     :meth:`resume` on the state and step on."""
 
+    _whole_step = False  # whether a step is the advance call alone
+
     def __init__(self, table: Any, algorithm: str, *, device: Any = None, **options: Any) -> None:
         _ffi.register()
         place = _device_of(device)
@@ -416,10 +418,10 @@ class BatchSearch(base.BatchSearch):
         key = ("advance", domain, goals)
         run = self._compiled.get(key)
         if run is None:
-            attributes, waits = self._attributes(domain, goals), self._waits
+            attributes, waits, whole_step = self._attributes(domain, goals), self._waits, self._whole_step
 
             def call(*arrays: Any) -> Any:
-                return tuple(_ffi.search_advance(attributes, arrays, waits))
+                return tuple(_ffi.search_advance(attributes, arrays, waits, whole_step))
 
             run = self._compiled[key] = jax.jit(_unbatched(call))
         return run
