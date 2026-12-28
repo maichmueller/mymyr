@@ -1493,13 +1493,18 @@ void compare_tables(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, 
             u64 n = 0;
             const Expanded want = on_host(*table, b, s, options, n);
             const u64 v = std::min(n, cap);
+            // the whole batch at once, and in chunks, whose views the write builds again
+            for (const u64 chunk : {u64{0}, u64{3}})
             {
+                SCOPED_TRACE(std::format("chunks of {} rows", chunk));
+                expander.set_chunk_rows(chunk);
                 const Destinations d(ctx, s, stream);
                 rl::Expansion x = d.expansion(s);
                 expander.expand(in, static_cast<const i32*>(ids.data()), x, options);
                 EXPECT_EQ(x.total, n);
                 expect_same(d.down(s, stream), want, s, v);
             }
+            expander.set_chunk_rows(0);
             const std::string why = expander.async_unsupported(s.N, options);
             ASSERT_EQ(why.empty(), !waits) << why;
             if (waits)
@@ -1531,6 +1536,19 @@ void compare_tables(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, 
                 << "successor rows past the total";
         }
     }
+    if (waits)
+        return;
+    // a batch of no rows: every successor row is past the total
+    s.N = 0;
+    s.cap = 6;
+    const Destinations d(ctx, s, stream);
+    rl::Expansion x = d.expansion(s);
+    expander.expand_async({nullptr, 0, s.W, s.RW(), s.NN}, nullptr, x, static_cast<u32*>(d.status.data()));
+    EXPECT_EQ(test::to_host<u32>(d.status.data(), 1, stream)[0], 0u);
+    const Expanded none = d.down(s, stream);
+    EXPECT_EQ(none.offsets, std::vector<i32>{0});
+    EXPECT_TRUE(std::all_of(none.succ.begin(), none.succ.end(), [](u64 w) { return w == 0; }))
+        << "successor rows of an empty batch";
 }
 }  // namespace
 
@@ -1583,7 +1601,44 @@ TEST(DeviceNumericRules, InstancesOfDifferentWidthsExpandInOneBatch)
             EXPECT_NE(expander.async_unsupported(8), "");
             const auto narrow = rl::TaskTable::create({table->task(0), table->task(1), table->task(2)});
             compare_tables(ctx, narrow);
+            // rows with more atom words than the table: with the slots, wider than the numeric kernels hold
+            const cuda::DeviceExpander held(ctx, narrow);
+            EXPECT_EQ(held.async_unsupported(8), "");
+            EXPECT_NE(held.async_unsupported(8, {}, 64).find("more than 64 words"), std::string::npos);
         }
+}
+
+// An instance with numeric conditions or effects but no numeric value keeps its table from the device's numeric
+// kernels, and the reason says which instance and why.
+TEST(DeviceNumericRules, AnInstanceWithoutSlotsExpandsTheTableApart)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    const auto domain = frontend::Domain::from_string(R"(
+(define (domain d) (:requirements :strips :typing :numeric-fluents) (:types a b) (:predicates (p ?x - a))
+ (:functions (g ?y - b))
+ (:action fill :parameters (?y - b) :precondition (and) :effect (and (increase (g ?y) 1)))
+ (:action mark :parameters (?x - a) :precondition (and) :effect (p ?x)))
+)", "d.pddl");
+    const auto of = [&](const std::string& objects, const std::string& init)
+    {
+        return Task::create(*domain->instantiate_string(
+            "(define (problem p) (:domain d) (:objects " + objects + ") (:init " + init + ") (:goal (p a1)))",
+            "p.pddl"));
+    };
+    const TaskPtr with = of("a1 a2 - a b1 - b", "(= (g b1) 0)"), without = of("a1 a2 a3 - a", "");
+    ASSERT_EQ(with->numeric_slots(), 1u);
+    ASSERT_EQ(without->numeric_slots(), 0u);
+    const std::string why = "numeric conditions or effects without numeric state values";
+    const auto table = rl::TaskTable::create({with, without});
+    const cuda::DeviceExpander expander(ctx, table);
+    EXPECT_EQ(expander.mode(), cuda::DeviceExpander::Mode::PerInstance);
+    EXPECT_NE(expander.async_unsupported(8).find("instance 1: " + why), std::string::npos)
+        << expander.async_unsupported(8);
+    compare_tables(ctx, table, 4, true);
+    const cuda::DeviceExpander alone(ctx, rl::TaskTable::single(without));
+    EXPECT_EQ(alone.mode(), cuda::DeviceExpander::Mode::Host);
+    EXPECT_NE(alone.async_unsupported(8).find(why), std::string::npos) << alone.async_unsupported(8);
 }
 
 // Undefined functions, divisions by zero, scale-downs by zero and canonical zeros, asynchronously and over several

@@ -55,6 +55,7 @@ struct DeviceExpander::Impl
     ContextPtr ctx;
     rl::TaskTablePtr table;
     Mode mode = Mode::Single;
+    std::string apart;  // Host, PerInstance: what keeps the table from the device's kernels
     u32 slots = 0;  // the numeric slots of the widest instance (0: a classical table)
     BucketLaunch launch = BucketLaunch::PerBucket;
     cudaStream_t s = nullptr;
@@ -811,10 +812,9 @@ struct DeviceExpander::Impl
             case Mode::Host:
                 return wide_numeric(words ? words : table->words())
                            ? wide
-                           : "the device kernels cannot run the table's instance: it is expanded on the host";
-            case Mode::PerInstance:
-                return "the table's instances are expanded apart (CPU-fallback schemas, conditional effects or axioms "
-                       "beyond the device's evaluator over several instances)";
+                           : "the device kernels cannot run the table's instance, which is expanded on the host: " +
+                                 apart;
+            case Mode::PerInstance: return "the table's instances are expanded apart: " + apart;
             case Mode::Single:
                 if (wide_numeric(words ? words : table->words()))
                     return wide;
@@ -856,7 +856,8 @@ struct DeviceExpander::Impl
                   "launch_check_multi");
         // rows past the total stay zero rows, whose goal flags and derived words the evaluations below compute
         if (out.succ && out.capacity)
-            check(cudaMemsetAsync(out.succ, 0, out.capacity * out.words * sizeof(u64), s), "cudaMemsetAsync");
+            check(cudaMemsetAsync(out.succ, 0, out.capacity * (out.words + out.numeric_words) * sizeof(u64), s),
+                  "cudaMemsetAsync");
         if (chunks.empty())
         {
             check(cudaMemsetAsync(out.offsets, 0, sizeof(i32), s), "cudaMemsetAsync");
@@ -1477,14 +1478,18 @@ DeviceExpander::DeviceExpander(ContextPtr ctx, rl::TaskTablePtr table, cudaStrea
     DeviceGuard g(I.ctx->device());
     const PassiveWaits constructing;
     I.slots = I.max_numeric_slots();
-    if (I.table->size() == 1 && !ChunkGenerator::unsupported(*I.table->task(0)).empty())
+    if (I.table->size() == 1)
+        I.apart = ChunkGenerator::unsupported(*I.table->task(0));
+    else
+        I.apart = detail::multi_unsupported(*I.table, true, true);
+    if (I.table->size() == 1 && !I.apart.empty())
         I.mode = Mode::Host;
     else if (I.table->size() == 1)
     {
         I.mode = Mode::Single;
         I.gen = std::make_unique<ChunkGenerator>(I.ctx, I.table->task(0), I.s);
     }
-    else if (detail::multi_unsupported(*I.table, true, true).empty())
+    else if (I.apart.empty())
     {
         I.mode = Mode::Multi;
         I.dt = DeviceTaskTable::upload(I.ctx, I.table);

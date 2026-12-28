@@ -314,6 +314,11 @@ numeric comparisons and numeric rows wider than 64 words keep their host synchro
 and with the same status word; `mymyr.rl.jax.expand_unsupported(table, rows)` names the reason where a table's
 expansion reads the number of successors back.
 
+The device's numeric kernels evaluate numeric conditions and effects only alongside numeric state values. An instance
+that has such conditions or effects and no value (no ground fluent function has an initial value or an `assign` effect,
+as in a problem without an object of the type that carries the function) is run on the host, and with it the whole table
+is expanded instance by instance, with a wait, although its other instances have values.
+
 The torch ops `mymyr::expand` and `mymyr::expand_flat` take `derived`, `rows`, `hashes`, `noops` and `drop_noops`
 flags and return `(succ, parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status)`. Absent
 outputs are empty tensors. `rows=False` is the label-only form; `capacity=` makes the device form capturable. The

@@ -547,7 +547,9 @@ def test_a_trace_for_the_cpu_asks_no_device():
     asked = []
 
     class Asked:
-        def async_unsupported(self, rows, index, witness_pruning):
+        numeric_words = 0
+
+        def async_unsupported(self, rows, index, witness_pruning, words):
             asked.append(index)
             return "a reason"
 
@@ -556,10 +558,10 @@ def test_a_trace_for_the_cpu_asks_no_device():
     traced = []
 
     def trace(device):
-        jax.make_jaxpr(lambda *a: traced.append(_expand._waits(Asked(), len(states), a, device, False)))(x, i)
+        jax.make_jaxpr(lambda *a: traced.append(_expand._waits(Asked(), a, device, False)))(x, i)
         return traced.pop()
 
-    assert not _expand._waits(Asked(), len(states), (x, i), None, False) and not trace("cpu") and not asked
+    assert not _expand._waits(Asked(), (x, i), None, False) and not trace("cpu") and not asked
     assert trace(None) == ("cuda" in devices()) == bool(asked)
 
 

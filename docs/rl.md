@@ -345,10 +345,10 @@ row is invalid (a task id outside the table, bits its instance has no slot for, 
 is written then); successor rows past the total are zero. Bit 2 (value 4), set with bit 1, says that a successor of a
 numeric table has a value that is not an int32 (i32 storage), which makes the batch invalid; a call that waits raises
 `OverflowError` for it. The result holds only `capacity`, unless the table's expansion needs the host (instances
-expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words, suites
-of several domains, batches beyond one chunk of views), which waits as without `status` and returns the usual keys
-(`total` among them): then rows past the total keep what the destination held, and an invalid row raises `ValueError`
-instead of setting bit 1.
+expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words,
+[numeric conditions or effects without a numeric value](cuda.md) in one instance, suites of several domains, batches
+beyond one chunk of views), which waits as without `status` and returns the usual keys (`total` among them): then rows
+past the total keep what the destination held, and an invalid row raises `ValueError` instead of setting bit 1.
 A table of several numeric instances, mixed widths included, expands in one batch, as a classical table does.
 The optional `row_count=` is a contiguous int32 or uint32 CUDA array `[1]`, read as an unsigned count clamped to
 `N`. Only that prefix is expanded or validated; offsets past it repeat the live total. This needs `status=` and an
@@ -535,9 +535,11 @@ call is traced.
 
 On a CUDA device an expansion waits for nothing and XLA may record it in its command buffers, unless the table needs
 the host: `expand_unsupported(table, N)` says why (numeric state rows of more than 64 words, several instances with
-schemas that the CPU expands, a batch above one chunk of the device's scratch, a suite of several domains), and `""`
-where the call does not wait. An expansion with a reason runs all the same, as a call that reads the number of
-successors back every time.
+schemas that the CPU expands, an instance with numeric conditions or effects and no numeric value, a batch above one
+chunk of the device's scratch, a suite of several domains), and `""` where the call does not wait. An expansion with a
+reason runs all the same, as a call that reads the number of successors back every time. `expand_unsupported` answers
+for rows of the table's width; state rows with more atom words than the table wait where, with the numeric values, they
+are wider than 64 words.
 A trace does not know where JAX will run it, so it holds for the CPU and for CUDA, whatever JAX's default device is.
 Where JAX has a CUDA device, the trace uploads the table there to ask for the reason; `device="cpu"` leaves that out for
 a function that runs on the CPU only.

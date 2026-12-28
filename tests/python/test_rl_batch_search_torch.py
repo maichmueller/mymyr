@@ -10,8 +10,8 @@ import pytest
 
 from mymyr import encoding, rl
 from conftest import no_host_waits
-from test_rl_batch_search import (blocks_table, gains_encoder, load, padded_by_a_larger_instance, task_from_strings,
-                                  travel, wide)
+from test_rl_batch_search import (blocks_table, gains_encoder, load, padded_by_a_larger_instance, past_int32,
+                                  task_from_strings, travel, wide)
 from test_rl_table import gpu_device
 import numeric_levels_task
 
@@ -822,15 +822,6 @@ def test_numeric_tables_step_without_a_wait_and_capture(name, algorithm, scores)
     with no_host_waits():
         captured.replay()
     assert results_of(search, captured.run(**moved)) == want
-
-
-def past_int32():
-    """An action that increases a value of the largest int32, and a goal that no int32 state meets."""
-    domain = """(define (domain overflow) (:requirements :strips :numeric-fluents) (:predicates (p)) (:functions (x))
-      (:action inc :parameters () :precondition (and) :effect (and (increase (x) 1))))"""
-    problem = ("(define (problem o) (:domain overflow) (:init (= (x) 2147483647)) "
-               "(:goal (and (>= (x) 2147483648))))")
-    return task_from_strings(domain, problem)
 
 
 def test_a_value_past_int32_fails_the_search():

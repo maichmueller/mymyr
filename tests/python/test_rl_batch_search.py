@@ -237,6 +237,15 @@ TRAVEL = """(define (domain travel) (:requirements :strips :action-costs)
     :effect (and (charged ?a) (increase (total-cost) {charge}))))"""
 
 
+def past_int32():
+    """An action that increases a value of the largest int32, and a goal that no int32 state meets."""
+    domain = """(define (domain overflow) (:requirements :strips :numeric-fluents) (:predicates (p)) (:functions (x))
+      (:action inc :parameters () :precondition (and) :effect (and (increase (x) 1))))"""
+    problem = ("(define (problem o) (:domain overflow) (:init (= (x) 2147483647)) "
+               "(:goal (and (>= (x) 2147483648))))")
+    return task_from_strings(domain, problem)
+
+
 def travel(side=4, charge="1", seed=5):
     """A grid of places with three actions between neighbours at different costs, and charging at places."""
     rng = random.Random(seed)

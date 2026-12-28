@@ -358,8 +358,9 @@ public:
     [[nodiscard]] i64 handle() const noexcept { return m_handle; }
     [[nodiscard]] const Successors& entry() const noexcept { return *m_entry; }
 
-    /// Why an expansion of `rows` states on CUDA device `ordinal` needs the host (empty: it does not).
-    [[nodiscard]] std::string async_unsupported(u64 rows, int ordinal, bool witness)
+    /// Why an expansion of `rows` states of `words` atom words (0: the table's) on CUDA device `ordinal` needs the
+    /// host (empty: it does not).
+    [[nodiscard]] std::string async_unsupported(u64 rows, int ordinal, bool witness, u32 words)
     {
         if (ordinal < 0)
             throw nb::value_error("mymyr: device must be a CUDA device index (>= 0)");
@@ -369,10 +370,11 @@ public:
         options.witness_pruning = witness;
         const auto d = m_entry->device(ordinal);
         const Successors::Lease x(*d);
-        return x->async_unsupported(rows, options);
+        return x->async_unsupported(rows, options, words);
 #else
         (void)rows;
         (void)witness;
+        (void)words;
         throw nb::value_error("mymyr: this mymyr was built without the CUDA backend; use device=None (the CPU)");
 #endif
     }
@@ -2570,8 +2572,9 @@ void bind_rl_jax(nb::module_& parent)
         .def_prop_ro("captured_calls", [](const PyExpander& x) { return x.entry().captured_calls.load(); },
                      "Those of cuda_calls that XLA traced into command buffers.")
         .def("async_unsupported", &PyExpander::async_unsupported, "rows"_a, "device"_a, nb::kw_only(),
-             "witness_pruning"_a = false,
-             "Why an expansion of `rows` states on CUDA device `device` waits for the device (empty: it does not).");
+             "witness_pruning"_a = false, "words"_a = 0,
+             "Why an expansion of `rows` states of `words` atom words (0: the table's) on CUDA device `device` waits "
+             "for the device (empty: it does not).");
 
     m.def("ffi_types", &ffi_types,
           "The state types of the stateful targets as (name, platform, registration) for jax.ffi.register_ffi_type.");

@@ -178,6 +178,81 @@ def test_capacity_invalid_rows_task_ids_and_live_rows(instances):
 
 
 @pytest.mark.parametrize("instances", ["one", "different"])
+def test_an_expansion_of_no_rows_leaves_no_successor_row(instances):
+    gpu()
+    table = table_of("levels", "f64", instances)
+    rows = np.zeros((0, table.words + table.numeric_words), np.uint64)
+    out = dict(succ=torch.full((6, rows.shape[1]), 7, dtype=torch.int64, device="cuda"),
+               offsets=torch.full((1,), 9, dtype=torch.int32, device="cuda"),
+               status=torch.full((1,), 9, dtype=torch.int32, device="cuda"))
+    with no_host_waits(first=True):
+        rl.expand_into(table, cuda(rows), cuda(np.zeros(0, np.int32)), **out, stream=torch.cuda.current_stream())
+    assert int(out["status"].item()) == 0 and int(out["offsets"].item()) == 0
+    assert not out["succ"].any()
+
+
+@pytest.mark.parametrize("platform", ["cpu", "gpu"])
+def test_rows_with_more_atom_words_than_the_table(platform):
+    """Rows that with the numeric values are wider than the numeric kernels hold: the expansion waits for the host and
+    equals the host's, also when a jitted function is traced with them."""
+    jax = pytest.importorskip("jax")
+    import mymyr.rl.jax as rj
+
+    if platform == "gpu":
+        gpu()
+    device = jax.devices(platform)[0]
+    table = numeric_levels_task.table((40, 2), "f64")
+    rows, ids = rows_of(table)
+    W = table.words
+    wide = np.concatenate([rows[:, :W], np.zeros((len(rows), 30), np.uint64), rows[:, W:]], axis=1)
+    want = rl.expand(table, rows, ids, hashes=True)
+    total = int(want.total)
+    x = jax.device_put(wide.view(np.uint32).reshape(len(wide), -1), device)
+    i = jax.device_put(ids, device)
+    got = jax.jit(lambda s, t: rj.expand_flat(table, s, t, capacity=total + 3, hashes=True))(x, i)
+    assert int(got.status[0]) == 0
+    np.testing.assert_array_equal(np.asarray(got.offsets), want.offsets)
+    for name, expect in (("schema", want.schema), ("parent", want.parent), ("binding", want.binding)):
+        np.testing.assert_array_equal(np.asarray(getattr(got, name))[:total], expect, err_msg=name)
+    succ = np.ascontiguousarray(np.asarray(got.succ)[:total]).view(np.uint64).reshape(total, -1)
+    np.testing.assert_array_equal(succ[:, :W], want.succ[:, :W])
+    np.testing.assert_array_equal(succ[:, succ.shape[1] - table.numeric_words :], want.succ[:, W:])
+    assert not succ[:, W : succ.shape[1] - table.numeric_words].any()
+    np.testing.assert_array_equal(np.asarray(got.succ_hash)[:total],
+                                  np.ascontiguousarray(want.succ_hash).view(np.uint32).reshape(-1, 2))
+
+
+def slotless_table():
+    """Two instances of one domain, the second without an object of the type that carries the function: numeric effects
+    and no numeric value."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    domain = mymyr.Domain.from_string(
+        "(define (domain d) (:requirements :strips :typing :numeric-fluents) (:types a b) (:predicates (p ?x - a))"
+        " (:functions (g ?y - b))"
+        " (:action fill :parameters (?y - b) :precondition (and) :effect (and (increase (g ?y) 1)))"
+        " (:action mark :parameters (?x - a) :precondition (and) :effect (p ?x)))")
+    problem = "(define (problem p) (:domain d) (:objects {}) (:init {}) (:goal (p a1)))"
+    return rl.TaskTable([mymyr.Task(domain.instantiate_string(problem.format(objects, init)))
+                         for objects, init in (("a1 a2 - a b1 - b", "(= (g b1) 0)"), ("a1 a2 a3 - a", ""))])
+
+
+def test_an_instance_without_numeric_values_is_named_as_the_reason_to_wait():
+    gpu()
+    pytest.importorskip("jax")
+    import mymyr.rl.jax as rj
+
+    table = slotless_table()
+    assert [t.numeric_slots for t in table.tasks] == [1, 0]
+    rows, ids = rows_of(table)
+    compare(table, rows, ids, waits=True)
+    why = rj.expand_unsupported(table, len(rows), device="cuda")
+    assert "instance 1: numeric conditions or effects without numeric state values" in why
+    alone = rj.expand_unsupported(table.tasks[1], len(rows), device="cuda")
+    assert "numeric conditions or effects without numeric state values" in alone
+
+
+@pytest.mark.parametrize("instances", ["one", "different"])
 def test_a_captured_expansion_replays_with_other_rows(instances):
     gpu()
     table = table_of("levels", "f64", instances)

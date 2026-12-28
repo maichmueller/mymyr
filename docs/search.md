@@ -1038,7 +1038,7 @@ assert again.plans() == result.plans()
 | `reset` | yes: it checks its inputs on the host |
 | `running`, and `run` every `check_every` steps | yes: it reads how many searches run |
 | `result().plans()`, `result().check()` | yes |
-| `step` over a table whose expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words) | yes, in every step |
+| `step` over a table whose expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words, an instance with numeric conditions or effects and no numeric value) | yes, in every step |
 | `step` with more `parents` than one pass of the expansion takes | yes, in every step |
 | `capture` | yes: a CUDA graph capture begins with an idle device |
 
@@ -1146,7 +1146,7 @@ step waits for nothing:
 | `run` without `max_steps` | XLA reads in every iteration whether searches still run |
 | eager `running`, and eager `run` with an observation encoder | yes: they read the control words |
 | `result().plans()`, `result().check()` | yes |
-| `step` over a table whose expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words) | yes, in every step |
+| `step` over a table whose expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words, an instance with numeric conditions or effects and no numeric value) | yes, in every step |
 
 The default `parents` is cut to what one pass of the expansion takes. A larger `parents=` is kept: every step then waits
 for the number of successors, outside command buffers. `pool=` is for the CPU.
@@ -1231,5 +1231,6 @@ must be concrete. Arrays of a GPU and traced values are not read, and a start th
 NumPy `task_ids` are always checked (`ValueError`); NumPy states and goals are checked when no input is such an array.
 
 Tables with numeric fluents, one instance or several, are stepped like classical ones. A table whose expansion needs
-the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words) is stepped with a
-wait for the device in each step, and `capture` is refused for it.
+the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words, an instance with
+[numeric conditions or effects and no numeric value](cuda.md)) is stepped with a wait for the device in each step, and
+`capture` is refused for it.

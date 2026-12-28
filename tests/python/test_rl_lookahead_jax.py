@@ -9,6 +9,7 @@ import pytest
 from mymyr import encoding, rl
 from conftest import ROOT, no_host_waits
 from test_rl_batch_search_jax import DEVICES, device_of, halves
+from test_rl_batch_search import past_int32
 from test_rl_lookahead import load, mymyr, starts_of
 from test_rl_lookahead_torch import TASKS, rows_of
 
@@ -83,6 +84,16 @@ def test_tree_inputs_encode_like_the_horizons(device, mode):
     small = trees.tree(8)
     assert (np.asarray(small["nodes"]["count"]) == -1).all()
     assert small["nodes"]["state"].shape == (4, 8, 2 * table.words) and small["edges"]["src"].shape == (4, 7)
+
+
+@pytest.mark.parametrize("jitted", [False, True])
+def test_a_value_past_int32_fails_the_lookahead(jitted):
+    device = device_of("cuda")
+    look = rj.IwLookahead(rl.as_table(past_int32()), searches=3, max_nodes=10, device=device)
+    trees = (jax.jit(look.__call__) if jitted else look)()
+    assert np.all(np.asarray(trees.status) == rl.BatchSearchResult.FAILED)
+    with pytest.raises(OverflowError, match="not an int32"):
+        trees.check()
 
 
 @pytest.mark.parametrize("device", DEVICES)

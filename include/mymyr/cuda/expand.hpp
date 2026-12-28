@@ -22,7 +22,8 @@
 //     parents' and the successors' derived atoms are closed on the device (the evaluator of the device environment and
 //     encoder); the successors' goal flags read their derived words. A numeric table runs the numeric kernels in this
 //     mode (numeric_kernels.hpp; mixed widths included): the rows are converted to [atom words | one double per slot of
-//     the widest instance], each by its instance's slots, and the successors converted back;
+//     the widest instance], each by its instance's slots, and the successors converted back. An instance with numeric
+//     conditions or effects and no slot is beyond the device's kernels (ChunkGenerator::unsupported);
 //   - PerInstance: otherwise each instance's rows are gathered and expanded apart by the single-instance path (below),
 //     and the results are scattered back into batch order (one synchronization per instance in count() and write()).
 // A table of one instance (Single) runs the single-instance path: the task's kernels, conditional effects and axioms on
@@ -136,7 +137,8 @@ public:
     void write(rl::Expansion& out, const RowMap& map);
 
     /// Why expand_async() of a batch of `rows` rows of `words` atom words (0: the table's) would need the host (empty:
-    /// it does not): an instance the kernels cannot run, instances expanded apart (PerInstance), numeric rows wider
+    /// it does not): an instance the kernels cannot run, instances expanded apart (PerInstance; both with the instance's
+    /// ChunkGenerator::unsupported text or what else detail::multi_unsupported names), numeric rows wider
     /// than the numeric kernels hold, CPU-fallback schemas, axioms on the CPU or atoms without a slot (atoms='lazy'),
     /// or more rows than one chunk of views holds.
     [[nodiscard]] std::string async_unsupported(u64 rows, const rl::ExpandOptions& options = {}, u32 words = 0) const;

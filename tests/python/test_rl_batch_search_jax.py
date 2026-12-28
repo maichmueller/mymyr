@@ -15,7 +15,8 @@ import pytest
 
 from mymyr import encoding, rl
 from conftest import no_host_waits
-from test_rl_batch_search import blocks_table, gains_encoder, load, padded_by_a_larger_instance, task_from_strings
+from test_rl_batch_search import (blocks_table, gains_encoder, load, padded_by_a_larger_instance, past_int32,
+                                  task_from_strings)
 import numeric_levels_task
 
 jax = pytest.importorskip("jax")
@@ -764,6 +765,20 @@ def test_numeric_tables_step_without_a_wait(name, algorithm, scores):
     with no_host_waits():
         result = search.result(to_end(many(one(state))))
     assert_results(want, result, search)
+
+
+@pytest.mark.parametrize("jitted", [False, True])
+def test_a_value_past_int32_fails_the_search(jitted):
+    device = device_of("cuda")
+    table = rl.as_table(past_int32())
+    search = rj.BatchSearch(table, "beam", device=device, searches=3, width=2, max_states=20)
+    assert not search._waits
+    run = functools.partial(search.run, fn=hashed)
+    state = (jax.jit(run) if jitted else run)(search.init(ids(3, len(table))))
+    result = search.result(state)
+    assert np.all(np.asarray(result.status) == rl.BatchSearchResult.FAILED)
+    with pytest.raises(OverflowError, match="not an int32"):
+        result.check()
 
 
 @pytest.mark.parametrize("scores", ["action", "policy"])
