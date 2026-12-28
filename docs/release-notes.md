@@ -35,6 +35,11 @@ the library as it is.
   `CpuEnvPool` takes `rl::Labels`. [`mymyr.rl.jax`](rl.md#action-masks-and-label-steps-in-jax) has the action masks
   `applicable_schemas`, `applicable_objects` and `is_applicable` under `jit`, `vmap` and `scan`, on the CPU and on CUDA.
 
+### What is fixed
+
+- The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path
+  lengths in them; steps flagged such indices `invalid`.
+
 ## 0.5.0
 
 ### What is new

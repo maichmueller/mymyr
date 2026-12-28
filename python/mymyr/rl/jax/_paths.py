@@ -47,7 +47,10 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
             index = _actions(index)
         if isinstance(length, np.ndarray):
             length = np.clip(length, 0, T).astype(np.int32)
-        length = jnp.clip(jnp.asarray(length), 0, T).astype(jnp.int32)
+        length = jnp.asarray(length)
+        if length.dtype.itemsize < 4:
+            length = length.astype(jnp.int32)  # (clipped in a narrower dtype, T could wrap)
+        length = jnp.clip(length, 0, T).astype(jnp.int32)
         if next_task_ids is not None:
             next_task_ids = env._checked(next_task_ids, "next_task_ids")
         factors = jnp.asarray(np.array([factor(gamma, k) for k in range(T)], np.float32))

@@ -29,7 +29,9 @@ def int32_labels(array: Any, name: str) -> np.ndarray:
     if a.dtype.kind not in "iu" and a.size:
         raise TypeError(f"mymyr: '{name}' must hold integers, not {a.dtype}")
     if a.dtype != np.int32:
-        a = np.where((a >= -(2**31)) & (a < 2**31), a, -1).astype(np.int32)
+        out = a.astype(np.int32)
+        out[(a < -(2**31)) | (a >= 2**31)] = -1  # (marked afterwards: an unsigned dtype has no -1)
+        a = out
     return np.ascontiguousarray(a, np.int32)
 
 

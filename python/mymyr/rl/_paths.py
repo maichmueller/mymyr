@@ -98,7 +98,8 @@ def pool_paths(rows: int, label_width: Optional[int], schema: Any, binding: Any,
     names = ("index", "length") if label_width is None else ("schema", "binding", "length")
     arrays = {"index": index, "length": length, "schema": schema, "binding": binding}
     if any(on_device(arrays[name]) for name in names):
-        listed = " and ".join(f"'{name}'" for name in names)
+        *others, last = (f"'{name}'" for name in names)
+        listed = f"{', '.join(others)} and {last}"
         raise TypeError(f"mymyr: {call}: {listed} must be host arrays")
     for name in names:
         arrays[name] = None if arrays[name] is None else host_array(arrays[name], name)

@@ -203,6 +203,8 @@ def _actions(action: Any, name: Optional[str] = None) -> Any:
     if isinstance(action, np.ndarray):
         outside = (action < 0) | (action > np.iinfo(np.int32).max)
         return jnp.asarray(np.where(outside, -1, action.astype(np.int64)).astype(np.int32))
+    if action.dtype.itemsize < 4:
+        action = action.astype(jnp.int32)  # (compared in a narrower dtype, the int32 maximum would wrap)
     outside = (action < 0) | (action > jnp.iinfo(jnp.int32).max)
     return jnp.where(outside, jnp.int32(-1), action.astype(jnp.int32))
 

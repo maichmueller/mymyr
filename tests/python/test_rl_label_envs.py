@@ -18,6 +18,7 @@ import pytest
 import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, assert_same, no_host_waits, text_task
+from test_rl_evaluate import walks
 from test_rl_inputs import table as rollout_table  # noqa: F401
 
 # the fields of a step that the three environments report under one name
@@ -63,7 +64,9 @@ def numeric_task():
 
 def tables(name, n=12):
     """The table of a case and the instance of each of n environments."""
-    if name in ("suite", "sampled"):
+    if name.startswith("walks"):
+        table = walks()  # one instance starts in its goal, one in a dead end, the others are a few steps from the goal
+    elif name in ("suite", "sampled"):
         table = rl.TaskSuite.group([text_task("gripper__prob05"), text_task("blocks__probBLOCKS-8-0")])
     else:
         table = rl.TaskTable([numeric_task() if name == "numeric" else text_task(name)])
@@ -201,15 +204,19 @@ def walk_options(autoreset):
 
 
 @pytest.mark.parametrize("autoreset", [False, True])
-@pytest.mark.parametrize("name", ["gripper__prob05", "logistics00__probLOGISTICS-6-1", "suite", "sampled", "numeric"])
+@pytest.mark.parametrize("name", ["gripper__prob05", "logistics00__probLOGISTICS-6-1", "suite", "sampled", "numeric",
+                                  "walks", "walks-stuck"])
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_one_walk_one_result(backend, name, autoreset):
     """A label-mode environment against an index-mode CpuEnvPool on the same walk, field by field, byte for byte.
-    "sampled": the autoresets draw their instances."""
+    "sampled": the autoresets draw their instances. "walks": goals and dead ends are reached; "walks-stuck": the dead
+    ends do not end their episodes."""
     table, ids = tables(name)
     options = walk_options(autoreset)
     if name == "sampled":
         options["sampler"] = "uniform"
+    if name == "walks-stuck":
+        options["dead_end_terminal"] = False
     if backend.endswith("cuda") and name in HOST_ONLY:
         make(backend.replace("cuda", "cpu"), table, ids, actions="label", **options)  # (skips without the framework)
         with pytest.raises(ValueError, match="^mymyr: device env: label actions run on the device's fast path only"):
@@ -221,12 +228,11 @@ def test_one_walk_one_result(backend, name, autoreset):
     assert np.array_equal(got["count"], (now["count"] > 0).astype(np.int32))
     for name_ in ("states", "task_ids", "steps", "at_goal"):
         assert got[name_].tobytes() == now[name_].tobytes(), name_
-    previous, seen = None, dict(invalid=0, terminated=0, truncated=0, moved=0)
+    previous, seen = None, dict(invalid=0, truncated=0, moved=0, goal=0, terminated=0, dead_end=0, stuck=0)
     states, task_ids = now["states"], now["task_ids"]
     for t in range(24):
         labels, index = choose(table, states, task_ids, previous, t)
-        next_ids = None if name == "sampled" else (1 - task_ids if len(table) > 1 and t % 2 else task_ids).astype(
-            np.int32)
+        next_ids = None if name == "sampled" else ((task_ids + t % 2) % len(table)).astype(np.int32)
         want = reference.step(index, next_ids)
         got = env.step(labels, next_ids)
         want["count"] = (want["count"] > 0).astype(np.int32)  # label mode: whether an applicable action exists
@@ -235,10 +241,14 @@ def test_one_walk_one_result(backend, name, autoreset):
             assert got[field].dtype.itemsize == want[field].dtype.itemsize, (t, field)
             assert got[field].tobytes() == want[field].tobytes(), (t, field, got[field], want[field])
         previous, states, task_ids = labels, want["states"], want["task_ids"]
-        for key in ("invalid", "terminated", "truncated"):
+        for key in ("invalid", "truncated", "goal", "terminated"):
             seen[key] += int(want[key].sum())
         seen["moved"] += int((want["schema"] >= 0).sum())
+        seen["dead_end"] += int((want["reward"] == options["step_reward"] + options["dead_end_reward"]).sum())
+        seen["stuck"] += int((want["count"] == 0).sum())
     assert seen["invalid"] and seen["truncated"] and seen["moved"], seen
+    if name.startswith("walks"):  # (the other tables' goals are too far for this walk)
+        assert seen["goal"] and seen["terminated"] and seen["dead_end"] and seen["stuck"], seen
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -260,6 +270,90 @@ def test_illegal_labels_do_not_move(backend):
     assert got["states"].tobytes() == before.tobytes()
     assert (got["reward"] == -3.0).all() and (got["schema"] == -1).all() and (got["binding"] == -1).all()
     assert (got["count"] == 1).all() and (got["steps"] == 1).all()
+
+
+INTEGERS = (np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32, np.int64, np.uint64)
+
+
+@pytest.mark.parametrize("backend", ["pool", "jax-cpu", "jax-cuda"])  # (a BatchedEnv takes int32 tensors)
+def test_labels_of_every_integer_dtype(backend):
+    """step and step_path take labels of any integer dtype, NumPy or JAX arrays, as they take int32 ones; an unsigned or
+    wider value beyond int32 names nothing, also where its low 32 bits would."""
+    table, ids = tables("blocks__probBLOCKS-8-0", 3)
+    env = make(backend, table, ids, actions="label", sampler=None, autoreset=False)
+    start = env.state()["states"]
+    exp = expansion(table, start, ids)
+    first = np.asarray(exp.offsets, np.int64)[:-1]
+    schema = np.asarray(exp.schema)[first].astype(np.int64)
+    binding = np.maximum(np.asarray(exp.binding)[first], 0).astype(np.int64)  # (columns past the arity are not read)
+    reached = np.asarray(exp.succ)[first]
+    frameworks = [np.asarray]
+    if backend != "pool":
+        jax, _ = jax_of(backend.split("-")[1])
+        frameworks.append(jax.numpy.asarray)
+
+    def one_step(labels):
+        if backend == "pool":
+            env.env.reset(task_ids=ids)
+            batch = env.env.step(actions=labels)
+            return batch.states, batch.invalid
+        _, _, _, _, _, info = env.env.step(5, env.now, labels, final=True)
+        return info["final_states"], info["invalid"]
+
+    def one_path(labels, length, T):
+        paths = [a.reshape((3, 1) + a.shape[1:]).repeat(T, 1) for a in labels]
+        if backend == "pool":
+            env.env.reset(task_ids=ids)
+            path = env.env.step_path(*paths, None, length, final=True)
+        else:
+            _, path = env.env.step_path(env.now, *paths, None, length, final=True)
+        return path.final_states, path.invalid, path.steps
+
+    for array in frameworks:
+        for dtype in INTEGERS:
+            if array is not np.asarray and np.dtype(dtype).itemsize == 8:  # JAX has none without x64
+                continue
+            labels = (array(schema.astype(dtype)), array(binding.astype(dtype)))
+            states, invalid = one_step(labels)
+            assert not host(invalid).any(), dtype
+            assert normal("states", states).tobytes() == normal("states", reached).tobytes(), dtype
+            # (a length in the labels' dtype, on paths longer than int8 reaches)
+            states, invalid, steps = one_path(labels, array(np.ones(3, dtype)), 130)
+            assert not host(invalid).any() and (host(steps) == 1).all(), dtype
+            assert normal("states", states).tobytes() == normal("states", reached).tobytes(), dtype
+    beyond = [schema.astype(np.uint32) + np.uint32(2**31), schema.astype(np.uint64) + np.uint64(2**32),
+              schema + 2**32]
+    for schemas in beyond:
+        states, invalid = one_step((schemas, binding))
+        assert host(invalid).all(), schemas
+        assert normal("states", states).tobytes() == start.tobytes()
+        assert host(one_path((schemas, binding), np.ones(3, np.int32), 1)[1]).all(), schemas
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_jax_indices_of_narrow_dtypes(dev):
+    """Successor indices in int8 or int16 JAX arrays are the indices they hold."""
+    jax, rj = jax_of(dev)
+    env = rj.Env(text_task("blocks__probBLOCKS-8-0"), device=dev, sampler=None)
+    state, _ = env.reset(0, 3)
+    want = env.step(0, state, np.zeros(3, np.int32))
+    for dtype in (np.int8, np.uint8, np.int16, np.uint16):
+        for step in (env.step, jax.jit(env.step)):
+            got = step(0, state, jax.numpy.asarray(np.zeros(3, dtype)))
+            assert not np.asarray(got[5]["invalid"]).any(), dtype
+            np.testing.assert_array_equal(np.asarray(got[0].states), np.asarray(want[0].states))
+
+
+def test_pool_names_the_host_arrays_of_a_path():
+    """The refusal of a device array lists the arrays that step_path reads."""
+    class OnDevice:
+        is_cuda = True
+
+    for mode, listed in (("label", "'schema', 'binding' and 'length'"), ("index", "'index' and 'length'")):
+        pool = rl.CpuEnvPool(text_task("blocks__probBLOCKS-8-0"), 2, actions=mode)
+        pool.reset()
+        with pytest.raises(TypeError, match=f"^mymyr: CpuEnvPool.step_path: {listed} must be host arrays"):
+            pool.step_path(OnDevice(), OnDevice(), OnDevice(), OnDevice())
 
 
 def test_pool_refusals():
