@@ -1242,7 +1242,7 @@ For CUDA, upload once with `templates.to("cuda:0")` or `templates.upload(torch.c
 the sorted literal index and reject templates above the variable limit. Warm matching on the capture stream before
 capture and retain uploaded templates and graph buffers through the last replay. Outputs, counts and status remain
 on the device; there is no host synchronization. `mymyr::match_first` on a registered template handle has a fake for
-`torch.compile` and `torch.export`. There is no JAX form.
+`torch.compile` and `torch.export`. [JAX arrays](#lifted-matching-and-relabelling-in-jax) have their own form.
 
 ```python needs-torch skip-if-no-cuda
 import torch
@@ -1322,7 +1322,7 @@ CUDA uses uploaded templates and fixed scratch determined by T, N, S, V and the 
 warm relabelling on the capture stream, and retain templates and graph buffers through the last replay. All counts
 and flags stay on the device. Host calls can partition matching and scans with `pool=rl.ThreadPool(...)`.
 `rl::her_relabel_lifted(MatchTemplates, HerLiftedBatch, HerLiftedConfig, ThreadPool*)` and
-`cuda::launch_her_relabel_lifted` accept caller-owned outputs and scratch. There is no JAX form.
+`cuda::launch_her_relabel_lifted` accept caller-owned outputs and scratch.
 
 For torch compilation, register templates once and call `mymyr.rl.torch.her_relabel_lifted(handle, states, done,
 task_ids, prev_states, max_segments, ...)`. Eager calls run the implementation directly; compilation uses
@@ -1355,6 +1355,32 @@ replay_rewards.index_copy_(0, positions, result.reward.reshape(-1))
 replay_valid.index_copy_(0, positions, live.reshape(-1))
 assert replay_valid.cpu().tolist() == [True, False, True]
 unregister(carry_handle)
+```
+
+### Lifted matching and relabelling in JAX
+
+`rl.match_first` and `rl.her_relabel_lifted` of JAX arrays are `mymyr.rl.jax.match_first` and
+`mymyr.rl.jax.her_relabel_lifted`: the same matcher and relabelling as XLA FFI calls, on the CPU and on CUDA, with the
+same results, under `jax.jit`, `jax.vmap` and `lax.scan`. Pass the host templates: a call uploads them once per device,
+and a call after that waits for nothing. Rows are uint32 `[..., 2 RW]`, the halves of their words with the low half
+first, as environments and rollouts hold them; derived words and the goal masks of the results are halves too
+(`goal_pos` uint32 `[N, S, 2W]`), and `status` is an int32 scalar. There is no `status=` or `pool=`: JAX arrays are not
+written, and `mymyr.rl.jax`'s functions take `threads=` for the CPU. The capacities (`capacity`, `max_segments`),
+`words`, `max_generated`, `max_steps` and the rewards are static arguments of a compiled function.
+
+```python needs-jax
+import jax
+import mymyr.rl.jax
+
+match = jax.jit(lambda rows: rl.match_first(rows, None, match_templates, first=True))
+traced = match(match_rows.view(np.uint32))
+assert traced.found.tolist() == matched.found.tolist() and traced.binding.tolist() == matched.binding.tolist()
+
+relabel = jax.jit(lambda states, previous: rl.her_relabel_lifted(states, her_done, None, carry_templates,
+                                                                 prev_states=previous, max_segments=2))
+relabelled = relabel(her_states.view(np.uint32), her_prev.view(np.uint32))
+assert relabelled.segment.tolist() == h.segment.tolist()
+assert np.array_equal(np.asarray(relabelled.goal_pos).view(np.uint64), h.goal_pos)
 ```
 
 ## Instance sampling and curricula

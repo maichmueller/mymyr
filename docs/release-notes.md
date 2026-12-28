@@ -42,6 +42,8 @@ the library as it is.
   schema and objects, checked and applied without an expansion, with `step_path`, rollouts and `evaluate`; the C++
   `CpuEnvPool` takes `rl::Labels`. [`mymyr.rl.jax`](rl.md#action-masks-and-label-steps-in-jax) has the action masks
   `applicable_schemas`, `applicable_objects` and `is_applicable` under `jit`, `vmap` and `scan`, on the CPU and on CUDA.
+- [`rl.match_first` and `rl.her_relabel_lifted`](rl.md#lifted-matching-and-relabelling-in-jax) take JAX arrays, under
+  `jit`, `vmap` and `scan`, on the CPU and on CUDA, with the results of the NumPy and torch calls.
 
 ### What is fixed
 

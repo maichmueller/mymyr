@@ -70,6 +70,14 @@ class DeviceGoalTemplates:
         return self if device == self.device else self.host.to(device)
 
 
+def _jax_keywords(call, status, pool):
+    """ValueError for the keywords that a call on JAX arrays does not take."""
+    if status is not None:
+        raise ValueError(f"mymyr: {call}: JAX arrays cannot be written: leave status= out and read the result's status")
+    if pool is not None:
+        raise ValueError(f"mymyr: {call}: pool= is for NumPy and torch arrays: call mymyr.rl.jax.{call} with threads=")
+
+
 def upload(host, stream=None):
     import torch
 
@@ -83,6 +91,7 @@ def upload(host, stream=None):
 
 
 def _match(rows, task_ids, templates, first, derived, capacity, status=None, pool=None, max_steps=100_000_000):
+    """:func:`match_first` of NumPy and torch arrays."""
     if max_steps is None:
         max_steps = 2**64 - 1
     else:
@@ -90,8 +99,6 @@ def _match(rows, task_ids, templates, first, derived, capacity, status=None, poo
         if not 0 <= max_steps < 2**63:
             raise ValueError("mymyr: match_first max_steps must be None or in [0, 2**63)")
     fw = _framework(rows)
-    if fw not in ("numpy", "torch"):
-        raise TypeError("mymyr: match_first supports NumPy and torch arrays")
     _arrays(task_ids=task_ids, derived=derived, status=status)
     if rows.ndim != 2:
         raise ValueError("mymyr: match_first rows must have shape [N, RW]")
@@ -159,7 +166,10 @@ def match_first(rows: Any, task_ids: Any, templates: Any, *, first: bool = False
     With first=True, stop at the first matching template and return found/template [N], binding [N,V]. Otherwise
     slot j holds instance-local template j, padded to capacity (default templates.capacity); returned template ids
     are global packed ids. Count includes truncated successes; status is cleared each call. No device counts are
-    read on the host. CUDA uses uploaded templates and captures after warm-up. No JAX form is provided.
+    read on the host. CUDA uses uploaded templates and captures after warm-up.
+
+    JAX arrays run :func:`mymyr.rl.jax.match_first` (rows as uint32 halves; no status= or pool=), with the same results
+    on the CPU and on CUDA under jit, vmap and scan.
 
     Search is exponential in the worst case. max_steps bounds the work per row and template in steps, each a
     32-object candidate tile scan over the template's literals and their tuples or a binding trial (None: no bound).
@@ -169,4 +179,9 @@ def match_first(rows: Any, task_ids: Any, templates: Any, *, first: bool = False
     Exhaustion sets status bit 3 (value 8) and leaves that template unmatched; other templates are still searched,
     so counts and first=True then describe only completed searches. Retry with a larger budget to resolve them.
     """
+    if _framework(rows) == "jax":
+        _jax_keywords("match_first", status, pool)
+        from mymyr.rl.jax._lifted import match_first as traced
+
+        return traced(rows, task_ids, templates, first=first, derived=derived, capacity=capacity, max_steps=max_steps)
     return _match(rows, task_ids, templates, first, derived, capacity, status, pool, max_steps)

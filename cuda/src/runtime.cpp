@@ -712,6 +712,14 @@ void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowCosts>& c
     costs.reset();
 }
 
+void release_completed(const ContextPtr& ctx, std::shared_ptr<const DeviceBuffer>& buffer)
+{
+    if (!buffer)
+        return;
+    CompletedRelease release(ctx);
+    buffer.reset();
+}
+
 void release_completed(const ContextPtr& ctx, std::shared_ptr<DeviceBatchSearch>& search)
 {
     if (!search)

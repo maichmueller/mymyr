@@ -5,6 +5,7 @@
 namespace mymyr::cuda
 {
 class DeviceBatchSearch;
+class DeviceBuffer;
 class DeviceMasks;
 class RowCosts;
 class RowGoals;
@@ -25,6 +26,8 @@ void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowHeuristic
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const DeviceMasks>& masks);
 /// The same for the costs of actions.
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowCosts>& costs);
+/// The same for a buffer that the calls read (packed goal templates).
+void release_completed(const ContextPtr& ctx, std::shared_ptr<const DeviceBuffer>& buffer);
 /// The same for the engine of a batch of searches.
 void release_completed(const ContextPtr& ctx, std::shared_ptr<DeviceBatchSearch>& search);
 

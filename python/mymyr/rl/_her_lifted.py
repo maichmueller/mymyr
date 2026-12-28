@@ -6,7 +6,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from mymyr._core import _rl_ops
-from ._match import DeviceGoalTemplates
+from ._match import DeviceGoalTemplates, _jax_keywords
 from ._ops import _arrays, _framework, tensor_view
 
 
@@ -49,8 +49,6 @@ def _relabel(states, done, task_ids, templates, prev_states, max_segments, max_g
              step_reward=0.0, goal_reward=1.0, words=None, derived=None, prev_derived=None, status=None,
              max_steps=100_000_000, pool=None):
     fw = _framework(states)
-    if fw not in ("numpy", "torch"):
-        raise TypeError("mymyr: her_relabel_lifted supports NumPy and torch arrays")
     _arrays(done=done, task_ids=task_ids, prev_states=prev_states, derived=derived, prev_derived=prev_derived, status=status)
     if states.ndim != 3:
         raise ValueError("mymyr: her_relabel_lifted states must have shape [T,N,RW]")
@@ -143,7 +141,17 @@ def her_relabel_lifted(states: Any, done: Any, task_ids: Any, templates: Any, *,
     skips that template; later templates may match. Outputs then describe only completed searches. Status is cleared
     each call. NumPy and torch CPU/CUDA give identical results. Upload templates and warm the capture stream before
     CUDA graph capture; all scratch sizes are fixed by the input shapes. No device result is read on the host.
-    A host pool may partition matching and scans. JAX is not supported.
+    A host pool may partition matching and scans.
+
+    JAX arrays run :func:`mymyr.rl.jax.her_relabel_lifted` (rows and goal masks as uint32 halves; no status= or pool=),
+    with the same results on the CPU and on CUDA under jit, vmap and scan.
     """
+    if _framework(states) == "jax":
+        _jax_keywords("her_relabel_lifted", status, pool)
+        from mymyr.rl.jax._lifted import her_relabel_lifted as traced
+
+        return traced(states, done, task_ids, templates, prev_states=prev_states, max_segments=max_segments,
+                      max_generated=max_generated, step_reward=step_reward, goal_reward=goal_reward, words=words,
+                      derived=derived, prev_derived=prev_derived, max_steps=max_steps)
     return _relabel(states, done, task_ids, templates, prev_states, max_segments, max_generated,
                     step_reward, goal_reward, words, derived, prev_derived, status, max_steps, pool)

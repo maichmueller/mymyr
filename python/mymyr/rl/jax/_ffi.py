@@ -30,7 +30,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_rows_jax, _rl_search_jax
+from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_lifted_jax, _rl_rows_jax, _rl_search_jax
 
 __all__ = ["register", "registered", "TARGETS"]
 
@@ -51,6 +51,8 @@ TARGETS = (
     "mymyr_row_heuristic",
     "mymyr_action_masks",
     "mymyr_action_masks_sync",
+    "mymyr_match_first",
+    "mymyr_her_relabel_lifted",
     "mymyr_encode_flat",
     "mymyr_encode_flat_v2",
     "mymyr_wl_refine",
@@ -73,7 +75,7 @@ def register() -> None:
     with _lock:
         if _done:
             return
-        modules = (_rl_jax, _rl_rows_jax, _rl_search_jax, _encoding_jax, _encoding_wl)
+        modules = (_rl_jax, _rl_rows_jax, _rl_lifted_jax, _rl_search_jax, _encoding_jax, _encoding_wl)
         targets = [target for module in modules for target in module.ffi_targets()]
         if not targets:
             raise RuntimeError(

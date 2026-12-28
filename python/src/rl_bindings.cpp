@@ -2983,7 +2983,7 @@ void bind_rl(nb::module_& parent)
 
     // --- lifted goal templates
     nb::class_<PyGoalTemplates>(
-        m, "GoalTemplates",
+        m, "GoalTemplates", nb::is_weak_referenceable(),
         "Lifted goal templates per instance (rl.lifted_goal_templates, GoalTemplates.from_conditions): conjunctions of "
         "lifted literals, largest first, packed into flat arrays (arrays()). Immutable and picklable.")
         .def_static(
