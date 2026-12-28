@@ -35,6 +35,7 @@ The primitive is :func:`expand`: a batch of states ``[N, W]`` in, the flat CSR e
     exp.succ_hash # [M] native state hashes, with hashes=True (uint32 pairs for JAX)
     exp.noop      # [M] bitwise parent equality, with noops=True or drop_noops=True
     exp.index     # [M] positions in each parent's full successor order, with drop_noops=True
+    exp.cost      # [M] float32 cost of each action, the environments' step cost, with costs=True (action_costs)
     exp.generated # pre-drop successor count; capacity bounds this count
     exp.pad(k)    # the padded [N, k] view: succ [N, k, W], schema, binding, index, mask, count (count > k = overflow);
                   #   exp.pad() sizes k to the next power of two at or above the largest count; expand(..., k=k)
@@ -118,7 +119,8 @@ Environments: :mod:`mymyr.rl.torch` (needs torch) has batched planning environme
 RNG of the random policy; :mod:`mymyr.rl.jax` the functional JAX environment; :class:`CpuEnvPool` EnvPool-style
 asynchronous environments on the CPU (send / recv from any number of Python threads). They continue from saved states:
 ``snapshot`` and ``restore`` branch and go back within a program (:class:`EnvSnapshot` for the pool), ``state_dict`` and
-``load_state_dict`` make checkpoints. An observation encoder reads arrays beside the states, the inputs of a relation
+``load_state_dict`` make checkpoints. ``step_path`` of these environments plays a path of actions that a lookahead chose
+and sums up its steps (:class:`PathStep`). An observation encoder reads arrays beside the states, the inputs of a relation
 definition and the state before each row, which the environments keep (:class:`PreviousObservation`,
 :class:`TransitionRecorder`, :class:`ExternalInput`; :class:`HostInputs` for the pool); :func:`encode_inputs` gives the
 keywords with which ``encode`` takes them for stored rows.
@@ -147,6 +149,9 @@ Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its insta
 :func:`num_unsatisfied_goals` (its goal count, how many parts of that goal do not hold) and :func:`row_status` (why a
 row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none
 of them waits, except for goals over axioms that only the host can evaluate.
+
+Costs of actions: :func:`action_costs` gives the step cost of each action of an expansion, or of one that a policy chose,
+and ``expand(..., costs=True)`` those of its rows.
 
 Heuristics of rows: :class:`RowHeuristic` values the rows of many instances at once with the delete-relaxation
 heuristics of :class:`mymyr.search.Heuristic` (``max``, ``add``, ``ff``, ``set_additive``, ``h2``), ``goal_count`` or
@@ -200,6 +205,7 @@ from mymyr.rl._inputs import (
     encode_inputs,
 )
 from mymyr.rl._actions import ActionRows
+from mymyr.rl._paths import PathStep
 from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
 from mymyr.rl._evaluate import Evaluation, PoolObservation, evaluate
 from mymyr.rl._heuristic import HeuristicValues, RowHeuristic
@@ -207,6 +213,7 @@ from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, s
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
 from mymyr.rl._rows import (
+    action_costs,
     TableLike,
     goal_masks,
     initial_states,
@@ -263,6 +270,7 @@ __all__ = [
     "InstanceSampler",
     "PaddedExpansion",
     "Outcome",
+    "PathStep",
     "PaddedSegments",
     "PoolBatch",
     "PoolObservation",
@@ -270,6 +278,7 @@ __all__ = [
     "TaskTable",
     "ThreadPool",
     "applicable_objects",
+    "action_costs",
     "applicable_schemas",
     "is_applicable",
     "as_table",

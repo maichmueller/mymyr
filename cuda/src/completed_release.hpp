@@ -4,6 +4,7 @@
 
 namespace mymyr::cuda
 {
+class RowCosts;
 class RowGoals;
 class RowHeuristics;
 class SuiteExpander;
@@ -18,6 +19,8 @@ void release_completed(std::unique_ptr<SuiteExpander>& expander, const Event& re
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowGoals>& goals);
 /// The same for the heuristics of rows.
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowHeuristics>& heuristics);
+/// The same for the costs of actions.
+void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowCosts>& costs);
 
 /// Whether buffer destruction on this thread can bypass the original allocation streams.
 [[nodiscard]] bool completed_release_active() noexcept;

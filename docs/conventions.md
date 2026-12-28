@@ -98,6 +98,12 @@ of each row. The functions of `mymyr.rl` that make a value of each row follow th
 | `rl.object_offsets` | no objects |
 | `rl.task_domains` | -1 |
 | `rl.RowHeuristic` | NaN (and the status) |
+| `rl.action_costs` | 0 for padding, NaN for an invalid action |
+
+`rl.action_costs` makes a value of each action and has two markers. A state with task id -1, like a schema or a parent
+of -1, is padding: no action, whose cost is 0. An action that its instance does not have, a parent past the states and a
+task id outside the table raise `ValueError` in host memory and cost NaN on a GPU and in a traced function
+([costs of expanded actions](rl.md#costs-of-expanded-actions)).
 
 `rl.row_status` gives 0 for a row that has a value, else the sum of the bits that say why it has none:
 

@@ -36,9 +36,21 @@
 #include <variant>
 #include <vector>
 
+namespace mymyr::rl
+{
+class StepCosts;
+}
+
 namespace mymyr::python
 {
 namespace nb = nanobind;
+
+/// The step costs of a table argument of the RL entry points (rl::StepCosts), made on first use under the mutex.
+struct StepCostsCache
+{
+    std::mutex mutex;
+    std::shared_ptr<const rl::StepCosts> costs;
+};
 
 struct NameIndex
 {
@@ -104,6 +116,7 @@ public:
     /// first use under cuda_mutex; released with the task.
     std::mutex cuda_mutex;
     std::shared_ptr<void> cuda;
+    StepCostsCache step_costs;
     /// The encoding context of the task's table with the default options (the literal helpers of mymyr.encoding that
     /// take a task), created on first use under encoding_mutex; released with the task.
     std::mutex encoding_mutex;

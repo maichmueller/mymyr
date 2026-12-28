@@ -311,8 +311,9 @@ public:
     /// Prepares a mask row, reusing the view and axiom closure when its contents match the last prepared mask row.
     void prepare_masks(StateView s);
     /// The successor of the prepared state `s` under `a` into out, without preparing s again (many labels of one
-    /// state); false, leaving out unspecified, if `a` is malformed or not applicable in s.
-    [[nodiscard]] bool apply_prepared(StateView s, const ActionLabel& a, StateBuilder& out);
+    /// state); false, leaving out and delta unspecified, if `a` is malformed or not applicable in s. With `delta`, the
+    /// action's Delta (valid until the next call on this object).
+    [[nodiscard]] bool apply_prepared(StateView s, const ActionLabel& a, StateBuilder& out, Delta* delta = nullptr);
 
     /// Effects of the binding currently in engine().bind() for `schema` (preconditions are not checked). Numeric tasks:
     /// `ok` is false when the numeric effects break the applicability rules (the delta is then incomplete).

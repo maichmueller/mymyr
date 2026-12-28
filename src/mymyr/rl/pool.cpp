@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -953,6 +954,116 @@ PoolBatch CpuEnvPool::recv_ticket(u64 ticket)
 PoolBatch CpuEnvPool::step(const u32* env_ids, u64 n, Actions actions, const i32* next_task_ids)
 {
     return recv_ticket(send(env_ids, n, actions, next_task_ids));
+}
+
+PoolPath CpuEnvPool::step_path(const u32* env_ids, u64 n, const i64* index, u64 T, const i64* length, double gamma,
+                               const i32* next_task_ids, bool final, const std::function<void(PoolBatch&&)>& each)
+{
+    Impl& I = *m_impl;
+    const std::vector<u32> ids = I.env_list(env_ids, n);
+    const u64 B = ids.size();
+    I.env.suite()->check_task_ids(next_task_ids, B);
+    const bool costs = I.env.config().costs;
+    PoolPath out;
+    out.steps.assign(B, 0);
+    PoolBatch& path = out.path;
+    path = I.take_spare();
+    {
+        std::lock_guard lock(I.mu);
+        I.check_envs(ids, env_ids == nullptr, "step_path");
+        // the rows are wide enough for the instances the steps are taken in and those of the next tasks
+        size_batch(path, B, I.batch_words(ids.data(), B, next_task_ids, true), I.NN, I.L, I.goals, costs, true);
+        for (u64 p = 0; p < B; ++p)
+            I.observe(ids[p], path, p);
+    }
+    // what a row without a step reports
+    std::fill(path.reward.begin(), path.reward.end(), 0.0f);
+    std::fill(path.cost.begin(), path.cost.end(), 0.0f);
+    std::fill(path.terminated.begin(), path.terminated.end(), u8{0});
+    std::fill(path.truncated.begin(), path.truncated.end(), u8{0});
+    std::fill(path.goal.begin(), path.goal.end(), u8{0});
+    std::fill(path.invalid.begin(), path.invalid.end(), u8{0});
+    std::fill(path.outcome.begin(), path.outcome.end(), u8{0});
+    path.final_task_ids = path.task_ids;
+    path.final_steps = path.steps;
+    path.final_return = path.episode_return;
+    if (costs)
+        path.final_cost = path.episode_cost;
+    if (final)
+        path.final_states = path.states;
+
+    std::vector<u8> over(B, 0);  // the path has ended
+    std::vector<u64> rows;       // the rows of a step, and their envs, actions and next task ids
+    std::vector<u32> moving;
+    std::vector<i64> actions;
+    std::vector<i32> next;
+    for (u64 k = 0; k < T; ++k)
+    {
+        rows.clear();
+        moving.clear();
+        actions.clear();
+        next.clear();
+        for (u64 p = 0; p < B; ++p)
+            if (!over[p] && static_cast<i64>(k) < length[p])
+            {
+                rows.push_back(p);
+                moving.push_back(ids[p]);
+                actions.push_back(index[p * T + k]);
+                if (next_task_ids)
+                    next.push_back(next_task_ids[p]);
+            }
+        if (rows.empty())
+            break;  // no row starts to move again
+        PoolBatch b = step(moving.data(), moving.size(), Actions{.v64 = actions.data()},
+                           next_task_ids ? next.data() : nullptr);
+        const f32 factor = static_cast<f32>(std::pow(gamma, static_cast<double>(k)));
+        for (u64 j = 0; j < rows.size(); ++j)
+        {
+            const u64 p = rows[j];
+            ++out.steps[p];
+            path.reward[p] += factor * b.reward[j];
+            path.terminated[p] = b.terminated[j];
+            path.truncated[p] = b.truncated[j];
+            path.goal[p] = b.goal[j];
+            path.invalid[p] = b.invalid[j];
+            over[p] = b.terminated[j] | b.truncated[j] | b.invalid[j];
+            path.outcome[p] = b.outcome[j];
+            path.final_task_ids[p] = b.final_task_ids[j];
+            path.final_steps[p] = b.final_steps[j];
+            path.final_return[p] = b.final_return[j];
+            if (costs)
+            {
+                path.cost[p] += b.cost[j];
+                path.final_cost[p] = b.final_cost[j];
+            }
+            if (final)
+            {
+                // (the words past the instance's are zero in both)
+                const u64* from = b.final_states.data() + j * b.row_words();
+                u64* to = path.final_states.data() + p * path.row_words();
+                const u32 w = std::min(b.words, path.words);
+                std::copy_n(from, w, to);
+                std::fill(to + w, to + path.words, u64{0});
+                std::copy_n(from + b.words, I.NN, to + path.words);
+            }
+        }
+        if (each)
+            each(std::move(b));
+        else
+            recycle(std::move(b));
+    }
+
+    PoolBatch& seen = out.observation;
+    seen = I.take_spare();
+    std::lock_guard lock(I.mu);
+    I.check_envs(ids, env_ids == nullptr, "step_path");
+    // both batches as wide as the wider one, as a step's states and final_states
+    const u32 W = std::max(path.words, I.batch_words(ids.data(), B, nullptr, true));
+    widen(path, W);
+    size_batch(seen, B, W, I.NN, I.L, I.goals, costs, false);
+    for (u64 p = 0; p < B; ++p)
+        I.observe_start(ids[p], seen, p);
+    return out;
 }
 
 void CpuEnvPool::recycle(PoolBatch&& batch) { m_impl->put_spare(std::move(batch)); }

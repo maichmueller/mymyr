@@ -36,6 +36,7 @@
 #include "mymyr/rl/task_suite.hpp"
 #include "mymyr/rl/task_table.hpp"
 
+#include <functional>
 #include <memory>
 #include <new>
 #include <span>
@@ -119,6 +120,18 @@ struct PoolBatch
     PoolArray<f32> cost, final_cost;           // [B] with costs, else empty
 
     [[nodiscard]] u32 row_words() const noexcept { return words + numeric_words; }
+};
+
+/// The result of CpuEnvPool::step_path: B rows in the order of its env ids.
+struct PoolPath
+{
+    /// The paths summed up, as a step batch: reward the discounted sum of the steps' rewards and cost the sum of their
+    /// costs; terminated, truncated, goal, invalid, final_states (final only) and the episode records (outcome,
+    /// final_task_ids, final_steps, final_return, final_cost) of the last step a row made. A row that made none reports
+    /// false, outcome 0, its current state and its running episode's record. states and the other fields are not set.
+    PoolBatch path;
+    PoolArray<i32> steps;   // [B]: the steps each row made
+    PoolBatch observation;  // the envs after their paths, as a reset returns them
 };
 
 /// The state of environments of a pool, column by column: caller-owned arrays of `rows` entries, which save() writes
@@ -218,6 +231,15 @@ public:
     PoolBatch recv_ticket(u64 ticket);
     /// send + recv_ticket.
     PoolBatch step(const u32* env_ids, u64 n, Actions actions, const i32* next_task_ids);
+    /// Steps envs `env_ids` [n] (null: every env) along paths of actions: row p takes actions index[p * T + k] for
+    /// k < min(length[p], T), each step a step() of the envs whose paths go on, and stops after the step that ends its
+    /// episode or got an inapplicable action. The reward of step k counts gamma^k times. `next_task_ids` [n]: as in
+    /// send. `final`: with the reached states. An env without a step keeps its state. Throws, before any step, for an
+    /// unknown or repeated env id, one with a step in flight or a next task id outside the suite. The envs must not be
+    /// used by other calls while this one runs. `each`: takes the batch of every step after it (of the envs whose paths
+    /// go on).
+    PoolPath step_path(const u32* env_ids, u64 n, const i64* index, u64 T, const i64* length, double gamma,
+                       const i32* next_task_ids, bool final, const std::function<void(PoolBatch&&)>& each = {});
     /// Hands a batch back once its arrays are no longer needed: later calls fill their results into its arrays instead
     /// of allocating fresh ones (optional; it saves the allocations and the page faults of new arrays). Thread-safe.
     void recycle(PoolBatch&& batch);

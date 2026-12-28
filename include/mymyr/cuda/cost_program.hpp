@@ -142,4 +142,16 @@ MYMYR_HD f64 evaluate(const Program& p, u32 i, u32 s, const u32* binding)
     }
     return add(0.0, st[0]);
 }
+
+/// The cost of a step by action (schema, binding) of (global) instance k, as the environments report it (rl::StepCosts):
+/// by the program of its domain (domain_of[k], null: 0) at its number there (local_of[k], null: k); 0 for a schema that
+/// the domain does not have, such as -1 (no action).
+MYMYR_HD f32 step_at(const Program* programs, const u32* domain_of, const u32* local_of, u32 k, u32 schema,
+                     const u32* binding)
+{
+    const Program& program = programs[domain_of ? domain_of[k] : 0u];
+    if (schema >= program.num_schemas)
+        return 0.0f;
+    return static_cast<f32>(evaluate(program, local_of ? local_of[k] : k, schema, binding));
+}
 }  // namespace mymyr::cuda::costs

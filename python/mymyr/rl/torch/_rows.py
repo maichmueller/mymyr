@@ -14,6 +14,8 @@ functions of :mod:`mymyr.rl` run on CUDA tensors and in compiled code.
 - ``mymyr::row_heuristic(heuristic, states, task_ids, goal_pos, goal_neg)``: the values of the rows under a
   :class:`mymyr.rl.RowHeuristic` (float32 [N], NaN for a row without a value) and their status (uint8 [N]), with the
   arguments of the goal ops; ``heuristic`` is the handle (:func:`register`) of the heuristic's native object.
+- ``mymyr::action_costs(table, states, schema, binding, task_ids, parent)``: the costs of actions that start in the rows
+  (float32, in the shape of ``schema``), :func:`mymyr.rl.action_costs`.
 
 ``task_ids`` is int32 or int64 [N] on the device of the result. On the CPU the ops are the host functions: a task id -1
 is a padding row, whose values are 0 (-1 for a domain and for a goal count, NaN for numeric values), and other invalid
@@ -33,10 +35,10 @@ from mymyr._core import _rl_rows
 from mymyr._tables import device_tables
 
 from .._rows import (COUNT, DOMAINS, GOAL_NEG, GOAL_POS, HOLDS, INITIAL_STATES, NUMERIC_SLOTS, OBJECTS, STATUS,
-                     WORDS)
+                     WORDS, _action_shapes, _host_action_costs)
 from ._ops import _op, _ordinary_state, _ordinary_tensors, _stream, lookup, register
 
-__all__ = ["instance_rows", "is_goal", "num_unsatisfied_goals", "numeric_values", "row_heuristic", "row_status"]
+__all__ = ["action_costs", "instance_rows", "is_goal", "num_unsatisfied_goals", "numeric_values", "row_heuristic", "row_status"]
 
 # what a call over the goals of rows gives (HOLDS, COUNT, STATUS)
 _GOAL_CALLS = ("is_goal", "num_unsatisfied_goals", "row_status")
@@ -301,6 +303,85 @@ def row_status(table: int, states: Tensor, task_ids: Optional[Tensor] = None, go
 
 
 GOAL_OPS = (is_goal, num_unsatisfied_goals, row_status)
+
+
+def _check_actions(table: Any, states: Tensor, schema: Tensor, binding: Tensor, task_ids: Optional[Tensor],
+                   parent: Optional[Tensor]) -> None:
+    """Raises for arguments of a call over actions with the wrong types, shapes and devices."""
+    info = _rl_rows.row_info(table)
+    if states.dtype != torch.int64 or states.ndim != 2 or states.shape[1] < info.numeric_words:
+        raise ValueError(f"mymyr: action_costs: the states must be an int64 tensor [N, W + {info.numeric_words}] of atom "
+                         f"words and the table's numeric words, not {states.dtype} {list(states.shape)}")
+    if task_ids is not None:
+        _task_ids(task_ids, states.shape[0], states.device)
+    elif info.instances > 1 and states.shape[0]:
+        raise ValueError(f"mymyr: action_costs: a batch over {info.instances} instances needs task ids")
+    for name, x in (("schema", schema), ("binding", binding), ("parent", parent)):
+        if x is None:
+            continue
+        if not isinstance(x, Tensor) or x.dtype not in (torch.int32, torch.int64):
+            raise TypeError(f"mymyr: action_costs: '{name}' must be an int32 tensor")
+        if x.device != states.device:
+            raise ValueError(f"mymyr: action_costs: '{name}' must be on the device of the states, {states.device}, not "
+                             f"on {x.device}")
+    _action_shapes(tuple(schema.shape), tuple(binding.shape), None if parent is None else tuple(parent.shape))
+    if parent is None and schema.shape[0] != states.shape[0]:
+        raise ValueError(f"mymyr: action_costs: without parent=, the actions have one row per state, not "
+                         f"{schema.shape[0]} for {states.shape[0]} states")
+
+
+def costs_of(table: Any, states: Tensor, schema: Tensor, binding: Tensor, task_ids: Optional[Tensor],
+             parent: Optional[Tensor]) -> Tensor:
+    """``mymyr::action_costs`` of the table itself."""
+    if not states.is_cuda:
+        return _host_action_costs(table, states, schema, binding, task_ids, parent)
+    from mymyr._core import _cuda
+
+    _check_actions(table, states, schema, binding, task_ids, parent)
+    out = torch.empty(schema.shape, dtype=torch.float32, device=states.device)
+    count = out.numel()
+    if not count:
+        return out
+
+    def int32(x: Optional[Tensor]) -> Optional[Tensor]:
+        if x is None:
+            return None
+        return (x.clamp(-1, 0x7FFFFFFF).to(torch.int32) if x.dtype == torch.int64 else x).contiguous()
+
+    states = states.contiguous()
+    if task_ids is not None:
+        if task_ids.dtype == torch.int64:
+            task_ids = task_ids.clamp(-1, _rl_rows.row_info(table).instances)
+        task_ids = task_ids.to(torch.int32).contiguous()
+    schema, binding, parent = int32(schema), int32(binding), int32(parent)
+    given = (0 if t is None else t.data_ptr() for t in (states, task_ids, parent, schema, binding))
+    _cuda._action_costs_ptrs(table, states.device.index, _stream(states), states.shape[0], states.shape[1], *given,
+                             count, binding.shape[-1], out.data_ptr())
+    return out
+
+
+@_op("mymyr::action_costs", mutates_args=())
+def action_costs(table: int, states: Tensor, schema: Tensor, binding: Tensor, task_ids: Optional[Tensor] = None,
+                 parent: Optional[Tensor] = None) -> Tensor:
+    """The costs of actions (see the module docstring)."""
+    return costs_of(lookup(table), states, schema, binding, task_ids, parent)
+
+
+@action_costs.register_fake
+def _(table: int, states: Tensor, schema: Tensor, binding: Tensor, task_ids: Optional[Tensor] = None,
+      parent: Optional[Tensor] = None) -> Tensor:
+    _check_actions(lookup(table), states, schema, binding, task_ids, parent)
+    return states.new_empty(schema.shape, dtype=torch.float32)
+
+
+@action_costs.register_vmap
+def _(info: Any, in_dims: tuple, table: int, states: Tensor, schema: Tensor, binding: Tensor,
+      task_ids: Optional[Tensor] = None, parent: Optional[Tensor] = None) -> tuple[Tensor, int]:
+    arrays = (states, schema, binding, task_ids, parent)
+    dims = (*in_dims[1:], None, None)[:5]
+    calls = [action_costs(table, *(x if x is None or d is None else x.select(d, i) for x, d in zip(arrays, dims)))
+             for i in range(info.batch_size)]
+    return torch.stack(calls), 0
 
 
 def heuristic_on_device(native: Any, states: Tensor, task_ids: Optional[Tensor], goal_pos: Optional[Tensor],

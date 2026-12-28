@@ -365,11 +365,13 @@ Delta Successors::apply_with_delta(StateView s, const ActionLabel& a, StateBuild
     return write_successor(s, a.schema.v, out);
 }
 
-bool Successors::apply_prepared(StateView s, const ActionLabel& a, StateBuilder& out)
+bool Successors::apply_prepared(StateView s, const ActionLabel& a, StateBuilder& out, Delta* delta)
 {
     if (!bind_label(a) || !applicable_bound(a.schema.v) || !collect(m_schemas[a.schema.v]))
         return false;
-    (void) write_successor(s, a.schema.v, out);
+    const Delta d = write_successor(s, a.schema.v, out);
+    if (delta)
+        *delta = d;
     return true;
 }
 

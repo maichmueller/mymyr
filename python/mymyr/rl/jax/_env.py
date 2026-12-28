@@ -12,11 +12,13 @@ from mymyr._core import _rl, _rl_jax
 from mymyr._waits import host_wait, read_scope
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array
+from mymyr.rl._paths import PathStep
 from mymyr.rl._sampling import (InstanceSampler, _env_range, _host_weights, _instance_sampler, _num_instances,
                                 _real_jax, _sample)
 
 from . import _ffi, _state
 from ._expand import FlatExpansion, PaddedExpansion, _arrays_in, expand, expand_flat
+from ._paths import step_path
 from ._rollout import Rollout, rollout
 
 __all__ = ["Env", "EnvState", "Observation", "SuiteObservation", "key_seed"]
@@ -855,13 +857,38 @@ class Env:
         with self._reading("Env.step", key, state, action, next_task_ids, instance_thresholds, inputs):
             return self._step(key, state, action, next_task_ids, instance_thresholds, inputs, final)
 
+    def step_path(
+        self, state: EnvState, schema: Any, binding: Any, index: Any, length: Any, *, gamma: float = 1.0,
+        next_task_ids: Optional[Any] = None, instance_thresholds: Optional[Any] = None, final: bool = False,
+    ) -> tuple[EnvState, PathStep]:
+        """Steps along a path of actions: ``(state, path)``, where environment i has taken ``min(length[i], T)`` steps
+        with the successor indices ``index[i, k]`` (int [N, T], as the actions of :meth:`step`; ``length`` int [N],
+        negative counts as 0). Each step is a step as :meth:`step` makes it, with its counters, costs, visited table and
+        input providers. An environment stops after the step that ends its episode (autoreset happens in that step) or
+        got an inapplicable action (``invalid``); the rest of its path is not played. The rows of an environment whose
+        path is over, or empty, are those of ``state``. ``schema`` and ``binding`` are the labels of the paths, which this
+        environment does not read (None, or those of a lookahead).
+
+        ``path`` is a :class:`mymyr.rl.PathStep` of arrays: ``reward`` is the sum of ``gamma^k`` times the
+        reward of step k, ``steps`` the steps made; ``final=True`` (a Python bool) retains the reached states before any
+        autoreset. ``next_task_ids`` and ``instance_thresholds``: as for :meth:`step`; ``gamma`` is a Python number.
+        No observation is encoded: :meth:`observation` gives the one after the paths. The actions are given, so no key
+        is needed.
+
+        It makes T steps of all N environments, whatever the lengths, so it costs as much as T steps and T copies of
+        the state. It waits for nothing that a step does not wait for, and runs under ``jit``, ``vmap`` and
+        ``lax.scan``; inside a trace its steps are themselves a ``lax.scan``."""
+        with self._reading("Env.step_path", state, index, length, next_task_ids, instance_thresholds):
+            return step_path(self, state, index, length, gamma, next_task_ids, instance_thresholds, final)
+
     def _step(self, key: Any, state: EnvState, action: Any, next_task_ids: Any, instance_thresholds: Any, inputs: Any,
-              final: bool, encode: bool = True, encode_final: bool = True) -> tuple:
-        """:meth:`step`, whose observations have encodings with ``encode`` and ``encode_final``."""
+              final: bool, encode: bool = True, encode_final: bool = True, observe: bool = True) -> tuple:
+        """:meth:`step`, whose observations have encodings with ``encode`` and ``encode_final``; ``observe=False`` makes
+        none (None instead of the observation) and no arrays of the providers' final observation."""
         self._one_of(instance_thresholds, next_task_ids, "next_task_ids")
         n = state.states.shape[:-1]
         final = bool(final)
-        final_views = final and self.native.autoreset  # the providers' arrays of the final observations
+        final_views = final and observe and self.native.autoreset  # the providers' arrays of the final observations
         with self._dev():
             seed = jnp.broadcast_to(key_seed(key), (*n, 2))
             act = jnp.zeros((0,), jnp.int32) if action is None else _actions(action)
@@ -899,10 +926,10 @@ class Env:
             if seen is not None:
                 final_inputs = self._input_arrays(provided, inputs, seen)
             s = s._replace(inputs=provided)
-        obs = self._observed(s, inputs, encode)
-        if final and self._inputs is not None:
+        obs = self._observed(s, inputs, encode) if observe else None
+        if final and observe and self._inputs is not None:
             info["final_inputs"] = final_inputs if self.native.autoreset else obs.inputs
-        if final and encode_final and self.observation_encoders is not None:
+        if final and observe and encode_final and self.observation_encoders is not None:
             # the reached states in the instances and goals before the step (the observation without autoreset)
             info["final_obs"] = (self.encode(final_states, state.task_ids, state.goal_pos, state.goal_neg, final_inputs)
                                  if self.native.autoreset else obs.encoding)

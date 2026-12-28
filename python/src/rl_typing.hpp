@@ -43,6 +43,14 @@ struct InstanceSampler
 struct EnvSnapshot
 {
 };
+/// A mymyr.rl.PathStep.
+struct PathStep
+{
+};
+/// A mymyr.rl.HostInputs.
+struct HostInputs
+{
+};
 /// The state_dict() of an environment, to load.
 struct StateMapping
 {
@@ -107,6 +115,16 @@ template<>
 struct type_caster<mymyr::python::ann::EnvSnapshot>
 {
     static constexpr auto Name = const_name("mymyr._typing.EnvSnapshot");
+};
+template<>
+struct type_caster<mymyr::python::ann::PathStep>
+{
+    static constexpr auto Name = const_name("mymyr._typing.PathStep");
+};
+template<>
+struct type_caster<mymyr::python::ann::HostInputs>
+{
+    static constexpr auto Name = const_name("mymyr._typing.HostInputs");
 };
 template<>
 struct type_caster<mymyr::python::ann::StateMapping>

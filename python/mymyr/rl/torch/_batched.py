@@ -11,12 +11,14 @@ from torch import Tensor
 from mymyr import rl
 from mymyr._core import _rl, _rl_torch
 from mymyr._waits import as_tensor, first_upload, passive_waits, to_device, to_numpy, wait_scope
+from mymyr.rl._paths import PathStep
 from mymyr.rl._sampling import InstanceSampler, _device_weights, _env_range, _instance_sampler, _num_instances
 
 from . import _ops, _state, rng
 from ._graph import CapturedRollout, Rollout, rollout
 from ._inputs import TorchInputs
 from ._observation import ActionRows, Observer, SuiteObservation
+from ._paths import step_path
 from ._state import EnvSnapshot
 
 __all__ = ["ActionRows", "BatchedEnv", "Observation", "StepResult", "SuiteObservation"]
@@ -627,6 +629,29 @@ class BatchedEnv:
             return self._step(action, next_task_ids, final, copy)
         with wait_scope("BatchedEnv.step", "the sizes of its observations, without obs_capacities"):
             return self._step(action, next_task_ids, final, copy)
+
+    def step_path(
+        self, schema: Optional[Tensor], binding: Optional[Tensor], index: Optional[Tensor], length: Tensor, *,
+        gamma: float = 1.0, next_task_ids: Optional[Tensor] = None, final: bool = False,
+    ) -> PathStep:
+        """Steps along a path of actions: environment i takes ``min(length[i], T)`` steps with the actions
+        ``index[i, k]`` (successor indices [N, T], as for :meth:`step`) or, with ``actions="label"``, with the labels
+        ``schema[i, k]`` [N, T] and ``binding[i, k]`` [N, T, L]; the other arrays are not read and may be None.
+        ``length`` [N] (negative counts as 0). Each step is a step as :meth:`step` makes it, with its counters, costs,
+        visited table and input providers. An environment stops after the step that ends its episode (autoreset happens
+        in that step) or got an inapplicable action (``invalid``); the rest of its path is not played. An environment
+        whose path is over, or empty, keeps its whole state.
+
+        Returns a :class:`mymyr.rl.PathStep` of tensors: ``reward`` is the sum of ``gamma^k`` times the reward
+        of step k, ``steps`` the steps made; ``final=True`` retains the reached states before any autoreset.
+        ``next_task_ids`` [N]: as for :meth:`step`. No observation is encoded: :meth:`observation` gives the one after
+        the paths.
+
+        It makes T steps of all N environments and keeps a copy of their state for each, so its cost is that of T steps
+        and T :meth:`snapshot` copies, whatever the lengths (on the CPU it stops once no path goes on). It waits for
+        nothing that a step does not wait for, and on a device's fast path it captures into CUDA graphs and traces under
+        ``torch.compile``."""
+        return step_path(self, schema, binding, index, length, gamma, next_task_ids, final)
 
     def _step(self, action: Tensor | tuple[Tensor, Tensor] | None, next_task_ids: Optional[Tensor], final: bool,
               copy: bool, encode: bool = True) -> StepResult:

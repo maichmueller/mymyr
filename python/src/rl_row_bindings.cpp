@@ -11,8 +11,10 @@
 
 #include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/row_heuristic.hpp"
+#include "mymyr/rl/step_costs.hpp"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -100,6 +102,37 @@ ArrayOut row_goals(What what, const char* name, nb::handle table, nb::handle sta
     using rl::DType;
     const DType dtype = what == What::Holds ? DType::Bool : what == What::Count ? DType::I32 : DType::U8;
     return row_array(std::move(block), dtype, {static_cast<i64>(N)}, in);
+}
+
+using LabelArray = nb::ndarray<const i32, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using BindingArray = nb::ndarray<const i32, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+
+/// rl.action_costs of host states: the actions [count] as int32 NumPy arrays; `first` is the length of the first axis
+/// of the caller's array of schemas, which without parents has one entry per state.
+ArrayOut action_costs(nb::handle table, nb::handle states, LabelArray schema, BindingArray binding,
+                      nb::handle task_ids, std::optional<LabelArray> parent, u64 first)
+{
+    const SuiteRef ref = suite_of(table);
+    const std::shared_ptr<const rl::StepCosts> priced = ref.step_costs();
+    const StateBatch in = import_table_states(states, *ref.suite);
+    const TaskIds ids(task_ids, in, *ref.suite, TaskIdRange::Any);
+    const u64 N = in.view.rows, count = schema.shape(0);
+    if (!ids.ptr && ref.suite->size() > 1 && N)
+        throw nb::value_error(("mymyr: action_costs: a batch over " + std::to_string(ref.suite->size()) +
+                               " instances needs task ids")
+                                  .c_str());
+    if (!parent && first != N)
+        throw nb::value_error(("mymyr: action_costs: without parent=, the actions have one row per state, not " +
+                               std::to_string(first) + " for " + std::to_string(N) + " states")
+                                  .c_str());
+    auto block = Block::make(std::max<u64>(count, 1) * sizeof(f32));
+    {
+        const rl::ActionLabels labels{parent ? parent->data() : nullptr, schema.data(), binding.data(), count,
+                                      static_cast<u32>(binding.shape(1))};
+        nb::gil_scoped_release release;
+        priced->actions(in.view, ids.ptr, labels, reinterpret_cast<f32*>(block->data()), rl::Invalid::Throw);
+    }
+    return row_array(std::move(block), rl::DType::F32, {static_cast<i64>(count)}, in);
 }
 
 /// The arrays of the instances that instance_rows reads (mymyr/rl/_rows.py names them).
@@ -249,6 +282,8 @@ void bind_rl_rows(nb::module_& parent)
         { return row_goals(What::Status, "row_status", table, states, task_ids, goals, nb::none()); },
         "table"_a, "states"_a, "task_ids"_a.none() = nb::none(), "goals"_a.none() = nb::none(),
         "mymyr.rl.row_status of host rows.");
+    m.def("action_costs", &action_costs, "table"_a, "states"_a, "schema"_a, "binding"_a, "task_ids"_a = nb::none(),
+          "parent"_a = nb::none(), "first"_a = 0, "The costs of actions of host states (see mymyr.rl.action_costs).");
     m.def(
         "numeric_values",
         [](SuiteArg table, StatesLike states, TaskIdsArg task_ids)

@@ -31,6 +31,7 @@
 #include "mymyr/cuda/kernels.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/masks.hpp"
+#include "mymyr/cuda/row_costs.hpp"
 #include "mymyr/cuda/row_goals.hpp"
 #include "mymyr/cuda/row_heuristics.hpp"
 #include "mymyr/cuda/runtime.hpp"
@@ -657,6 +658,7 @@ struct TaskCuda
     std::optional<std::string> masks_why;  // DeviceMasks::unsupported of the suite
     std::map<const cuda::DeviceContext*, std::shared_ptr<const cuda::DeviceMasks>> masks;
     std::map<int, std::shared_ptr<const cuda::RowGoals>> goals;
+    std::map<const cuda::DeviceContext*, std::shared_ptr<const cuda::RowCosts>> costs;
 };
 
 TaskCuda& slot_cuda(std::shared_ptr<void>& slot)  // with the slot's mutex held
@@ -686,6 +688,28 @@ PyContextPtr task_context(PyTaskCore& core, nb::handle ctx, int device)
 PyContextPtr table_context(const SuiteRef& ref, nb::handle ctx, int device)
 {
     return slot_context(ref.cuda_mutex(), ref.cuda(), ctx, device);
+}
+
+/// The device costs of a table in a context, which the table keeps. The first use uploads the cost programs and waits:
+/// ValueError while s is capturing.
+std::shared_ptr<const cuda::RowCosts> table_costs(const SuiteRef& ref, const PyContextPtr& c, cudaStream_t s,
+                                                  const char* call)
+{
+    {
+        std::lock_guard lock(ref.cuda_mutex());
+        if (const auto it = slot_cuda(ref.cuda()).costs.find(c->ctx.get()); it != slot_cuda(ref.cuda()).costs.end())
+            return it->second;
+    }
+    cuda::DeviceGuard guard(c->ctx->device());
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    cuda::check(cudaStreamIsCapturing(s, &capture), "cudaStreamIsCapturing");
+    if (capture != cudaStreamCaptureStatusNone)
+        throw std::invalid_argument(std::string("mymyr: ") + call + ": the first call on a device uploads tables: make "
+                                    "one before the CUDA graph capture");
+    const std::shared_ptr<const rl::StepCosts> priced = ref.step_costs();
+    auto made = std::make_shared<const cuda::RowCosts>(c->ctx, ref.suite, priced);
+    std::lock_guard lock(ref.cuda_mutex());
+    return slot_cuda(ref.cuda()).costs.try_emplace(c->ctx.get(), std::move(made)).first->second;
 }
 
 /// An idle device expander of (suite, context), or a new one; it goes back to the idle list when the lease ends. An
@@ -826,8 +850,8 @@ struct DeviceFlat
     std::shared_ptr<cuda::DeviceBuffer> buf;
     OpStream os;
     u64 rows = 0, capacity = 0, total = 0, generated = 0;
-    u64 off_hash = 0, off_noop = 0, off_index = 0;
-    bool has_hash = false, has_noop = false, has_index = false;
+    u64 off_hash = 0, off_noop = 0, off_index = 0, off_cost = 0;
+    bool has_hash = false, has_noop = false, has_index = false, has_cost = false;
     u32 words = 0, label_width = 0, words_needed = 0, numeric_words = 0;
     u64 off_succ = 0, off_parent = 0, off_schema = 0, off_binding = 0, off_goal = 0, off_derived = 0, off_offsets = 0;
     u32 derived_words = 0;
@@ -873,7 +897,7 @@ struct DeviceFlat
 };
 
 DeviceFlat allocate_device_flat(const PyContext& c, const OpStream& os, u64 rows, u64 cap, u32 W, u32 NN, u32 L, bool goal,
-                                std::optional<u32> derived, bool hashes, bool noops, bool drop)
+                                std::optional<u32> derived, bool hashes, bool noops, bool drop, bool costs)
 {
     DeviceFlat f;
     BlockLayout lay;
@@ -899,6 +923,9 @@ DeviceFlat allocate_device_flat(const PyContext& c, const OpStream& os, u64 rows
     f.off_noop = lay.add(f.has_noop ? cap : 0, 1);
     f.off_index = lay.add(drop ? cap : 0, sizeof(i32));
     f.off_offsets = lay.add(checked_add(rows, 1, "the offsets"), sizeof(i32));
+    f.has_cost = costs;
+    if (costs)
+        f.off_cost = lay.add(cap, sizeof(f32));
     f.buf = device_output(c, lay.bytes, os);
     return f;
 }
@@ -913,7 +940,8 @@ struct DevicePadded
     u64 off_index = 0, off_mask = 0, off_count = 0, off_succ = 0, off_schema = 0, off_binding = 0, off_goal = 0, off_derived = 0;
     u32 derived_words = 0;
     bool has_goal = false, has_derived = false, overflow = false, has_hash = false, has_noop = false, has_canonical = false;
-    u64 off_hash = 0, off_noop = 0, off_canonical = 0;
+    bool has_cost = false;
+    u64 off_hash = 0, off_noop = 0, off_canonical = 0, off_cost = 0;
     Framework fw = Framework::DLPack;
     WordEncoding enc;
 
@@ -978,6 +1006,9 @@ DevicePadded make_device_padded(const SuiteRef& ref, const PyContextPtr& c, cons
     p.off_hash = lay.add(f.has_hash ? NK : 0, sizeof(u64));
     p.off_noop = lay.add(f.has_noop ? NK : 0, 1);
     p.off_canonical = lay.add(f.has_index ? NK : 0, sizeof(i32));
+    p.has_cost = f.has_cost;
+    if (f.has_cost)
+        p.off_cost = lay.add(NK, sizeof(f32));
     p.buf = device_output(*c, lay.bytes, f.os);
     auto* b = static_cast<std::byte*>(p.buf->data());
     rl::PaddedExpansion out;
@@ -1002,6 +1033,12 @@ DevicePadded make_device_padded(const SuiteRef& ref, const PyContextPtr& c, cons
         nb::gil_scoped_release release;
         ex->set_stream(f.os.s);
         ex->pad(f.view(), f.rows, out);
+        if (f.has_cost)
+        {
+            cuda::DeviceGuard g(c->ctx->device());
+            cuda::pad_costs(f.at<f32>(f.off_cost), out.index, out.mask, NK, reinterpret_cast<f32*>(b + p.off_cost),
+                            f.os.s);
+        }
     }
     p.overflow = out.overflow || f.generated > f.capacity || f.words_needed > f.words;
     return p;
@@ -1031,6 +1068,7 @@ nb::object device_expand(const ExpandArgs& a)
     const std::optional<u32> fixed_words = opt_int_arg<u32>(a.words, "words", 0);
     const std::optional<u32> k = opt_int_arg<u32>(a.k, "k", 1);
     const u32 L = tt.label_width();
+    const std::shared_ptr<const cuda::RowCosts> priced = a.costs ? table_costs(ref, c, os.s, "rl.expand") : nullptr;
     DeviceFlat f;
     {
         ExpanderLease ex(ref, c, os.s);
@@ -1044,7 +1082,8 @@ nb::object device_expand(const ExpandArgs& a)
         for (int attempt = 0;; ++attempt)
         {
             f = allocate_device_flat(*c, os, w.rows, cap, W, NN, L, a.goal,
-                                     a.derived ? std::optional<u32>(tt.derived_words()) : std::nullopt, a.hashes, a.noops, a.drop_noops);
+                                     a.derived ? std::optional<u32>(tt.derived_words()) : std::nullopt, a.hashes, a.noops, a.drop_noops,
+                                     a.costs);
             rl::Expansion x = f.view();
             ex->write(x);
             f.total = x.total;
@@ -1053,6 +1092,18 @@ nb::object device_expand(const ExpandArgs& a)
             if (x.words_needed <= W || fixed_words || attempt >= 3)
                 break;
             W = x.words_needed;
+        }
+        // an expansion that overflowed while dropping no-ops has rows without a meaning, which have no costs (NaN)
+        if (priced && a.drop_noops && f.generated > f.capacity && f.valid())
+        {
+            cuda::DeviceGuard g(c->ctx->device());
+            cuda::check(cudaMemsetAsync(f.at<f32>(f.off_cost), 0xFF, f.valid() * sizeof(f32), os.s), "cudaMemsetAsync");
+        }
+        else if (priced && f.valid())
+        {
+            const rl::Expansion x = f.view();
+            priced->run({w.data, w.rows, atom_words, w.stride, NN}, ids,
+                        {x.parent, x.schema, x.binding, f.valid(), L}, f.at<f32>(f.off_cost), os.s);
         }
     }
     PyDeviceExpansion e;
@@ -2622,6 +2673,30 @@ void bind_cuda(nb::module_& parent)
         "The values of a RowHeuristic's rows on device pointers, on `stream` (goal_words -1: the goals of the rows' "
         "instances). Invalid rows get NaN and status bits, and nothing waits.");
     m.def(
+        "_action_costs_ptrs",
+        [](SuiteArg table, int device, std::intptr_t stream, u64 rows, u32 row_words, std::uintptr_t states,
+           std::uintptr_t task_ids, std::uintptr_t parent, std::uintptr_t schema, std::uintptr_t binding, u64 count,
+           u32 width, std::uintptr_t out) {
+            const cuda::CallScope scope("rl.action_costs");
+            const SuiteRef ref = suite_of(table);
+            const u32 NN = ref.suite->numeric_words();
+            if (row_words < NN)
+                throw nb::value_error("mymyr: numeric states have no numeric block");
+            const cudaStream_t s = cuda_stream(stream);
+            const auto priced = table_costs(ref, table_context(ref, nb::none(), device), s, "rl.action_costs");
+            nb::gil_scoped_release release;
+            cuda::DeviceGuard g(device);
+            priced->run({reinterpret_cast<const u64*>(states), rows, row_words - NN, row_words, NN},
+                        reinterpret_cast<const i32*>(task_ids),
+                        {reinterpret_cast<const i32*>(parent), reinterpret_cast<const i32*>(schema),
+                         reinterpret_cast<const i32*>(binding), count, width},
+                        reinterpret_cast<f32*>(out), s);
+        },
+        "table"_a, "device"_a, "stream"_a, "rows"_a, "row_words"_a, "states"_a, "task_ids"_a, "parent"_a, "schema"_a,
+        "binding"_a, "count"_a, "width"_a, "out"_a,
+        "The costs of actions on device pointers, on `stream`: NaN for an action that the host refuses. The first call "
+        "on a device uploads the cost programs: ValueError while `stream` is capturing.");
+    m.def(
         "_row_goals_scratch",
         [](SuiteArg table, int value, int device, std::intptr_t stream, u64 rows) {
             const char* call = goals_call(value);
@@ -2773,6 +2848,11 @@ void bind_cuda(nb::module_& parent)
             if (!p.has_noop) return nb::none();
             return p.array(p.off_noop, rl::DType::Bool, {static_cast<i64>(p.rows), p.k});
         }, "[N, K] bitwise equality with the parent, false padding")
+        .def_prop_ro("cost", [](const DevicePadded& p) -> MaybeArray {
+            if (!p.has_cost)
+                return nb::none();
+            return p.array(p.off_cost, rl::DType::F32, {static_cast<i64>(p.rows), p.k});
+        }, "[N, K] float32 costs of the actions, zero padding; None without costs=True")
         .def_prop_ro("canonical", [](const DevicePadded& p) -> MaybeArray {
             if (!p.has_canonical) return nb::none();
             return p.array(p.off_canonical, rl::DType::I32, {static_cast<i64>(p.rows), p.k});
@@ -2817,6 +2897,11 @@ void bind_cuda(nb::module_& parent)
                 return nb::none();
             return e.array(e.flat.off_derived, rl::DType::U64, {static_cast<i64>(e.flat.valid()), static_cast<i64>(e.flat.derived_words)}, true);
         }, "[M, D] derived words of the successors (expand(..., derived=True))")
+        .def_prop_ro("cost", [](const PyDeviceExpansion& e) -> MaybeArray {
+            if (!e.flat.has_cost)
+                return nb::none();
+            return e.array(e.flat.off_cost, rl::DType::F32, {static_cast<i64>(e.flat.valid())});
+        }, "[M] float32 costs of the actions (expand(..., costs=True)); None without")
         .def_prop_ro("derived_words", [](const PyDeviceExpansion& e) { return e.flat.derived_words; },
                      "Derived words per row (D) of the derived array (0 if not requested).")
         .def_prop_ro("succ_hash", [](const PyDeviceExpansion& e) -> MaybeArray {

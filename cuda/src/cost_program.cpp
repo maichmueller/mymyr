@@ -6,6 +6,8 @@
 
 #include "mymyr/formalism/task_data.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
+#include "mymyr/rl/step_costs.hpp"
+#include "mymyr/rl/task_suite.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
@@ -226,6 +228,30 @@ Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
     p.values = reinterpret_cast<const f64*>(d + at_values);
     p.num_schemas = S;
     p.num_functions = F;
+    return out;
+}
+
+SuitePrograms build_suite(const ContextPtr& ctx, const rl::TaskSuite& suite, const rl::StepCosts& costs, cudaStream_t s)
+{
+    const u32 D = suite.num_domains();
+    std::vector<std::vector<const Task*>> tasks(D);
+    std::vector<std::vector<const heuristics::ActionCosts*>> priced(D);
+    for (u32 g = 0; g < suite.size(); ++g)
+    {
+        const rl::TaskSuite::Ref r = suite.ref(g);
+        tasks[r.domain].resize(std::max<usize>(tasks[r.domain].size(), r.local + 1));
+        priced[r.domain].resize(tasks[r.domain].size());
+        tasks[r.domain][r.local] = suite.task(g).get();
+        priced[r.domain][r.local] = &costs.of(g);
+    }
+    SuitePrograms out;
+    std::vector<Program> views;
+    for (u32 d = 0; d < D; ++d)
+        views.push_back(out.programs.emplace_back(build(ctx, tasks[d], priced[d], s)).view);
+    const HostWait wait("the cost programs' upload");  // (the host views go)
+    out.views = DeviceBuffer(ctx, std::max<u64>(D, 1) * sizeof(Program), s);
+    wait.copy(out.views.data(), views.data(), views.size() * sizeof(Program), cudaMemcpyHostToDevice, s);
+    wait.stream(s);
     return out;
 }
 }  // namespace mymyr::cuda::costs

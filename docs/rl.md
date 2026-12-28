@@ -225,8 +225,8 @@ such as the fake tensors `torch.compile` traces with, raises `TypeError` there, 
 over is an error; compiled code calls the custom ops in `torch.ops.mymyr` instead. The helpers that are made of torch
 operations trace as they are: `rl.popcount`, the `rl.segment_*` functions and `rl.gae`. So do `rl.visited_mask` and the
 functions of rows, `rl.is_goal`, `rl.num_unsatisfied_goals`, `rl.row_status`, `rl.initial_states`, `rl.goal_masks`,
-`rl.object_offsets`, `rl.task_domains` and `rl.numeric_values`, which call their ops, and `torch.func.vmap` maps the
-functions of rows.
+`rl.object_offsets`, `rl.task_domains`, `rl.numeric_values` and [`rl.action_costs`](#costs-of-expanded-actions), which
+call their ops, and `torch.func.vmap` maps the functions of rows.
 
 ## Action masks without an expansion
 
@@ -650,6 +650,59 @@ and of label steps are functions of the instance and the action, which the step 
 for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents, whose
 tasks take the general path; the host evaluates them there.
 
+### Costs of expanded actions
+
+`rl.expand(..., costs=True)` gives every successor the cost of its action, the step cost of the environments:
+`Expansion.cost` float32 `[M]` and, with `k=`, `padded.cost` `[N, K]` (zeros in the padding). It takes NumPy arrays,
+torch tensors and JAX arrays, on the CPU and on CUDA, and raises ValueError for an objective without step costs. Without
+`costs=True` there is no `cost`. After an overflow of an expansion with `drop_noops=True`, whose rows are unspecified,
+every entry of `cost` is NaN. On the CPU the members of `pool=` or `threads=` share the costs as they share the
+expansion.
+
+`rl.action_costs(table, states, schema, binding, task_ids, parent=...)` gives the costs of actions that you have already:
+
+- with `parent` `[M]`, the flat arrays of an expansion: action `i` starts in state `parent[i]`;
+- without it, `schema` `[N]` or `[N, K]` and `binding` `[N, L]` or `[N, K, L]`, the first axis that of the states: the
+  padded view, or the action that a policy chose in every state.
+
+```python
+expansion = rl.expand(counters, rl.initial_states(counters, np.array([0, 1])), np.array([0, 1]), costs=True, k=8)
+padded = expansion.padded
+again = rl.action_costs(counters, rl.initial_states(counters, np.array([0, 1])), padded.schema, padded.binding,
+                        np.array([0, 1]))
+assert np.array_equal(again, padded.cost)
+print(expansion.cost)  # an inc costs the counter's step, a dec 1
+```
+
+A schema or a parent of -1, which pads expansions, costs 0. `action_costs` also runs inside compiled functions: it
+traces under `torch.compile` and `jax.jit`, maps under `vmap` and captures into CUDA graphs, where `rl.expand`, which
+reads the number of successors, cannot. Take the labels of `mymyr.rl.torch.expand_flat`, `rj.expand_flat` or
+`rj.expand`, which have their own capacity:
+
+```python needs-jax
+from mymyr.rl import jax as rj
+
+
+@jax.jit
+def expansion_costs(states, ids):
+    flat = rj.expand_flat(counters, states, ids, capacity=64)
+    return rl.action_costs(counters, states, flat.schema, flat.binding, ids, parent=flat.parent)
+
+
+ids = jnp.arange(2, dtype=jnp.int32)
+print(expansion_costs(rl.initial_states(counters, ids), ids)[:8])
+```
+
+On a CUDA device the costs that do not depend on the state are one kernel, which waits for nothing; the first use of a
+table there uploads its costs. Costs that depend on the state (conditional effects on `total-cost`, costs over numeric
+fluents, a metric over them) are evaluated on the host, as in the environments: the call waits for the device, and a
+CUDA graph capture refuses it.
+
+The actions are taken to be applicable in their states, as those of an expansion are. `action_costs` raises for no
+other action, on any backend: where the cost of its schema does not depend on the state it gives the cost of the
+binding, and where it does, NaN. Ask [`rl.is_applicable`](#action-masks-without-an-expansion) which actions of a
+policy are applicable.
+
 ### Statistics per instance
 
 `EpisodeStats(num_instances)` sums up the finished episodes of every instance by their outcome: how many they were, and
@@ -782,6 +835,108 @@ assert jnp.array_equal(branching.load_state_dict(saved).states, wide_state.state
 - The [Gymnasium environments](#gymnasium) have `state_dict()` and `load_state_dict(state)`, which returns the current
   observations and infos. The state holds what the next calls depend on: the seeds, the fixed and the next instances and
   the pending resets of the autoreset mode `"next_step"`.
+
+## Stepping along a path
+
+A policy that looks ahead chooses a state several actions away. `step_path(schema, binding, index, length)` plays the
+actions up to it in every environment of a `mymyr.rl.torch.BatchedEnv`, a `CpuEnvPool` or a `mymyr.rl.jax.Env`:
+environment `i` takes `min(length[i], T)` steps with the actions `[i, 0]`, `[i, 1]`, ..., each a step as `step` makes
+it, with its counters, costs, visited table and input providers.
+
+- **The actions** are successor indices `index` `[N, T]`, numbered as for `step`, or, with `actions="label"`, the labels
+  `schema` `[N, T]` and `binding` `[N, T, L]`. The arrays that the environment does not read may be `None`.
+- **Where a path ends.** An environment stops after the step that ends its episode, in which it autoresets, or that got
+  an inapplicable action (`invalid`); the rest of its path is not played. A length of 0 or less makes no step.
+- **An environment whose path is over keeps its whole state**: rows, counters, costs, visited table, random draws and
+  recorded histories.
+
+The result is an `rl.PathStep` with a row per environment:
+
+| Field | Value |
+| --- | --- |
+| `reward` | the sum of `gamma**k` times the reward of step `k` = 0, 1, ... (`gamma=1.0` by default) |
+| `steps` | the steps made, int32: a value of the state reached counts `gamma**steps` times |
+| `terminated`, `truncated`, `goal`, `invalid` | those of the last step made; `False` without a step |
+| `final_states` | with `final=True`, the state reached, before any autoreset (else `None`) |
+| `cost` | with `costs=True`, the sum of the steps' costs (not discounted) |
+| `outcome`, `final_task_ids`, `final_steps`, `final_return`, `final_cost` | the [episode record](#episode-records) of the last step made |
+
+An episode ends at most once along a path, so `EpisodeStats.update(path)` counts it. The observation after the paths is
+`env.observation()` (JAX: `env.observation(state)`).
+
+A loop that looks ahead, chooses a path per environment and steps along it. The lookahead here walks down the successor
+with the fewest unsatisfied goals and chooses the first state on the walk with the lowest count, even one that is no
+better than the present state:
+
+```python needs-torch
+import torch
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv
+
+
+def lookahead(env, depth):
+    """Per environment the path of a greedy walk up to its best state: (index [N, depth], length [N])."""
+    states, task_ids, N = env.states, env.task_ids, env.num_envs
+    best = torch.full((N,), 2**30, dtype=torch.int32, device=env.device)  # the lowest count on the walk
+    index = torch.full((N, depth), -1, dtype=torch.int64, device=env.device)
+    length = torch.ones(N, dtype=torch.int64, device=env.device)
+    for d in range(depth):
+        expansion = rl.expand(env.table, states, task_ids)
+        count = rl.num_unsatisfied_goals(env.table, expansion.succ, task_ids[expansion.parent.long()])
+        choice = rl.segment_argmax(-count.float(), expansion.offsets)  # -1 without successors
+        index[:, d] = choice
+        value = rl.segment_take(count, expansion.offsets, choice, fill=2**30)
+        length = torch.where(value < best, d + 1, length)
+        best = torch.minimum(best, value)
+        succ = rl.segment_take(expansion.succ, expansion.offsets, choice)
+        states = torch.where(choice[:, None] >= 0, succ, states)
+    return index, length
+
+
+grippers = rl.TaskTable.from_pddl("tests/data/pddl/gripper/domain.pddl", ["tests/data/pddl/gripper/p01.pddl"])
+ahead = BatchedEnv(grippers, 8, seed=0, max_steps=50)
+stats = rl.torch.EpisodeStats(ahead.num_instances, device=ahead.device)
+for _ in range(20):
+    index, length = lookahead(ahead, 4)
+    path = ahead.step_path(None, None, index, length, gamma=0.99)
+    discount = 0.99 ** path.steps.float()  # the factor of a value of the states reached now
+    stats.update(path)
+print(stats.totals().episodes)
+```
+
+- **Cost.** `BatchedEnv` and the JAX `Env` make `T` steps of all environments and copy their state before each, whatever
+  the lengths, so the call costs as much as `T` steps and `T` snapshots (on the CPU a `BatchedEnv` stops once no path
+  goes on). Arrays of a larger `T` than needed cost time.
+- **Devices and traces.** It waits for nothing that a step does not wait for. On a device's fast path it captures into a
+  CUDA graph, also together with the lookahead and the encoding, and it traces under `torch.compile`. `gamma` is a
+  Python or NumPy number: a tensor, which would have to be read from its device, raises TypeError.
+- **JAX** returns `(state, path)` and runs under `jit`, `vmap` and `lax.scan`.
+- **`CpuEnvPool`** steps only the environments whose paths go on; `env_ids` selects environments, and `path.batch` is a
+  `PoolBatch` of their observations after the paths, as `reset` returns them. The providers of a pool are an object of
+  their own: `inputs=` takes the pool's `rl.HostInputs`, which then follows every step.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr.rl.jax import Env
+
+planning = Env(grippers, device="cpu", max_steps=50)
+state, _ = planning.reset(0, 8)
+index, length = jnp.zeros((8, 3), jnp.int32), jnp.full(8, 2)
+state, path = jax.jit(lambda s: planning.step_path(s, None, None, index, length, gamma=0.99))(state)
+assert path.steps.tolist() == [2] * 8
+```
+
+```python
+import numpy as np
+import mymyr
+from mymyr import rl
+
+grippers = rl.TaskTable.from_pddl("tests/data/pddl/gripper/domain.pddl", ["tests/data/pddl/gripper/p01.pddl"])
+pool = rl.CpuEnvPool(grippers, num_envs=8, seed=0, max_steps=50)
+path = pool.step_path(None, None, np.zeros((8, 3), np.int64), np.full(8, 2))
+print(path.reward, path.steps, path.batch.states.shape)
+```
 
 ## Revisit avoidance
 

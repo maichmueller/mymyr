@@ -7,10 +7,16 @@
 
 #include <span>
 #include <string>
+#include <vector>
 
 namespace mymyr
 {
 class Task;
+namespace rl
+{
+class StepCosts;
+class TaskSuite;
+}
 namespace heuristics
 {
 class ActionCosts;
@@ -33,4 +39,16 @@ struct Programs
 /// waits for it).
 [[nodiscard]] Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
                              std::span<const heuristics::ActionCosts* const> costs, cudaStream_t s);
+
+/// The programs of every domain of a suite and the array of their views on the device (step_at's `programs`).
+struct SuitePrograms
+{
+    std::vector<Programs> programs;  // per domain
+    DeviceBuffer views;              // [domains] Program
+};
+
+/// The programs of the suite's instances with their step costs, which must not depend on the state; the call waits for
+/// the uploads.
+[[nodiscard]] SuitePrograms build_suite(const ContextPtr& ctx, const rl::TaskSuite& suite, const rl::StepCosts& costs,
+                                        cudaStream_t s);
 }  // namespace mymyr::cuda::costs

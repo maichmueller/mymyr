@@ -15,7 +15,8 @@ of one):
   task_ids=...)``, ``step(action, next_task_ids=...)`` (``action=None``: the random policy of the counter-based RNG)
   and ``refresh()``. The device step makes no host round trip. ``snapshot()`` copies the state of the environments and
   ``restore(snapshot, index=..., mask=...)`` continues them from any of its rows (:class:`EnvSnapshot`);
-  ``state_dict()`` and ``load_state_dict()`` save them, for any device.
+  ``state_dict()`` and ``load_state_dict()`` save them, for any device. ``step_path(schema, binding, index, length)``
+  plays a path of actions per environment, the ones a lookahead chose, and sums up its steps (:class:`PathStep`).
 
 - :class:`BatchSearch`: the searches of :class:`mymyr.rl.BatchSearch` (beam search, GBFS and weighted A*, many at
   once, with one call of a model per step) with torch tensors. On a CUDA device a step waits for nothing, and
@@ -35,7 +36,8 @@ of one):
   ``applicable_schemas`` / ``applicable_objects`` / ``is_applicable`` (:mod:`mymyr.rl.torch._masks`) are the action
   masks of mymyr.rl on a table handle, with a status scalar in place of errors on a device;
   ``is_goal`` / ``num_unsatisfied_goals`` / ``row_status`` / ``numeric_values`` / ``instance_rows``
-  (:mod:`mymyr.rl.torch._rows`) are its functions of rows.
+  (:mod:`mymyr.rl.torch._rows`) are its functions of rows, and ``action_costs`` there the costs of actions
+  (:func:`mymyr.rl.action_costs`).
   These Python entry points call their implementations directly in eager mode, keeping torch's compiler modules
   unloaded. Compilation and fake or meta tensors use the registered ``torch.ops.mymyr`` ops.
   All have fake implementations: they trace under ``torch.compile`` without graph breaks
@@ -86,6 +88,7 @@ the fast path only, without host synchronization: ``fast_unsupported(table, acti
 """
 
 from mymyr._core._rl_torch import Env, fast_unsupported
+from mymyr.rl._paths import PathStep
 
 from . import rng
 from ._batched import ActionRows, BatchedEnv, Observation, StepResult, SuiteObservation
@@ -147,6 +150,7 @@ __all__ = [
     "EnvSnapshot",
     "EpisodeStats",
     "Observation",
+    "PathStep",
     "PlanningEnv",
     "Rollout",
     "StepResult",
