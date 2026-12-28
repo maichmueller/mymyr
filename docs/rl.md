@@ -2469,7 +2469,8 @@ step limit `max_steps`, one or one per instance, end an episode as in the [episo
 **Waits.** `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` take `chunk` steps at a time (32) without a
 [host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
 pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, which every call
-of `evaluate` compiles and an [`Evaluator`](#evaluating-during-training-in-jax) compiles once. Encodings without `obs_capacities` (torch) and tables whose steps wait anyway still wait in every step.
+of `evaluate` compiles and an [`Evaluator`](#evaluating-during-training-in-jax) compiles once. Encodings without
+`obs_capacities` (torch) and tables whose steps wait anyway still wait in every step.
 
 ```python needs-torch
 from pathlib import Path
