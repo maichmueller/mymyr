@@ -144,6 +144,7 @@ if(TARGET mymyr_cuda)
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_batch_search_layout.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/batch_search_layout.cu)
     target_link_libraries(mymyr_cuda_tests PRIVATE mymyr::cuda mymyr_warnings GTest::gtest_main)
+    set_target_properties(mymyr_cuda_tests PROPERTIES CUDA_STANDARD 23 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS OFF)
     target_include_directories(mymyr_cuda_tests PRIVATE ${PROJECT_SOURCE_DIR}/cuda/src)
     target_compile_definitions(mymyr_cuda_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
     gtest_discover_tests(mymyr_cuda_tests DISCOVERY_TIMEOUT 60
