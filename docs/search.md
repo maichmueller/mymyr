@@ -1147,3 +1147,80 @@ step waits for nothing:
 
 The default `parents` is cut to what one pass of the expansion takes. A larger `parents=` is kept: every step then waits
 for the number of successors, outside command buffers. `pool=` is for the CPU.
+
+## Lookaheads with IW(1)
+
+`rl.IwLookahead` runs IW(1) from many states at once and returns the trees themselves, for a policy that chooses a state
+several actions ahead ([the whole loop](rl.md#lookahead-with-iw1)). It runs on the host with NumPy arrays;
+`mymyr.rl.torch.IwLookahead` and `mymyr.rl.jax.IwLookahead` give the same trees, byte for byte, with torch tensors and
+JAX arrays on the CPU or a CUDA device.
+
+```python
+import numpy as np
+import mymyr
+from mymyr import rl, search
+
+blocks = "tests/data/pddl/blocks"
+task = mymyr.Task.from_pddl(f"{blocks}/domain.pddl", f"{blocks}/probBLOCKS-8-0.pddl")
+look = rl.IwLookahead(task, searches=8, max_nodes=100)
+trees = look()                                    # from the initial state, 8 times
+assert (trees.count > 1).all()
+
+# a tree of the lookahead is the tree of mymyr.search from the same state
+alone = search.iw(task, max_width=1, max_states=100, tree="nodes").passes[-1].tree
+assert np.array_equal(trees.parent[0, :trees.count[0]], alone.parent)
+
+path = trees.paths(trees.count - 1, max_length=16)  # the actions to the last node of every tree
+view = trees.horizon()                              # for a horizon encoder
+```
+
+**The tree.** From each start a tree of at most `max_nodes` states grows breadth first. A successor enters it if it has a
+fluent or derived atom that no state of the tree has had, one successor after the other in the order of the expansion.
+Every distinct successor of the start enters, and those without a new atom are not expanded: that is
+`search.iw(max_width=1, tree="nodes")`. `root_successors=False` filters the start's successors as all others, which is
+`search.iw_pass(1, tree="nodes")`. Goals are tested on the nodes: the instances' goals, or
+`goals=(goal_pos, goal_neg)`, masks over the fluent atoms per start. With `stop_at_goal` (the default) a tree ends once
+the nodes before its first goal node are expanded. Nodes at depth `max_depth` are not expanded.
+
+**The result.** `look(states, task_ids, goals=)` takes a state row, an instance and optionally a goal per start and
+returns `rl.IwTrees`; over a suite of several domains a tuple with the trees of each domain (`None` without a start of
+it). Per node: `states`, `parent`, `schema`, `binding`, `index` (the action's position among the parent's successors),
+`depth`, `goal` and `flags` (the bits of `search.TreeNodeFlag`); per tree: `count`, `status`, `expanded`, `generated`,
+`task_ids` and `search`, the position of its start in the call. Node ids are the order in which the nodes entered the
+tree. The `status` is one of `rl.BatchSearchResult`: `SOLVED` (a goal node was found), `EXHAUSTED`, `OUT_OF_STATES` (the
+tree is full), `UNSOLVABLE`, `FAILED` (`trees.check()` raises and says why) or `RUNNING`. The arrays of the nodes are
+views of the lookahead's memory, which its next call overwrites (JAX arrays are values).
+
+- `trees.paths(node, max_length)` gives the actions from each start to `node[i]` of its tree (-1: no move) as
+  `rl.BatchPaths`: `schema`, `binding`, `index` and `length`, the arguments of
+  [`step_path`](rl.md#stepping-along-a-path). `length` is the node's depth, also past `max_length`.
+- `trees.horizon()` (NumPy, torch) is the trees as the view of a [horizon encoder](encoding.md): graph i is tree i, its
+  node k the tree's node k, with one edge from each node's parent. On a CUDA device the edge arrays have room for
+  `max_nodes - 1` edges per tree, and `edge_offsets` says how many there are.
+- `trees.tree(most=None)` (JAX) is the same as the padded `tree` input of a horizon encoder, with room for `most` nodes
+  per tree. A tree with more nodes is invalid for the encoder (the batch's `invalid_input`).
+
+The encodings of numeric state rows are not supported: the lookahead itself takes tables with numeric fluents.
+
+**Steps and capacities.** Without `steps`, a call runs until every tree has ended. `steps=R` runs exactly `R` steps: a
+tree that has not ended then is a prefix of its full tree, with status `RUNNING`, and `steps=max_nodes` ends every tree.
+A step expands at most `parents` nodes and `successors` successor rows, shared over the trees, and at most 1024 nodes of
+one tree; these change the number of steps and nothing about the trees. All arrays are allocated by the constructor
+(`look.nbytes`).
+
+**torch.** `mymyr.rl.torch.IwLookahead(table, ..., device="cuda")` waits for nothing when `states`, `task_ids` and
+`goals` are tensors on the device (or `None`), the table is of one domain and `steps` is given; without `steps` it reads
+every few steps whether trees still run. `look.capture(states, task_ids, goals, steps=R)` is the lookahead as one CUDA
+graph that is called with new inputs of the same shapes, also over a suite of several domains, whose `task_ids` fix the
+number of starts of each domain. A graph of your own can hold a call with `steps` after one call outside of it, with the
+encoding and the network. A start that is not read on the host and whose instance is unknown, or whose state sets atoms
+that its instance does not have, has status `FAILED`.
+
+**JAX.** A call of `mymyr.rl.jax.IwLookahead` is compiled, and may be used under `jax.jit` and in a `lax.scan`; without
+`steps` it is a `lax.while_loop`, in which XLA reads in every iteration whether trees still run. `states` are uint32
+halves or NumPy uint64 rows. `jax.vmap` is refused: `searches` is the batch. Over a suite of several domains `task_ids`
+must be concrete. NumPy inputs are checked; arrays of a GPU and traced values are not read, and a start that is not valid
+has status `FAILED`.
+
+A table whose expansion needs the host (numeric fluents, CPU-fallback schemas) is stepped with a wait for the device in
+each step, and `capture` is refused for it.

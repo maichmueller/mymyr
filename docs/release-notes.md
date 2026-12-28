@@ -15,6 +15,11 @@ the library as it is.
   [`mymyr.rl.jax.BatchSearch`](search.md#searches-of-a-batch-with-jax) runs them as functions of a state with JAX
   arrays, in `lax.while_loop` and `lax.scan` and inside `jax.jit`. A policy
   [masks actions](search.md#searches-in-a-batch) with a log-probability of `-inf`: no plan contains a masked action.
+- [`rl.IwLookahead`](search.md#lookaheads-with-iw1): IW(1) from many states at once, with the trees of
+  `search.iw(max_width=1)`, node for node, the paths to chosen nodes and the trees as the input of a horizon encoder.
+  `mymyr.rl.torch.IwLookahead` and `mymyr.rl.jax.IwLookahead` give the same trees on the CPU and on CUDA, so that
+  [a lookahead, its encoding, a network and the steps along the chosen paths](rl.md#lookahead-with-iw1) run as one CUDA
+  graph or one `lax.scan`.
 - [`encode(actions=)`](encoding.md#actions) of host rows takes action labels with the successor states beside
   them (`succ`), for a definition that reads the states after the actions.
 - [`rl.RowHeuristic.perfect(table, spaces)`](heuristics.md#goal-distances-of-state-spaces): the goal distance of every

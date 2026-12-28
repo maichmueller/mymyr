@@ -2415,6 +2415,120 @@ log-probabilities over the successors of the expanded states, with the encodings
 on the CPU or on a GPU: `init`, `step`, `run` (a `lax.while_loop`, or a `lax.scan` of `max_steps` steps) and `result`,
 inside `jax.jit` too. See [`search.md`](search.md#searches-in-a-batch).
 
+## Lookahead with IW(1)
+
+`rl.IwLookahead(table, searches=B, max_nodes=N)` grows B trees at once, one from each given state, so that a policy can
+choose a state several actions ahead. A tree is that of IW(1), breadth first: a successor whose state has no atom that
+some node of the tree has not had yet is not expanded. Each tree is the one of
+`search.iw(max_width=1, tree="nodes")` from its start (`root_successors=False`: of `search.iw_pass(1)`), node for node,
+on every backend. `mymyr.rl.torch.IwLookahead` and `mymyr.rl.jax.IwLookahead` are the same with torch tensors and JAX
+arrays, on the CPU or a CUDA device, where a lookahead of a fixed number of `steps` waits for nothing. See
+[`search.md`](search.md#lookaheads-with-iw1) for the arguments and the statuses.
+
+A call returns `rl.IwTrees`, B trees of N rows with the states, the parent and the action of every node:
+
+- `trees.paths(node, T)` is the actions from each start to the node `node[i]` of its tree, the arguments of
+  [`step_path`](#stepping-along-a-path);
+- `trees.horizon()` (NumPy, torch) is the trees as the view of a [horizon encoder](encoding.md), in which graph i is tree
+  i and its node k the tree's node k; `trees.tree()` (JAX) is the `tree` input of such an encoder under `jit`.
+
+The whole loop: a lookahead from the states of the environments, the encoding of the trees, a network that scores the
+nodes, a chosen node per environment and `step_path` along the path to it. With torch it is one CUDA graph, and the
+loop that replays it waits for nothing:
+
+```python needs-torch skip-if-no-cuda
+import torch
+import mymyr.cuda
+from mymyr import encoding, rl
+from mymyr.rl.torch import BatchedEnv, IwLookahead
+
+blocks = rl.TaskTable.from_pddl("tests/data/pddl/blocks/domain.pddl", ["tests/data/pddl/blocks/probBLOCKS-8-0.pddl"])
+B, N, T = 16, 64, 8  # environments, nodes per tree, the longest path
+env = BatchedEnv(blocks, B, device="cuda", seed=0, max_steps=200)
+env.reset()
+look = IwLookahead(blocks, searches=B, max_nodes=N, max_depth=T, device="cuda")
+encoder = encoding.FlatHorizonEncoder(blocks, horizon_mode="full")
+capacities = {"graphs": B, "entities": B * (N + 32), "args": 96 * B * N, "targets": B * N}
+weights = torch.tensor([1.0, 0.125], device="cuda")  # stands for the parameters of a network
+
+
+def choose_and_step():
+    trees = look(env.states, env.task_ids, steps=N)  # N steps finish every tree of N nodes
+    batch = encoder.encode(trees.horizon(), capacities=capacities)
+    # a score per target; the targets are the state entities, and their entity_ref is the node of the tree
+    entities = batch.entity_ref.shape[0]
+    args = batch.relation_args.long().clamp(0, entities - 1)
+    degree = torch.zeros(entities, device="cuda").index_add_(0, args, torch.ones(args.shape[0], device="cuda"))
+    targets = batch.target_entity.long().clamp(0, entities - 1)
+    nodes = batch.entity_ref[targets]
+    scores = torch.where(nodes > 0, degree[targets] * weights[0] + nodes * weights[1], -torch.inf)  # not the root
+    best = rl.segment_argmax(scores, batch.target_offsets)  # -1: a tree of the root alone
+    chosen = torch.where(best >= 0, nodes[(batch.target_offsets[:-1] + best.clamp(min=0)).long()], -1)
+    path = trees.paths(chosen, T)
+    return env.step_path(path.schema, path.binding, path.index, path.length), batch
+
+
+# one run on the stream of the capture sizes the buffers
+stream = torch.cuda.Stream()
+stream.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(stream):
+    choose_and_step()
+torch.cuda.current_stream().wait_stream(stream)
+env.reset()
+
+stream.wait_stream(torch.cuda.current_stream())
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph, stream=stream):
+    taken, batch = choose_and_step()
+torch.cuda.current_stream().wait_stream(stream)
+
+with mymyr.cuda.sync_debug_mode("error"):
+    for _ in range(4):
+        graph.replay()
+assert not batch.sizes["capacity_overflow"]
+assert (taken.steps > 0).all()
+```
+
+With JAX the loop is one `lax.scan`, on the CPU or a GPU. A compiled function takes the trees as padded rows,
+`trees.tree()`, and the capacities of the definition's node sets:
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr import encoding, rl
+from mymyr.encoding import jax as encoding_jax
+from mymyr.rl.jax import Env, IwLookahead
+
+blocks = rl.TaskTable.from_pddl("tests/data/pddl/blocks/domain.pddl", ["tests/data/pddl/blocks/probBLOCKS-8-0.pddl"])
+B, N, T = 4, 32, 8
+planning = Env(blocks, device="cpu", max_steps=200)
+state, _ = planning.reset(0, B)
+look = IwLookahead(blocks, searches=B, max_nodes=N, max_depth=T, device="cpu")
+encoder = encoding.FlatHorizonEncoder(blocks, horizon_mode="full")
+capacities = {"graphs": B, "entities": B * (N + 32), "args": 96 * B * N, "targets": B * N,
+              "collections": {"tree": B * N}}
+
+
+def choose_and_step(state, _):
+    trees = look(state.states, state.task_ids, steps=N)
+    batch = encoding_jax.encode(encoder, task_ids=trees.task_ids, inputs={"tree": trees.tree()},
+                                capacities=capacities)
+    entities = batch.entity_ref.shape[0]
+    args = jnp.clip(batch.relation_args, 0, entities - 1)
+    degree = jnp.zeros(entities).at[args].add(1.0)
+    targets = jnp.clip(batch.target_entity, 0, entities - 1)
+    nodes = batch.entity_ref[targets]
+    scores = jnp.where(nodes > 0, degree[targets] + 0.125 * nodes, -jnp.inf)
+    best = rl.segment_argmax(scores, batch.target_offsets)
+    chosen = jnp.where(best >= 0, nodes[batch.target_offsets[:-1] + jnp.maximum(best, 0)], -1)
+    path = trees.paths(chosen, T)
+    return planning.step_path(state, path.schema, path.binding, path.index, path.length)
+
+
+state, taken = jax.jit(lambda s: jax.lax.scan(choose_and_step, s, None, length=2))(state)
+assert (taken.steps > 0).all()
+```
+
 ## Policy helpers over action sets
 
 The states of a batch have different numbers of actions, so a policy's scores are one flat array with CSR offsets, as

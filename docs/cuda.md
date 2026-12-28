@@ -451,7 +451,10 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   and `result().check()`, and every step over a table whose expansion needs the host
   ([searches in a batch](search.md#searches-of-a-batch-with-jax)). The first runs of a compiled function with a search
   step, as of an encoder, size a device engine for its command buffers and wait;
-- `BatchedEnv.capture`, `BatchSearch.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins
+- `mymyr.rl.torch.IwLookahead` and `mymyr.rl.jax.IwLookahead`: a call without `steps`, which reads whether trees still
+  run, a call with host inputs or over a suite of several domains (torch), `IwTrees.check()`, and every step over a table
+  whose expansion needs the host ([lookaheads](search.md#lookaheads-with-iw1));
+- `BatchedEnv.capture`, `BatchSearch.capture`, `IwLookahead.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins
   with an idle device.
 
 A few cases are counted without being warned of or refused:
