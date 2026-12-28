@@ -1588,10 +1588,10 @@ Simple-only batch, and `hgraph` views relation arrays.
 Rows in CUDA memory give the same Simple arrays ([Encoding on the device](#encoding-on-the-device)), for both index
 types, in exact and capacity calls, the torch op, device row streams and collation; the fill kernels write the Simple
 graph from the tuples they fill, and a Simple-only batch fills them into private storage that it does not keep. The
-device refuses the Simple graph with numeric relations (`node_value`), and the JAX FFI refuses the Simple graph: its
-fixed result layout has no node or edge arrays. A `SimpleEncoder` is a `FlatRelationEncoder` with `outputs=('simple',)`,
-so it goes wherever such an encoder does, as the `observation=` of a torch [`BatchedEnv`](rl.md#encoded-observations)
-too.
+device and the encoder in JAX refuse the Simple graph with numeric relations (`node_value`) and the Simple graph of a
+horizon or transition encoder (the CPU encoder makes both). A `SimpleEncoder` is a `FlatRelationEncoder` with
+`outputs=('simple',)`, so it goes wherever such an encoder does, as the `observation=` of a torch
+[`BatchedEnv`](rl.md#encoded-observations) or of a JAX [`Env`](rl.md) too.
 
 ```python needs-torch_geometric
 import torch_geometric
@@ -1609,6 +1609,36 @@ for g in range(torch_batch.num_graphs):
         edge_attr=torch_batch.edge_label[edges].long()))
 collated = torch_geometric.data.Batch.from_data_list(graphs)
 assert collated.num_graphs == 3 and collated.x.shape == (int(torch_batch.node_offsets[-1]),)
+```
+
+In JAX the arrays are those of a `jraph.GraphsTuple` as they are: `nodes=node_label`, `edges=edge_label`,
+`senders=edge_index[0]`, `receivers=edge_index[1]`, `n_node=jnp.diff(node_offsets)` and
+`n_edge=jnp.diff(edge_offsets)`. With capacities the entries past the graphs are zero; a model that needs the counts to
+add up to the array lengths takes them as one more graph of padding.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+import mymyr.encoding.jax as ej
+
+simple = encoding.SimpleEncoder(task, include_actions=False)
+words = np.asarray(task.encode([task.initial_state] + task.successor_states(task.initial_state)[:2]))
+rows = jnp.asarray(words.view(np.uint32))                 # uint32 halves of the u64 words
+host = simple.encode(words)
+capacities = dict(graphs=3, entities=int(host.entity_offsets[-1]) + 5, args=int(host.edge_offsets[-1]) // 2 + 5)
+
+@jax.jit
+def graphs(rows):
+    batch = ej.encode(simple, rows, capacities=capacities)
+    senders, receivers = batch.edge_index
+    used = batch.node_offsets[-1], batch.edge_offsets[-1]
+    n_node = jnp.append(jnp.diff(batch.node_offsets), batch.node_label.shape[0] - used[0])  # the last graph pads
+    n_edge = jnp.append(jnp.diff(batch.edge_offsets), senders.shape[0] - used[1])
+    return batch.node_label, batch.edge_label, senders, receivers, n_node, n_edge
+
+nodes, edges, senders, receivers, n_node, n_edge = graphs(rows)
+assert np.array_equal(np.asarray(nodes)[: int(host.node_offsets[-1])], host.node_label)
+assert int(n_node.sum()) == nodes.shape[0] and int(n_edge.sum()) == senders.shape[0]
 ```
 
 ## Numeric functions
@@ -2659,7 +2689,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
 | Numeric relations and values | Yes | Yes; `numeric_dtype='float64'` needs `jax_enable_x64` |
-| Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Refused |
+| Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Yes; refused as on the device |
 | Shared static blocks | Yes, including streams and collation | Refused |
 | Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output; on numeric tables `actions=True` waits for the host and takes no capacities; the rows of an expansion also in device row streams | Yes, for the same tables |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Yes, as the [definitions](#rows-that-refer-to-each-other) of their options over padded trees; predicate virtual nodes and `repeated_literals` other than `"every"` with subgoal levels refused |
@@ -3051,8 +3081,9 @@ one-domain observations.
 `mymyr.encoding.jax.encode(encoder, states, task_ids=None, *, derived=None, goals=None, subgoals=None, history=None,
 actions=None, drop_noops=False, witness_pruning=False, capacities=None, threads=1, live=None, inputs=None,
 previous=None, previous_derived=None)` is `encoder.encode` as the XLA FFI target `mymyr_encode_flat`, so a jitted
-function, a `lax.scan` body or a `jax.vmap` can encode states. On the CPU the target runs the host encoder, on CUDA the
-device kernels on XLA's stream; both return the arrays of the host encoder's capacity form bit for bit, so a function
+function, a `lax.scan` body or a `jax.vmap` can encode states. An encoder whose batch has the arrays of the [Simple
+graph](#the-simple-graph) or of [shared statics](#shared-statics) is the target `mymyr_encode_flat_blocks`, which has
+those results as well. On the CPU the target runs the host encoder, on CUDA the device kernels on XLA's stream; both return the arrays of the host encoder's capacity form bit for bit, so a function
 gives the same batch wherever it runs. It needs a mymyr built with jaxlib's XLA FFI headers (as `mymyr.rl.jax`).
 
 ```python needs-jax
@@ -3179,8 +3210,8 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   input. The lookup of literals is the FFI target `mymyr_literal_slots`, which takes any flat encoder, also one that the
   encode targets refuse. `literal_masks` needs an explicit `num_layers` with `layers` and makes masks with
   `fixed='decide'`; constant literals are made on the host.
-- **What it encodes.** What [the device encodes](#what-the-device-encodes) but the Simple graph, on both platforms:
-  the rows with their goals, subgoal layers, history steps and actions (without `actions=` the action relations have
+- **What it encodes.** What [the device encodes](#what-the-device-encodes) but shared statics, on both platforms: the
+  rows with their goals, subgoal layers, history steps and actions (without `actions=` the action relations have
   no tuples), and [horizons and transitions](#horizons-and-transitions-inside-jax). A call encodes the
   rows of one domain, so a `SuiteEncoder` raises `ValueError`: encode a domain's rows with
   `suite_encoder.encoders[d]`, or give the suite encoder to `mymyr.rl.jax.Env(observation=)`, which groups the rows. A
@@ -3188,9 +3219,8 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   instance of the table has axioms the device cannot evaluate, a call with rows but without `derived` raises
   `ValueError` when traced, whichever its rows (the torch path flags those rows in `invalid_input` instead). Otherwise
   the device evaluates missing derived words, as the CPU encoder does. In a mymyr built without the CUDA backend, only
-  the CPU target exists, and no device refusal applies, except that an encoder of the Simple graph (it has no node or
-  edge arrays) or with shared statics (`statics='shared'`) has no form on either target: registering it raises
-  `ValueError`.
+  the CPU target exists, and no device refusal applies, except those of the Simple graph (above) and that an encoder with
+  shared statics (`statics='shared'`) has no form on either target: registering it raises `ValueError`.
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place
   of the encoder, so a function can hold the integer only). The registration lasts while the encoder lives: the

@@ -29,13 +29,19 @@ does so on first use) for as long as the encoder lives: the registry does not ke
 encoder is collected or unregistered; tracing a function anew needs its encoder registered (a function that holds only
 the handle needs the encoder kept alive elsewhere).
 
+The Simple graph (``outputs`` with ``'simple'``, alone or beside the relations) and shared statics
+(``statics='shared'``) go through the target ``mymyr_encode_flat_blocks``. The Simple arrays ``node_offsets``,
+``node_label``, ``edge_offsets``, ``edge_index`` [2, 2 args] and ``edge_label`` follow the capacities of the entities
+and of ``args``, as a device batch's. Shared statics have the capacities ``static_instances`` and ``static_args``, the
+batch the static arrays, and ``batch.device_static_sizes`` the sizes of its blocks (uint32 [3, 2]: instances, tuples,
+args).
+
 What the target encodes: what the device encodes, on both platforms (a function gives the same arrays wherever it
 runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that
 ``reads_previous``) and the actions of their expansion, but no schema the device refuses, and the rows'
 derived words are required where the device cannot evaluate the axioms a graph reads (an axiom that reads a numeric
-value, a body or object set beyond the device's matcher limits). Shared statics are refused because the
-fixed FFI result signature has no static-block arrays. Such calls raise ``ValueError`` (``mymyr: encoding: ...``) when
-the function is traced.
+value, a body or object set beyond the device's matcher limits). Such calls raise ``ValueError``
+(``mymyr: encoding: ...``) when the function is traced.
 
 Actions: ``encode(actions=True)`` expands the rows with ``mymyr.rl.jax.expand_flat`` and encodes their actions, and
 ``actions=`` takes the rows of an expansion that the caller made (``mymyr.rl.jax.expand_flat``, an environment's
@@ -96,8 +102,11 @@ __all__ = ["ActionRows", "JaxFlatBatch", "encode", "register", "registered", "su
 jax.tree_util.register_pytree_node_class(GoalMasks)
 jax.tree_util.register_pytree_node_class(LayerMasks)
 
-_ARRAYS = tuple(name for name in _device._ARRAYS
-                if name not in (*_device._SIMPLE_ARRAYS, *_device._STATIC_ARRAYS))
+_ARRAYS = _device._ARRAYS
+# the results of mymyr_encode_flat: the arrays without those of the Simple graph and of the static blocks, which only
+# mymyr_encode_flat_blocks has
+_FLAT_ARRAYS = tuple(name for name in _ARRAYS
+                     if name not in (*_device._SIMPLE_ARRAYS, *_device._STATIC_ARRAYS))
 _SIZE_FIELDS = _device._SIZE_FIELDS
 _OVERFLOW_WORD = _SIZE_FIELDS.index("overflow")
 _PHYSICAL = ("layout", "index_dtype", "numeric_dtype", "emit_counts", "entity_arrays", "statics", "outputs",
@@ -135,9 +144,9 @@ class _Registration:
         self.options = encoder.options
         self.layout = _device.layout_of(encoder)
         self.info = _encoding_jax.info(handle)
-        self.scratch: dict[tuple[int, int, bool], int] = {}
-        # the (entities, args, targets, history) capacities of eager calls without capacities, per number of rows:
-        # they only grow
+        self.scratch: dict[tuple[int, int, bool, int], int] = {}
+        # the capacities of eager calls without capacities, per number of rows: (entities, args, targets, history,
+        # numeric, static_instances, static_args); they only grow
         self.held: dict[Any, tuple[int, ...]] = {}
 
 
@@ -163,6 +172,8 @@ def _definition_of(encoder: Any) -> Any:
     options = getattr(encoder, "options", None)
     if not isinstance(options, dict) or options["horizon_mode"] is None:
         return encoder
+    if "simple" in options["outputs"]:
+        raise _error(f"the device does not encode Simple horizons; {_OUTSIDE}")
     with _lock:
         defined = _definitions.get(encoder)
     if defined is None:
@@ -500,8 +511,9 @@ class JaxFlatBatch:
     """The graphs of a batch of states as JAX arrays: what a ``FlatBatch`` is, with the same array names, shapes and
     dtypes (an array that the schema does not store raises ``AttributeError``). A pytree, so it passes through
     ``jax.jit``, ``lax.scan`` and ``jax.vmap`` (vmapped, every array gains the leading axis). Encoded with capacities,
-    the variable-size arrays have the capacities' sizes and ``device_sizes`` holds the true sizes and flags; ``sizes``
-    reads them on the host. ``action_rows`` are the labels of the expansion that ``encode(actions=True)`` encoded."""
+    the variable-size arrays have the capacities' sizes, ``device_sizes`` holds the true sizes and flags and, with
+    shared statics, ``device_static_sizes`` those of the static blocks; ``sizes`` reads them on the host.
+    ``action_rows`` are the labels of the expansion that ``encode(actions=True)`` encoded."""
 
     __slots__ = ("_arrays", "_graphs", "_sizes", "_static", "_entity_capacity", "_action_rows")
 
@@ -533,11 +545,17 @@ class JaxFlatBatch:
         """Output array names and payload bytes, including unused capacity, device counters and stacked axes.
         Uses static shape/dtype metadata only, including inside ``jax.jit``; never waits for the device."""
         arrays = dict(self._arrays)
-        if self._sizes is not None:
-            arrays["device_sizes"] = self._sizes
         if self._graphs is not None:
             arrays["device_graphs"] = self._graphs
-        return {name: int(value.nbytes) for name, value in arrays.items()}
+        out = {name: int(value.nbytes) for name, value in arrays.items()}
+        # (from the shapes: device_sizes of a batch with shared statics is a view of the words the target wrote)
+        if self._sizes is not None:
+            words = 3 * 8 if self._shared else 0
+            out["device_sizes"] = int(self._sizes.nbytes) - words * int(np.prod(self._sizes.shape[:-2], dtype=np.int64))
+        if self._shared:
+            stacked = self._arrays["static_task_ids"].shape[:-1]
+            out["device_static_sizes"] = 3 * 8 * int(np.prod(stacked, dtype=np.int64))
+        return out
 
     @property
     def nbytes(self) -> int:
@@ -576,6 +594,11 @@ class JaxFlatBatch:
         return self._static[6]
 
     @property
+    def _shared(self) -> bool:
+        """Whether the statics of the batch are blocks of its instances."""
+        return "static_task_ids" in self._static[0]
+
+    @property
     def schema(self) -> Any:
         """The EncodingSchema the batch was encoded for."""
         return self._layout.schema
@@ -590,7 +613,23 @@ class JaxFlatBatch:
         """After an encoding with capacities: uint32 [S, 2], the S 64-bit words named by ``DeviceFlatBatch.sizes`` (entities,
         tuples, args, targets, history and the overflow flags: 1 a capacity, 2 the index type, 4 an invalid row) as
         uint32 halves, low half first; None for an exact batch."""
-        return self._sizes
+        if self._sizes is None or not self._shared:
+            return self._sizes
+        return self._sizes[..., :-3, :]
+
+    @property
+    def device_static_sizes(self) -> Optional[Any]:
+        """The sizes of the shared static blocks as uint32 [3, 2]: instances, tuples and args, as uint32 halves, low
+        half first; None for a batch without shared statics."""
+        if not self._shared:
+            return None
+        if self._sizes is not None:
+            return self._sizes[..., -3:, :]
+        offsets = self._arrays["static_offsets"]  # an exact batch: the blocks are its arrays
+        counts = jnp.stack([jnp.full(offsets.shape[:-1], self._arrays["static_task_ids"].shape[-1], jnp.uint32),
+                            offsets[..., -1].astype(jnp.uint32),
+                            jnp.full(offsets.shape[:-1], self._arrays["static_args"].shape[-1], jnp.uint32)], axis=-1)
+        return jnp.stack([counts, jnp.zeros_like(counts)], axis=-1)
 
     @property
     def overflow(self) -> Optional[Any]:
@@ -601,7 +640,8 @@ class JaxFlatBatch:
     @property
     def sizes(self) -> Optional[dict[str, Any]]:
         """After an encoding with capacities: the true entities, tuples, args and targets of the batch (and history
-        steps, for a schema with history), and whether it overflowed (``overflow``: the batch is all zero) because of
+        steps, for a schema with history; with shared statics, ``static_instances``, ``static_tuples`` and
+        ``static_args``), and whether it overflowed (``overflow``: the batch is all zero) because of
         the capacities (``capacity_overflow``), the index type (``index_overflow``) or an invalid row
         (``invalid_input``); None for an exact batch. It reads ``device_sizes`` on the host, which waits for the
         computation (not under ``jax.jit``). Of a batch stacked by ``lax.scan`` or ``jax.vmap`` every value is a NumPy
@@ -612,7 +652,7 @@ class JaxFlatBatch:
         words = _read(self._sizes, "JaxFlatBatch.sizes", "device_sizes")
         return _host_sizes(words, "history_offsets" in self._static[0],
                            tuple(c.name for c in self._collections) if custom else None,
-                           "numeric_values" in self._static[0])
+                           "numeric_values" in self._static[0], self._shared)
 
     @property
     def _collections(self) -> tuple:
@@ -638,18 +678,21 @@ class JaxFlatBatch:
             "index_dtype": index,
             "schema_fingerprint": fingerprint,
             "table_fingerprint": table_fingerprint,
-            "statics": 0,
+            "statics": int(self._shared),
         }
         if "numeric_values" in self._static[0]:
             scalars["numeric_dtype"] = int(self._layout.numeric_dtype == "float64")
             scalars["numeric_relations"] = self._layout.numeric_relations
+        if self._layout.simple:
+            scalars["simple_node_labels"] = len(self.schema.simple_label_names)
+            scalars["simple_edge_labels"] = len(self.schema.simple_edge_label_names)
         arrays = self._arrays
         if self._graphs is not None:  # the live graphs' entries of the per-graph and per-cell arrays
             g, r = graphs, relations
             extents = {"task_ids": g, "num_objects": g, "entity_offsets": g + 1, "relation_counts": g * r,
                        "relation_offsets": g * r + 1, "relation_arg_offsets": g * r + 1, "goal_complete": g,
-                       "target_offsets": g + 1, "history_offsets": g + 1,
-                       **{c.offsets: g + 1 for c in self._collections}}
+                       "target_offsets": g + 1, "history_offsets": g + 1, "node_offsets": g + 1,
+                       "edge_offsets": g + 1, **{c.offsets: g + 1 for c in self._collections}}
             arrays = {name: a.reshape(-1)[: extents[name]].reshape((g, r) if name == "relation_counts" else (-1,))
                       if name in extents else a for name, a in arrays.items()}
         if custom and self._sizes is not None:
@@ -724,18 +767,22 @@ def _packed_words(halves: np.ndarray) -> np.ndarray:
 
 
 def _host_sizes(words: np.ndarray, history: bool, collections: Optional[tuple] = None,
-                numeric: bool = False) -> dict[str, Any]:
+                numeric: bool = False, shared: bool = False) -> dict[str, Any]:
     """The sizes of ``device_sizes`` words (uint32 [..., S, 2]): Python values for one batch, NumPy arrays over the
     leading axes of a stacked batch. ``history``: the schema has history steps (otherwise the dict has the keys of a
     host batch without them). ``collections``: the collection names of a custom schema's definition, whose sizes name
     them as a host batch's do (an empty dict for none); None for a preset's schema. ``numeric``: the schema stores
-    numeric values, whose count is the word after the others."""
+    numeric values, whose count is the word after the others. ``shared``: the schema shares its statics, and the words
+    end with the sizes of the static blocks."""
     packed = _packed_words(words)  # [..., S]
     values = {name: packed[..., k] for k, name in enumerate(_SIZE_FIELDS) if history or name != "history"}
     if collections is not None:
         values["collections"] = {c: packed[..., len(_SIZE_FIELDS) + k] for k, c in enumerate(collections)}
     if numeric:
         values["numeric"] = packed[..., len(_SIZE_FIELDS) + len(collections or ())]
+    if shared:
+        for k, name in enumerate(("static_instances", "static_tuples", "static_args"), start=packed.shape[-1] - 3):
+            values[name] = packed[..., k]
     flags = values["overflow"]
     values["overflow"] = flags != 0
     values["capacity_overflow"] = (flags & _device._OVERFLOW_CAPACITY) != 0
@@ -1069,20 +1116,22 @@ def _ordinal(device: Any) -> int:
     return int(device.id if local is None else local)
 
 
-def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool) -> Optional[int]:
+def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool, args: int) -> Optional[int]:
     """The bytes of the call's scratch result: the device encoder's scratch for `graphs` rows (with `derived`: the rows
-    come with their derived words, otherwise the device evaluates them) plus 255 bytes of alignment slack, or None
-    without a CUDA backend (the CPU target needs none)."""
+    come with their derived words, otherwise the device evaluates them; a Simple graph without relation arrays also
+    keeps those of `args` arguments there) plus 255 bytes of alignment slack, or None without a CUDA backend (the CPU
+    target needs none)."""
     if not reg.info["cuda"]:
         return None
     device = _cuda_device()
     if device is None:
         return None
     ordinal = _ordinal(device)
-    key = (graphs, ordinal, derived)
+    args = args if reg.layout.simple and not reg.layout.emits_relations else 0
+    key = (graphs, ordinal, derived, args)
     n = reg.scratch.get(key)
     if n is None:
-        n = reg.scratch[key] = _encoding_jax.scratch_bytes(handle, graphs, ordinal, derived) + 255
+        n = reg.scratch[key] = _encoding_jax.scratch_bytes(handle, graphs, ordinal, derived, args) + 255
     return n
 
 
@@ -1112,20 +1161,26 @@ def _target_call(target: str, rows: tuple, results: tuple, scratch: Optional[int
 
 
 def _call(handle: int, reg: _Registration, operands: tuple, graphs: int, entities: int, args: int, targets: int,
-          history: int, numeric: int, threads: int) -> tuple[dict[str, Any], Any]:
-    """One mymyr_encode_flat call: the stored arrays by name and the sizes."""
-    # the FFI results: the arrays of _ARRAYS, in their order (no Simple arrays or static blocks), then the sizes, which
-    # a schema that stores numeric values gives one more word
-    specs = reg.layout.specs(jnp, graphs, entities, args, targets, history, numeric=numeric)
-    specs = {name: specs[name] for name in _ARRAYS}
-    size_words = len(_SIZE_FIELDS) + int(reg.layout.numeric)
+          history: int, numeric: int, static_instances: int, static_args: int,
+          threads: int) -> tuple[dict[str, Any], Any]:
+    """One mymyr_encode_flat or mymyr_encode_flat_blocks call: the stored arrays by name and the sizes."""
+    # the FFI results: the arrays of the target in their order, then the sizes, which a schema that stores numeric
+    # values gives one more word and shared statics three more
+    blocks = reg.layout.simple or reg.layout.shared
+    specs = reg.layout.specs(jnp, graphs, entities, args, targets, history, numeric=numeric,
+                             static_instances=static_instances, static_args=static_args)
+    specs = {name: specs[name] for name in (_ARRAYS if blocks else _FLAT_ARRAYS)}
+    size_words = len(_SIZE_FIELDS) + int(reg.layout.numeric) + 3 * int(reg.layout.shared)
     results = (*((tuple(shape), dtype) for shape, dtype in specs.values()), ((size_words, 2), jnp.uint32))
     attributes = (("args", args), ("entities", entities), ("handle", handle), ("history", history),
                   ("numeric", numeric), ("targets", targets), ("threads", threads))
+    if blocks:
+        attributes += (("static_args", static_args), ("static_instances", static_instances))
     # the derived words count as given if the call has all that the encoder reads: also those of the previous states
     given = operands[2].shape[0] != 0 and (operands[-1].shape[0] != 0 or operands[-2].ndim != 2)
-    scratch = _scratch(reg, handle, graphs, given)
-    out = _target_call("mymyr_encode_flat", tuple(operands), results, scratch, attributes)
+    scratch = _scratch(reg, handle, graphs, given, args)
+    target = "mymyr_encode_flat_blocks" if blocks else "mymyr_encode_flat"
+    out = _target_call(target, tuple(operands), results, scratch, attributes)
     arrays = {name: out[k] for k, name in enumerate(specs) if reg.layout.present(name)}
     return arrays, out[len(specs)]
 
@@ -1539,9 +1594,10 @@ def encode(
     encoded: the batch is all zero, with the capacity flag for an expansion that overflowed and the input flag for one
     with an invalid row. False is None.
 
-    capacities: ``dict(graphs=, entities=, args=, targets=, history=, numeric=)`` (``targets`` only for a schema with
-    targets, ``history`` only with history steps, ``numeric`` only for a schema that stores ``numeric_values``;
-    ``graphs`` at least N), required under ``jax.jit``: the arrays have static
+    capacities: ``dict(graphs=, entities=, args=, targets=, history=, numeric=, static_instances=, static_args=)``
+    (``targets`` only for a schema with targets, ``history`` only with history steps, ``numeric`` only for a schema
+    that stores ``numeric_values``, ``static_instances`` and ``static_args`` only with shared statics; ``graphs`` at
+    least N), required under ``jax.jit``: the arrays have static
     shapes, the true sizes are in ``batch.device_sizes`` and a batch that does not fit is all zero with its flag set.
     Without capacities (eager calls only) the call waits once for the batch's sizes, raises ``ValueError`` for an
     invalid row and ``OverflowError`` when the index type is too narrow, and returns exact arrays.
@@ -1617,7 +1673,7 @@ def encode(
     caps = successors = kept = None
     if capacities is not None:
         capacities, successors = _split(capacities, actions)
-        caps = _device._capacities(capacities, reg.layout)[:6]
+        caps = _device._capacities(capacities, reg.layout)
         if caps[0] < graphs:
             raise _error(f"the batch has {graphs} graphs, more than the capacity {caps[0]}")
     none = jnp.zeros((0,), jnp.int32)
@@ -1653,7 +1709,15 @@ def encode(
     cut = {"entity_role": "entities", "entity_ref": "entities", "relation_args": "args", "target_entity": "targets",
            "target_group": "targets", "history_entity": "history", "history_dt": "history",
            "numeric_values": "numeric"}  # fmt: skip
-    arrays = {name: a[: sizes[cut[name]]] if name in cut else a for name, a in arrays.items()}
+    extents = {name: sizes[key] for name, key in cut.items() if name in arrays}
+    if reg.layout.simple:
+        extents.update(node_label=sizes["entities"] + sizes["tuples"], edge_label=2 * sizes["args"])
+        arrays["edge_index"] = arrays["edge_index"][:, : 2 * sizes["args"]]
+    if reg.layout.shared:
+        cells = sizes["static_instances"] * reg.layout.static_relations + 1
+        extents.update(static_task_ids=sizes["static_instances"], static_offsets=cells, static_arg_offsets=cells,
+                       static_args=sizes["static_args"])
+    arrays = {name: a[: extents[name]] if name in extents else a for name, a in arrays.items()}
     return JaxFlatBatch(arrays, None, static, entity_capacity=sizes["entities"], action_rows=kept)
 
 
@@ -1663,28 +1727,32 @@ def _eager(handle: int, reg: _Registration, operands: tuple, graphs: int, thread
     and number of rows (the first call counts the batch at zero capacities to find them), reads its sizes and, if the
     batch did not fit, runs once more at capacities that hold it; the held capacities only grow, so that batches of
     similar sizes reuse one compiled call."""
-    history, numeric = reg.layout.history, reg.layout.numeric
-    keys = ("entities", "args", "targets", "history", "numeric")
+    history, numeric, shared = reg.layout.history, reg.layout.numeric, reg.layout.shared
+    keys = ("entities", "args", "targets", "history", "numeric", "static_instances", "static_args")
+    none = (0,) * len(keys)
 
     def grown(held: tuple, sizes: dict) -> tuple:
         return tuple(max(h, _rounded(sizes.get(key, 0))) for h, key in zip(held, keys))
 
+    def read(words: Any) -> dict:
+        sizes = _host_sizes(_read(words, "encode without capacities", "the batch's sizes"), history, None, numeric,
+                            shared)
+        _check_sizes(sizes, actions)
+        return sizes
+
     with _lock:
         held = reg.held.get(graphs)
     if held is None:
-        _, counted = _call(handle, reg, operands, graphs, 0, 0, 0, 0, 0, threads)
-        sizes = _host_sizes(_read(counted, "encode without capacities", "the batch's sizes"), history, None, numeric)
-        _check_sizes(sizes, actions)
-        held = grown((0, 0, 0, 0, 0), sizes)
+        _, counted = _call(handle, reg, operands, graphs, *none, threads)
+        held = grown(none, read(counted))
     while True:
         arrays, words = _call(handle, reg, operands, graphs, *held, threads)
-        sizes = _host_sizes(_read(words, "encode without capacities", "the batch's sizes"), history, None, numeric)
-        _check_sizes(sizes, actions)
+        sizes = read(words)
         if not sizes["capacity_overflow"]:
             break
         held = grown(held, sizes)
     with _lock:
-        old = reg.held.get(graphs, (0, 0, 0, 0, 0))
+        old = reg.held.get(graphs, none)
         reg.held[graphs] = tuple(max(a, b) for a, b in zip(old, held))
     return arrays, sizes
 

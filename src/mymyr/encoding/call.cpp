@@ -385,9 +385,31 @@ u32 refused_actions(const i32* offsets, const i32* status) noexcept
     return flags;
 }
 
+StaticSizes static_block_sizes(const FlatEncoder& encoder, const i32* task_ids, u64 rows)
+{
+    StaticSizes sizes;
+    if (!encoder.schema().shared_statics())
+        return sizes;
+    const auto view = encoder.context().view();
+    std::vector<u8> present(view.num_instances, 0);
+    for (u64 g = 0; g < rows; ++g)
+    {
+        const i32 id = task_ids ? task_ids[g] : 0;
+        if (id < 0 || static_cast<u32>(id) >= view.num_instances || present[static_cast<u32>(id)])
+            continue;
+        present[static_cast<u32>(id)] = 1;
+        const detail::StaticTotals totals =
+            detail::static_block_totals(detail::instance_view(view, static_cast<u32>(id)));
+        ++sizes.instances;
+        sizes.tuples += totals.tuples;
+        sizes.args += totals.args;
+    }
+    return sizes;
+}
+
 FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in, const BatchShape& capacities,
                               std::span<const u64> collection_capacities, ThreadPool& pool, EncodeScratch& scratch,
-                              ExtraSizes* extra)
+                              ExtraSizes* extra, const StaticShape* static_capacities)
 {
     const EncodingSchema& schema = encoder.schema();
     const SpecProgram* program = schema.custom() ? schema.spec().get() : nullptr;
@@ -437,9 +459,19 @@ FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
     if (total.entities > limit || total.tuples > limit || total.args > limit || total.targets > limit ||
         total.history > limit)
         total.overflow |= k_overflow_index;
+    if (schema.emits_simple() && (total.entities > limit - std::min(total.tuples, limit) || total.args > limit / 2))
+        total.overflow |= k_overflow_index;
+    const StaticSizes statics = static_block_sizes(encoder, in.task_ids, in.states.rows);
+    if (static_capacities &&
+        (statics.instances > static_capacities->instances || statics.args > static_capacities->args))
+        total.overflow |= k_overflow_capacity;
+    if (statics.tuples > limit || statics.args > limit ||
+        statics.instances * schema.static_relations().size() >= limit)
+        total.overflow |= k_overflow_index;
     if (extra)
     {
         extra->numeric = numeric;
+        extra->statics = statics;
         extra->collections = std::move(collections);
     }
     return total;

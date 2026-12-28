@@ -298,8 +298,8 @@ class Env:
     shapes, which ``jax.jit`` and ``lax.scan`` need; the true sizes are in ``encoding.device_sizes``, and a batch that
     does not fit is all zero with its overflow flag set; over a suite one dict serves every domain, or a sequence gives
     one per domain. Without capacities the encodings are exact (eager calls only). An encoder whose batches JAX does
-    not hold raises ValueError when the environment is made: one with the Simple graph (a ``SimpleEncoder`` or
-    ``outputs`` with ``'simple'``), with ``statics='shared'``, with ``index_dtype='int64'`` or
+    not hold raises ValueError when the environment is made: one with the Simple graph of numeric relations, with
+    ``statics='shared'``, with ``index_dtype='int64'`` or
     ``numeric_dtype='float64'`` unless ``jax_enable_x64`` is on, or, where mymyr has the CUDA backend and whatever the
     environments' device, one that reads derived atoms whose axioms the device cannot evaluate: the environments pass
     no derived words.

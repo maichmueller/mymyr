@@ -44,6 +44,9 @@ the library as it is.
   `applicable_schemas`, `applicable_objects` and `is_applicable` under `jit`, `vmap` and `scan`, on the CPU and on CUDA.
 - [`rl.match_first` and `rl.her_relabel_lifted`](rl.md#lifted-matching-and-relabelling-in-jax) take JAX arrays, under
   `jit`, `vmap` and `scan`, on the CPU and on CUDA, with the results of the NumPy and torch calls.
+- [`mymyr.encoding.jax.encode`](encoding.md#the-simple-graph) encodes the Simple graph, alone and beside the relations,
+  with the arrays of the host and torch batches, so the observations of the JAX `Env` and `BatchSearch` and
+  `encoding.wl` take it too.
 
 ### What is fixed
 

@@ -178,9 +178,6 @@ def test_refusals(gripper, sets):  # noqa: F811
 def test_an_encoder_whose_batches_jax_does_not_hold_is_refused_at_construction(gripper, suite):
     """The environment names the option when it is made, not at the first reset; the suite's encoder too."""
     refused = [
-        (encoding.SimpleEncoder(gripper), "does not encode Simple.*outputs="),
-        (encoding.FlatRelationEncoder(gripper, outputs=("simple",)), "does not encode Simple.*outputs="),
-        (encoding.FlatRelationEncoder(gripper, outputs=("relations", "simple")), "does not encode Simple.*outputs="),
         (encoding.FlatRelationEncoder(gripper, statics="shared"), "does not encode shared statics.*statics="),
         (encoding.FlatRelationEncoder(gripper, index_dtype="int64"), "index_dtype='int64' needs .*jax_enable_x64"),
     ]
@@ -188,9 +185,11 @@ def test_an_encoder_whose_batches_jax_does_not_hold_is_refused_at_construction(g
         for capacities in (CAPS, None):
             with pytest.raises(ValueError, match=f"^mymyr: observation: .*{message}"):
                 rj.Env(gripper, device="cpu", observation=encoder, obs_capacities=capacities)
-    encoders = [encoding.FlatRelationEncoder(suite.tables[0]), encoding.SimpleEncoder(suite.tables[1])]
-    for observation in (encoders, encoding.SuiteEncoder(suite, encoding.SimpleEncoder)):
-        with pytest.raises(ValueError, match="^mymyr: observation: encoder [01]: .*does not encode Simple"):
+    encoders = [encoding.FlatRelationEncoder(suite.tables[0]),
+                encoding.FlatRelationEncoder(suite.tables[1], index_dtype="int64")]
+    wide = encoding.SuiteEncoder(suite, encoding.FlatRelationEncoder, index_dtype="int64")
+    for observation in (encoders, wide):
+        with pytest.raises(ValueError, match="^mymyr: observation: encoder [01]: .*index_dtype='int64' needs"):
             rj.Env(suite, device="cpu", observation=observation)
     old = jax.config.read("jax_enable_x64")
     jax.config.update("jax_enable_x64", True)

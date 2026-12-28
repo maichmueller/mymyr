@@ -54,6 +54,7 @@ TARGETS = (
     "mymyr_match_first",
     "mymyr_her_relabel_lifted",
     "mymyr_encode_flat",
+    "mymyr_encode_flat_blocks",
     "mymyr_encode_flat_v2",
     "mymyr_wl_refine",
     "mymyr_wl_stable",

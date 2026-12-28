@@ -252,18 +252,6 @@ def test_simple_graphs_of_numeric_rows_without_numeric_relations(name, form, ind
     same_batch(encoder.encode(rows, ids, capacities=caps), encoding.collate(parts, capacities=caps))
 
 
-@pytest.mark.parametrize("outputs", [("simple",), BOTH])
-def test_simple_jax_refusal_explains_the_fixed_result_layout(outputs):
-    pytest.importorskip("jax")
-    from mymyr.encoding import jax as ej
-    encoder = encoding.FlatRelationEncoder(text_task("gripper__prob05"), outputs=outputs)
-    with pytest.raises(ValueError, match="JAX FFI does not encode Simple: its fixed result layout"):
-        ej.register(encoder)
-    from mymyr._core import _encoding_jax
-    with pytest.raises(ValueError, match="JAX FFI does not encode Simple: its fixed result layout"):
-        _encoding_jax.register(encoder)
-
-
 @pytest.mark.parametrize("form", ["graph", "relation", "simple"])
 def test_simple_refuses_device_action_rows(form):
     dev = gpu()

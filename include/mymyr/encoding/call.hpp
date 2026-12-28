@@ -143,11 +143,18 @@ private:
 /// (bit 1) or whose rows do not start at offset 0.
 [[nodiscard]] u32 refused_actions(const i32* offsets, const i32* status) noexcept;
 
+/// The static blocks of a batch of `rows` rows of the instances `task_ids` (null: every row is instance 0): one block
+/// per distinct instance of the table among them; an id outside the table has none. All 0 unless the schema shares its
+/// statics.
+[[nodiscard]] StaticSizes static_block_sizes(const FlatEncoder& encoder, const i32* task_ids, u64 rows);
+
 /// The size words of a batch with an invalid row (`in`, G rows): the sizes of its valid rows, each invalid row an empty
 /// graph, with k_overflow_input and the capacity and index flags of those sizes against `capacities` and
-/// `collection_capacities` (the status a device encode reports). `extra` receives the numeric values of the valid rows
-/// and the collections' entities.
+/// `collection_capacities` (the status a device encode reports). `extra` receives the numeric values of the valid rows,
+/// the collections' entities and the static blocks (static_block_sizes of all rows, an invalid one's included: as on the
+/// device), which count against `static_capacities` (null: not checked).
 [[nodiscard]] FlatSizes invalid_batch_sizes(const FlatEncoder& encoder, const EncodeInput& in,
                                             const BatchShape& capacities, std::span<const u64> collection_capacities,
-                                            ThreadPool& pool, EncodeScratch& scratch, ExtraSizes* extra = nullptr);
+                                            ThreadPool& pool, EncodeScratch& scratch, ExtraSizes* extra = nullptr,
+                                            const StaticShape* static_capacities = nullptr);
 }

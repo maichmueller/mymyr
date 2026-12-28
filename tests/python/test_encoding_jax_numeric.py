@@ -362,7 +362,7 @@ def test_eager_calls_hold_the_numeric_capacity(cases, platform):
     first = jax_encode(encoder, case, platform, jit=False)
     n = len(case.rows)
     held = registration.held[n]
-    assert held[4] >= len(first.numeric_values) and len(held) == 5
+    assert held[4] >= len(first.numeric_values) and len(held) == 7
     again = jax_encode(encoder, case, platform, jit=False)
     assert registration.held[n] == held
     same_batch(first, again)

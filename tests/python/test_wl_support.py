@@ -31,6 +31,7 @@ from wl_support import (
     PLACES,
     SIMPLE_ON_DEVICES,
     Except,
+    No,
     assert_colors,
     cases,
     device_or_skip,
@@ -156,7 +157,8 @@ def test_every_kind_of_batch(kind, kinds, place):
     """The batch that the encoder makes of the arrays of a framework, or the error that it raises."""
     _, host, case = kinds(kind)
     no = BATCHES[KINDS[kind][0]].get(place.framework)
-    if no is not None and not isinstance(no, Except):
+    no = None if isinstance(no, Except) else no
+    if no is not None:
         with pytest.raises(ValueError, match=no.error):
             place.encode(case)
         batch = case.encode(place.put)  # the encoder itself takes the arrays, outside of compiled functions
@@ -181,7 +183,7 @@ def test_every_kind_of_batch(kind, kinds, place):
 def test_the_hierarchy_of_every_kind_of_batch(kind, kinds, place):
     """Of exact arrays and of arrays with room for more, with the same classes, counts and pairs as in host memory."""
     encoder, host, _ = kinds(kind)
-    if place.framework == "JAX" and BATCHES[KINDS[kind][0]].get("JAX") is not None:
+    if place.framework == "JAX" and isinstance(BATCHES[KINDS[kind][0]].get("JAX"), No):
         pytest.skip("JAX has no such batches")
     batches = [place.of(encoder, host)]
     if place.framework != "NumPy":

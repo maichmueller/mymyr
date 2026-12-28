@@ -63,7 +63,9 @@ def _run(rule: Rule, call: Call, batch: Any, entities: bool, tuples: bool, threa
     none = jnp.zeros((0,), jnp.uint32)
     live = none if batch._graphs is None else jnp.stack(
         [live_count(batch._graphs, batch._arrays["num_objects"].shape[0]).astype(jnp.uint32), jnp.uint32(0)])
-    operands = [*(batch._arrays[name] for name, _ in rule.arrays), live, none if batch._sizes is None else batch._sizes]
+    # (the rule reads the two rows of edge_index one after the other)
+    operands = [*(batch._arrays[name].reshape(-1) if name == "edge_index" else batch._arrays[name]
+                  for name, _ in rule.arrays), live, none if batch._sizes is None else batch._sizes]
     if call.stable:
         operands.append(jnp.zeros((0,), jnp.uint8) if graphs is None else graphs)
     capacity = _wl_call.entities_of(batch, layout)

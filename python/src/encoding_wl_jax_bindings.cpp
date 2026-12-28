@@ -20,6 +20,7 @@
 
 #include "encoding_wl.hpp"
 #include "ffi_registry.hpp"
+#include "mymyr/encoding/schema.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
 #include "encoding_wl_device.hpp"
@@ -181,7 +182,10 @@ Buffers buffers_of(const PyWlRule& rule, const Attributes& attributes, ffi::Rema
               entities = static_cast<u64>(attributes.entity_capacity);
     const wl::RuleView& view = rule.rule->view();
     const u64 argumentless = static_cast<u64>(std::count(view.arity, view.arity + view.relations, u32{0}));
-    const u64 tuples = wl_extent(rule, out.arrays, "relation_args") + graphs * argumentless;
+    // without relation arrays (the Simple graph alone) the tuples are the nodes behind those of the entities
+    const u64 tuples = !rule.schema->emits_relations()
+                           ? wl_extent(rule, out.arrays, "node_label") - entities
+                           : wl_extent(rule, out.arrays, "relation_args") + graphs * argumentless;
     out.extents = {graphs, entities, tuples};
     for (const auto& [name, dtype] : rule.arrays)
         if (name == "entity_role" && wl_extent(rule, out.arrays, name) != entities)

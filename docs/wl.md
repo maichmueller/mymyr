@@ -338,13 +338,12 @@ on a CUDA device a batch of torch tensors.
 | action rows (`actions=`) | yes | yes | yes |
 | horizons and transitions | yes | yes | yes |
 | numeric functions | yes | yes | yes |
-| the Simple graph, alone and beside the relations | yes | yes (a) | no (b) |
-| shared statics | yes | yes | no (c) |
+| the Simple graph, alone and beside the relations | yes | yes (a) | yes (a) |
+| shared statics | yes | yes | no (b) |
 | suites | yes | yes | yes |
 
-- (a) The encoder does not make the Simple graph with numeric functions or of a horizon on a device.
-- (b) The encoder in JAX has no arrays for the nodes and edges.
-- (c) The encoder in JAX has no arrays for the blocks of the instances.
+- (a) The encoder does not make the Simple graph with numeric functions or of a horizon on a device or in JAX.
+- (b) The encoder in JAX has no arrays for the blocks of the instances.
 
 **Waits.** A CUDA call of `refine` or `stable` enqueues its kernels, on torch's current stream or on XLA's, and returns.
 It [waits](cuda.md#host-waits) for the device in two cases:
