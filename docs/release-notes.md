@@ -55,6 +55,8 @@ the library as it is.
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path
   lengths in them; steps flagged such indices `invalid`.
 - `rl.jax.expand` and `expand_flat` take task ids in unsigned NumPy arrays, which raised an `OverflowError`.
+- After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
+  same task could raise it as well, return wrong values or lose successors.
 
 ## 0.5.0
 

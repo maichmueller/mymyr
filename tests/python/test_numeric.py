@@ -273,3 +273,36 @@ def test_numeric_cuda_labels_heuristics_and_table_starts(name):
         assert host.goal_state(i) == device.goal_state(i) == expected.goal_state
         assert host.cost(i) == device.cost(i) == expected.cost
     ctx.synchronize()
+
+
+@pytest.mark.parametrize("matching", ["fixed", "fc"])
+def test_an_overflow_error_leaves_the_successors_of_other_states_alone(matching):
+    """A value past int32 raises in the middle of an expansion, and the expansions after it are as before."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    domain = mymyr.Domain.from_string(
+        "(define (domain d) (:requirements :strips :typing :numeric-fluents) (:types a) (:predicates (p))"
+        " (:functions (x ?a - a) (y))"
+        " (:action inc :parameters (?a - a) :precondition (and) :effect (and (increase (y) 1) (increase (x ?a) 1))))")
+    task = mymyr.Task(domain.instantiate_string(
+        "(define (problem p) (:domain d) (:objects a b c - a)"
+        " (:init (= (x a) 1) (= (x b) 2147483647) (= (x c) 5) (= (y) 0)) (:goal (p)))"),
+        numeric_storage="i32", matching=matching)
+    table = rl.TaskTable([task])
+    names = task.numeric_names
+    top = np.zeros((1, table.words + table.numeric_words), np.uint64)
+    top[0, table.words :] = task.initial_state.numeric_words
+    valid = top.copy()
+    valid[0, table.words :].view(np.int32)[names.index("(x b)")] = 2
+
+    def successors():
+        out = rl.expand(table, valid, np.zeros(1, np.int32))
+        return [dict(zip(names, row[table.words :].view(np.int32).tolist())) for row in out.succ]
+
+    before = {"(x a)": 1, "(x b)": 2, "(x c)": 5, "(y)": 0}
+    want = [{**before, "(y)": 1, f"(x {o})": before[f"(x {o})"] + 1} for o in "abc"]
+    assert successors() == want
+    for _ in range(2):
+        with pytest.raises(OverflowError, match="not an int32"):
+            rl.expand(table, top, np.zeros(1, np.int32))
+        assert successors() == want
