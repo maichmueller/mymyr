@@ -11,6 +11,7 @@ from numpy.typing import ArrayLike
 from mymyr._core import _rl, _rl_jax
 from mymyr._waits import host_wait, read_scope
 from mymyr.rl._actions import ActionRows
+from mymyr.rl._labels import (NARROW_BINDING, NEEDS_LABEL_MODE, NEEDS_LABELS, NO_RANDOM_POLICY, is_label_pair)
 from mymyr.rl._ops import host_array
 from mymyr.rl._paths import PathStep
 from mymyr.rl._sampling import (InstanceSampler, _env_range, _host_weights, _instance_sampler, _num_instances,
@@ -188,20 +189,38 @@ def _numeric(table: Any) -> bool:
     return bool(numeric_words)
 
 
-def _actions(action: Any) -> Any:
-    """Successor indices as int32 [N]: integer actions only (TypeError otherwise), and those outside the int32 range
-    become -1, which the step flags invalid like any other index outside [0, count)."""
+def _actions(action: Any, name: Optional[str] = None) -> Any:
+    """Successor indices, or the array ``name`` of labels, as int32: integers only (TypeError otherwise), and those
+    outside [0, 2^31) become -1, which the step flags invalid like any other index outside [0, count) and any label that
+    names no schema or object."""
     if not isinstance(action, jax.Array):  # traced actions are jax.Arrays too
         action = np.asarray(action)
-    if not jnp.issubdtype(action.dtype, jnp.integer):
-        raise TypeError(f"mymyr: actions must be integer successor indices, not {action.dtype}")
+    if not jnp.issubdtype(action.dtype, jnp.integer) and (name is None or action.size):
+        what = "actions must be integer successor indices" if name is None else f"'{name}' must hold integers"
+        raise TypeError(f"mymyr: {what}, not {action.dtype}")
     if action.dtype == jnp.int32:
         return jnp.asarray(action)
     if isinstance(action, np.ndarray):
         outside = (action < 0) | (action > np.iinfo(np.int32).max)
         return jnp.asarray(np.where(outside, -1, action.astype(np.int64)).astype(np.int32))
+    if action.dtype.itemsize < 4:
+        action = action.astype(jnp.int32)  # (compared in a narrower dtype, the int32 maximum would wrap)
     outside = (action < 0) | (action > jnp.iinfo(jnp.int32).max)
     return jnp.where(outside, jnp.int32(-1), action.astype(jnp.int32))
+
+
+def _labels(action: Any, n: tuple, label_width: int) -> tuple[Any, Any]:
+    """The label (schema, binding) of a step of environments of batch shape ``n``, checked, as int32 [N] and [N, L]."""
+    if not isinstance(action, tuple) or len(action) != 2:
+        raise ValueError(NEEDS_LABELS)
+    schema, binding = _actions(action[0], "schema"), _actions(action[1], "binding")
+    if schema.shape != n:
+        raise ValueError(f"mymyr: 'schema' must have shape {list(n)}, not {list(schema.shape)}")
+    if binding.ndim != len(n) + 1 or binding.shape[:-1] != n:
+        raise ValueError(f"mymyr: 'binding' must have shape [{', '.join(map(str, n))}, L], not {list(binding.shape)}")
+    if binding.shape[-1] < label_width:
+        raise ValueError(NARROW_BINDING)
+    return schema, binding
 
 
 class Env:
@@ -221,6 +240,14 @@ class Env:
     and ``lax.scan``. They are XLA FFI calls (mymyr._core._rl_jax): on a CUDA device the step runs ``cuda::DeviceEnv``
     on XLA's stream (the fast path: no host synchronization), on the CPU ``rl::HostEnv``; both give the same results bit
     for bit.
+
+    ``actions="label"`` takes labels instead of successor indices, ``step(key, state, (schema, binding))`` with int32
+    arrays [N] and [N, L], L at least ``label_width``, as a torch BatchedEnv and a CpuEnvPool with ``actions="label"``:
+    the label is checked and applied without an expansion, ``count`` is 0/1 (whether an applicable action exists), an
+    inapplicable label does not move and sets ``info["invalid"]``, and there is no random policy. On a CUDA device this
+    needs a table that the fast path runs (:func:`mymyr.rl.torch.fast_unsupported` with ``actions="label"`` says why
+    not). :func:`applicable_schemas`, :func:`applicable_objects` and :func:`is_applicable` of :mod:`mymyr.rl.jax` give a
+    policy the masks to choose labels with, under ``jit`` too.
 
     A step follows the host environments' (CpuEnvPool's) semantics: the action indexes the current state's successors in
     canonical order (outside [0, count): no move, ``info["invalid"]``), the reward is step_reward (+ goal_reward
@@ -321,6 +348,7 @@ class Env:
         track_visited: bool | int = False,
         obs_inputs: Any = None,
         costs: bool = False,
+        actions: str = "index",
     ) -> None:
         numeric = _numeric(table)
         self._sampler = _instance_sampler(sampler, _num_instances(table))
@@ -346,8 +374,10 @@ class Env:
             track_visited=track_visited,
             sampler=self._sampler,
             costs=costs,
+            actions=actions,
         )
         _ffi.register()
+        self.actions = actions
         self.table = table
         self.visited_capacity: int = self.native.visited_capacity
         self.handle: int = self.native.handle
@@ -369,7 +399,7 @@ class Env:
         self.obs_drop_noops = bool(obs_drop_noops)
         (self.observation_encoders, self._tables, self.obs_capacities, self._obs_successors,
          self._obs_goals) = _observation(table, observation, obs_capacities, self.obs_actions, self.obs_drop_noops,
-                                         bool(canonical_order), self.goals)
+                                         bool(canonical_order) or actions == "label", self.goals)
         if self.observation_encoders is not None and len(self.observation_encoders) > 1:
             self._domain_of = np.asarray(table.domain_of, np.int32)
             self._local_ids = np.asarray(table.local_ids, np.int32)
@@ -528,8 +558,8 @@ class Env:
             return None, None
         return encoding_jax.observed_actions(
             self.observation_encoders[d], self._tables[d], states, task_ids, caps, self._obs_successors[d], live=live,
-            hashes=True, noops=True, drop_noops=self.obs_drop_noops, witness_pruning=self.native.witness_pruning,
-            device=self.device)
+            hashes=True, noops=True, drop_noops=self.obs_drop_noops,
+            witness_pruning=self._order()["witness_pruning"], device=self.device)
 
     def _action_visited(self, encoding: Any, actions: Any, state: EnvState) -> Any:
         """Whether the successor of each action target of ``encoding`` is in its environment's visited table; a tuple by
@@ -831,7 +861,9 @@ class Env:
     ) -> tuple[EnvState, Observation, Any, Any, Any, dict[str, Any]]:
         """One step of every environment: ``(state, obs, reward, terminated, truncated, info)``.
 
-        ``action``: int32 [N] indices into the canonical successor order (None: the random policy of ``key``).
+        ``action``: int32 [N] indices into the canonical successor order (None: the random policy of ``key``). With
+        ``actions="label"`` it is a tuple (int32 [N] schema, int32 [N, L] binding), checked and applied directly; None
+        is refused.
         ``next_task_ids``: int32 [N], overrides sampled autoreset instances (None: sample, or keep with sampler=None).
         ``instance_thresholds``: the table (:meth:`instance_thresholds`) that autoresets sample from instead of
         ``sampler``; not together with ``next_task_ids``.
@@ -862,12 +894,13 @@ class Env:
         next_task_ids: Optional[Any] = None, instance_thresholds: Optional[Any] = None, final: bool = False,
     ) -> tuple[EnvState, PathStep]:
         """Steps along a path of actions: ``(state, path)``, where environment i has taken ``min(length[i], T)`` steps
-        with the successor indices ``index[i, k]`` (int [N, T], as the actions of :meth:`step`; ``length`` int [N],
-        negative counts as 0). Each step is a step as :meth:`step` makes it, with its counters, costs, visited table and
-        input providers. An environment stops after the step that ends its episode (autoreset happens in that step) or
-        got an inapplicable action (``invalid``); the rest of its path is not played. The rows of an environment whose
-        path is over, or empty, are those of ``state``. ``schema`` and ``binding`` are the labels of the paths, which this
-        environment does not read (None, or those of a lookahead).
+        with the successor indices ``index[i, k]`` (int [N, T], as the actions of :meth:`step`) or, with
+        ``actions="label"``, with the labels ``schema[i, k]`` [N, T] and ``binding[i, k]`` [N, T, L] (``length`` int
+        [N], negative counts as 0). Each step is a step as :meth:`step` makes it, with its counters, costs, visited
+        table and input providers. An environment stops after the step that ends its episode (autoreset happens in that
+        step) or got an inapplicable action (``invalid``); the rest of its path is not played. The rows of an
+        environment whose path is over, or empty, are those of ``state``. Of the actions, the arrays that the
+        environment does not read may be None (or those of a lookahead).
 
         ``path`` is a :class:`mymyr.rl.PathStep` of arrays: ``reward`` is the sum of ``gamma^k`` times the
         reward of step k, ``steps`` the steps made; ``final=True`` (a Python bool) retains the reached states before any
@@ -878,8 +911,9 @@ class Env:
         It makes T steps of all N environments, whatever the lengths, so it costs as much as T steps and T copies of
         the state. It waits for nothing that a step does not wait for, and runs under ``jit``, ``vmap`` and
         ``lax.scan``; inside a trace its steps are themselves a ``lax.scan``."""
-        with self._reading("Env.step_path", state, index, length, next_task_ids, instance_thresholds):
-            return step_path(self, state, index, length, gamma, next_task_ids, instance_thresholds, final)
+        with self._reading("Env.step_path", state, schema, binding, index, length, next_task_ids, instance_thresholds):
+            return step_path(self, state, schema, binding, index, length, gamma, next_task_ids, instance_thresholds,
+                             final)
 
     def _step(self, key: Any, state: EnvState, action: Any, next_task_ids: Any, instance_thresholds: Any, inputs: Any,
               final: bool, encode: bool = True, encode_final: bool = True, observe: bool = True) -> tuple:
@@ -891,7 +925,13 @@ class Env:
         final_views = final and observe and self.native.autoreset  # the providers' arrays of the final observations
         with self._dev():
             seed = jnp.broadcast_to(key_seed(key), (*n, 2))
-            act = jnp.zeros((0,), jnp.int32) if action is None else _actions(action)
+            if self.actions == "label":
+                act, binding_in = _labels(action, n, self.label_width)
+            else:
+                if is_label_pair(action):
+                    raise ValueError(NEEDS_LABEL_MODE)
+                act = jnp.zeros((0,), jnp.int32) if action is None else _actions(action)
+                binding_in = jnp.zeros((0, 0), jnp.int32)
             if next_task_ids is not None:
                 nxt = self._checked(next_task_ids, "next_task_ids")
             elif instance_thresholds is not None:  # the draws that the native step makes from the sampler's table
@@ -900,7 +940,7 @@ class Env:
                 nxt = jnp.zeros((0,), jnp.int32)
             outs = _ffi.env_step(
                 self.handle, tuple(getattr(state, name) for name in _STEPPED), state.env_ids, seed,
-                state.sampling_seeds, act, nxt, self.label_width if self._labels else None, final,
+                state.sampling_seeds, act, binding_in, nxt, self.label_width if self._labels else None, final,
                 *(() if self._inputs is None else (
                     self._inputs.operands(state.inputs), self._inputs.capacities,
                     self._inputs.results(n, final_views))),
@@ -1009,8 +1049,12 @@ class Env:
         """The random policy's next choices without stepping (int32 [N]): the successor slots ``step(key, state)``
         would take (Philox of (key_seed(key), env_ids, draws), in jnp), limited to the first
         ``max_actions`` successors (None: no limit); 0 where there is no successor. ``step(key, state,
-        random_actions(key, state))`` equals ``step(key, state)`` when no count exceeds max_actions."""
+        random_actions(key, state))`` equals ``step(key, state)`` when no count exceeds max_actions. ``actions="label"``
+        has no random policy (ValueError)."""
         from . import rng
+
+        if self.actions == "label":
+            raise ValueError(NO_RANDOM_POLICY)
 
         self._reads("Env.random_actions", key, state)
         n = state.count.shape
@@ -1067,6 +1111,10 @@ class Env:
                                **self._order())
 
     def _order(self) -> dict[str, bool]:
+        """The ``rl.expand`` options that list a state's successors as the environment's actions, in index order (labels
+        name every applicable binding, whatever the environment's options)."""
+        if self.actions == "label":
+            return {"canonical_order": True, "witness_pruning": False}
         return {"canonical_order": self.native.canonical_order, "witness_pruning": self.native.witness_pruning}
 
     def set_launch(self, launch: str) -> None:

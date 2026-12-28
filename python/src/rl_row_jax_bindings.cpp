@@ -1,7 +1,8 @@
-// mymyr._core._rl_rows_jax: the XLA FFI targets of the functions of state rows (mymyr.rl.jax).
+// mymyr._core._rl_rows_jax: the XLA FFI targets of the functions of state rows and of the action masks (mymyr.rl.jax).
 //   RowGoals(table)               a TaskSuite, a TaskTable or a Task registered for the targets below: `handle` is the
 //                                 FFI attribute of its calls
 //   RowCosts(table)               the same for the step costs of mymyr_action_costs
+//   ActionMasks(table)            the same for the masks of mymyr_action_masks
 //   ffi_targets(), ffi_types()    the XLA FFI handlers and the state types, for jax.ffi.register_ffi_target and
 //                                 jax.ffi.register_ffi_type (empty without the XLA FFI headers)
 //
@@ -29,22 +30,39 @@
 // The first target is for costs that do not depend on the state, one kernel on CUDA. The second is for the others,
 // which the host evaluates: it waits for the device, so XLA runs it outside command buffers.
 //
+// The targets mymyr_action_masks and mymyr_action_masks_sync (CPU: rl/masks.hpp, CUDA: cuda::DeviceMasks) give the
+// action masks of state rows:
+//   operands    states uint32 [N, 2 RW]; task_ids int32 [N] or [0]; schema int32 [N] (or [0]: the schema masks, which
+//               take none); labels int32 [N, L] (the prefix of the object masks, the binding of is_applicable) or
+//               [0, 0]
+//   attributes  handle; kind (int64): 0 applicable schemas, 1 applicable objects, 2 applicability; depth (int64)
+//   results     mask pred [N, S], [N, O] or [N]; status int32 []; on CUDA, for the first two kinds, a uint32 scratch
+//               [N, 2 V] (ActionMasks.view_words)
+// The status is 0 on the CPU, where the call raises the host function's errors. The first target runs the device's
+// kernels, which report errors as status bits and wait for nothing. The second is for the suites they do not run
+// (ActionMasks.host): the host evaluates the masks, so XLA runs it outside command buffers.
+//
 // State and lifetime: the instantiate stage looks the handle up once and keeps the entry as the call's state, which XLA
 // destroys with the executable: a compiled function works on after its table is gone. The initialize stage uploads the
 // goals to the call's device once, and the execute stage enqueues kernels alone.
 
+#include "device_hooks.hpp"
 #include "ffi_registry.hpp"
 #include "py_row_heuristic.hpp"
 #include "py_table.hpp"
 #include "typing.hpp"
 
+#include "mymyr/rl/masks.hpp"
 #include "mymyr/rl/row_goals.hpp"
 #include "mymyr/rl/row_heuristic.hpp"
 #include "mymyr/rl/step_costs.hpp"
+#include "mymyr/rl/task_arrays.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
 #include "capture_scope.hpp"
 #include "jax_device_tables.hpp"
+#include "mask_call.hpp"
+#include "mymyr/cuda/masks.hpp"
 #include "mymyr/cuda/row_costs.hpp"
 #include "mymyr/cuda/row_goals.hpp"
 #include "mymyr/cuda/row_heuristics.hpp"
@@ -63,6 +81,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <atomic>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -247,6 +266,67 @@ public:
 
 private:
     HeuristicEntryPtr m_entry;
+    i64 m_handle = 0;
+};
+
+/// A registered suite for the action masks, and its device masks on each CUDA device that a call ran on.
+struct MasksEntry : FfiEntry
+{
+    rl::TaskSuitePtr suite;
+    u64 view_words = 1;  // of the device masks' scratch, per row
+    std::string host;    // cuda::DeviceMasks::unsupported
+    std::atomic<u64> cpu_calls{0}, cuda_calls{0}, captured_calls{0};
+#if defined(MYMYR_HAS_CUDA)
+    using Device = DeviceTables<const cuda::DeviceMasks>;
+    std::mutex devices_mutex;
+    std::map<int, std::shared_ptr<Device>> devices;
+
+    /// The masks on device `ordinal`, as RowsEntry::device gives its goals.
+    std::shared_ptr<Device> device(int ordinal, bool create)
+    {
+        std::lock_guard lock(devices_mutex);
+        const auto it = devices.find(ordinal);
+        if (it != devices.end() || !create)
+            return it == devices.end() ? nullptr : it->second;
+        const cuda::PassiveWaits constructing;
+        const cuda::detail::RelaxedCaptureScope capture_mode;
+        auto made = std::make_shared<Device>();
+        made->ctx = cuda::DeviceContext::create(ordinal);
+        made->tables = std::make_shared<const cuda::DeviceMasks>(made->ctx, suite);
+        devices.emplace(ordinal, made);
+        return made;
+    }
+#endif
+
+    explicit MasksEntry(rl::TaskSuitePtr s) : suite(std::move(s))
+    {
+#if defined(MYMYR_HAS_CUDA)
+        host = cuda::DeviceMasks::unsupported(*suite);
+        for (u32 g = 0; host.empty() && g < suite->size(); ++g)
+            view_words = std::max(view_words,
+                                  u64{rl::device_view_rows(*suite->task(g))} * suite->task(g)->compiled().ow);
+#endif
+    }
+};
+using MasksEntryPtr = std::shared_ptr<MasksEntry>;
+
+/// The registration of a table's action masks (Python): the registry holds its entry while this object lives.
+class PyActionMasks
+{
+public:
+    explicit PyActionMasks(SuiteArg table) : m_entry(std::make_shared<MasksEntry>(suite_of(table).suite))
+    {
+        m_handle = ffi_registry().add(m_entry);
+    }
+    ~PyActionMasks() { ffi_registry().remove(m_handle); }
+    PyActionMasks(const PyActionMasks&) = delete;
+    PyActionMasks& operator=(const PyActionMasks&) = delete;
+
+    [[nodiscard]] i64 handle() const noexcept { return m_handle; }
+    [[nodiscard]] MasksEntry& entry() const noexcept { return *m_entry; }
+
+private:
+    MasksEntryPtr m_entry;
     i64 m_handle = 0;
 };
 
@@ -603,6 +683,215 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_instantiate_cpu, instantia
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_heuristic_cpu, row_heuristic_cpu,
                               ffi::Ffi::Bind().Ctx<ffi::State<CpuHeuristicCall>>().Attrs().RemainingArgs().RemainingRets());
 
+/// The state of one call site of mymyr_action_masks.
+template<int Platform>
+struct MasksCall
+{
+    static ffi::TypeId id;
+    MasksEntryPtr entry;
+    MaskKind kind = MaskKind::Schemas;
+    u32 depth = 0;
+};
+template<int Platform>
+ffi::TypeId MasksCall<Platform>::id = {};
+template<int Platform>
+constexpr ffi::TypeInfo k_masks_call_info = ffi::MakeTypeInfo<MasksCall<Platform>>();
+using CpuMasksCall = MasksCall<0>;
+using CudaMasksCall = MasksCall<1>;
+
+template<class Call>
+ffi::ErrorOr<std::unique_ptr<Call>> instantiate_masks(ffi::Dictionary attrs)
+{
+    const auto handle = attrs.get<i64>("handle"), kind = attrs.get<i64>("kind"), depth = attrs.get<i64>("depth");
+    if (!handle.has_value() || !kind.has_value() || kind.value() < 0 ||
+        kind.value() > static_cast<i64>(MaskKind::Applicable) || !depth.has_value() || depth.value() < 0 ||
+        depth.value() > std::numeric_limits<i32>::max())
+        return ffi::Error::InvalidArgument("mymyr: action masks: a call needs its 'handle', 'kind' and 'depth'");
+    auto call = std::make_unique<Call>();
+    call->entry = ffi_registry().find_as<MasksEntry>(handle.value());
+    if (!call->entry)
+        return ffi::Error::InvalidArgument(
+            "mymyr: action masks: no table is registered under handle " + std::to_string(handle.value()) +
+            " (it was collected; keep the table alive until its functions are compiled)");
+    call->kind = static_cast<MaskKind>(kind.value());
+    call->depth = static_cast<u32>(depth.value());
+    return call;
+}
+
+/// The arrays of a call of mymyr_action_masks; `states.words` are the atom words of a row.
+struct MasksArrays
+{
+    rl::StateBatchView states;
+    const i32 *ids = nullptr, *schema = nullptr, *labels = nullptr;
+    u32 width = 0;    // columns of the labels
+    u32 columns = 0;  // of the mask: schemas, objects or 1
+    u8* mask = nullptr;
+    i32* status = nullptr;
+    u64* views = nullptr;
+    u64 view_bytes = 0;
+};
+
+MasksArrays masks_arrays(const MasksEntry& e, MaskKind kind, const ffi::RemainingArgs& ops,
+                         const ffi::RemainingRets& rets)
+{
+    const auto refuse = [](const std::string& why) { throw std::invalid_argument("mymyr: action masks: " + why); };
+    if (ops.size() != 4 || rets.size() < 2 || rets.size() > 3)
+        refuse("a call has 4 operands and 2 results, or 3 with a scratch");
+    const auto states = ops.get<ffi::AnyBuffer>(0);
+    if (!states.has_value() || states->element_type() != ffi::DataType::U32 || states->dimensions().size() != 2 ||
+        states->dimensions()[1] % 2 != 0)
+        refuse("'states' must be uint32 [rows, 2 words]");
+    if (states->element_count() && reinterpret_cast<std::uintptr_t>(states->untyped_data()) % alignof(u64) != 0)
+        refuse("'states' is not 8-byte aligned");
+    MasksArrays a;
+    const u64 rows = static_cast<u64>(states->dimensions()[0]);
+    const u32 row = static_cast<u32>(states->dimensions()[1] / 2), numbers = e.suite->numeric_words();
+    if (row < numbers)
+        refuse("'states' must have two uint32 columns per word of a row");
+    a.states = {static_cast<const u64*>(states->untyped_data()), rows, row - numbers, row, numbers};
+    const auto per_row = [&](usize i, const char* name) -> const i32*
+    {
+        const auto b = ops.get<ffi::AnyBuffer>(i);
+        if (!b.has_value() || b->element_type() != ffi::DataType::S32 ||
+            (b->element_count() && b->element_count() != rows))
+            refuse(std::string("'") + name + "' must be int32 [rows] or empty");
+        return b->element_count() ? static_cast<const i32*>(b->untyped_data()) : nullptr;
+    };
+    a.ids = per_row(1, "task_ids");
+    a.schema = per_row(2, "schema");
+    const auto labels = ops.get<ffi::AnyBuffer>(3);
+    if (!labels.has_value() || labels->element_type() != ffi::DataType::S32 || labels->dimensions().size() != 2 ||
+        (labels->element_count() && static_cast<u64>(labels->dimensions()[0]) != rows))
+        refuse("the labels must be int32 [rows, L]");
+    a.width = static_cast<u32>(labels->dimensions()[1]);
+    a.labels = labels->element_count() ? static_cast<const i32*>(labels->untyped_data()) : nullptr;
+    const auto mask = rets.get<ffi::AnyBuffer>(0), status = rets.get<ffi::AnyBuffer>(1);
+    const usize ndim = kind == MaskKind::Applicable ? 1 : 2;
+    if (!mask.has_value() || (**mask).element_type() != ffi::DataType::PRED || (**mask).dimensions().size() != ndim ||
+        static_cast<u64>((**mask).dimensions()[0]) != rows)
+        refuse("the result 'mask' has the wrong type or shape");
+    a.columns = ndim == 2 ? static_cast<u32>((**mask).dimensions()[1]) : 1;
+    if (kind == MaskKind::Schemas && a.columns != e.suite->max_schemas())
+        refuse("the schema masks have " + std::to_string(e.suite->max_schemas()) + " columns");
+    a.mask = static_cast<u8*>((**mask).untyped_data());
+    if (!status.has_value() || (**status).element_type() != ffi::DataType::S32 || (**status).element_count() != 1)
+        refuse("the result 'status' must be an int32 scalar");
+    a.status = static_cast<i32*>((**status).untyped_data());
+    if (rets.size() == 3)
+    {
+        const auto b = rets.get<ffi::AnyBuffer>(2);
+        if (!b.has_value() || (**b).element_type() != ffi::DataType::U32)
+            refuse("the result 'scratch' must be uint32");
+        a.views = static_cast<u64*>((**b).untyped_data());
+        a.view_bytes = (**b).size_bytes();
+    }
+    return a;
+}
+
+ffi::Error action_masks_cpu(CpuMasksCall* call, ffi::Dictionary, ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            MasksEntry& e = *call->entry;
+            const MasksArrays a = masks_arrays(e, call->kind, ops, rets);
+            ++e.cpu_calls;
+            *a.status = 0;
+            const u64 rows = a.states.rows;
+            if (rows == 0)
+                return;
+            const rl::TaskSuite& suite = *e.suite;
+            const std::vector<i32> none(a.schema ? 0 : rows, -1);
+            const i32* schema = a.schema ? a.schema : none.data();
+            switch (call->kind)
+            {
+            case MaskKind::Schemas:
+                rl::schema_masks(suite, a.states, a.ids, a.mask);
+                break;
+            case MaskKind::Objects:
+                rl::check_mask_depth(suite, a.ids, rows, schema, call->depth);
+                rl::parameter_masks(suite, a.states, a.ids, schema, a.labels, a.width, call->depth, a.mask, a.columns);
+                break;
+            case MaskKind::Applicable:
+                rl::is_applicable(suite, a.states, a.ids, schema, a.labels, a.width, a.mask);
+                break;
+            }
+        });
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_masks_instantiate_cpu, instantiate_masks<CpuMasksCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_masks_cpu, action_masks_cpu,
+                              ffi::Ffi::Bind().Ctx<ffi::State<CpuMasksCall>>() MYMYR_ROW_GOALS_BINDING);
+
+#if defined(MYMYR_HAS_CUDA)
+/// Uploads the tables to the call's device before XLA runs a call, or traces it into a command buffer.
+ffi::Error action_masks_initialize_cuda(i32 ordinal, CudaMasksCall* call, ffi::Dictionary, ffi::RemainingArgs,
+                                        ffi::RemainingRets)
+{
+    return guarded(
+        [&]
+        {
+            if (call->entry->host.empty())
+                (void)call->entry->device(ordinal, true);
+        });
+}
+
+/// Both CUDA targets: the device masks where the kernels run the suite, else the host functions.
+ffi::Error action_masks_cuda(cudaStream_t s, i32 ordinal, CudaMasksCall* call, ffi::Dictionary, ffi::RemainingArgs ops,
+                             ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            constexpr const char* k_calls[] = {"rl.applicable_schemas", "rl.applicable_objects", "rl.is_applicable"};
+            const cuda::CallScope scope(k_calls[static_cast<int>(call->kind)]);
+            MasksEntry& e = *call->entry;
+            const MasksArrays a = masks_arrays(e, call->kind, ops, rets);
+            const cuda::DeviceGuard guard(ordinal);
+            cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+            cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
+            const bool capturing = status != cudaStreamCaptureStatusNone;
+            ++e.cuda_calls;
+            if (capturing)
+                ++e.captured_calls;
+            std::shared_ptr<MasksEntry::Device> d;
+            if (e.host.empty())
+            {
+                d = e.device(ordinal, !capturing);
+                if (!d)
+                    throw std::invalid_argument("mymyr: action masks: the tables are not on cuda:" +
+                                                std::to_string(ordinal) + " (the initialize stage uploads them)");
+            }
+            const EndOfCall<cuda::DeviceMasks> end{capturing ? nullptr : d.get(), s};
+            MaskCall m;
+            m.kind = call->kind;
+            m.b = {a.states.data, a.states.rows, a.states.words, a.states.stride,
+                   a.ids};
+            m.numeric_words = a.states.numeric_words;
+            m.schema.schema = a.schema;
+            m.labels = a.labels;
+            m.width = a.width;
+            m.depth = call->depth;
+            m.num_objects = call->kind == MaskKind::Objects ? a.columns : 0;
+            m.out = a.mask;
+            m.status = reinterpret_cast<u32*>(a.status);
+            if (d && call->kind != MaskKind::Applicable)
+            {
+                if (a.view_bytes < a.states.rows * d->tables->view_words() * sizeof(u64) ||
+                    reinterpret_cast<std::uintptr_t>(a.views) % alignof(u64) != 0)
+                    throw std::invalid_argument("mymyr: action masks: the scratch result is too small or not aligned");
+                m.views = a.views;
+            }
+            if (a.states.rows == 0)
+            {
+                cuda::check(cudaMemsetAsync(a.status, 0, sizeof(i32), s), "cudaMemsetAsync");
+                return;
+            }
+            run_mask_call(*e.suite, d ? d->tables.get() : nullptr, e.host, m, s);
+        });
+}
+#endif
+
 #if defined(MYMYR_HAS_CUDA)
 /// Uploads the goals to the call's device before XLA runs a call, or traces it into a command buffer.
 ffi::Error row_goals_initialize_cuda(i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs,
@@ -786,6 +1075,21 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_cuda, row_goals_cuda, MYMYR_RO
                               {ffi::Traits::kCmdBufferCompatible});
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_row_goals_sync_cuda, row_goals_sync_cuda, MYMYR_ROW_GOALS_CUDA);
 #undef MYMYR_ROW_GOALS_CUDA
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_masks_instantiate_cuda, instantiate_masks<CudaMasksCall>,
+                              ffi::Ffi::BindInstantiate().Attrs());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_masks_initialize_cuda, action_masks_initialize_cuda,
+                              ffi::Ffi::BindInitialize().Ctx<ffi::DeviceOrdinal>().Ctx<ffi::State<CudaMasksCall>>()
+                                  MYMYR_ROW_GOALS_BINDING);
+#define MYMYR_ACTION_MASKS_CUDA                                                                                        \
+    ffi::Ffi::Bind()                                                                                                   \
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()                                                                      \
+        .Ctx<ffi::DeviceOrdinal>()                                                                                     \
+        .Ctx<ffi::State<CudaMasksCall>>() MYMYR_ROW_GOALS_BINDING
+// Kernels on XLA's stream, with XLA's scratch: compatible with command buffers. The other target runs on the host.
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_masks_cuda, action_masks_cuda, MYMYR_ACTION_MASKS_CUDA,
+                              {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_action_masks_sync_cuda, action_masks_cuda, MYMYR_ACTION_MASKS_CUDA);
+#undef MYMYR_ACTION_MASKS_CUDA
 #endif  // MYMYR_HAS_CUDA
 #undef MYMYR_ROW_GOALS_BINDING
 #endif  // MYMYR_HAS_XLA_FFI
@@ -812,6 +1116,8 @@ std::vector<Target> ffi_targets()
         add(name, "cpu", mymyr_ffi_row_goals_instantiate_cpu, nullptr, mymyr_ffi_row_goals_cpu, false);
     add("mymyr_row_heuristic", "cpu", mymyr_ffi_row_heuristic_instantiate_cpu, nullptr, mymyr_ffi_row_heuristic_cpu,
         false);
+    for (const char* name : {"mymyr_action_masks", "mymyr_action_masks_sync"})
+        add(name, "cpu", mymyr_ffi_action_masks_instantiate_cpu, nullptr, mymyr_ffi_action_masks_cpu, false);
     for (const char* name : {"mymyr_action_costs", "mymyr_action_costs_sync"})
         add(name, "cpu", mymyr_ffi_action_costs_instantiate_cpu, nullptr, mymyr_ffi_action_costs_cpu, false);
 #if defined(MYMYR_HAS_CUDA)
@@ -825,6 +1131,10 @@ std::vector<Target> ffi_targets()
         mymyr_ffi_action_costs_cuda, true);
     add("mymyr_action_costs_sync", "CUDA", mymyr_ffi_action_costs_instantiate_cuda,
         mymyr_ffi_action_costs_initialize_cuda, mymyr_ffi_action_costs_sync_cuda, false);
+    add("mymyr_action_masks", "CUDA", mymyr_ffi_action_masks_instantiate_cuda,
+        mymyr_ffi_action_masks_initialize_cuda, mymyr_ffi_action_masks_cuda, true);
+    add("mymyr_action_masks_sync", "CUDA", mymyr_ffi_action_masks_instantiate_cuda,
+        mymyr_ffi_action_masks_initialize_cuda, mymyr_ffi_action_masks_sync_cuda, false);
 #endif
 #endif
     return out;
@@ -848,10 +1158,12 @@ std::vector<TypeRegistration> ffi_types()
     add("cpu", &CpuCall::id, &k_call_info<0>);
     add("cpu", &CpuHeuristicCall::id, &k_heuristic_call_info<0>, "mymyr_row_heuristic_call");
     add("cpu", &CpuCostsCall::id, &k_costs_call_info<0>, "mymyr_action_costs_call");
+    add("cpu", &CpuMasksCall::id, &k_masks_call_info<0>, "mymyr_action_masks_call");
 #if defined(MYMYR_HAS_CUDA)
     add("CUDA", &CudaCall::id, &k_call_info<1>);
     add("CUDA", &CudaHeuristicCall::id, &k_heuristic_call_info<1>, "mymyr_row_heuristic_call");
     add("CUDA", &CudaCostsCall::id, &k_costs_call_info<1>, "mymyr_action_costs_call");
+    add("CUDA", &CudaMasksCall::id, &k_masks_call_info<1>, "mymyr_action_masks_call");
 #endif
 #endif
     return out;
@@ -926,6 +1238,27 @@ void bind_rl_rows_jax(nb::module_& parent)
         .def_prop_ro("cuda_calls", [](const PyRowCosts& r) { return r.entry().cuda_calls.load(); },
                      "The calls enqueued on CUDA devices so far (a replay of a command buffer enqueues none).")
         .def_prop_ro("captured_calls", [](const PyRowCosts& r) { return r.entry().captured_calls.load(); },
+                     "Those of cuda_calls that XLA traced into command buffers.");
+    nb::class_<PyActionMasks>(m, "ActionMasks",
+                              "The action masks of a TaskTable, a TaskSuite or a Task, registered for the XLA FFI "
+                              "targets mymyr_action_masks and mymyr_action_masks_sync: their calls carry `handle`.")
+        .def("__init__", [](PyActionMasks* self, SuiteArg table) { new (self) PyActionMasks(std::move(table)); },
+             "table"_a)
+        .def_prop_ro("handle", &PyActionMasks::handle, "The FFI attribute `handle` of this table's calls.")
+        .def_prop_ro("instances", [](const PyActionMasks& r) { return r.entry().suite->size(); })
+        .def_prop_ro("numeric_words", [](const PyActionMasks& r) { return r.entry().suite->numeric_words(); })
+        .def_prop_ro("num_schemas", [](const PyActionMasks& r) { return r.entry().suite->max_schemas(); })
+        .def_prop_ro("max_objects", [](const PyActionMasks& r) { return r.entry().suite->max_objects(); })
+        .def_prop_ro("view_words", [](const PyActionMasks& r) { return r.entry().view_words; },
+                     "u64 words per row of the device scratch of the schema and object masks.")
+        .def_prop_ro("host", [](const PyActionMasks& r) { return r.entry().host; },
+                     "Why a CUDA device does not evaluate the masks of this table's instances (empty: it does): "
+                     "mymyr_action_masks_sync runs them on the host.")
+        .def_prop_ro("cpu_calls", [](const PyActionMasks& r) { return r.entry().cpu_calls.load(); },
+                     "The calls run on the CPU so far.")
+        .def_prop_ro("cuda_calls", [](const PyActionMasks& r) { return r.entry().cuda_calls.load(); },
+                     "The calls enqueued on CUDA devices so far (a replay of a command buffer enqueues none).")
+        .def_prop_ro("captured_calls", [](const PyActionMasks& r) { return r.entry().captured_calls.load(); },
                      "Those of cuda_calls that XLA traced into command buffers.");
     nb::class_<PyRowHeuristicFfi>(m, "RowHeuristicFfi",
                                   "A RowHeuristic registered for the XLA FFI target mymyr_row_heuristic: its calls carry "

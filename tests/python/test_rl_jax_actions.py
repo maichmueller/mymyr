@@ -192,6 +192,12 @@ def test_an_invalid_row_is_reported_and_not_expanded(name, dev):
     # an id that int32 cannot hold is invalid too, not the instance that its low half names
     far = np.full(len(ids), 1 << 32, np.int64)
     assert int(rj.expand_flat(table, put(halves(states), dev), far, capacity=400).status[0]) == 2
+    for unsigned in (np.uint8, np.uint32, np.uint64):
+        x = put(halves(states), dev)
+        want = rl.expand(table, states, ids, goal=True, hashes=True)
+        same_rows(rj.expand_flat(table, x, ids.astype(unsigned), capacity=400, hashes=True), want, len(want.parent))
+        if unsigned is not np.uint8:
+            assert int(rj.expand_flat(table, x, np.full(len(ids), 1 << 31, unsigned), capacity=400).status[0]) == 2
 
 
 @pytest.mark.parametrize("dev", devices())

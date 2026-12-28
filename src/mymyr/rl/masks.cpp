@@ -101,6 +101,19 @@ void parameter_masks(const TaskSuite& suite, StateBatchView rows, const i32* ids
     });
 }
 
+void check_mask_depth(const TaskSuite& suite, const i32* ids, u64 rows, const i32* schema, u32 depth)
+{
+    suite.check_task_ids(ids, rows);
+    if (!ids && suite.size() > 1)
+        return;  // the mask functions refuse the batch
+    for (u64 i = 0; i < rows; ++i)
+    {
+        const auto& plans = suite.task_of(ids, i).compiled().schemas;
+        if (schema[i] >= 0 && static_cast<u32>(schema[i]) < plans.size() && depth >= plans[schema[i]].arity)
+            throw std::invalid_argument("mymyr: depth must be below the schema arity");
+    }
+}
+
 void is_applicable(const TaskSuite& suite, StateBatchView rows, const i32* ids, const i32* schema,
                    const i32* binding, u32 width, u8* out, ThreadPool* pool)
 {

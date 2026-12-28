@@ -423,8 +423,17 @@ void HostEnv::step_row(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i64 ac
     step_row_impl(b, i, out, o, action, random, next_instance, S, nullptr);
 }
 
+void HostEnv::step_row(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i32 schema, const i32* binding,
+                       i32 next_instance, Scratch& S) const
+{
+    if (m_config.actions != ActionSpace::Label)
+        throw std::invalid_argument("mymyr: env: explicit labels require actions=Label");
+    const RowLabel label{schema, binding};
+    step_row_impl(b, i, out, o, 0, false, next_instance, S, &label);
+}
+
 void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i64 action, bool random,
-                            i32 next_instance, Scratch& S, const Labels* labels) const
+                            i32 next_instance, Scratch& S, const RowLabel* given) const
 {
     const u32 inst = b.instance(i);
     const Task& task = *m_tasks[inst];
@@ -448,16 +457,16 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     S.schema.clear();
     S.binding.clear();
     u32 c = 0;
-    if (labels)
+    if (given)
     {
         c = count_prepared(succ, m_config);
-        const i32 schema = labels->schema[i];
+        const i32 schema = given->schema;
         if (!already_goal && c && schema >= 0 && static_cast<u32>(schema) < succ.num_schemas())
         {
             const u32 arity = succ.arity(static_cast<u32>(schema));
             S.label.resize(arity);
             for (u32 k = 0; k < arity; ++k)
-                S.label[k] = ObjectId{static_cast<u32>(labels->binding[i * labels->stride + k])};
+                S.label[k] = ObjectId{static_cast<u32>(given->binding[k])};
             const ActionLabel label{SchemaId{static_cast<u32>(schema)}, S.label};
             const StateView current{row, nw, nn ? row + W : nullptr, nn};
             if (succ.is_applicable(current, label))
@@ -492,11 +501,11 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     // 2. the choice
     u8 st = already_goal ? k_goal : k_ok;
     u64 a = 0;
-    if (already_goal && !labels)
+    if (already_goal && !given)
         c = count_prepared(succ, m_config);
     else if (!already_goal && c == 0)
         st = k_stuck;
-    else if (!already_goal && labels)
+    else if (!already_goal && given)
     {
         if (S.schema.empty())
             st = k_invalid;
@@ -659,8 +668,13 @@ void HostEnv::step_impl(EnvBatch& b, const StepOutputs& out, Actions action, con
     auto rows = [&](u64 lo, u64 hi, Scratch& S)
     {
         for (u64 i = lo; i < hi; ++i)
+        {
+            RowLabel given{-1, nullptr};
+            if (labels)
+                given = {labels->schema[i], labels->binding ? labels->binding + i * labels->stride : nullptr};
             step_row_impl(b, i, out, i, labels || random ? 0 : action.at(i), random,
-                          next_task_ids ? next_task_ids[i] : -1, S, labels);
+                          next_task_ids ? next_task_ids[i] : -1, S, labels ? &given : nullptr);
+        }
     };
     if (T == 1 || b.rows < 2)
         rows(0, b.rows, m_scratch[0]);

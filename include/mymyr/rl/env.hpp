@@ -300,6 +300,10 @@ public:
     /// for distinct rows (each thread with its own scratch).
     void step_row(EnvBatch& b, u64 row, const StepOutputs& out, u64 out_row, i64 action, bool random,
                   i32 next_instance, Scratch& scratch) const;
+    /// step_row in Label mode: `schema` and `binding` are the row's own label, the binding with at least the suite's
+    /// largest schema arity entries (null when every schema is nullary).
+    void step_row(EnvBatch& b, u64 row, const StepOutputs& out, u64 out_row, i32 schema, const i32* binding,
+                  i32 next_instance, Scratch& scratch) const;
     /// Resets row `row` into instance `instance` (steps and the episode's record 0, goal masks unless keep_goals, the
     /// task id); returns the initial state's successor count (Label: 0/1). `dirty`: how many of the row's atom words
     /// (and goal mask words) may be nonzero, the words of the instance it held (the rest is zero padding); the reset
@@ -331,11 +335,18 @@ public:
     }
 
 private:
+    /// The label of one row's step.
+    struct RowLabel
+    {
+        i32 schema;
+        const i32* binding;
+    };
+
     void check_step(const EnvBatch& b, const StepOutputs& out, Actions action, const i32* next_task_ids) const;
     void step_impl(EnvBatch& b, const StepOutputs& out, Actions action, const Labels* labels,
                    const i32* next_task_ids, ThreadPool* pool);
     void step_row_impl(EnvBatch& b, u64 row, const StepOutputs& out, u64 out_row, i64 action, bool random,
-                       i32 next_instance, Scratch& scratch, const Labels* labels) const;
+                       i32 next_instance, Scratch& scratch, const RowLabel* label) const;
 
     TaskSuitePtr m_suite;
     EnvConfig m_config;

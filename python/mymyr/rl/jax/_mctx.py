@@ -31,6 +31,9 @@ NEG = -1e9
 
 
 def _check(env: Env) -> None:
+    if env.actions != "index":
+        raise ValueError("mymyr: the mctx adapter searches over successor slots: use an environment with "
+                         'actions="index"')
     if env.native.autoreset or env.native.max_steps is not None:
         raise ValueError(
             "mymyr: the mctx adapter needs an environment without autoreset and truncation (Env(..., autoreset=False, "

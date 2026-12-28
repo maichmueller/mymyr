@@ -696,6 +696,14 @@ void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowHeuristic
     heuristics.reset();
 }
 
+void release_completed(const ContextPtr& ctx, std::shared_ptr<const DeviceMasks>& masks)
+{
+    if (!masks)
+        return;
+    CompletedRelease release(ctx);
+    masks.reset();
+}
+
 void release_completed(const ContextPtr& ctx, std::shared_ptr<const RowCosts>& costs)
 {
     if (!costs)

@@ -5,7 +5,8 @@ transitions survive re-expansion)::
 
     state       uint32 [2 RW]   the state the action was taken in (state words as uint32 halves)
     task_id     int32           its instance (the label's objects are that instance's)
-    action      int32           the successor slot (index into the canonical order)
+    action      int32           the successor slot (index into the canonical order); -1 with actions="label", where
+                                schema and binding say which action was taken
     schema      int32           the action's label: schema (-1: no move)
     binding     int32 [L]       and objects (-1 padding; with labels=True)
     reward      float32
@@ -36,6 +37,7 @@ from typing import Any, Optional
 import jax
 import jax.numpy as jnp
 
+from .._labels import is_label_pair
 from ._env import Env, Observation
 
 __all__ = ["transition_spec", "transition_example", "transition_item"]
@@ -82,7 +84,8 @@ def transition_item(
     goal_neg: Optional[Any] = None,
 ) -> dict[str, Any]:
     """The transitions [N] of one step: ``obs`` is the observation the action was taken in, ``action`` the int32 [N]
-    successor slots (None: -1; the random policy's slots are ``env.random_actions(key, state)`` before the step),
+    successor slots (None: -1; the random policy's slots are ``env.random_actions(key, state)`` before the step), or the
+    label (schema, binding) of a step of an environment with ``actions="label"`` (recorded as -1),
     ``step`` the tuple ``env.step`` returned. The next state is ``info["final_states"]`` (the reached state, before the
     autoreset) when the environment reports it, else the new observation's state (equal without autoreset).
     Autoreset environments must report final states: otherwise replay cannot recover the reached state.
@@ -94,7 +97,8 @@ def transition_item(
             raise ValueError("mymyr: replay needs env.step(..., final=True) with autoreset; the reached state is "
                              "unavailable")
     n = obs.count.shape[0]
-    act = jnp.full((n,), -1, jnp.int32) if action is None else jnp.asarray(action, jnp.int32)
+    act = (jnp.full((n,), -1, jnp.int32) if action is None or is_label_pair(action)
+           else jnp.asarray(action, jnp.int32))
     item: dict[str, Any] = {
         "state": obs.states,
         "task_id": obs.task_ids,

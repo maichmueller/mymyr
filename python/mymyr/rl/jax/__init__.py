@@ -29,7 +29,8 @@
 - :class:`IwLookahead`: the IW(1) trees of many states at once (:class:`mymyr.rl.IwLookahead`), a function of JAX
   arrays; its :class:`IwTrees` are a pytree with ``paths`` and ``tree()``, the input of a horizon encoder.
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once
-  (:func:`mymyr.rl.evaluate`).
+  (:func:`mymyr.rl.evaluate`); :class:`Evaluator` is built once and evaluates a policy with the parameters of each call,
+  as during training.
 - :class:`EpisodeStats`: the sums of the finished episodes per instance, a pytree that ``info`` updates in the carry
   of a ``scan``.
 - mctx (:func:`mctx_recurrent_fn`, :func:`mctx_root`): batched MCTS over successor slots (action = successor index
@@ -42,6 +43,9 @@
   ``mymyr.rl`` versions.
 - The functions of rows of :mod:`mymyr.rl` (``is_goal``, ``num_unsatisfied_goals``, ``row_status``, ``initial_states``,
   ``numeric_values``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too.
+- :func:`applicable_schemas`, :func:`applicable_objects`, :func:`is_applicable`: the action masks of :mod:`mymyr.rl`
+  without an expansion, as ``(mask, status)``, under ``jit``, ``vmap`` and ``scan``: what a policy of an environment
+  with ``actions="label"`` chooses its labels with.
 - The policy helpers of :mod:`mymyr.rl` (``segment_log_softmax``, ``segment_sample``, ``segment_take``,
   ``segment_pad``, ``gae``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too; ``segment_sample`` takes an
   environment's key, ``state.env_ids`` and ``state.draws``.
@@ -53,10 +57,11 @@ from .._actions import ActionRows
 from .._paths import PathStep
 from ._env import Env, EnvState, Observation, SuiteObservation, as_words, key_seed
 from ._episodes import EpisodeStats
-from ._evaluate import evaluate
+from ._evaluate import Evaluator, evaluate
 from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat, expand_unsupported
 from ._ffi import register, registered
 from ._inputs import InputState, RingState
+from ._masks import applicable_objects, applicable_schemas, is_applicable
 from ._flashbax import transition_example, transition_item, transition_spec
 from ._mctx import goal_count_value, mctx_recurrent_fn, mctx_root
 from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
@@ -73,6 +78,7 @@ __all__ = [
     "Env",
     "EnvState",
     "EpisodeStats",
+    "Evaluator",
     "FlatExpansion",
     "HerBatch",
     "InputState",
@@ -83,6 +89,8 @@ __all__ = [
     "Rollout",
     "SearchState",
     "SuiteObservation",
+    "applicable_objects",
+    "applicable_schemas",
     "as_words",
     "evaluate",
     "expand",
@@ -90,6 +98,7 @@ __all__ = [
     "expand_unsupported",
     "goal_count_value",
     "her_relabel",
+    "is_applicable",
     "key_seed",
     "mctx_recurrent_fn",
     "mctx_root",

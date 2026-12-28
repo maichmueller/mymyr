@@ -1246,6 +1246,7 @@ struct PoolArgs
     std::vector<i64> act64;
     std::shared_ptr<void> id_keep, next_keep;
     HostInts env, act;
+    nb::object schema_keep, binding_keep;  // the label arrays
     u64 n = 0;
 
     /// env_ids [n] (None: every env, n = num_envs, a null pointer).
@@ -1325,6 +1326,10 @@ struct PoolRecycler
     std::mutex mu;
     rl::CpuEnvPool* pool = nullptr;
 };
+
+/// The actions of CpuEnvPool.send and step: successor indices or a label (schema, binding).
+using PoolActionsArg = Arg<std::variant<ann::ArrayLike, nb::typed<nb::sequence, int>,
+                                        nb::typed<nb::tuple, ann::ArrayLike, ann::ArrayLike>>>;
 
 /// A distribution of the instances as a read-only NumPy uint32 array over the shared table.
 ArrayOut table_array(std::shared_ptr<const std::vector<u32>> table)
@@ -1585,11 +1590,11 @@ public:
     {
         PoolArgs a;
         const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
-        const rl::Actions act = a.actions(actions);
+        const std::variant<rl::Actions, rl::Labels> act = actions_of(a, actions);
         const i32* next = import_task_ids(next_task_ids, a.n, m_ref.suite->size(), a.next_copy, a.next_keep,
                                           "next_task_ids", m_ref.suite->noun());
         nb::gil_scoped_release release;
-        return m_pool->send(envs, a.n, act, next);
+        return std::visit([&](const auto& x) { return m_pool->send(envs, a.n, x, next); }, act);
     }
 
     PyPoolBatch recv(IntArg min_rows_in)
@@ -1618,32 +1623,34 @@ public:
     {
         PoolArgs a;
         const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
-        const rl::Actions act = a.actions(actions);
+        const std::variant<rl::Actions, rl::Labels> act = actions_of(a, actions);
         const i32* next = import_task_ids(next_task_ids, a.n, m_ref.suite->size(), a.next_copy, a.next_keep,
                                           "next_task_ids", m_ref.suite->noun());
         rl::PoolBatch b;
         {
             nb::gil_scoped_release release;
-            b = m_pool->step(envs, a.n, act, next);
+            b = std::visit([&](const auto& x) { return m_pool->step(envs, a.n, x, next); }, act);
         }
         return wrap(std::move(b));
     }
 
     /// CpuEnvPool.step_path: a mymyr.rl.PathStep in the pool's framework.
-    nb::object step_path(nb::handle index, nb::handle length, nb::handle env_ids, nb::handle gamma,
-                         nb::handle next_task_ids, bool final, nb::handle inputs)
+    nb::object step_path(nb::handle schema, nb::handle binding, nb::handle index, nb::handle length,
+                         nb::handle env_ids, nb::handle gamma, nb::handle next_task_ids, bool final, nb::handle inputs)
     {
         PoolArgs a;
         const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
         const i32* next = import_task_ids(next_task_ids, a.n, m_ref.suite->size(), a.next_copy, a.next_keep,
                                           "next_task_ids", m_ref.suite->noun());
         const nb::module_ paths = nb::module_::import_("mymyr.rl._paths");
-        const nb::tuple given =
-            nb::cast<nb::tuple>(paths.attr("pool_paths")(a.n, index, length, gamma, m_pool->num_envs(), inputs));
+        const bool labelled = m_pool->config().actions == rl::ActionSpace::Label;
+        const nb::object width = labelled ? nb::object(nb::int_(m_pool->label_width())) : nb::none();
+        const nb::tuple given = nb::cast<nb::tuple>(paths.attr("pool_paths")(
+            a.n, width, schema, binding, index, length, gamma, m_pool->num_envs(), inputs));
         using Host = nb::ndarray<nb::numpy, const i64, nb::c_contig>;
-        const Host actions = nb::cast<Host>(given[0]);
-        const Host lengths = nb::cast<Host>(given[1]);
-        const double discount = nb::cast<double>(given[2]);
+        using Host32 = nb::ndarray<nb::numpy, const i32, nb::c_contig>;
+        const Host lengths = nb::cast<Host>(given[2]);
+        const double discount = nb::cast<double>(given[3]);
         std::function<void(rl::PoolBatch&&)> each;
         if (!inputs.is_none())
             each = [&](rl::PoolBatch&& b)
@@ -1652,10 +1659,20 @@ public:
                 inputs.attr("step")(nb::cast(wrap(std::move(b))));
             };
         rl::PoolPath r;
+        if (labelled)
         {
+            const Host32 schemas = nb::cast<Host32>(given[0]);
+            const Host32 bindings = nb::cast<Host32>(given[1]);
+            const rl::Labels labels{schemas.data(), bindings.data(), static_cast<u32>(bindings.shape(2))};
             nb::gil_scoped_release release;
-            r = m_pool->step_path(envs, a.n, actions.data(), actions.shape(1), lengths.data(), discount, next,
-                                  final, each);
+            r = m_pool->step_path(envs, a.n, labels, schemas.shape(1), lengths.data(), discount, next, final, each);
+        }
+        else
+        {
+            const Host actions = nb::cast<Host>(given[0]);
+            nb::gil_scoped_release release;
+            r = m_pool->step_path(envs, a.n, actions.data(), actions.shape(1), lengths.data(), discount, next, final,
+                                  each);
         }
         auto made = std::make_shared<const rl::PoolArray<i32>>(std::move(r.steps));
         ArraySpec steps;
@@ -1676,6 +1693,28 @@ public:
     }
 
 private:
+    /// The actions of a send of the envs of `a`: successor indices or, of a pool in label mode, the pair (schema,
+    /// binding), whose int32 arrays `a` keeps.
+    std::variant<rl::Actions, rl::Labels> actions_of(PoolArgs& a, nb::handle obj) const
+    {
+        const nb::module_ labels = nb::module_::import_("mymyr.rl._labels");
+        if (m_pool->config().actions == rl::ActionSpace::Index)
+        {
+            if (nb::isinstance<nb::tuple>(obj) && nb::cast<bool>(labels.attr("is_label_pair")(obj)))
+                throw std::invalid_argument(nb::cast<std::string>(labels.attr("NEEDS_LABEL_MODE")));
+            return a.actions(obj);
+        }
+        const nb::tuple given =
+            nb::cast<nb::tuple>(labels.attr("pool_labels")(obj, a.n, m_pool->label_width()));
+        using Schema = nb::ndarray<nb::numpy, const i32, nb::ndim<1>, nb::c_contig>;
+        using Binding = nb::ndarray<nb::numpy, const i32, nb::ndim<2>, nb::c_contig>;
+        const Schema schema = nb::cast<Schema>(given[0]);
+        const Binding binding = nb::cast<Binding>(given[1]);
+        a.schema_keep = nb::borrow<nb::object>(given[0]);
+        a.binding_keep = nb::borrow<nb::object>(given[1]);
+        return rl::Labels{schema.data(), binding.data(), static_cast<u32>(binding.shape(1))};
+    }
+
     /// A batch whose arrays go back to the pool (rl::CpuEnvPool::recycle) once the last Python reference is dropped.
     PyPoolBatch wrap(rl::PoolBatch&& b) const
     {
@@ -2461,13 +2500,7 @@ void bind_rl(nb::module_& parent)
             const TaskIds ids(task_ids, in, *ref.suite);
             rlimp::Imports imports(-1, dl::k_stream_default, false);
             const MaskSchema sch(schema, in.view.rows, imports);
-            for (u64 i = 0; i < in.view.rows; ++i)
-            {
-                const auto& plans = ref.suite->task_of(ids.ptr, i).compiled().schemas;
-                if (sch.data[i] >= 0 && static_cast<u32>(sch.data[i]) < plans.size() &&
-                    depth >= plans[sch.data[i]].arity)
-                    throw nb::value_error("mymyr: depth must be below the schema arity");
-            }
+            rl::check_mask_depth(*ref.suite, ids.ptr, in.view.rows, sch.data, depth);
             std::vector<i64> shape;
             const i32* pre = imports.get<const i32>(prefix, "prefix", {rlimp::i32t},
                                                    {static_cast<i64>(in.view.rows), -1}, false, &shape);
@@ -2715,7 +2748,10 @@ void bind_rl(nb::module_& parent)
                Arg<ann::StepLimits> max_steps, f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end,
                f32 dead_end_reward, bool dead_end_terminal, bool autoreset, bool canonical, bool witness, FrameworkArg framework, SizeArg words_in,
                Arg<ann::SamplerArg> sampler, Arg<std::variant<bool, int>> track_visited, IntArg first_env_in,
-               bool costs) {
+               bool costs, Arg<ann::ActionSpace> actions) {
+                const std::string action_space = nb::cast<std::string>(actions);
+                if (action_space != "index" && action_space != "label")
+                    throw nb::value_error("mymyr: actions must be 'index' or 'label'");
                 const u32 num_envs = int_arg<u32>(num_envs_in, "num_envs", 1, 0x7FFFFFFF);
                 // the env ids are 32-bit RNG streams
                 const u64 first_env = int_arg<u64>(first_env_in, "first_env", 0, (u64{1} << 32) - num_envs);
@@ -2735,6 +2771,7 @@ void bind_rl(nb::module_& parent)
                 c.canonical_order = canonical;
                 c.witness_pruning = witness;
                 c.costs = costs;
+                c.actions = action_space == "label" ? rl::ActionSpace::Label : rl::ActionSpace::Index;
                 rl::PoolOptions o;
                 o.visited_capacity = visited_capacity_arg(track_visited, c.largest_limit());
                 o.threads = threads;
@@ -2750,7 +2787,10 @@ void bind_rl(nb::module_& parent)
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
             "framework"_a = nb::none(), "words"_a = nb::none(), "sampler"_a.none() = "auto", "track_visited"_a = false,
-            "first_env"_a = 0, "costs"_a = false,
+            "first_env"_a = 0, "costs"_a = false, "actions"_a = "index",
+            "actions \"label\": send and step take actions=(schema, binding), integer arrays [n] and [n, L] with L at "
+            "least label_width, apply them without an expansion, and count is 0/1 (whether an applicable action "
+            "exists); there is no random policy. A label that does not apply does not move the env and sets invalid. "
             "threads 0: the hardware's; max_steps: the steps after which an episode is truncated, one limit or one per "
             "instance; goals: per-env goal masks (the step's goal test is then the mask test); the "
             "results come as `framework` arrays (None: NumPy). sampler (\"auto\" and \"uniform\": uniform, or an "
@@ -2824,6 +2864,9 @@ void bind_rl(nb::module_& parent)
         .def_prop_ro("costs", [](const PyCpuPool& p) { return p.pool().config().costs; }, "Whether the steps have costs.")
         .def_prop_ro("autoreset", [](const PyCpuPool& p) { return p.pool().config().autoreset; },
                      "Whether an ending step resets its environment within the step.")
+        .def_prop_ro("actions", [](const PyCpuPool& p) {
+            return p.pool().config().actions == rl::ActionSpace::Label ? "label" : "index";
+        }, "How actions are given: 'index' (successor indices) or 'label' ((schema, binding) pairs).")
         .def_prop_ro("canonical_order", [](const PyCpuPool& p) { return p.pool().config().canonical_order; },
                      "Whether successors come in canonical order (schema, then binding).")
         .def_prop_ro("witness_pruning", [](const PyCpuPool& p) { return p.pool().config().witness_pruning; },
@@ -2890,12 +2933,13 @@ void bind_rl(nb::module_& parent)
              "The distribution of the instances, uint32 [num_instances]; None without sampling.")
         .def(
             "send",
-            [](PyCpuPool& p, TaskIdsArg env_ids, TaskIdsArg actions, TaskIdsArg next_task_ids) {
+            [](PyCpuPool& p, TaskIdsArg env_ids, PoolActionsArg actions, TaskIdsArg next_task_ids) {
                 return p.send(env_ids, actions, next_task_ids);
             },
             "env_ids"_a = nb::none(), "actions"_a = nb::none(), nb::kw_only(), "next_task_ids"_a = nb::none(),
             "Enqueues one step of envs env_ids [n] (None: every env) and returns its ticket at once: actions [n] "
-            "(int64 or int32 indices into the canonical successor order; None: the random policy), next_task_ids [n] "
+            "(int64 or int32 indices into the canonical successor order; None: the random policy; with "
+            "actions=\"label\" the pair (schema [n], binding [n, L]), and None is refused), next_task_ids [n] "
             "(the instances autoresetting envs restart in; None: sampled ones, or their own with sampler=None). Raises "
             "for an unknown or repeated env id or one with a step in flight.")
         .def("recv", &PyCpuPool::recv, "min_rows"_a = 0,
@@ -2904,29 +2948,34 @@ void bind_rl(nb::module_& parent)
         .def("recv_ticket", &PyCpuPool::recv_ticket, "ticket"_a, "The results of the send with this ticket (blocks).")
         .def(
             "step",
-            [](PyCpuPool& p, TaskIdsArg env_ids, TaskIdsArg actions, TaskIdsArg next_task_ids) {
+            [](PyCpuPool& p, TaskIdsArg env_ids, PoolActionsArg actions, TaskIdsArg next_task_ids) {
                 return p.step(env_ids, actions, next_task_ids);
             },
             "env_ids"_a = nb::none(), "actions"_a = nb::none(), nb::kw_only(), "next_task_ids"_a = nb::none(),
             "send + recv_ticket: one step of envs env_ids (None: every env), its results.")
         .def(
             "step_path",
-            [](PyCpuPool& p, ArrayArg, ArrayArg, ArrayArg index, ArrayArg length, TaskIdsArg env_ids, Arg<double> gamma,
-               TaskIdsArg next_task_ids, bool final, Arg<std::optional<ann::HostInputs>> inputs) {
-                return Arg<ann::PathStep>(p.step_path(index, length, env_ids, gamma, next_task_ids, final, inputs));
+            [](PyCpuPool& p, ArrayArg schema, ArrayArg binding, ArrayArg index, ArrayArg length, TaskIdsArg env_ids,
+               Arg<double> gamma, TaskIdsArg next_task_ids, bool final, Arg<std::optional<ann::HostInputs>> inputs) {
+                return Arg<ann::PathStep>(
+                    p.step_path(schema, binding, index, length, env_ids, gamma, next_task_ids, final, inputs));
             },
-            "schema"_a.none(), "binding"_a.none(), "index"_a, "length"_a, nb::kw_only(), "env_ids"_a = nb::none(),
-            "gamma"_a = 1.0, "next_task_ids"_a = nb::none(), "final"_a = false, "inputs"_a = nb::none(),
+            "schema"_a.none(), "binding"_a.none(), "index"_a.none(), "length"_a, nb::kw_only(),
+            "env_ids"_a = nb::none(), "gamma"_a = 1.0, "next_task_ids"_a = nb::none(), "final"_a = false,
+            "inputs"_a = nb::none(),
             "Steps envs env_ids [n] (None: every env) along paths of actions and returns a mymyr.rl.PathStep: row i takes "
             "min(length[i], T) steps with the successor indices index[i, :] ([n, T], as the actions of step; length [n]), "
             "each a step as step() makes it, and stops after the step that ends its episode or got an inapplicable "
-            "action; autoreset happens in that step. reward is the sum of gamma^k times the reward of step k, steps the "
-            "steps made. next_task_ids [n]: as for step; final: with final_states. schema and binding are the labels of "
-            "the paths, which a pool does not read (None, or those of a lookahead). PathStep.batch is a PoolBatch of the "
-            "observations of these envs after their paths, as reset returns them. inputs: the rl.HostInputs of the pool's "
-            "input providers, which takes the batch of every step. An env without a step keeps its whole state, the "
-            "providers' rows too. Only the envs whose paths go on are stepped. Raises, before any step, for an unknown or repeated env "
-            "id or one with a step in flight; no other call may use these envs while this one runs.")
+            "action; autoreset happens in that step. With actions=\"label\" step k of row i takes the label "
+            "schema[i, k] [n, T], binding[i, k] [n, T, L] instead, and index is not read. reward is the sum of gamma^k "
+            "times the reward of step k, steps the steps made. next_task_ids [n]: as for step; final: with "
+            "final_states. Of the actions, the arrays that the pool does not read may be None (or those of a "
+            "lookahead). PathStep.batch is a PoolBatch of the observations of these envs after their paths, as reset "
+            "returns them. inputs: the "
+            "rl.HostInputs of the pool's input providers, which takes the batch of every step. An env without a step "
+            "keeps its whole state, the providers' rows too. Only the envs whose paths go on are stepped. Raises, "
+            "before any step, for an unknown or repeated env id or one with a step in flight; no other call may use "
+            "these envs while this one runs.")
         .def("__repr__", [](const PyCpuPool& p) {
             return "CpuEnvPool(num_envs=" + std::to_string(p.pool().num_envs()) + ", threads=" +
                    std::to_string(p.pool().threads()) + ")";

@@ -49,6 +49,8 @@ TARGETS = (
     "mymyr_row_goals",
     "mymyr_row_goals_sync",
     "mymyr_row_heuristic",
+    "mymyr_action_masks",
+    "mymyr_action_masks_sync",
     "mymyr_encode_flat",
     "mymyr_encode_flat_v2",
     "mymyr_wl_refine",
@@ -190,8 +192,8 @@ STEP_OUTPUTS = 15  # the results of mymyr_env_step after the state arrays, befor
 
 
 def env_step(
-    handle: int, state: tuple, env_ids, seed, sampling_seeds, action, next_task_ids, label_width: Optional[int],
-    final: bool, provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None,
+    handle: int, state: tuple, env_ids, seed, sampling_seeds, action, binding, next_task_ids,
+    label_width: Optional[int], final: bool, provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None,
     provided_results: Sequence[Any] = (),
 ):  # fmt: skip
     """The results of mymyr_env_step. ``state``: the environments' arrays that it updates in place (states, task_ids,
@@ -199,9 +201,11 @@ def env_step(
     reset_counts, episode_return, episode_cost, episode_over), its first results; then follow reward, terminated,
     truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids, final_steps,
     final_return, cost and final_cost (these two empty where episode_cost is, in environments without costs).
-    ``label_width`` None: no binding labels (an empty [0, 1] output), else their columns (0 when every schema is
-    nullary). ``provided``: the input providers' operands (updated in place: aliased results follow the step's own),
-    ``capacities`` their recorders' capacities and ``provided_results`` the shapes of their further results."""
+    ``action``: successor indices (empty: the random policy), in label mode the schemas, with their objects
+    ``binding`` [N, L] (else [0, 0]). ``label_width`` None: no binding labels (an empty [0, 1] output), else their
+    columns (0 when every schema is nullary). ``provided``: the input providers' operands (updated in place: aliased
+    results follow the step's own), ``capacities`` their recorders' capacities and ``provided_results`` the shapes of
+    their further results."""
     states, counts, episode_cost = state[0], state[5], state[15]
     n = states.shape[:-1]
 
@@ -224,7 +228,7 @@ def env_step(
         _f32(n),
         *(_f32(n if episode_cost.shape == n else (0,)) for _ in range(2)),
     )
-    inputs = (env_ids, seed, sampling_seeds, action, next_task_ids)
+    inputs = (env_ids, seed, sampling_seeds, action, binding, next_task_ids)
     first_operand, first_result = len(state) + len(inputs), len(state) + STEP_OUTPUTS
     aliases = {i: i for i in range(len(state))}
     aliases |= {first_operand + k: first_result + k for k in range(len(provided))}

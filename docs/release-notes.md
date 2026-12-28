@@ -30,12 +30,24 @@ the library as it is.
   well.
 - [`mymyr.rl.evaluate`](rl.md#evaluating-a-policy), with `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate`: a
   policy on every instance of a table or suite, each pair (instance, episode) exactly once, with outcomes, costs,
-  validated plans, coverage and the IPC satisficing score.
+  validated plans, coverage and the IPC satisficing score. During training,
+  [`mymyr.rl.jax.Evaluator`](rl.md#evaluating-during-training-in-jax) compiles once and takes the parameters with each
+  call.
 - [`step_path`](rl.md#stepping-along-a-path) of `BatchedEnv`, `CpuEnvPool` and the JAX `Env`: the steps along a path of
   actions per environment, which a lookahead chose, up to the end of its episode, with the discounted reward, the steps
   made and the episode's record.
 - [`rl.expand(..., costs=True)`](rl.md#costs-of-expanded-actions) gives the cost of every action beside its successor,
   and `rl.action_costs` those of actions at hand, the environments' step costs, on every backend.
+- [`actions="label"`](rl.md#stepping-by-label) of `CpuEnvPool` and the JAX `Env`, as of the torch `BatchedEnv`: steps by
+  schema and objects, checked and applied without an expansion, with `step_path`, rollouts and `evaluate`; the C++
+  `CpuEnvPool` takes `rl::Labels`. [`mymyr.rl.jax`](rl.md#action-masks-and-label-steps-in-jax) has the action masks
+  `applicable_schemas`, `applicable_objects` and `is_applicable` under `jit`, `vmap` and `scan`, on the CPU and on CUDA.
+
+### What is fixed
+
+- The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path
+  lengths in them; steps flagged such indices `invalid`.
+- `rl.jax.expand` and `expand_flat` take task ids in unsigned NumPy arrays, which raised an `OverflowError`.
 
 ## 0.5.0
 

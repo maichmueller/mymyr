@@ -3,6 +3,7 @@ plain Python loop over ``task.successors`` with the same deterministic policy.
 
 The CUDA cases run only when a GPU is made visible explicitly (conftest.py hides GPUs by default)."""
 
+import contextlib
 import functools
 import pathlib
 import pickle
@@ -544,7 +545,7 @@ def test_encoded_observations(backend):
 
 
 def test_numpy_refusals():
-    for name in ("actions", "obs_capacities", "framework"):
+    for name in ("obs_capacities", "framework", "words"):
         with pytest.raises(ValueError, match=f"mymyr: .*{name}"):
             rl.evaluate(walks(), None, max_steps=4, **{name: 1})
     with pytest.raises(ValueError, match="mymyr: .*observation encoder"):
@@ -569,28 +570,128 @@ def test_numpy_input_providers_and_goal_masks():
     assert seen[0][0] and seen[0][1] == (2, table.words)
 
 
-@pytest.mark.parametrize("backend", ["torch-cpu", "torch-cuda"])
+def label_policy(backend, table):
+    """The policy of ``backend_of`` as labels: the action of an expansion that the state words choose."""
+    framework = backend.partition("-")[0]
+    if framework == "numpy":
+        def policy(pool, obs):
+            expansion = rl.expand(table, obs.states, obs.task_ids)
+            count = np.diff(expansion.offsets)
+            row = np.minimum(expansion.offsets[:-1] + numpy_choice(obs.states, count), len(expansion.schema) - 1)
+            return expansion.schema[row], expansion.binding[row]
+    elif framework == "torch":
+        def policy(env, obs):
+            expansion = rl.expand(env.table, obs.states, obs.task_ids)
+            offsets = expansion.offsets.to(obs.count.dtype).long()
+            row = offsets[:-1] + torch_choice(obs.states, offsets.diff())
+            row = row.clamp(max=len(expansion.schema) - 1)
+            return expansion.schema[row], expansion.binding[row]
+    else:
+        def policy(obs, key):
+            import jax.numpy as jnp
+            from mymyr.rl import jax as rj
+
+            expansion = rj.expand(table, obs.states, 64, obs.task_ids, capacity=1024)
+            rows = jnp.arange(obs.states.shape[0])
+            chosen = jax_choice(obs.states, jnp.maximum(expansion.count, 1)).astype("int32")
+            return expansion.schema[rows, chosen], expansion.binding[rows, chosen]
+    return policy
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_label_mode(backend):
     evaluate, _, own = backend_of(backend)
-    import torch
-
     table = suite()
-
-    def policy(env, obs):
-        expansion = rl.expand(env.table, obs.states, obs.task_ids)
-        offsets = expansion.offsets.to(torch.int64)
-        row = offsets[:-1] + torch_choice(obs.states, offsets.diff())
-        row = row.clamp(max=len(expansion.schema) - 1)
-        return expansion.schema[row], expansion.binding[row]
-
-    result = evaluate(table, policy, max_steps=12, actions="label", num_envs=3, **own)
+    result = evaluate(table, label_policy(backend, table), max_steps=12, actions="label", num_envs=3, **own)
     check(result, table, 12, 1)
+    with pytest.raises(ValueError, match="^mymyr: .*label mode"):
+        evaluate(table, None, max_steps=4, actions="label", **own)
 
 
-def test_jax_takes_no_labels():
-    evaluate, policy, own = backend_of("jax-cpu")
-    with pytest.raises(ValueError, match="mymyr: .*actions"):
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_label_mode_takes_labels(backend):
+    evaluate, policy, own = backend_of(backend)
+    with pytest.raises(ValueError, match="^mymyr: evaluate: a label mode policy returns"):
         evaluate(walks(), policy, max_steps=4, actions="label", **own)
+
+
+def shifted_policy(traces):
+    """The action of ``backend_of``'s policy plus ``params["shift"]``; ``traces`` counts the runs of its Python code."""
+    def policy(params, obs, key):
+        import jax.numpy as jnp
+
+        traces.append(1)
+        chosen = jax_choice(obs.states, jnp.maximum(obs.count, 1)).astype("int32")
+        return (chosen + params["shift"]) % jnp.maximum(obs.count, 1).astype("int32")
+
+    return policy
+
+
+@contextlib.contextmanager
+def compilations(jax):
+    """The compilations of XLA in the block, one entry each."""
+    compiled = []
+
+    def listen(event, duration, **more):
+        if event == "/jax/core/compile/backend_compile_duration":
+            compiled.append(duration)
+
+    jax.monitoring.register_event_duration_secs_listener(listen)
+    try:
+        yield compiled
+    finally:
+        jax.monitoring.unregister_event_duration_listener(listen)
+
+
+@pytest.mark.parametrize("backend", ["jax-cpu", "jax-cuda"])
+def test_an_evaluator_compiles_once(backend):
+    evaluate, _, own = backend_of(backend)
+    import jax
+    import jax.numpy as jnp
+    from mymyr.rl import jax as rj
+
+    table, traces = suite(), []
+    policy = shifted_policy(traces)
+    evaluator = rj.Evaluator(table, policy, max_steps=12, episodes=2, num_envs=3, chunk=8, **own)
+
+    def params(shift):
+        return {"shift": jnp.int32(shift)}
+
+    with compilations(jax) as compiled:
+        first = evaluator(params(0))
+    assert compiled and traces == [1]
+    check(first, table, 12, 2)
+    with compilations(jax) as compiled:
+        others = [evaluator(params(shift), seed=seed) for shift, seed in ((1, 0), (0, 5), (2, 7))]
+        again = evaluator({"shift": np.int32(0)})
+    assert not compiled and traces == [1]
+    same(again, first)
+    same(others[1], first)  # the seed changes nothing that the policy reads
+    for shift, other in zip((1, 0, 2), others):
+        closed = evaluate(table, lambda obs, key: policy(params(shift), obs, key), max_steps=12, episodes=2,
+                          num_envs=3, chunk=8, **own)
+        same(other, closed)
+    with pytest.raises(AssertionError):  # other parameters give other episodes
+        same(others[0], first)
+
+
+@pytest.mark.parametrize("backend", ["jax-cpu", "jax-cuda"])
+def test_an_evaluator_of_the_random_policy_and_of_labels(backend):
+    evaluate, _, own = backend_of(backend)
+    from mymyr.rl import jax as rj
+
+    table = walks()
+    evaluator = rj.Evaluator(table, None, max_steps=9, episodes=3, **own)
+    for seed in (0, 4):
+        same(evaluator(None, seed=seed), evaluate(table, None, max_steps=9, episodes=3, seed=seed, **own))
+    acting = label_policy(backend, suite())
+    labelled = rj.Evaluator(suite(), lambda params, obs, key: acting(obs, key), max_steps=12, actions="label",
+                            num_envs=3, **own)
+    check(labelled(None), suite(), 12, 1)
+    with pytest.raises(ValueError, match="^mymyr: evaluate: chunk"):
+        rj.Evaluator(table, None, max_steps=9, chunk=0, **own)
+    with pytest.raises(ValueError, match="^mymyr: evaluate: max_steps"):
+        rj.Evaluator(table, None, max_steps=None, **own)
 
 
 def test_score_summary_and_pickle():

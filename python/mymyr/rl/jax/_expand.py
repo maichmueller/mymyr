@@ -231,8 +231,11 @@ def expand_flat(
             raise ValueError(f"mymyr: a batch over a table of {x.num_instances} instances needs task ids")
         ids = jnp.zeros((0,), jnp.int32)
     else:
-        if not isinstance(task_ids, jax.Array):  # beyond int32 there is no instance
-            task_ids = np.clip(host_array(task_ids, "task_ids"), -1, 0x7FFFFFFF)
+        if not isinstance(task_ids, jax.Array):
+            task_ids = host_array(task_ids, "task_ids")
+        if task_ids.dtype.kind in "iu" and (task_ids.dtype.itemsize > 4 or task_ids.dtype == np.uint32):
+            # beyond int32 there is no instance
+            task_ids = task_ids.clip(0 if task_ids.dtype.kind == "u" else -1, 0x7FFFFFFF)
         ids = jnp.asarray(task_ids).astype(jnp.int32)
         if ids.shape != (n,):
             raise ValueError(f"mymyr: task_ids must be [{n}], one per state, not {list(ids.shape)}")
