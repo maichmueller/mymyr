@@ -98,9 +98,10 @@ as do the goals and :func:`numeric_values` of rows and the arrays of the rows' i
 ``expand_into(..., status=s, stream=)`` (s an int32 device array [1]) does
 not wait for the device, so it needs ``stream=``, the stream that reads its outputs: the total stays in
 ``offsets[N]``, ``s[0]`` gets bit 0 for more successors than the capacity and bit 1 for an invalid row (nothing is
-written then), and the result holds only ``capacity`` (tables whose expansion needs the host wait and return the usual
-keys; rows past the total then keep their contents, and an invalid row raises). Numeric tables and suites preserve each instance's CPU encoding on the
-device; their expansion uses per-instance kernels and gathers/scatters rows at the shared atom/numeric boundary.
+written then), with bit 2 (value 4) if a successor's numeric value is not an int32 (i32 storage), which invalidates
+the batch, and the result holds only ``capacity`` (tables whose expansion needs the host wait and return the usual
+keys; rows past the total then keep their contents, and an invalid row or such a value raises). Numeric tables keep
+each instance's CPU encoding on the device; a table of several numeric instances is expanded in one batch.
 ``row_count=`` optionally bounds this asynchronous expansion to a live prefix: a contiguous int32 or uint32
 CUDA array [1], read as an unsigned count and clamped to N. Padding contributes no successors or validation
 errors; offsets past the prefix repeat its total. It requires ``status=`` and an asynchronous device table.

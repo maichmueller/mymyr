@@ -129,10 +129,20 @@ def test_suites_goals_numeric_tables_and_invalid_starts(device):
     table = rl.as_table(task)
     starts = rows_of(table, starts_of(task, seed=9))
     want = rl.IwLookahead(table, searches=4, max_nodes=100)(starts)
-    got = rj.IwLookahead(table, searches=4, max_nodes=100, device=device)(starts)
+    look = rj.IwLookahead(table, searches=4, max_nodes=100, device=device)
+    got = look(starts)
     equal_trees(got, want)
     with pytest.raises(ValueError, match="numeric state rows"):
         got.tree()
+    # a jitted lookahead over a numeric table waits for nothing
+    other = rows_of(table, starts_of(task, seed=12))
+    run = jax.jit(look.__call__)
+    run(jax.device_put(halves(starts), device))
+    jax.block_until_ready(run(jax.device_put(halves(starts), device)).count)
+    given = jax.device_put(halves(other), device)
+    with no_host_waits(device.platform == "gpu"):
+        got = run(given)
+    equal_trees(got, rl.IwLookahead(table, searches=4, max_nodes=100)(other))
 
 
 @pytest.mark.parametrize("device", DEVICES)

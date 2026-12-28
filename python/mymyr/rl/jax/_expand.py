@@ -50,8 +50,10 @@ class FlatExpansion(NamedTuple):
 
     ``status`` (int32 [1]) is 0 for a complete expansion. Bit 0: there are more than M successors (before
     ``drop_noops``); the first M of them are there, or none with ``drop_noops``, whose offsets then count the successors
-    before dropping. Bit 1: a state or a task id is invalid (alone: the batch has no rows and zero offsets). Above
-    2^31 - 1 successors the offsets are unusable."""
+    before dropping. Bit 1: a state or a task id is invalid (alone: the batch has no rows and zero offsets). Bit 2
+    (value 4), set with bit 1: a successor's numeric value is not an int32 (a numeric table with i32 storage), which
+    invalidates the batch; ``rl.expand`` raises ``OverflowError`` for it. Above 2^31 - 1 successors the offsets are
+    unusable."""
 
     succ: Any
     parent: Any
@@ -165,8 +167,9 @@ def _waits(x: Any, rows: int, arrays: tuple, device: Any, witness_pruning: bool)
 
 def expand_unsupported(table: Any, rows: int, *, device: Any = None, witness_pruning: bool = False) -> str:
     """Why :func:`expand_flat` of ``rows`` states waits for the device: an empty string when it does not (always on the
-    CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows, several instances with schemas that
-    need the CPU, a batch above one chunk of the device's scratch, a suite of several domains. ``device`` as in
+    CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows of more than 64 words, schemas or
+    axioms that need the CPU, atoms of a lazy task without a slot, a batch above one chunk of the device's scratch, a
+    suite of several domains. ``device`` as in
     :class:`Env` (None: JAX's default device). An expansion with a reason still runs, as a call that reads the number
     of successors back: a jitted function that holds it waits in every call."""
     index = _cuda_index(_device_of(device))
@@ -249,7 +252,7 @@ def expand_flat(
     if count is not None:
         offsets = offsets[jnp.minimum(jnp.arange(n + 1), count)]
     invalid = (status & 2) != 0
-    status = jnp.where(invalid, 2, status)
+    status = jnp.where(invalid, status & 6, status)
     offsets = jnp.where(invalid, 0, offsets)
     generated = jnp.where(invalid, 0, generated)[0]
     nothing = (status[0] != 0) if drop_noops else invalid[0]
@@ -386,6 +389,9 @@ def exact_rows(table: Any, states: Any, ids: Any, held: int, *, succ: bool = Fal
         flat = expand_flat(table, states, ids, capacity=room, rows=succ, derived=derived, **options)
         host_wait("encode without capacities", "the number of successors", flat.status)
         status, generated, total = int(flat.status[0]), int(flat.generated), int(flat.offsets[-1])
+        if status & 4:
+            raise OverflowError("mymyr: a numeric value is not an int32; build the task with 64-bit float numeric "
+                                "storage")
         if status & 2:
             raise ValueError("mymyr: encoding: a row is invalid: a task id outside the table, or a state row that is "
                              "not one of its instance")

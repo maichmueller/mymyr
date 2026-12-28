@@ -30,4 +30,30 @@ cudaError_t launch_costs(rl::dev::TaskView task, Metric metric, lifted::Parents 
 /// Converts rows between the CPU encoding and the device's doubles. Atom widths may differ; missing atom words are zero.
 cudaError_t launch_convert(rl::dev::TaskView task, const u64* src, u64 src_stride, u32 src_words,
                            u64* dst, u64 dst_stride, u32 dst_words, u64 rows, bool to_device, cudaStream_t stream);
+
+// Rows of several instances of a task table (lifted::Multi: the instances' views, the instance of each row, the
+// matcher of each instance's schemas). Device rows are [parents.words atom words | one double per slot], the slots of
+// the widest instance; an instance reads and writes its own slots.
+
+/// The successors of every (row, schema) of m.ow into counts[row * m.num_schemas + schema] (entries of other rows and
+/// of schemas that never apply are not written). *error is set where a value of i32 storage is not an int32.
+cudaError_t launch_count_multi(const lifted::Multi& m, lifted::Parents parents, lifted::Views views, bool witness,
+                               bool canonical, u32* counts, u32* error, cudaStream_t stream);
+/// Labels and successor rows [atoms | the doubles] of the rows of m.ow, at offsets[row * S + schema], as launch_write.
+cudaError_t launch_write_multi(const lifted::Multi& m, lifted::Parents parents, lifted::Views views, bool witness,
+                               bool canonical, const u32* offsets, lifted::Labels labels, lifted::SuccessorRows out,
+                               u32 atoms, u32* error, cudaStream_t stream);
+/// launch_convert of rows of several instances: row i by the slots of instance ids[i]; a row without an instance is
+/// zero, and so are the words of dst past the instance's.
+cudaError_t launch_convert_multi(const rl::dev::TaskView* views, u32 instances, const i32* ids, const u64* src,
+                                 u64 src_stride, u32 src_words, u64* dst, u64 dst_stride, u32 dst_words, u64 rows,
+                                 bool to_device, cudaStream_t stream);
+/// flags[i] = whether device row i [atom words | doubles], with its derived words, satisfies the goal of instance
+/// ids[i]; rows without an instance are not written, and none where *live (may be null) is 0.
+cudaError_t launch_goals_multi(const rl::dev::TaskView* views, u32 instances, const i32* ids, const u64* states,
+                               u64 stride, u32 words, u64 rows, const u64* derived, u32 derived_words, u8* flags,
+                               const u32* live, cudaStream_t stream);
+/// The status word of an expansion with a successor value that is not an int32 (*error): bits 1 and 2, and *live = 0
+/// (the batch writes nothing). A batch that is invalid already (bit 1) keeps its status.
+cudaError_t launch_status(const u32* error, u32* live, u32* status, cudaStream_t stream);
 }  // namespace mymyr::cuda::numeric

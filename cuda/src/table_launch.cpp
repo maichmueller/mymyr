@@ -24,16 +24,17 @@ DeviceBuffer upload(const ContextPtr& ctx, const std::vector<T>& v, cudaStream_t
 }
 }  // namespace
 
-std::string multi_unsupported(const rl::TaskTable& table, bool device_axioms)
+std::string multi_unsupported(const rl::TaskTable& table, bool device_axioms, bool numeric)
 {
+    const bool numeric_kernels = numeric && table.numeric();
     for (u32 i = 0; i < table.size(); ++i)
     {
         const Task& task = *table.task(i);
         const std::string at = "instance " + std::to_string(i) + ": ";
         if (const std::string why = ChunkGenerator::unsupported(task); !why.empty())
             return at + why;
-        if (task.numeric_slots())
-            return at + "numeric states require per-instance kernels";
+        if (task.numeric_slots() && !numeric_kernels)
+            return at + "numeric states";
         if (task.has_axioms() && !device_axioms)
             return at + "axioms";
         if (task.has_axioms())
@@ -44,7 +45,7 @@ std::string multi_unsupported(const rl::TaskTable& table, bool device_axioms)
             const SchemaPlacement pl = ChunkGenerator::place(task, witness);
             if (pl.host_count)
                 return at + "a schema on the CPU fallback";
-            if (pl.ce_count)
+            if (pl.ce_count && !numeric_kernels)
                 return at + "conditional effects";
             if (pl.deep_count)
                 return at + "a matcher deeper than " + std::to_string(lifted::k_max_depth) + " parameters";

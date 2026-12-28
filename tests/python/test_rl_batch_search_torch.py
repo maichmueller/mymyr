@@ -13,6 +13,7 @@ from conftest import no_host_waits
 from test_rl_batch_search import (blocks_table, gains_encoder, load, padded_by_a_larger_instance, task_from_strings,
                                   travel, wide)
 from test_rl_table import gpu_device
+import numeric_levels_task
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -791,15 +792,58 @@ def deep_condition():
 
 
 @pytest.mark.parametrize("algorithm, scores", [("beam", "state"), ("gbfs", "action"), ("astar", "state")])
-@pytest.mark.parametrize("name", ["numeric", "fallback"])
-def test_tables_whose_expansion_needs_the_host(name, algorithm, scores):
+def test_tables_whose_expansion_needs_the_host(algorithm, scores):
     device = gpu_device()
-    table = rl.as_table(load("counters", "p02") if name == "numeric" else deep_condition())
+    table = rl.as_table(deep_condition())
     options = dict(searches=3, width=3, max_states=60, scores=scores)
     ref, search = lockstep(table, algorithm, device, options)
     assert search._parts[0].sync
     with pytest.raises(ValueError, match=r"mymyr: BatchSearch: capture: .*needs the host.*use run\(\)"):
         search.capture(hashed)
+
+
+@pytest.mark.parametrize("algorithm, scores", [("beam", "state"), ("gbfs", "action"), ("astar", "state")])
+@pytest.mark.parametrize("name", ["one", "several"])
+def test_numeric_tables_step_without_a_wait_and_capture(name, algorithm, scores):
+    device = gpu_device()
+    table = rl.as_table(tanks()) if name == "one" else numeric_levels_task.table((2, 4, 3), "i32")
+    options = dict(searches=3, width=3, max_states=60, scores=scores, costs="unit")
+    start = {"task_ids": ids(3, len(table))}
+    ref, search = lockstep(table, algorithm, device, options, start=start)
+    assert not any(part.sync for part in search._parts)
+    want = results_of(search, search.result())
+    moved = {k: _to(v, device) for k, v in start.items()}
+    search.reset(**moved)
+    search.step(hashed)  # the first step on the stream uploads the tables
+    with no_host_waits():
+        search.step(hashed)
+    captured = search.capture(hashed, steps=2)
+    search.reset(**moved)
+    with no_host_waits():
+        captured.replay()
+    assert results_of(search, captured.run(**moved)) == want
+
+
+def past_int32():
+    """An action that increases a value of the largest int32, and a goal that no int32 state meets."""
+    domain = """(define (domain overflow) (:requirements :strips :numeric-fluents) (:predicates (p)) (:functions (x))
+      (:action inc :parameters () :precondition (and) :effect (and (increase (x) 1))))"""
+    problem = ("(define (problem o) (:domain overflow) (:init (= (x) 2147483647)) "
+               "(:goal (and (>= (x) 2147483648))))")
+    return task_from_strings(domain, problem)
+
+
+def test_a_value_past_int32_fails_the_search():
+    device = gpu_device()
+    table = rl.as_table(past_int32())
+    search = rt.BatchSearch(table, "beam", device=device, searches=3, width=2, max_states=20)
+    result = search.run(hashed)
+    assert np.all(result.status.cpu().numpy() == rl.BatchSearchResult.FAILED)
+    with pytest.raises(OverflowError, match="not an int32"):
+        result.check()
+    look = rt.IwLookahead(table, searches=3, max_nodes=10, device=device)
+    with pytest.raises(OverflowError, match="not an int32"):
+        look().check()
 
 
 # ------------------------------------------------------------------------------------------------ observations

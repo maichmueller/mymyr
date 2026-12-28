@@ -169,6 +169,8 @@ cudaError_t launch_compact_stale(const Args& x, cudaStream_t s);
 cudaError_t launch_gather(const Args& x, cudaStream_t s);
 /// offsets[0] = 0 and no successor rows (a step without parents, on the waiting path).
 cudaError_t launch_no_rows(const Args& x, cudaStream_t s);
+/// After a numeric table's expand_async: fails the searches of a step whose status has bit 2 (before launch_accept).
+cudaError_t launch_numeric_failures(const Args& x, cudaStream_t s);
 /// The parents that each search accepts of the expansion.
 cudaError_t launch_accept(const Args& x, cudaStream_t s);
 /// Action and policy scores: the batch of the parents that fit.

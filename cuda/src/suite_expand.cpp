@@ -404,18 +404,19 @@ void SuiteExpander::expand(rl::StateBatchView in, const i32* task_ids, rl::Expan
     write(out);
 }
 
-std::string SuiteExpander::async_unsupported(u64 rows, const rl::ExpandOptions& options) const
+std::string SuiteExpander::async_unsupported(u64 rows, const rl::ExpandOptions& options, u32 words) const
 {
     if (!m->one())
         return "a suite of several domains classifies its rows on the host";
-    return m->subs[0]->async_unsupported(rows, options);
+    return m->subs[0]->async_unsupported(rows, options, words);
 }
 
 void SuiteExpander::expand_async(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, u32* status,
                                  const rl::ExpandOptions& options, const u32* rows_dev)
 {
     if (!m->one())
-        throw std::invalid_argument("mymyr: device expand: the expansion needs the host: " + async_unsupported(in.rows, options));
+        throw std::invalid_argument("mymyr: device expand: the expansion needs the host: " +
+                                    async_unsupported(in.rows, options, in.words));
     m->counted = false;
     m->generated_offsets = nullptr;
     m->subs[0]->expand_async(in, task_ids, out, status, options, rows_dev);

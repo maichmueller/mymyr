@@ -42,6 +42,13 @@ the library as it is.
   schema and objects, checked and applied without an expansion, with `step_path`, rollouts and `evaluate`; the C++
   `CpuEnvPool` takes `rl::Labels`. [`mymyr.rl.jax`](rl.md#action-masks-and-label-steps-in-jax) has the action masks
   `applicable_schemas`, `applicable_objects` and `is_applicable` under `jit`, `vmap` and `scan`, on the CPU and on CUDA.
+- Expansion of numeric tables on CUDA without a wait: [`rl.expand_into` with `status=`](rl.md#derived-words),
+  `mymyr.rl.jax.expand` and `expand_flat`, the searches of a batch and the lookaheads in torch and JAX, `capture`
+  included, and the observations of expansion actions with `obs_capacities`. A table of several numeric instances,
+  mixed widths included, expands in one batch. As over a classical table such a call returns no `total` and reports an
+  invalid row in the status instead of raising; a successor value that is not an int32 (i32 storage) sets status bits 1
+  and 2 (value 6), which the searches and lookaheads report as an `OverflowError` from `check()`. CPU-fallback schemas,
+  axioms with numeric comparisons and numeric rows of more than 64 words still wait.
 
 ### What is fixed
 

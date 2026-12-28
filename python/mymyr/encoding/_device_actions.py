@@ -93,12 +93,12 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     ``action_capacity(encoder, capacity)`` rows, as many as those can stand for. ``successors`` bounds the successors
     before ``drop_noops`` drops the no-op rows (default: the rows of the arrays), so that the arrays bound the kept rows
     only. Status bit 0 reports more successors than ``successors`` or more kept rows than the arrays have, bit 1 an
-    invalid row. ``hashes``, ``noops`` and ``drop_noops`` add ``succ_hash``, ``noop`` and ``index`` (None when absent),
-    digested while each successor is built. ``succ`` holds the successor rows if the encoder's definition reads the
-    states that the actions lead to (else None). Every array is zero past the kept rows
-    (``offsets[N]``; with ``live``, the rows of the first ``live`` states). ``labels`` is the block that ``parent``,
-    ``schema`` and ``index`` are rows of (without ``live``). ``witness_pruning`` is ``rl.expand``'s; the order is always
-    canonical, as an encoding needs it.
+    invalid row (with bit 2: a successor's numeric value is not an int32). ``hashes``, ``noops`` and ``drop_noops`` add
+    ``succ_hash``, ``noop`` and ``index`` (None when absent), digested while each successor is built. ``succ`` holds the
+    successor rows if the encoder's definition reads the states that the actions lead to (else None). Every array is
+    zero past the kept rows (``offsets[N]``; with ``live``, the rows of the first ``live`` states). ``labels`` is the
+    block that ``parent``, ``schema`` and ``index`` are rows of (without ``live``). ``witness_pruning`` is
+    ``rl.expand``'s; the order is always canonical, as an encoding needs it.
     """
     from types import SimpleNamespace
     from mymyr import rl
@@ -118,7 +118,8 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     # parent, schema and index in one block, so that one operation zeroes the padding the drop's compaction writes
     # past the kept rows (-1; their kept values are not negative)
     labels = torch.zeros((3 if drop_noops else 2, width), **opts)
-    x = SimpleNamespace(succ=torch.zeros((width, table.words), dtype=torch.int64, device=device) if after else None,
+    row_words = table.words + table.numeric_words
+    x = SimpleNamespace(succ=torch.zeros((width, row_words), dtype=torch.int64, device=device) if after else None,
                         parent=labels[0], schema=labels[1], labels=labels,
                         binding=torch.zeros((width, table.label_width), **opts),
                         offsets=torch.zeros(states.shape[0] + 1, **opts), status=torch.zeros(1, **opts),
@@ -186,7 +187,8 @@ def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, li
     n = states.shape[0]
     present = n if live is None else min(max(int(live), 0), n)
     labels = torch.zeros((3 if drop_noops else 2, rows), dtype=torch.int32)
-    x = SimpleNamespace(succ=torch.zeros((rows, table.words), dtype=torch.int64) if after else None,
+    row_words = table.words + table.numeric_words
+    x = SimpleNamespace(succ=torch.zeros((rows, row_words), dtype=torch.int64) if after else None,
                         parent=labels[0], schema=labels[1], labels=labels,
                         binding=torch.zeros((rows, table.label_width), dtype=torch.int32),
                         offsets=torch.zeros(n + 1, dtype=torch.int32), status=torch.zeros(1, dtype=torch.int32),
@@ -199,8 +201,8 @@ def _bounded_on_host(table: Any, states: Any, ids: Any, rows: int, work: int, li
     except ValueError:  # the arrays are checked: a state or a task id
         x.status[0] = 2
         return x
-    except OverflowError:  # more successors than an int32 counts
-        x.status[0] = 1
+    except OverflowError:  # a successor's numeric value is not an int32
+        x.status[0] = 6
         return x
     total = int(exact.total)
     x.status[0] = int(int(exact.generated) > work or total > rows)

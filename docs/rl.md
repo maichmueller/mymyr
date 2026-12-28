@@ -342,11 +342,14 @@ and needs `stream=`, the stream that reads its outputs (for instance `torch.cuda
 on it, so the outputs are ready in that stream's order, and without `stream` the call raises `ValueError`. The total
 stays in `offsets[N]` (true counts), and `status[0]` gets bit 0 when the successors exceed the capacity and bit 1 when a
 row is invalid (a task id outside the table, bits its instance has no slot for, a successor wider than `succ`; nothing
-is written then); successor rows past the total are zero. The result holds only `capacity`, unless the table's
-expansion needs the host (instances expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows, suites of several
-domains, batches beyond one chunk of views), which waits as without `status` and returns the usual keys (`total`
-among them): then rows past the total keep what the destination held, and an invalid row raises `ValueError` instead
-of setting bit 1.
+is written then); successor rows past the total are zero. Bit 2 (value 4), set with bit 1, says that a successor of a
+numeric table has a value that is not an int32 (i32 storage), which makes the batch invalid; a call that waits raises
+`OverflowError` for it. The result holds only `capacity`, unless the table's expansion needs the host (instances
+expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words, suites
+of several domains, batches beyond one chunk of views), which waits as without `status` and returns the usual keys
+(`total` among them): then rows past the total keep what the destination held, and an invalid row raises `ValueError`
+instead of setting bit 1.
+A table of several numeric instances, mixed widths included, expands in one batch, as a classical table does.
 The optional `row_count=` is a contiguous int32 or uint32 CUDA array `[1]`, read as an unsigned count clamped to
 `N`. Only that prefix is expanded or validated; offsets past it repeat the live total. This needs `status=` and an
 asynchronous device table: host expansion is rejected when a device live count is supplied.
@@ -526,13 +529,15 @@ over the environment's table in its own successor order, so that a row's positio
 
 `status` (int32 `[1]`) tells what a traced call cannot raise. Bit 0: there are more than `M` successors before
 `drop_noops` drops any, or a state has more than `k`; the first `M` are there, none with `drop_noops`, and `generated`
-counts them all. Bit 1: a state or a task id is invalid, and the expansion is empty. A missing or malformed capacity
-raises `ValueError` when the call is traced.
+counts them all. Bit 1: a state or a task id is invalid, and the expansion is empty. Bit 2 (value 4), set with bit 1:
+a successor's numeric value is not an int32 (i32 storage). A missing or malformed capacity raises `ValueError` when the
+call is traced.
 
 On a CUDA device an expansion waits for nothing and XLA may record it in its command buffers, unless the table needs
-the host: `expand_unsupported(table, N)` says why (numeric state rows, several instances with schemas that the CPU
-expands, a batch above one chunk of the device's scratch, a suite of several domains), and `""` where the call does not
-wait. An expansion with a reason runs all the same, as a call that reads the number of successors back every time.
+the host: `expand_unsupported(table, N)` says why (numeric state rows of more than 64 words, several instances with
+schemas that the CPU expands, a batch above one chunk of the device's scratch, a suite of several domains), and `""`
+where the call does not wait. An expansion with a reason runs all the same, as a call that reads the number of
+successors back every time.
 A trace does not know where JAX will run it, so it holds for the CPU and for CUDA, whatever JAX's default device is.
 Where JAX has a CUDA device, the trace uploads the table there to ask for the reason; `device="cpu"` leaves that out for
 a function that runs on the CPU only.
@@ -1767,7 +1772,7 @@ shipping a list of ids.
 
 On CUDA, array exchange uses DLPack without copying and follows the producer/consumer stream protocol. Host and device
 environments and expansion support numeric fluents, preconditions, effects and goals, preserving the CPU I32/F64 row
-encoding. Numeric tables and suites run per-instance kernels. Numeric environments use the general path, which
+encoding. A table of numeric instances expands in one batch. Numeric environments use the general path, which
 synchronizes; the environment fast path and CUDA graph capture require tasks that path can run. mymyr supplies
 expansion, environment and interoperability primitives and [native classical encodings](encoding.md), not replay buffers.
 
@@ -1995,9 +2000,8 @@ derived atoms whose axioms the device encoder cannot evaluate (an environment do
   the successors before `obs_drop_noops` drops the no-op rows (default: the same rows), so with the drop set it to the
   most successors an observed state batch has; it is at most 2**31 - 1, and with the drop a device holds that many
   working rows of about `38 + 8 * label_width` bytes each.
-  A numeric table observes its actions the same way, with its numeric values, on the CPU, in JAX on both platforms and
-  in torch on a device without `obs_capacities`: the expansion of numeric rows waits for the host, so the capacity
-  form, which expands without waiting, is refused for it in torch (`ValueError`: encode without capacities).
+  A numeric table observes its actions the same way, with its numeric values, on the CPU and on a device, with and
+  without `obs_capacities`.
   More kept rows or more successors is an overflow, and the CPU environment reports it as a device does, for the same
   capacities: the capacity overflow flag, every output array and the batch's sizes zero (the encoding does not run).
   This requires a table whose expansion runs asynchronously on the device; tables needing host expansion are rejected

@@ -651,6 +651,25 @@ __global__ void k_no_rows(Args x)
 
 // ------------------------------------------------------------------------------------------------ accepting parents
 
+/// The status of a numeric table's expansion with a successor value that is not an int32 (bit 2, i32 storage: the batch
+/// wrote no successor): every search that had parents in this step fails, and the step takes none.
+__global__ void k_numeric_failures(Args x)
+{
+    if (halted(x) || !(*x.d.status & 4u))
+        return;
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        x.d.words[k_used] = 0;
+    MYMYR_FOR_ITEMS(b, x.a.searches)
+    {
+        u32* c = control(x, static_cast<u32>(b));
+        if (c[bs::k_batch_take])
+        {
+            c[bs::k_batch_take] = 0;
+            fail(c, bs::Failure::NotInt32);
+        }
+    }
+}
+
 /// A word of the expansion's offsets. Past 2^31 - 1 successors of a step the offsets leave the range of i32; as
 /// unsigned words they still do not decrease, since the expansion saturates them at 2^32 - 1.
 __device__ __forceinline__ u32 offset_of(const i32* offsets, u64 i) { return static_cast<u32>(offsets[i]); }
@@ -2113,6 +2132,12 @@ cudaError_t launch_no_rows(const Args& x, cudaStream_t s)
 {
     k_no_rows<<<1, 1, 0, s>>>(x);
     return cudaGetLastError();
+}
+
+cudaError_t launch_numeric_failures(const Args& x, cudaStream_t s)
+{
+    MYMYR_LAUNCH(k_numeric_failures<<<grid_for(x.a.searches), k_block, 0, s>>>(x));
+    return cudaSuccess;
 }
 
 cudaError_t launch_accept(const Args& x, cudaStream_t s)

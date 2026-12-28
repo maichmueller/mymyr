@@ -1347,7 +1347,7 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
             ExpanderLease ex(ref, c, os.s);
             nb::gil_scoped_release release;
             ex->set_stream(os.s);
-            if (const std::string why = ex->async_unsupported(w.rows, opt); why.empty())
+            if (const std::string why = ex->async_unsupported(w.rows, opt, view.words); why.empty())
             {
                 ex->expand_async(view, ids, x, status, opt, rows_dev);
                 ex.warmed(shape);

@@ -208,8 +208,16 @@ def test_numeric_tables(device):
     with pytest.raises(ValueError, match="numeric state rows"):
         got.horizon()
     if device.type == "cuda":
-        with pytest.raises(ValueError, match="need the host"):
-            look.capture(tensor(starts, device), steps=3)
+        x = tensor(starts, device)
+        with no_host_waits():
+            look(x, steps=2)
+        captured = look.capture(tensor(starts, device), steps=100)
+        other = rows_of(table, starts_of(task, seed=12))
+        for rows in (other, starts):
+            x = tensor(rows, device)
+            with no_host_waits():
+                trees = captured(x)
+            equal_trees(trees, rl.IwLookahead(table, searches=4, max_nodes=100)(rows))
 
 
 def test_calls_do_not_wait():

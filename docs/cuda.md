@@ -187,8 +187,10 @@ outputs without allocation or synchronization; the torch op has fixed output sha
 
 CUDA upload, expansion, BrFS, multi-IW, rollouts, state spaces, RL environments and A*/GBFS support numeric fluent
 values, preconditions, effects, goals and metric costs. Public state rows preserve CPU I32/F64 encoding; internal
-numeric rows hold one canonical double per fluent slot. TaskTable/TaskSuite numeric batches use per-instance kernels
-with the shared atom/numeric row boundary. Classical tasks retain their atom-only layout and device kernels.
+numeric rows hold one canonical double per fluent slot. An expansion (`rl.expand` of device rows, and the searches,
+lookaheads and observations built on it) takes a table of several numeric instances in one batch, mixed widths
+included, as it takes a classical table: each row is read and written by the slots of its instance. Classical tasks
+retain their atom-only layout and device kernels.
 
 The device heuristic kinds are `"max"`, `"add"`, `"ff"`, `"h2"`, `"set_additive"` and `"lmcut"`; `"blind"` is also
 accepted by device A* and GBFS.
@@ -249,8 +251,10 @@ assert batch.plan(0) == reference.plan
 assert batch.expanded[0] == sum(p.expanded for p in reference.passes)
 ```
 
-Numeric searches and environments do not capture CUDA graphs, and numeric environments use the general path rather
-than the environment fast path, because these paths synchronize for counts, lazy atoms and overflow checks.
+Numeric environments use the general path rather than the environment fast path and capture no CUDA graph, because
+that path synchronizes for counts, lazy atoms and overflow checks. Expansion with `status=`, the
+[searches of a batch](search.md#searches-of-a-batch-with-torch) and [lookaheads](search.md#lookaheads-with-iw1) over
+numeric tables wait for nothing and capture.
 Environments with `costs=True` stay on the path of their tables. Where the costs of a step depend on its state, which
 only tasks of the general path have, that path also copies the rows to the host, which evaluates the costs.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
@@ -301,10 +305,14 @@ per row, a warp per wide row), with int64 bit patterns for torch and uint32 pair
 
 With `status=` and `stream=`, device-complete Single and Multi tables keep counts, digests, compaction and every
 requested output on the caller's stream, without a host wait. Warm up the same shapes and options on that stream
-before capture; the graph retains its workspace across replays. Numeric conversion and CPU-fallback paths keep their
-host synchronization. The [JAX expansions](rl.md#jax-expansions) with a `capacity` are the same bounded calls inside
-`jax.jit`, on XLA's stream and with the same status word; `mymyr.rl.jax.expand_unsupported(table, rows)` names the
-reason where a table's expansion reads the number of successors back.
+before capture; the graph retains its workspace across replays. Numeric tables take the same path: the conversion
+between the CPU's row encoding and the device's doubles, the checks of the rows and the goal tests stay on the stream.
+A successor value that is not an int32 (i32 storage), which raises `OverflowError` where a call waits, sets status
+bits 1 and 2 (value 6) instead, and no successor or label of the batch is written. CPU-fallback schemas, axioms with
+numeric comparisons and numeric rows wider than 64 words keep their host synchronization. The
+[JAX expansions](rl.md#jax-expansions) with a `capacity` are the same bounded calls inside `jax.jit`, on XLA's stream
+and with the same status word; `mymyr.rl.jax.expand_unsupported(table, rows)` names the reason where a table's
+expansion reads the number of successors back.
 
 The torch ops `mymyr::expand` and `mymyr::expand_flat` take `derived`, `rows`, `hashes`, `noops` and `drop_noops`
 flags and return `(succ, parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status)`. Absent

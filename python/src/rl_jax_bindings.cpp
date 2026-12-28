@@ -51,7 +51,8 @@
 //                      first M successors of the first live[0] states (live [0]: of every state) in canonical order.
 //                      succ, goal, derived, succ_hash, noop and index may have no elements: not wanted. offsets keep
 //                      true counts, `generated` (int32) counts the successors before drop_noops. status (int32): bit 0
-//                      more than M of these, bit 1 an invalid state or task id. Rows past the total, and every row of
+//                      more than M of these, bit 1 an invalid state or task id (bit 2 beside it: a successor's numeric
+//                      value is not an int32). Rows past the total, and every row of
 //                      a call whose status says that it has none, are left unspecified (mymyr.rl.jax pads them). Its
 //                      handle is an Expander's (a table or suite), not an environment's; its attributes say the order
 //                      and what is dropped. On CUDA it waits for nothing and runs inside command buffers
@@ -1662,6 +1663,9 @@ FlatBufs flat_bufs(const Successors& e, const rl::ExpandOptions& options, const 
     return f;
 }
 
+/// The status of a batch with a successor value that is not an int32: invalid (bit 1), and why (bit 2).
+constexpr i32 k_status_not_int32 = 6;
+
 /// The status word of an expansion that ran on the host's counts.
 i32 status_of(const rl::Expansion& x)
 {
@@ -1694,6 +1698,12 @@ ffi::Error expand_flat_cpu(CpuExpandState* state, ffi::Dictionary, ffi::Remainin
         {
             std::memset(f.out.offsets, 0, (f.N + 1) * sizeof(i32));
             *f.status = 2;
+            *f.generated = 0;
+        }
+        catch (const std::overflow_error&)  // a successor's numeric value is not an int32
+        {
+            std::memset(f.out.offsets, 0, (f.N + 1) * sizeof(i32));
+            *f.status = k_status_not_int32;
             *f.generated = 0;
         }
     });
@@ -2062,7 +2072,7 @@ ffi::Error expand_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool hashes, bo
 /// The bounded expansion of `f` on the expander's stream: nothing waits.
 void expand_flat_async(cuda::SuiteExpander& x, const FlatBufs& f, const rl::ExpandOptions& options)
 {
-    if (const std::string why = x.async_unsupported(f.N, options); !why.empty())
+    if (const std::string why = x.async_unsupported(f.N, options, f.batch().words); !why.empty())
         fail("expand_flat: the call was traced for the CPU and runs on CUDA, where it has to wait: " + why +
              ". Trace it with device= the device it runs on, or without device");
     rl::Expansion out = f.out;
@@ -2215,6 +2225,11 @@ ffi::Error expand_flat_sync_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* 
         {
             clear();
             status = 2;
+        }
+        catch (const std::overflow_error&)  // a successor's numeric value is not an int32
+        {
+            clear();
+            status = k_status_not_int32;
         }
         cuda::check(cuda::launch_expansion_generated(static_cast<u32>(status), reinterpret_cast<u32*>(f.status), st),
                     "launch_expansion_generated (status)");

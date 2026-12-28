@@ -1038,7 +1038,7 @@ assert again.plans() == result.plans()
 | `reset` | yes: it checks its inputs on the host |
 | `running`, and `run` every `check_every` steps | yes: it reads how many searches run |
 | `result().plans()`, `result().check()` | yes |
-| `step` over a table whose expansion needs the host (numeric fluents, CPU-fallback schemas) | yes, in every step |
+| `step` over a table whose expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words) | yes, in every step |
 | `step` with more `parents` than one pass of the expansion takes | yes, in every step |
 | `capture` | yes: a CUDA graph capture begins with an idle device |
 
@@ -1050,6 +1050,9 @@ assert again.plans() == result.plans()
 - The default `parents` is cut to what one pass of the expansion takes, so it can be smaller than on the CPU. A larger
   `parents=` is kept: every step then waits for the number of successors, and `capture` is refused with the largest
   `parents` that it takes.
+- A successor of a numeric table whose value is not an int32 (i32 storage) raises `OverflowError` in the step on the
+  CPU. A step on the device that does not wait ends the searches with status `FAILED` instead, and `result().check()`
+  raises the `OverflowError`; lookaheads do the same in `trees.check()`.
 - `pool=` is for `device="cpu"`.
 
 The observation of a step has the shapes of `obs_capacities`, and a network computes over all of them. The default
@@ -1143,7 +1146,7 @@ step waits for nothing:
 | `run` without `max_steps` | XLA reads in every iteration whether searches still run |
 | eager `running`, and eager `run` with an observation encoder | yes: they read the control words |
 | `result().plans()`, `result().check()` | yes |
-| `step` over a table whose expansion needs the host (numeric fluents, CPU-fallback schemas) | yes, in every step |
+| `step` over a table whose expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words) | yes, in every step |
 
 The default `parents` is cut to what one pass of the expansion takes. A larger `parents=` is kept: every step then waits
 for the number of successors, outside command buffers. `pool=` is for the CPU.
@@ -1227,5 +1230,6 @@ halves or NumPy uint64 rows. `jax.vmap` is refused: `searches` is the batch. Ove
 must be concrete. Arrays of a GPU and traced values are not read, and a start that is not valid has status `FAILED`.
 NumPy `task_ids` are always checked (`ValueError`); NumPy states and goals are checked when no input is such an array.
 
-A table whose expansion needs the host (numeric fluents, CPU-fallback schemas) is stepped with a wait for the device in
-each step, and `capture` is refused for it.
+Tables with numeric fluents, one instance or several, are stepped like classical ones. A table whose expansion needs
+the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words) is stepped with a
+wait for the device in each step, and `capture` is refused for it.
