@@ -48,10 +48,12 @@ class BatchSearch(base.BatchSearch):
         search = mymyr.rl.torch.BatchSearch(table, "beam", searches=256, width=16, observation=encoder, scores="action")
         result = search.run(lambda batch: batch.scores_of_targets(policy(batch.obs)), task_ids=ids)
 
-    Every argument of :class:`mymyr.rl.BatchSearch` means what it means there, and the searches, their results and
-    their plans are the same, byte for byte, on every device. The function sees a :class:`mymyr.rl.SearchBatch` of
-    tensors on the device (``obs`` as the encoder gives it there) and returns a tensor of values there; it runs under
-    ``torch.no_grad``. The tensors of a batch are the search's memory, which the next step overwrites.
+    Every argument of :class:`mymyr.rl.BatchSearch` means what it means there, and from the same values the searches,
+    their results and their plans are the same, byte for byte, on every device. A network's values can differ in the
+    last bits between devices and batch shapes; then ties can be broken differently, and the plans stay valid. The
+    function sees a :class:`mymyr.rl.SearchBatch` of tensors on the device (``obs`` as the encoder gives it there) and
+    returns a tensor of values there; it runs under ``torch.no_grad``. The tensors of a batch are the search's memory,
+    which the next step overwrites.
 
     On a CUDA device the searches and their trees stay on the device and :meth:`step` waits for nothing: it calls the
     function on every step, once per domain, also when no search has rows to value (``count`` is 0), and it raises
@@ -59,8 +61,9 @@ class BatchSearch(base.BatchSearch):
     :meth:`run` raise the ValueError. ``reset`` waits (it checks its inputs on the host), ``running`` reads the device,
     ``run`` reads it every ``check_every`` steps, and ``result()`` and its ``paths`` do not wait; ``plans()`` and
     ``check()`` do. A table whose expansion needs the host (numeric fluents, CPU-fallback schemas) is stepped with a
-    wait for the number of successors in each step. ``parents`` defaults to no more than one pass of the expansion
-    takes. ``pool`` applies to ``device="cpu"`` only. :meth:`capture` captures steps into a CUDA graph."""
+    wait for the number of successors in each step. The default ``parents`` is cut to what one pass of the expansion
+    takes; with a larger ``parents`` every step waits as well, and :meth:`capture` is refused. ``pool`` applies to
+    ``device="cpu"`` only. :meth:`capture` captures steps into a CUDA graph."""
 
     def __init__(self, table: Any, algorithm: str, *, device: Any = "cuda", **options: Any) -> None:
         device = torch.device(device)
@@ -103,6 +106,11 @@ class BatchSearch(base.BatchSearch):
         self._engine = self._natives[0]  # (its layout is every domain's)
 
     def _allocate(self) -> None:
+        # no inference tensors, also for a search made in inference mode: steps outside it write these arrays
+        with torch.inference_mode(False):
+            self._allocate_tensors()
+
+    def _allocate_tensors(self) -> None:
         layout = [(name, dtype, tuple(shape), scope) for name, dtype, shape, scope in self._engine.layout()]
         if self._cuda:  # the scratch of the device's kernels, the largest of every domain's
             extra: dict[str, tuple] = {}
@@ -125,7 +133,9 @@ class BatchSearch(base.BatchSearch):
             self._scratch[name] = zeros(dtype, shape)
         for part in self._domains:
             part.set_arrays = {name: zeros(dtype, shape) for name, dtype, shape, scope in layout if scope == "set"}
-            part.kept_sizes = None
+            # the size words of the first observation that did not fit: a step on a device does not read them
+            part.kept_sizes = (torch.zeros(len(_SIZE_WORDS), dtype=torch.int64, device=self.device)
+                               if self._cuda and part.encoder is not None else None)
         if isinstance(self.table, mymyr.rl.TaskSuite):
             self._local_ids = to_device("BatchSearch", "the suite's local ids",
                                         np.asarray(self.table.local_ids, np.int32), self.device)
@@ -138,8 +148,9 @@ class BatchSearch(base.BatchSearch):
         if engine is None:
             engine = self._natives[part.domain] if self._cuda else self._engine
         tensors, specs = [], []
-        for name, tensor in self._search_arrays.items():
-            tensors.append(tensor[part.begin:part.end])
+        with torch.inference_mode(False):  # (a view made in inference mode is an inference tensor)
+            for name, tensor in self._search_arrays.items():
+                tensors.append(tensor[part.begin:part.end])
         for name, tensor in (*part.set_arrays.items(), *self._scratch.items()):
             tensors.append(tensor)
         for name, tensor in zip((*self._search_arrays, *part.set_arrays, *self._scratch), tensors):
@@ -194,7 +205,7 @@ class BatchSearch(base.BatchSearch):
         read = to_numpy(call, "the number of searches that run", words).reshape(-1, 2)
         for part, (halted, _) in zip(self._parts, read):
             if halted and self._cuda:
-                sizes = to_numpy(call, "the sizes of an observation", part.kept_sizes[:6])
+                sizes = to_numpy(call, "the sizes of an observation", part.kept_sizes)
                 sizes = dict(zip(_SIZE_WORDS, (int(x) for x in sizes)))
                 sizes["overflow"] = bool(sizes["overflow"])
                 raise ValueError(self._too_small(part, sizes))
@@ -224,18 +235,18 @@ class BatchSearch(base.BatchSearch):
         batch = self._batch(part)
         if batch is None:  # the observation did not fit (CPU)
             size = self.evaluations if self.scores == "state" else self.successors
-            _search_ops.batch_search_supply(handle, tensors, torch.zeros(size, dtype=torch.float32),
-                                            torch.ones(1, dtype=torch.int64))
+            _search_ops.batch_search_supply(handle, tensors,
+                                            torch.zeros(size, dtype=torch.float32, device=self.device),
+                                            torch.ones(1, dtype=torch.int64, device=self.device))
             return
         with torch.no_grad():
             values = self._values(fn(batch))
         sizes = batch.obs.device_sizes if self._cuda and batch.obs is not None else None
         _search_ops.batch_search_supply(handle, tensors, values, None if sizes is None else sizes[5:6])
         if sizes is not None:
-            if part.kept_sizes is None:
-                part.kept_sizes = torch.zeros_like(sizes)
             # the sizes of the first observation that did not fit
-            part.kept_sizes.copy_(torch.where(part.kept_sizes[5:6] != 0, part.kept_sizes, sizes))
+            part.kept_sizes.copy_(torch.where(part.kept_sizes[5:6] != 0, part.kept_sizes,
+                                              sizes[:len(_SIZE_WORDS)]))
 
     def _values(self, values: Any) -> Tensor:
         size = self.evaluations if self.scores == "state" else self.successors
@@ -399,7 +410,7 @@ class BatchSearch(base.BatchSearch):
         the device without host synchronization, of fixed shapes. They run twice on a side stream before the capture to
         warm up; the searches and torch's random number generators stay as they are. A suite needs a :meth:`reset`
         first, which fixes the number of searches of each domain. ValueError on the CPU and for a table whose expansion
-        needs the host."""
+        needs the host, or a ``parents`` above what one pass of the expansion takes."""
         if not self._cuda:
             raise _error("capture: CUDA graphs capture searches on a CUDA device, and this one runs on the CPU; run() "
                          "runs the same steps")
@@ -414,6 +425,9 @@ class BatchSearch(base.BatchSearch):
             for part in parts:
                 why = self._natives[part.domain].async_unsupported(self.parents)
                 if why:
+                    most = min(self._natives[p.domain].chunk_rows(self.parents) for p in parts)
+                    if most < self.parents and not any(self._natives[p.domain].async_unsupported(most) for p in parts):
+                        why += f"; give parents= at most {most}"
                     raise _error(f"capture: a step of these searches needs the host: {why}; use run(), which steps "
                                  "them with a wait in each step")
             # engines of the graph's own, whose scratch no eager step moves
@@ -481,39 +495,43 @@ class CapturedBatchSearch:
         side = torch.cuda.Stream(device)
         side.wait_stream(current)
         self.graph = torch.cuda.CUDAGraph()
-        try:
-            with torch.no_grad():
-                with torch.cuda.stream(side):
-                    # warm-up: with no search running, a step sizes what it uses and changes nothing but these words
-                    control = search._search_arrays["control"]
-                    saved = control.clone(), [p.set_arrays["batch_control"].clone() for p in parts]
-                    control[:, base._STATUS] = 1
-                    for p in parts:
-                        p.set_arrays["batch_control"].zero_()
-                    try:
-                        for _ in range(2):
-                            for part, arrays in zip(parts, bound):
-                                search._step_part(part, fn, arrays)
-                    finally:
-                        control.copy_(saved[0])
-                        for p, words in zip(parts, saved[1]):
-                            p.set_arrays["batch_control"].copy_(words)
-                            if p.kept_sizes is not None:
-                                p.kept_sizes.zero_()
-        finally:
-            current.wait_stream(side)
-        # under a caller's autocast the graph casts the weights itself, at every replay
-        torch.clear_autocast_cache()
-        try:
-            # thread_local: CUDA work of the process's other threads cannot invalidate the capture
-            with torch.no_grad(), torch.cuda.graph(self.graph, stream=side, capture_error_mode="thread_local"):
-                for _ in range(steps):
-                    for part, arrays in zip(parts, bound):
-                        search._step_part(part, fn, arrays)
-                for native in natives:
-                    native.retain(side.cuda_stream)
-        finally:
+        # the function may draw numbers, in the warm-up and while the graph is recorded
+        with torch.random.fork_rng(devices=[device.index], device_type="cuda"):
+            try:
+                with torch.no_grad():
+                    with torch.cuda.stream(side):
+                        # warm-up: with no search running, a step sizes what it uses and changes nothing but these words
+                        control = search._search_arrays["control"]
+                        saved = control.clone(), [
+                            (p.set_arrays["batch_control"].clone(),
+                             None if p.kept_sizes is None else p.kept_sizes.clone()) for p in parts]
+                        control[:, base._STATUS] = 1
+                        for p in parts:
+                            p.set_arrays["batch_control"].zero_()
+                        try:
+                            for _ in range(2):
+                                for part, arrays in zip(parts, bound):
+                                    search._step_part(part, fn, arrays)
+                        finally:
+                            control.copy_(saved[0])
+                            for p, (words, sizes) in zip(parts, saved[1]):
+                                p.set_arrays["batch_control"].copy_(words)
+                                if sizes is not None:
+                                    p.kept_sizes.copy_(sizes)
+            finally:
+                current.wait_stream(side)
+            # under a caller's autocast the graph casts the weights itself, at every replay
             torch.clear_autocast_cache()
+            try:
+                # thread_local: CUDA work of the process's other threads cannot invalidate the capture
+                with torch.no_grad(), torch.cuda.graph(self.graph, stream=side, capture_error_mode="thread_local"):
+                    for _ in range(steps):
+                        for part, arrays in zip(parts, bound):
+                            search._step_part(part, fn, arrays)
+                    for native in natives:
+                        native.retain(side.cuda_stream)
+            finally:
+                torch.clear_autocast_cache()
         written = [*search._search_arrays.values(), *search._scratch.values()]
         for p in parts:
             written += p.set_arrays.values()

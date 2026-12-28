@@ -960,10 +960,11 @@ assert (result.evaluations > 0).all()
 
 **Capacities.** A step expands at most `parents` states and `successors` successor rows and values at most
 `evaluations` states; what does not fit waits for the next step, so they change the number of steps and nothing about
-the results. The states of a round are valued once all its parents are expanded, as the searches of `mymyr.search` value
-them, so `evaluations` too depends on the search alone. All arrays are allocated by the constructor (`batch.nbytes`). A
-state with more than `successors` successors fails its search. An observation that does not fit `obs_capacities` (by default the encoder's
-`capacity_bounds`) raises ValueError; set larger capacities and go on with `batch.step`.
+the results of a function that gives a row the same value in every batch. The states of a round are valued once all its
+parents are expanded, as the searches of `mymyr.search` value them, so `evaluations` too depends on the search alone.
+All arrays are allocated by the constructor (`batch.nbytes`). A state with more than `successors` successors fails its
+search. An observation that does not fit `obs_capacities` (by default the encoder's `capacity_bounds`) raises
+ValueError; set larger capacities and go on with `batch.step`.
 
 **Differences to the searches of `mymyr.search`.** With the values of states, status, plan, cost and counts are those of
 `search.beam`, `search.gbfs(lazy=False)` or `search.astar(lazy=False)` with the same options (`evaluations`: with an
@@ -982,8 +983,11 @@ In a training loop that owns the steps, `batch.reset(task_ids)`, `batch.step(fn)
 
 ### Searches of a batch with torch
 
-`mymyr.rl.torch.BatchSearch` takes the arguments of `rl.BatchSearch` and `device=` (`"cuda"` by default), and its
-searches, results and plans are the same, byte for byte, on every device. The function sees an `rl.SearchBatch` of
+`mymyr.rl.torch.BatchSearch` takes the arguments of `rl.BatchSearch` and `device=` (`"cuda"` by default), and from
+the same values its searches, results and plans are the same, byte for byte, on every device. A network's float32
+values can differ in the last bits between the CPU and CUDA and between batch shapes: then ties and near-ties can be
+broken differently, while the plans stay valid. Rounding the values (`torch.round(v * 1024) / 1024`) keeps the ties,
+up to values at a rounding boundary. The function sees an `rl.SearchBatch` of
 tensors on the device, with `batch.obs` as the encoder gives it there; it runs under `torch.no_grad` and returns a
 tensor of values on the device (`batch.scores_of_targets` takes and gives tensors, too). The tensors of a batch are the
 search's memory, which the next step overwrites.
@@ -1028,6 +1032,7 @@ assert again.plans() == result.plans()
 | `running`, and `run` every `check_every` steps | yes: it reads how many searches run |
 | `result().plans()`, `result().check()` | yes |
 | `step` over a table whose expansion needs the host (numeric fluents, CPU-fallback schemas) | yes, in every step |
+| `step` with more `parents` than one pass of the expansion takes | yes, in every step |
 | `capture` | yes: a CUDA graph capture begins with an idle device |
 
 **What differs from the CPU** follows from the steps that do not wait:
@@ -1035,7 +1040,9 @@ assert again.plans() == result.plans()
 - A step calls the function once per domain on every step, also for a batch without a row to value (`batch.count` is 0).
 - An observation that does not fit `obs_capacities` raises nothing in `step`. The searches of its domain halt and stay
   as they are, and `running` and `run` raise the ValueError; set larger capacities and go on with `step`.
-- `parents` is at most what one pass of the expansion takes, so its default can be smaller than on the CPU.
+- The default `parents` is cut to what one pass of the expansion takes, so it can be smaller than on the CPU. A larger
+  `parents=` is kept: every step then waits for the number of successors, and `capture` is refused with the largest
+  `parents` that it takes.
 - `pool=` is for `device="cpu"`.
 
 The observation of a step has the shapes of `obs_capacities`, and a network computes over all of them. The default
@@ -1049,4 +1056,5 @@ stream before the capture, on searches that are all stopped, so that the searche
 parameters of the model where they are, so an optimizer's in-place updates act on the next replay, while Python values
 and branches are those of the capture. A suite needs a `reset` before `capture`; the capture stays valid while the
 searches of a reset have the same number of instances of each domain and goals given or not, and until
-`obs_capacities` are set. Tables whose expansion needs the host are refused: `run` steps them.
+`obs_capacities` are set. Tables whose expansion needs the host are refused, as are more `parents` than one pass of
+the expansion takes: `run` steps them.

@@ -3,6 +3,7 @@ step for step; on CUDA steps and results without a wait for the device, capture 
 not fit and the tables whose expansion needs the host. The CUDA cases skip without a device."""
 
 import random
+import re
 
 import numpy as np
 import pytest
@@ -662,6 +663,114 @@ def test_a_step_with_more_successors_than_int32_offsets_count(big, small, big_fi
     if big_first:
         with pytest.raises(ValueError, match=f"mymyr: BatchSearch: .*successors={successors}"):
             result.check()
+
+
+def test_more_parents_than_one_pass_of_the_expansion_wait_and_are_not_captured():
+    device = gpu_device()
+    table = blocks_table()
+
+    def make(parents):
+        search = rt.BatchSearch(table, "beam", device=device, searches=2, width=3, max_states=50, successors=1000,
+                                parents=parents)
+        search.reset(task_ids=[0, 1])
+        return search
+
+    search = make(3_000_000)
+    assert search._parts[0].sync
+    message = r"mymyr: BatchSearch: capture: .*chunks of views; give parents= at most (\d+); use run\(\)"
+    with pytest.raises(ValueError, match=message) as refused:
+        search.capture(hashed)
+    most = int(re.search(message, str(refused.value)).group(1))
+    assert not make(most)._parts[0].sync and make(most + 1)._parts[0].sync
+
+
+# ------------------------------------------------------------------------------------------------ inference mode
+
+
+@pytest.mark.needs_gil  # (a custom op under inference mode loads torch._dynamo)
+@pytest.mark.parametrize("device", DEVICES)
+def test_searches_go_between_inference_mode_and_outside_it(device):
+    device = device_of(device)
+    search, fn, _ = network_search(device)
+    want = results_of(search, search.run(fn))
+    # first stepped in inference mode; then made, and reset, in it
+    first, _, _ = network_search(device)
+    with torch.inference_mode():
+        assert results_of(first, first.run(fn)) == want
+        made, _, _ = network_search(device)
+        made.reset()
+    assert results_of(first, first.run(fn)) == want
+    while made.running:
+        made.step(fn)
+    assert results_of(made, made.result()) == want
+    with torch.inference_mode():
+        assert results_of(made, made.run(fn)) == want
+
+
+@pytest.mark.needs_gil  # (as above)
+def test_captures_go_between_inference_mode_and_outside_it():
+    device = gpu_device()
+    search, fn, _ = network_search(device)
+    want = results_of(search, search.run(fn))
+    inner, _, _ = network_search(device)
+    with torch.inference_mode():
+        inner.reset()
+        inside = inner.capture(fn, steps=2)
+        assert results_of(inner, inside.run()) == want
+    assert results_of(inner, inside.run()) == want
+    outside = search.capture(fn, steps=2)
+    with torch.inference_mode():
+        assert results_of(search, outside.run()) == want
+
+
+@pytest.mark.jax_on_cpu
+def test_a_capture_leaves_the_generators_as_they_are():
+    device = gpu_device()
+    search = rt.BatchSearch(blocks_table(), "beam", device=device, searches=4, width=3, max_states=100)
+    search.reset(task_ids=ids(4, 2))
+
+    def noisy(batch):
+        return hashed(batch) + torch.rand(len(batch.states), device=device) + torch.rand(()).item()
+
+    torch.manual_seed(7)
+    before = torch.get_rng_state(), torch.cuda.get_rng_state(device)
+    search.capture(noisy, steps=2)
+    assert torch.equal(torch.get_rng_state(), before[0])
+    assert torch.equal(torch.cuda.get_rng_state(device), before[1])
+
+
+@pytest.mark.jax_on_cpu
+def test_a_capture_of_halted_searches_keeps_what_they_need():
+    device = gpu_device()
+    search, fn, _ = network_search(device)
+    want = results_of(search, search.run(fn))
+    large = search.obs_capacities
+    search.obs_capacities = dict(large, args=24)
+    search.reset()
+    search.step(fn)
+    with pytest.raises(ValueError, match=r"needs args=\d+ \(obs_capacities has 24\)") as before:
+        search.running
+    captured = search.capture(fn, steps=1)
+    captured.replay()
+    with pytest.raises(ValueError) as after:
+        search.running
+    assert str(after.value) == str(before.value)
+    search.obs_capacities = large
+    while search.running:
+        search.step(fn)
+    assert results_of(search, search.result()) == want
+
+
+@pytest.mark.needs_gil  # (a default device loads torch._dynamo)
+def test_an_observation_that_does_not_fit_on_the_cpu_under_another_default_device():
+    search, fn, _ = network_search(torch.device("cpu"))
+    search.obs_capacities = dict(search.obs_capacities, args=24)
+    search.reset()
+    # (tensors made without a device would be on the default device, here one without data)
+    with torch.device("meta"), pytest.raises(ValueError, match=r"needs args=\d+ \(obs_capacities has 24\)"):
+        while search.running:
+            search.step(fn)
+    assert int(search._parts[0].set_arrays["batch_control"][0])  # the halt word of the engine
 
 
 # ------------------------------------------------------------------------------------------------ the host's tables
