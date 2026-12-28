@@ -307,15 +307,21 @@ u32 DeviceBatchSearch::chunk_rows(u32 rows) const
 }
 
 void DeviceBatchSearch::init(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* task_ids,
-                             rl::StateBatchView starts, const rl::RowGoalMasks* goals, cudaStream_t s)
+                             rl::StateBatchView starts, const rl::RowGoalMasks* goals, cudaStream_t s,
+                             rl::Invalid invalid)
 {
     Impl& I = *m;
     const WaitScope scope("BatchSearch.reset", "the start states");
     const u32 n = a.searches, W = I.c.W, R = I.c.R;
-    const rl::BatchSearchStarts from = I.host->starts(n, task_ids, starts, goals, a.pad_instance);
+    const rl::BatchSearchStarts from = I.host->starts(n, task_ids, starts, goals, a.pad_instance, invalid);
+    const bool marks = I.lookahead() && invalid == rl::Invalid::Mark;  // as in starts(): such a search has failed
     for (u32 b = 0; b < n; ++b)
+    {
+        if (marks && (task_ids[b] < 0 || static_cast<u32>(task_ids[b]) >= I.suite->size()))
+            continue;
         if (I.suite->domain_of(static_cast<u32>(task_ids[b])) != I.domain)
             throw std::invalid_argument("mymyr: BatchSearch: an instance of another domain");
+    }
 
     // one upload: the u64 arrays, then the f64, then the 32-bit words
     std::vector<u64> wide(usize{n} * (R + 2 * usize{W} + 3));

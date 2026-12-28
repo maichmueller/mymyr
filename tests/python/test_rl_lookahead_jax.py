@@ -135,6 +135,59 @@ def test_suites_goals_numeric_tables_and_invalid_starts(device):
         got.tree()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "int8", "int16", "int32"])
+def test_task_ids_of_every_integer_type(device, dtype):
+    device = device_of(device)
+    tasks = [load("blocks", "smedium"), load("blocks", "probBLOCKS-8-0")]
+    # more instances than the narrow types hold
+    for table in (rl.TaskTable(tasks), rl.TaskTable(tasks * 150)):
+        want = rl.IwLookahead(table, searches=2, max_nodes=20)(task_ids=np.array([1, 0]))
+        look = rj.IwLookahead(table, searches=2, max_nodes=20, device=device)
+        ids = jax.device_put(jnp.array([1, 0], dtype), device)
+        equal_trees(look(task_ids=ids), want)
+        equal_trees(jax.jit(lambda i: look(task_ids=i))(ids), want)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_numpy_task_ids_are_checked_beside_traced_states(device):
+    device = device_of(device)
+    table = rl.TaskTable([load("blocks", "smedium"), load("blocks", "probBLOCKS-8-0")])
+    look = rj.IwLookahead(table, searches=2, max_nodes=20, device=device)
+    want = rl.IwLookahead(table, searches=2, max_nodes=20)(task_ids=np.array([1, 0]))
+    states = jax.device_put(halves(np.array(want.states[:, 0])), device)
+    equal_trees(jax.jit(lambda s: look(s, np.array([1, 0], np.uint64)))(states), want)
+    for ids, message in [([7, 0], "task id 7 of search 0"), ([2**32 + 1, 0], "task id 4294967297 of search 0"),
+                         ([1, -5], "task id -5 of search 1")]:
+        with pytest.raises(ValueError, match=message):
+            jax.jit(lambda s: look(s, np.array(ids, np.int64)))(states)
+        with pytest.raises(ValueError, match=message):
+            look(states, np.array(ids, np.int64))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_invalid_starts_of_a_table_whose_goals_need_the_host(device):
+    device = device_of(device)
+    task = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-block-grouping.txt"))
+    table = rl.as_table(task)
+    want = rl.IwLookahead(table, searches=3, max_nodes=50)()
+    look = rj.IwLookahead(table, searches=3, max_nodes=50, device=device)
+    run = jax.jit(lambda i: look(task_ids=i))
+    equal_trees(run(jax.device_put(np.zeros(3, np.int32), device)), want)
+    ids = jax.device_put(np.array([0, 7, 0], np.int32), device)
+    # a traced id and, eager, an array of a GPU are not read (an eager array of the CPU is checked)
+    for got in [run(ids)] + ([look(task_ids=ids)] if device.platform == "gpu" else []):
+        status = np.asarray(got.status)
+        assert status[1] == rl.BatchSearchResult.FAILED and list(status[[0, 2]]) == list(want.status[[0, 2]])
+        assert int(got.count[1]) == 1 and np.asarray(got.task_ids).tolist() == [0, 0, 0]
+        for name in ("states", "parent", "schema", "binding", "depth", "flags"):
+            a = np.asarray(getattr(want, name))
+            np.testing.assert_array_equal(np.asarray(getattr(got, name))[[0, 2]],
+                                          (halves(a) if name == "states" else a)[[0, 2]], err_msg=name)
+        with pytest.raises(ValueError, match="search 1: the start state or its task id is invalid"):
+            got.check()
+
+
 def test_calls_do_not_wait():
     device = device_of("cuda")
     task = load("blocks", "probBLOCKS-8-0")

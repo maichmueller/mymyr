@@ -194,8 +194,8 @@ class IwLookahead(base.IwLookahead):
             if not isinstance(task_ids, Tensor) or tuple(task_ids.shape) != (B,) or task_ids.is_floating_point() \
                     or task_ids.is_complex() or task_ids.dtype == torch.bool:
                 raise _error(f"task_ids must be integers [{B}], one per search")
-            # (an id that int32 does not hold stays unknown)
-            ids = task_ids.clamp(-1, len(table)).to(torch.int32).contiguous()
+            # (widened first: -1 wraps in an unsigned type. An id that int32 does not hold stays unknown.)
+            ids = task_ids.to(torch.int64).clamp(-1, len(table)).to(torch.int32).contiguous()
         rows = None if states is None else self._words(states, "states", engine._search_arrays["states"].shape[2])
         pos = neg = None
         if goals is not None:
@@ -222,6 +222,8 @@ class IwLookahead(base.IwLookahead):
         engine._parts, engine._order, engine._places = [part], np.arange(B), np.arange(B)
         engine._order_tensor = engine._places_tensor = engine._identity
         engine._has_goals = pos is not None
+        # copies: an input can be a view of the trees of an earlier call, which the start clears before it reads
+        rows, pos, neg = (None if x is None else x.clone() for x in (rows, pos, neg))
         self._start_part(part, ids, rows, pos, neg)
 
     def _start_part(self, part: Any, ids: Optional[Tensor], rows: Optional[Tensor], pos: Optional[Tensor],
@@ -262,7 +264,7 @@ class IwLookahead(base.IwLookahead):
         ids = arrays["task_ids"]
         ids = (engine._local_ids.index_select(0, ids.long()) if isinstance(engine.table, TaskSuite) else ids.clone())
         words = part.table.words
-        goals = (arrays["goal_pos"][:, :words], arrays["goal_neg"][:, :words]) if has_goals else None
+        goals = tuple(arrays[name][:, :words].clone() for name in ("goal_pos", "goal_neg")) if has_goals else None
         return IwTrees(self, part, {
             "states": engine._domain_rows(part, arrays["states"]), "parent": arrays["parent"],
             "schema": arrays["schema"], "binding": arrays["binding"], "index": arrays["index"],
@@ -367,7 +369,8 @@ class CapturedIwLookahead:
         for part in parts:
             written += part.set_arrays.values()
         for trees in (t for t in each if t is not None):
-            written += [trees.goal, trees.count, trees.status, trees.expanded, trees.generated, trees.search]
+            written += [trees.goal, trees.count, trees.status, trees.expanded, trees.generated, trees.task_ids,
+                        trees.search, *(trees.goals or ())]
         self._written = written
         self._trees_each = [t for t in each if t is not None]
 

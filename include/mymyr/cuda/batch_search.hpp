@@ -61,7 +61,8 @@ public:
 
     /// rl::HostBatchSearch::init with host inputs, into device arrays. Waits for the device once.
     void init(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* task_ids,
-              rl::StateBatchView starts, const rl::RowGoalMasks* goals, cudaStream_t s);
+              rl::StateBatchView starts, const rl::RowGoalMasks* goals, cudaStream_t s,
+              rl::Invalid invalid = rl::Invalid::Throw);
     /// IW: why start() cannot run (empty: it can): instance goals that the device does not evaluate. With goal masks
     /// (`goals`) it always can.
     [[nodiscard]] std::string start_unsupported(bool goals) const;

@@ -1187,9 +1187,12 @@ returns `rl.IwTrees`; over a suite of several domains a tuple with the trees of 
 it). Per node: `states`, `parent`, `schema`, `binding`, `index` (the action's position among the parent's successors),
 `depth`, `goal` and `flags` (the bits of `search.TreeNodeFlag`); per tree: `count`, `status`, `expanded`, `generated`,
 `task_ids` and `search`, the position of its start in the call. Node ids are the order in which the nodes entered the
-tree. The `status` is one of `rl.BatchSearchResult`: `SOLVED` (a goal node was found), `EXHAUSTED`, `OUT_OF_STATES` (the
-tree is full), `UNSOLVABLE`, `FAILED` (`trees.check()` raises and says why) or `RUNNING`. The arrays of the nodes are
-views of the lookahead's memory, which its next call overwrites (JAX arrays are values).
+tree. The `status` is one of `rl.BatchSearchResult`: `SOLVED`, `EXHAUSTED` (the tree is complete), `OUT_OF_STATES` (the
+tree is full), `UNSOLVABLE`, `FAILED` (`trees.check()` raises and says why) or `RUNNING`. `SOLVED` and `UNSOLVABLE`
+occur only with `stop_at_goal`: a tree is `SOLVED` once the nodes before its first goal node are expanded. Without
+`stop_at_goal` a tree with goal nodes is `EXHAUSTED` or `OUT_OF_STATES`; `goal` tells which nodes satisfy the goal. The
+arrays of the nodes are views of the lookahead's memory, which its next call overwrites; those of the trees and `goals`
+are copies (all JAX arrays are values).
 
 - `trees.paths(node, max_length)` gives the actions from each start to `node[i]` of its tree (-1: no move) as
   `rl.BatchPaths`: `schema`, `binding`, `index` and `length`, the arguments of
@@ -1203,10 +1206,12 @@ views of the lookahead's memory, which its next call overwrites (JAX arrays are 
 The encodings of numeric state rows are not supported: the lookahead itself takes tables with numeric fluents.
 
 **Steps and capacities.** Without `steps`, a call runs until every tree has ended. `steps=R` runs exactly `R` steps: a
-tree that has not ended then is a prefix of its full tree, with status `RUNNING`, and `steps=max_nodes` ends every tree.
-A step expands at most `parents` nodes and `successors` successor rows, shared over the trees, and at most 1024 nodes of
-one tree; these change the number of steps and nothing about the trees. All arrays are allocated by the constructor
-(`look.nbytes`).
+tree that has not ended then is a prefix of its full tree, with status `RUNNING`. A step expands at most `parents` nodes
+and `successors` successor rows, shared over the trees, and at most 1024 nodes of one tree; these change the number of
+steps and nothing about the trees. `steps=max_nodes` ends every tree when each step has room for all that the trees
+select: `parents >= searches`, and `successors` at least `parents` times the most successors of a state. With less room,
+trees late in the batch wait for a later step and can still be `RUNNING` after `max_nodes` steps, which `status` shows.
+All arrays are allocated by the constructor (`look.nbytes`).
 
 **torch.** `mymyr.rl.torch.IwLookahead(table, ..., device="cuda")` waits for nothing when `states`, `task_ids` and
 `goals` are tensors on the device (or `None`), the table is of one domain and `steps` is given; without `steps` it reads
@@ -1219,8 +1224,8 @@ that its instance does not have, has status `FAILED`.
 **JAX.** A call of `mymyr.rl.jax.IwLookahead` is compiled, and may be used under `jax.jit` and in a `lax.scan`; without
 `steps` it is a `lax.while_loop`, in which XLA reads in every iteration whether trees still run. `states` are uint32
 halves or NumPy uint64 rows. `jax.vmap` is refused: `searches` is the batch. Over a suite of several domains `task_ids`
-must be concrete. NumPy inputs are checked; arrays of a GPU and traced values are not read, and a start that is not valid
-has status `FAILED`.
+must be concrete. Arrays of a GPU and traced values are not read, and a start that is not valid has status `FAILED`.
+NumPy `task_ids` are always checked (`ValueError`); NumPy states and goals are checked when no input is such an array.
 
 A table whose expansion needs the host (numeric fluents, CPU-fallback schemas) is stepped with a wait for the device in
 each step, and `capture` is refused for it.

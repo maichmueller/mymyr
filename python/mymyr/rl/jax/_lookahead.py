@@ -174,9 +174,10 @@ class IwLookahead:
     rows. Without ``steps`` the call is a ``lax.while_loop``, in which XLA reads in every step whether trees still run;
     with ``steps`` a ``lax.scan``, which reads nothing. On a CUDA device a call waits for nothing, except for a table
     whose expansion or goals need the host and for the task ids of a suite of several domains, which split the trees by
-    domain and must be concrete under ``jax.jit``. NumPy inputs are checked (ValueError). JAX arrays on a GPU and traced
-    inputs are not read: a start whose instance is unknown, or whose state or goal mask sets atoms that its instance does
-    not have, has status FAILED (:meth:`IwTrees.check`). ``jax.vmap`` is refused. ``pool`` applies to the CPU only."""
+    domain and must be concrete under ``jax.jit``. JAX arrays on a GPU and traced inputs are not read: a start whose
+    instance is unknown, or whose state or goal mask sets atoms that its instance does not have, has status FAILED
+    (:meth:`IwTrees.check`). NumPy ``task_ids`` are always checked (ValueError), NumPy states and goals when no input is
+    such an array. ``jax.vmap`` is refused. ``pool`` applies to the CPU only."""
 
     _engine_class = _Engine
 
@@ -265,6 +266,16 @@ class IwLookahead:
         if task_ids.shape != (B,) or not np.issubdtype(task_ids.dtype, np.integer):
             raise _error(f"task_ids must be integers [{B}], one per search, not {task_ids.dtype} "
                          f"{list(task_ids.shape)}")
+
+        def checked(ids: np.ndarray) -> np.ndarray:
+            bad = np.flatnonzero((ids < 0) | (ids >= len(table)))
+            if len(bad):
+                raise _error(f"task id {int(ids[bad[0]])} of search {int(bad[0])} is outside the table's {len(table)} "
+                             "instances")
+            return np.array(ids, np.int32)  # (the host checks take writable arrays)
+
+        if not isinstance(task_ids, jax.Array):  # (checked before the cast to int32, whatever the other inputs are)
+            task_ids = checked(task_ids)
         if goals is not None:
             if not isinstance(goals, (list, tuple)) or len(goals) != 2:
                 raise _error("goals must be a pair (goal_pos, goal_neg) of masks over the fluent atoms")
@@ -283,8 +294,12 @@ class IwLookahead:
             if listed:
                 raise _error("states as a list of States need task_ids and goals in host memory; pass rows")
             if isinstance(task_ids, jax.Array):
-                # (an id that int32 does not hold stays unknown)
-                task_ids = jnp.clip(task_ids, -1, len(table)).astype(jnp.int32)
+                # (narrow types do not hold every bound, and -1 wraps in an unsigned one. An id that int32 does not
+                # hold stays unknown.)
+                if task_ids.dtype.itemsize < 4:
+                    task_ids = task_ids.astype(jnp.int32)
+                least = None if jnp.issubdtype(task_ids.dtype, jnp.unsignedinteger) else -1
+                task_ids = jnp.clip(task_ids, least, len(table)).astype(jnp.int32)
             rows = None if states is None else engine._words(states, "states")
             width = 2 * (table.words + table.numeric_words)
             if rows is not None and rows.shape[1] != width:
@@ -296,12 +311,7 @@ class IwLookahead:
                     raise _error("goals are a pair of masks of one shape")
             return task_ids, rows, pos, neg
 
-        ids = np.asarray(to_numpy(call, why, task_ids) if isinstance(task_ids, jax.Array) else task_ids)
-        bad = np.flatnonzero((ids < 0) | (ids >= len(table)))
-        if len(bad):
-            raise _error(f"task id {int(ids[bad[0]])} of search {int(bad[0])} is outside the table's {len(table)} "
-                         "instances")
-        ids = np.array(ids, np.int32)  # (the host checks take writable arrays)
+        ids = checked(to_numpy(call, why, task_ids)) if isinstance(task_ids, jax.Array) else task_ids
         if states is not None and not listed:
             states = engine._host(call, why, states, "states")
         if goals is not None:

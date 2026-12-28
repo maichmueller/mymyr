@@ -2453,7 +2453,7 @@ weights = torch.tensor([1.0, 0.125], device="cuda")  # stands for the parameters
 
 
 def choose_and_step():
-    trees = look(env.states, env.task_ids, steps=N)  # N steps finish every tree of N nodes
+    trees = look(env.states, env.task_ids, steps=N)  # N steps: every step here has room for all trees
     batch = encoder.encode(trees.horizon(), capacities=capacities)
     # a score per target; the targets are the state entities, and their entity_ref is the node of the tree
     entities = batch.entity_ref.shape[0]

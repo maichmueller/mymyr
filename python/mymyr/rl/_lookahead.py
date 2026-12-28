@@ -93,13 +93,15 @@ class IwTrees:
     - ``goal``: uint8 [B, N], whether the node satisfies the goal; ``flags``: uint8 [B, N], the bits of
       :class:`mymyr.search.TreeNodeFlag`.
     - ``count`` int32 [B]: the nodes of each tree; ``status`` uint8 [B], a status of
-      :class:`mymyr.rl.BatchSearchResult`: SOLVED (a goal node was found and, with ``stop_at_goal``, the nodes before it
-      are expanded), EXHAUSTED, OUT_OF_STATES (the tree is full), UNSOLVABLE, FAILED, or RUNNING after a lookahead of a
-      fixed number of steps that did not finish; ``expanded``, ``generated`` int32 [B].
+      :class:`mymyr.rl.BatchSearchResult`: SOLVED, EXHAUSTED (the tree is complete), OUT_OF_STATES (the tree is full),
+      UNSOLVABLE, FAILED, or RUNNING after a lookahead of a fixed number of steps that did not finish; SOLVED and
+      UNSOLVABLE occur only with ``stop_at_goal``: a tree is SOLVED once the nodes before its first goal node are
+      expanded (``goal`` tells the goal nodes whatever the status); ``expanded``, ``generated`` int32 [B].
     - ``task_ids`` int32 [B]: the instance of each tree; ``goals``: the masks ``(goal_pos, goal_neg)`` [B, words] that
       the lookahead was given, else None; ``search`` int32 [B]: the position of each tree's start in the call's batch.
 
-    The arrays of nodes are views of the lookahead's memory, which its next call overwrites: copy what is kept."""
+    The arrays of nodes are views of the lookahead's memory, which its next call overwrites: copy what is kept. The
+    arrays of the trees and ``goals`` are copies."""
 
     def __init__(self, look: Any, part: _Part, fields: dict) -> None:
         self._look, self._part = look, part
@@ -283,12 +285,12 @@ class IwLookahead:
 
         control = engine._search_arrays["control"][block]
         flags = view("flags")
-        ids = view("task_ids")
-        if isinstance(engine.table, TaskSuite):
-            ids = np.asarray(engine.table.local_ids, np.int32)[ids]
+        ids = engine._search_arrays["task_ids"][block]
+        ids = np.asarray(engine.table.local_ids, np.int32)[ids] if isinstance(engine.table, TaskSuite) else ids.copy()
         goals = None
         if engine._has_goals:
-            goals = tuple(view(name)[:, :part.table.words] for name in ("goal_pos", "goal_neg"))
+            goals = tuple(engine._search_arrays[name][block, :part.table.words].copy()
+                          for name in ("goal_pos", "goal_neg"))
         return IwTrees(self, part, {
             "states": engine._domain_rows(part, engine._search_arrays["states"][block]),
             "parent": view("parent"), "schema": view("schema"), "binding": view("binding"), "index": view("index"),

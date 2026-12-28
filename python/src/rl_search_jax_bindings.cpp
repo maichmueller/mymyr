@@ -790,7 +790,7 @@ ffi::Error search_init_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, 
             if (lookahead(e) && d->engines.at(call->domain)->tables->start_unsupported(goals).empty())
                 return start_on_device(e, *d, *call, args, x, st);
             if (!scope)  // the goals of an IW start that the device does not evaluate
-                scope.emplace("BatchSearch.init", "the start states");
+                scope.emplace("IwLookahead", "the start states");
             // the inputs in host memory, in u64 words
             const auto words = [](const ffi::AnyBuffer& b) { return (b.size_bytes() + 7) / 8; };
             ffi::AnyBuffer ids_buffer = operand(ops, 0);
@@ -814,10 +814,14 @@ ffi::Error search_init_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, 
             Engine& shared = *d->engines.at(call->domain);
             const EndOfCall<cuda::DeviceBatchSearch> end{&shared, st};
             cuda::DeviceBatchSearch& engine = *shared.tables;
+            // an IW search marks an invalid start, as start_on_device does
+            const bool marks = lookahead(e);
             with_start_views(*e.host->suite(), call->domain, args, ids.data(), states.data(), pos.data(), neg.data(),
-                             false,
-                             [&](const i32* task_ids, rl::StateBatchView starts, const rl::RowGoalMasks* masks)
-                             { engine.init(x.a, x.d, task_ids, starts, masks, st); });
+                             marks,
+                             [&](const i32* task_ids, rl::StateBatchView starts, const rl::RowGoalMasks* masks) {
+                                 engine.init(x.a, x.d, task_ids, starts, masks, st,
+                                             marks ? rl::Invalid::Mark : rl::Invalid::Throw);
+                             });
         });
 }
 

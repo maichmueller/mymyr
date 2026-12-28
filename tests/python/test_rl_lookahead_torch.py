@@ -132,6 +132,70 @@ def test_suites_goals_and_invalid_starts(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_a_lookahead_starts_from_its_own_trees(device):
+    """Starts and goals that are views of the trees of the lookahead, which the next start clears."""
+    device = device_of(device)
+    table = rl.as_table(load("blocks", "probBLOCKS-8-0"))
+    for searches, max_nodes in [(1, 60), (1, 1), (4, 30)]:
+        look = rt.IwLookahead(table, searches=searches, max_nodes=max_nodes, device=device)
+        reference = rl.IwLookahead(table, searches=searches, max_nodes=max_nodes)
+        k = max_nodes // 2
+        for start in (lambda t: (t.states[:, k], None), lambda t: (t.states[0, :searches], None),
+                      lambda t: (t.states[:, 0], (t.states[:, k], torch.zeros_like(t.states[:, k])))):
+            rows, goals = start(look())
+            if len(rows) != searches:  # (rows of one tree as the starts of all need a tree of that many nodes)
+                continue
+            own = np.zeros(tuple(rows.shape), np.uint64)
+            given = None if goals is None else tuple(host(g, own) for g in goals)
+            want = reference(host(rows, own), goals=given)
+            equal_trees(look(rows, goals=goals), want)
+
+
+def test_a_captured_lookahead_of_your_own_starts_from_its_trees():
+    device = gpu_device()
+    table = rl.as_table(load("blocks", "probBLOCKS-8-0"))
+    look = rt.IwLookahead(table, searches=1, max_nodes=30, device=device)
+    reference = rl.IwLookahead(table, searches=1, max_nodes=30)
+    trees = look()
+    look(trees.states[:, 3], steps=30)  # (sizes the scratch)
+    trees = look()
+    graph = torch.cuda.CUDAGraph()
+    with cuda_graph(graph):
+        ahead = look(trees.states[:, 3], steps=30)
+    look()  # the trees of the initial state, whose node 3 the graph reads
+    row = np.array(reference().states[:, 3])
+    with no_host_waits():
+        graph.replay()
+    equal_trees(ahead, reference(row))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_kept_trees_keep_their_instances_and_goals(device):
+    device = device_of(device)
+    table = rl.TaskTable([load("blocks", "smedium"), load("blocks", "probBLOCKS-8-0")])
+    look = rt.IwLookahead(table, searches=2, max_nodes=20, device=device)
+    rows = look(task_ids=torch.tensor([1, 0], device=device)).states[:, 0].clone()
+    zero = torch.zeros_like(rows)  # (the goals: the start states, whose atoms their instances have)
+    kept = look(task_ids=torch.tensor([1, 0], device=device), goals=(rows, zero))
+    look(task_ids=torch.tensor([0, 0], device=device), goals=(zero, zero))
+    assert kept.task_ids.tolist() == [1, 0]
+    assert torch.equal(kept.goals[0], rows) and torch.equal(kept.goals[1], zero)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int64"])
+def test_task_ids_of_every_integer_type(device, dtype):
+    device = device_of(device)
+    dtype = getattr(torch, dtype)
+    tasks = [load("blocks", "smedium"), load("blocks", "probBLOCKS-8-0")]
+    # more instances than the narrow types hold
+    for table in (rl.TaskTable(tasks), rl.TaskTable(tasks * 150)):
+        look = rt.IwLookahead(table, searches=2, max_nodes=20, device=device)
+        want = rl.IwLookahead(table, searches=2, max_nodes=20)(task_ids=np.array([1, 0]))
+        equal_trees(look(task_ids=torch.tensor([1, 0], device=device).to(dtype)), want)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_numeric_tables(device):
     device = device_of(device)
     task = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))

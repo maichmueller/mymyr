@@ -188,6 +188,57 @@ def test_fixed_steps_give_prefixes():
     assert (trees.status == status).all()
 
 
+def test_kept_trees_keep_their_instances_and_goals():
+    """The arrays of the trees and the goals are copies, which a later call leaves as they are."""
+    table = rl.TaskTable([load("blocks", "smedium"), load("blocks", "probBLOCKS-8-0")])
+    look = rl.IwLookahead(table, searches=2, max_nodes=20)
+    rows = np.array(look(task_ids=np.array([1, 0])).states[:, 0])
+    masks = rows, np.zeros_like(rows)  # (the goals: the start states, whose atoms their instances have)
+    kept = look(task_ids=np.array([1, 0]), goals=masks)
+    look(task_ids=np.array([0, 0]), goals=(masks[1], masks[1]))
+    np.testing.assert_array_equal(kept.task_ids, [1, 0])
+    np.testing.assert_array_equal(kept.goals[0], masks[0])
+    np.testing.assert_array_equal(kept.goals[1], masks[1])
+
+
+def test_a_full_tree_with_goal_nodes_is_solved_only_with_stop_at_goal():
+    task = load("blocks", "probBLOCKS-8-0")
+    row = np.array(rl.IwLookahead(task, searches=1, max_nodes=60)().states[:, 5])
+    goals = (row, np.zeros_like(row))
+    stopped = rl.IwLookahead(task, searches=1, max_nodes=200)(goals=goals)
+    assert stopped.status[0] == rl.BatchSearchResult.SOLVED and stopped.goal[0].sum() == 1
+    for max_nodes, status in [(200, rl.BatchSearchResult.EXHAUSTED), (20, rl.BatchSearchResult.OUT_OF_STATES)]:
+        trees = rl.IwLookahead(task, searches=1, max_nodes=max_nodes, stop_at_goal=False)(goals=goals)
+        assert trees.status[0] == status and trees.goal[0].sum() == 1
+
+
+def test_max_nodes_steps_end_the_trees_that_every_step_has_room_for():
+    task = load("blocks", "probBLOCKS-8-0")
+    starts = starts_of(task, seed=4)
+    most = max(len(s.successor_states()) for s in starts) * 4  # (above the most successors of a state of the trees)
+    room = rl.IwLookahead(task, searches=4, max_nodes=40, parents=4, successors=4 * most)
+    assert (room(starts, steps=40).status != rl.BatchSearchResult.RUNNING).all()
+    narrow = rl.IwLookahead(task, searches=4, max_nodes=40, parents=1)
+    assert (narrow(starts, steps=40).status == rl.BatchSearchResult.RUNNING).any()
+
+
+def test_a_lookahead_starts_from_its_own_trees():
+    task = load("blocks", "probBLOCKS-8-0")
+    for searches, max_nodes in [(1, 60), (1, 1), (4, 30)]:
+        look = rl.IwLookahead(task, searches=searches, max_nodes=max_nodes)
+        reference = rl.IwLookahead(task, searches=searches, max_nodes=max_nodes)
+        k = max_nodes // 2
+        for given in (lambda t: t.states[:, k], lambda t: t.states[0, :searches]):
+            trees = look()
+            rows = given(trees)
+            if len(rows) != searches:  # (rows of one tree as the starts of all need a tree of that many nodes)
+                continue
+            want = reference(np.array(rows))
+            got = look(rows)
+            for name in ("states", "parent", "count", "status"):
+                np.testing.assert_array_equal(getattr(got, name), getattr(want, name), err_msg=name)
+
+
 def replay(table, row, task_id, path, length):
     """The row after the first `length` actions of a path, each checked against the expansion of the state."""
     state = row[None].copy()
