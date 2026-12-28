@@ -1394,7 +1394,9 @@ def _eager_capacities(handle: int, reg: _Registration, present: tuple, operands:
 def _need_capacities(reg: _Registration) -> ValueError:
     return _error("capacities are required under jax.jit and other transformations (the arrays need static shapes): "
                   "pass capacities=dict(graphs=, entities=, args=, targets=, history="
-                  f"{', numeric=' if reg.layout.numeric else ''}{', collections=' if reg.layout.custom else ''})")
+                  f"{', numeric=' if reg.layout.numeric else ''}"
+                  f"{', static_instances=, static_args=' if reg.layout.shared else ''}"
+                  f"{', collections=' if reg.layout.custom else ''})")
 
 
 def _split(capacities: dict, actions: Any) -> tuple[dict, Optional[int]]:

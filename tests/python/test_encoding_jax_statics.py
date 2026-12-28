@@ -456,6 +456,18 @@ def test_a_search_over_shared_statics_is_the_hosts(static_cases, platform):
         search.run(search.init(ids), lambda b: value(jnp, b), max_steps=10)
 
 
+@pytest.mark.parametrize("actions", [None, True])
+def test_the_capacities_that_a_traced_call_asks_for_name_the_static_ones(actions):
+    task = text_task("gripper__prob05")
+    rows = jnp.asarray(halves(np.asarray(task.encode([task.initial_state]))))
+    for options, static in ((dict(statics="shared"), True), ({}, False)):
+        encoder = encoding.FlatRelationEncoder(task, **options)
+        with pytest.raises(ValueError, match=r"^mymyr: encoding: capacities are required under jax.jit") as raised:
+            jax.jit(lambda r: ej.encode(encoder, r, actions=actions))(rows)
+        assert ("static_instances=, static_args=)" in str(raised.value)) == static
+        assert ("static_" in str(raised.value)) == static
+
+
 def test_command_buffers_give_the_eager_arrays():
     run_command_buffers(
         "encoding.FlatRelationEncoder(task, statics='shared'), "
