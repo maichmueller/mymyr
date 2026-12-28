@@ -22,7 +22,9 @@ the library as it is.
   well.
 - [`mymyr.rl.evaluate`](rl.md#evaluating-a-policy), with `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate`: a
   policy on every instance of a table or suite, each pair (instance, episode) exactly once, with outcomes, costs,
-  validated plans, coverage and the IPC satisficing score.
+  validated plans, coverage and the IPC satisficing score. During training,
+  [`mymyr.rl.jax.Evaluator`](rl.md#evaluating-during-training-in-jax) compiles once and takes the parameters with each
+  call.
 - [`step_path`](rl.md#stepping-along-a-path) of `BatchedEnv`, `CpuEnvPool` and the JAX `Env`: the steps along a path of
   actions per environment, which a lookahead chose, up to the end of its episode, with the discounted reward, the steps
   made and the episode's record.

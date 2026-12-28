@@ -24,7 +24,8 @@
   ``restore(state, source, index=...)`` continues environments from rows of another state (branches of one state,
   environments that go back), ``state_dict`` and ``load_state_dict`` save a state and load it on another device.
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once
-  (:func:`mymyr.rl.evaluate`).
+  (:func:`mymyr.rl.evaluate`); :class:`Evaluator` is built once and evaluates a policy with the parameters of each call,
+  as during training.
 - :class:`EpisodeStats`: the sums of the finished episodes per instance, a pytree that ``info`` updates in the carry
   of a ``scan``.
 - mctx (:func:`mctx_recurrent_fn`, :func:`mctx_root`): batched MCTS over successor slots (action = successor index
@@ -51,7 +52,7 @@ from .._actions import ActionRows
 from .._paths import PathStep
 from ._env import Env, EnvState, Observation, SuiteObservation, as_words, key_seed
 from ._episodes import EpisodeStats
-from ._evaluate import evaluate
+from ._evaluate import Evaluator, evaluate
 from ._expand import FlatExpansion, PaddedExpansion, expand, expand_flat, expand_unsupported
 from ._ffi import register, registered
 from ._inputs import InputState, RingState
@@ -67,6 +68,7 @@ __all__ = [
     "Env",
     "EnvState",
     "EpisodeStats",
+    "Evaluator",
     "FlatExpansion",
     "HerBatch",
     "InputState",

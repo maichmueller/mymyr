@@ -2468,8 +2468,8 @@ step limit `max_steps`, one or one per instance, end an episode as in the [episo
 
 **Waits.** `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` take `chunk` steps at a time (32) without a
 [host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
-pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, compiled once per
-call. Encodings without `obs_capacities` (torch) and tables whose steps wait anyway still wait in every step.
+pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, which every call
+of `evaluate` compiles and an [`Evaluator`](#evaluating-during-training-in-jax) compiles once. Encodings without `obs_capacities` (torch) and tables whose steps wait anyway still wait in every step.
 
 ```python needs-torch
 from pathlib import Path
@@ -2495,6 +2495,43 @@ test_table = rl.TaskTable.from_pddl(test_set / "domain.pddl", [test_set / "smedi
 report = evaluate(test_table, lambda obs, key: jnp.maximum(obs.count.astype(jnp.int32) - 1, 0), max_steps=20,
                   device="cpu")
 assert report.outcome.shape == (1, 1)
+```
+
+### Evaluating during training in JAX
+
+`mymyr.rl.jax.Evaluator(table, policy, max_steps=..., ...)` is `evaluate` built once and called often. It takes the
+arguments of `evaluate` without `seed` and `inputs`, makes its environments, and its policy gets the parameters of the
+call: `policy(params, obs, key)`, where `params` is any pytree that a jitted function takes. `evaluator(params, *,
+seed=0, inputs=None)` returns the `Evaluation` that `evaluate` gives for `lambda obs, key: policy(params, obs, key)`.
+The first call compiles the chunk of steps; later calls with parameters of the same structure, shapes and dtypes compile
+nothing. JAX traces the policy's Python code at the first call, so whatever changes between calls belongs in `params`.
+
+Without `device=` the environments are on JAX's default device, a GPU where there is one and else the CPU:
+
+```python needs-jax
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+from mymyr import rl
+from mymyr.rl.jax import Evaluator
+
+test_set = Path("tests/data/pddl/blocks")
+test_table = rl.TaskTable.from_pddl(test_set / "domain.pddl", [test_set / "smedium.pddl"])
+
+
+def policy(params, obs, key):
+    """The successor with the highest weight; here a weight per position in the list of successors."""
+    weights = params["weights"]
+    scores = jnp.where(jnp.arange(weights.shape[0]) < obs.count[:, None], weights, -jnp.inf)
+    return scores.argmax(axis=1).astype(jnp.int32)
+
+
+evaluator = Evaluator(test_table, policy, max_steps=20, episodes=2)
+for update in range(3):  # your training loop, with an evaluation now and then
+    params = {"weights": jax.random.normal(jax.random.key(update), (64,))}
+    report = evaluator(params)  # the first call compiles, the others run
+    assert report.outcome.shape == (1, 2) and 0.0 <= report.coverage <= 1.0
 ```
 
 ## Searches in a batch
