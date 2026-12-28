@@ -862,7 +862,7 @@ ffi::Error action_masks_cuda(cudaStream_t s, i32 ordinal, CudaMasksCall* call, f
                     throw std::invalid_argument("mymyr: action masks: the tables are not on cuda:" +
                                                 std::to_string(ordinal) + " (the initialize stage uploads them)");
             }
-            const EndOfCall<cuda::DeviceMasks> end{capturing ? nullptr : d.get(), s};
+            const EndOfCall<const cuda::DeviceMasks> end{capturing ? nullptr : d.get(), s};
             MaskCall m;
             m.kind = call->kind;
             m.b = {a.states.data, a.states.rows, a.states.words, a.states.stride,
