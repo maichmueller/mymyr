@@ -65,6 +65,8 @@ class BatchSearch(base.BatchSearch):
     takes; with a larger ``parents`` every step waits as well, and :meth:`capture` is refused. ``pool`` applies to
     ``device="cpu"`` only. :meth:`capture` captures steps into a CUDA graph."""
 
+    _name = "BatchSearch"  # the class in the messages of waits
+
     def __init__(self, table: Any, algorithm: str, *, device: Any = "cuda", **options: Any) -> None:
         device = torch.device(device)
         if device.type == "cuda":
@@ -155,7 +157,8 @@ class BatchSearch(base.BatchSearch):
             tensors.append(tensor)
         for name, tensor in zip((*self._search_arrays, *part.set_arrays, *self._scratch), tensors):
             specs.append((name, self._specs[name][0], tuple(tensor.shape)))
-        bound = _search_ops.Bound(engine, specs, part.end - part.begin, part.pad, self.device, self.scores == "state")
+        per_state = "batch_states" in self._specs  # (a lookahead has no batch of states)
+        bound = _search_ops.Bound(engine, specs, part.end - part.begin, part.pad, self.device, per_state)
         handle = _ops._register_owned(bound)
         self._handles.add(handle)
         return handle, tensors
@@ -181,9 +184,10 @@ class BatchSearch(base.BatchSearch):
         self._capacities_set += 1
 
     def _reset(self, task_ids: Any, states: Any, goals: Any) -> None:
-        with wait_scope("BatchSearch.reset", "the start states"):
+        call = f"{self._name}.reset"
+        with wait_scope(call, "the start states"):
             def host(value: Any) -> Any:
-                return to_numpy("BatchSearch.reset", "the start states", value) if isinstance(value, Tensor) else value
+                return to_numpy(call, "the start states", value) if isinstance(value, Tensor) else value
 
             if isinstance(goals, (list, tuple)):
                 goals = tuple(host(g) for g in goals)
@@ -195,10 +199,10 @@ class BatchSearch(base.BatchSearch):
                     _ops.unregister(handle)
                 self._handles &= before
                 raise
-            self._order_tensor = to_device("BatchSearch.reset", "the order of the searches",
-                                           np.asarray(self._order, np.int64), self.device)
-            self._places_tensor = to_device("BatchSearch.reset", "the order of the searches",
-                                            np.asarray(self._places, np.int64), self.device)
+            self._order_tensor = to_device(call, "the order of the searches", np.asarray(self._order, np.int64),
+                                           self.device)
+            self._places_tensor = to_device(call, "the order of the searches", np.asarray(self._places, np.int64),
+                                            self.device)
 
     # ------------------------------------------------------------------------------------------ steps
 
@@ -207,7 +211,7 @@ class BatchSearch(base.BatchSearch):
         """The number of searches that run (on a device: read from it, a wait). ValueError on a device when the
         searches of a domain halted because an observation did not fit ``obs_capacities``."""
         self._started()
-        call = "BatchSearch.running"
+        call = f"{self._name}.running"
         words = torch.cat([part.set_arrays["batch_control"][:2] for part in self._parts])
         read = to_numpy(call, "the number of searches that run", words).reshape(-1, 2)
         for part, (halted, _) in zip(self._parts, read):
@@ -270,12 +274,12 @@ class BatchSearch(base.BatchSearch):
         return values.detach().to(torch.float32).reshape(size).contiguous()
 
     def _domain_rows(self, part: Any, rows: Tensor) -> Tensor:
-        """The rows of the suite's width as rows of the domain's table."""
-        suite_words = rows.shape[1] - self.table.numeric_words
+        """The rows [..., R] of the suite's width as rows of the domain's table."""
+        suite_words = rows.shape[-1] - self.table.numeric_words
         words, numeric = part.table.words, part.table.numeric_words
         if words == suite_words and numeric == self.table.numeric_words:
             return rows
-        return torch.cat((rows[:, :words], rows[:, suite_words:suite_words + numeric]), dim=1)
+        return torch.cat((rows[..., :words], rows[..., suite_words:suite_words + numeric]), dim=-1)
 
     def _batch(self, part: Any) -> Optional[SearchBatch]:
         state = self.scores == "state"

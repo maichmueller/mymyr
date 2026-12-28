@@ -8,6 +8,9 @@ the arrays in place.
   collects the batch to value (``goals``: whether the searches were started with goal masks). On a device it waits for
   nothing and captures into CUDA graphs; ``mymyr::batch_search_advance_sync`` is the same step of a table whose
   expansion needs the host, tagged ``cudagraph_unsafe``.
+- ``mymyr::batch_search_start(search, arrays, task_ids, states, words, goal_pos, goal_neg)``: the starts of IW
+  lookaheads (mymyr.rl.torch.IwLookahead) from tensors on the device, without a wait: ``task_ids`` int32 [B],
+  ``states`` int64 [B, W] with ``words`` atom words before the numeric ones, and the goal masks int64 [B, G].
 - ``mymyr::batch_search_supply(search, arrays, values, overflow=None)``: the values float32 of the batch; ``overflow``
   (int64 [1], an observation's overflow flags): not zero halts the searches, which then stay as they are.
 - ``mymyr::batch_search_paths(search, arrays, node, schema, binding, index, length, replaced)``: the actions to
@@ -23,7 +26,8 @@ from torch import Tensor
 
 from ._ops import _op, _stream, _unsafe, lookup
 
-__all__ = ["Bound", "batch_search_advance", "batch_search_advance_sync", "batch_search_paths", "batch_search_supply"]
+__all__ = ["Bound", "batch_search_advance", "batch_search_advance_sync", "batch_search_paths", "batch_search_start",
+           "batch_search_supply"]
 
 DTYPES = {"uint64": torch.int64, "uint32": torch.int32, "int32": torch.int32, "uint8": torch.uint8,
           "float32": torch.float32, "float64": torch.float64}
@@ -90,6 +94,39 @@ def batch_search_advance_sync(search: int, arrays: List[Tensor], goals: bool) ->
 
 @batch_search_advance_sync.register_fake
 def _(search, arrays, goals):
+    return None
+
+
+@_op("mymyr::batch_search_start", mutates_args=("arrays",))
+def batch_search_start(search: int, arrays: List[Tensor], task_ids: Optional[Tensor], states: Optional[Tensor],
+                       words: int, goal_pos: Optional[Tensor], goal_neg: Optional[Tensor]) -> None:
+    """``mymyr::batch_search_start``: the starts of IW lookaheads from the device's memory."""
+    bound = lookup(search)
+    if bound.device.type != "cuda":
+        raise ValueError("mymyr: IwLookahead: searches on the CPU start from host memory")
+    B = bound.searches
+
+    def pointer(name: str, t: Optional[Tensor], dtype: torch.dtype, ndim: int) -> int:
+        if t is None:
+            return 0
+        if t.dtype != dtype or t.device != bound.device or t.dim() != ndim or t.shape[0] != B or not t.is_contiguous():
+            raise ValueError(f"mymyr: IwLookahead: '{name}' must be a contiguous {dtype} tensor of {B} rows on "
+                             f"{bound.device}")
+        return t.data_ptr()
+
+    ids = pointer("task_ids", task_ids, torch.int32, 1)
+    rows = pointer("states", states, torch.int64, 2)
+    pos = pointer("goal_pos", goal_pos, torch.int64, 2)
+    neg = pointer("goal_neg", goal_neg, torch.int64, 2)
+    if (goal_pos is None) != (goal_neg is None) or (goal_pos is not None and goal_pos.shape != goal_neg.shape):
+        raise ValueError("mymyr: IwLookahead: goals are a pair of masks of one shape")
+    native = bound.arrays(arrays)
+    bound.engine.start(native, ids, rows, words, pos, neg, 0 if goal_pos is None else goal_pos.shape[1],
+                       _stream(bound.device))
+
+
+@batch_search_start.register_fake
+def _(search, arrays, task_ids, states, words, goal_pos, goal_neg):
     return None
 
 

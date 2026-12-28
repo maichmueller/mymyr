@@ -23,6 +23,10 @@ of one):
   ``BatchSearch.capture(fn, steps)`` runs steps as one CUDA graph (:class:`CapturedBatchSearch`); its ops are
   ``batch_search_advance / batch_search_supply / batch_search_paths`` (:mod:`mymyr.rl.torch._search_ops`).
 
+- :class:`IwLookahead`: the lookaheads of :class:`mymyr.rl.IwLookahead` (the IW(1) trees of many states at once) with
+  torch tensors. On a CUDA device a call waits for nothing and, with ``steps=``, captures into CUDA graphs
+  (``IwLookahead.capture``, :class:`CapturedIwLookahead`); its starts are ``batch_search_start``.
+
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once, in the
   environments of a BatchedEnv (:func:`mymyr.rl.evaluate`).
 
@@ -118,11 +122,13 @@ from ._ops import (
     step_sync,
     unregister,
 )
+from ._lookahead import CapturedIwLookahead, IwLookahead, IwTrees
 from ._search import BatchSearch, CapturedBatchSearch
 from ._search_ops import (
     batch_search_advance,
     batch_search_advance_sync,
     batch_search_paths,
+    batch_search_start,
     batch_search_supply,
 )
 from ._state import EnvSnapshot
@@ -141,9 +147,13 @@ __all__ = [
     "BatchSearch",
     "BatchedEnv",
     "CapturedBatchSearch",
+    "CapturedIwLookahead",
+    "IwLookahead",
+    "IwTrees",
     "batch_search_advance",
     "batch_search_advance_sync",
     "batch_search_paths",
+    "batch_search_start",
     "batch_search_supply",
     "CapturedRollout",
     "Env",
