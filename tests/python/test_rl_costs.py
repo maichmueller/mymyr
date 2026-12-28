@@ -63,6 +63,7 @@ LAKES = {  # name: (effects of go, effects of dry, metric)
 }
 GENERAL = ("conditional",)  # classical tables whose costs depend on the state: the general path
 HOST_ONLY = ("conditional",)  # what the device's label step refuses
+ON_HOST = ("conditional", "fluent", "metric")  # state-dependent costs: rl.action_costs of device rows waits
 
 
 @functools.cache

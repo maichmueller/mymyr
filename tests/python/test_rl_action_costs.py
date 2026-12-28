@@ -9,7 +9,7 @@ import pytest
 import mymyr
 from mymyr import rl
 from conftest import cuda_graph
-from test_rl_costs import GENERAL, LAKES, TABLES, edges, lake_task, toll_table
+from test_rl_costs import LAKES, ON_HOST, TABLES, edges, lake_task, toll_table
 
 pytestmark = pytest.mark.skipif(not hasattr(mymyr, "Domain"), reason="built without the loki front end")
 
@@ -465,7 +465,7 @@ def test_costs_in_a_cuda_graph(name):
     want = x.cost.clone()
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
-    if name in GENERAL:
+    if name in ON_HOST:
         with pytest.raises(ValueError, match="mymyr: action costs: costs that depend on the state"):
             with cuda_graph(graph, stream=stream):
                 states.add_(0)  # (a graph without work warns)
@@ -519,7 +519,7 @@ def test_costs_wait_only_for_the_host(name):
     table = TABLES[name]()
     x = rl.expand(table, states, ids, costs=True)
     with cuda_module().sync_debug_mode("error"):
-        if name in GENERAL:
+        if name in ON_HOST:
             with pytest.raises(RuntimeError, match="depend on the state"):
                 rl.action_costs(table, states, x.schema, x.binding, ids, parent=x.parent)
             return
