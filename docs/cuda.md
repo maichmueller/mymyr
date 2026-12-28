@@ -443,11 +443,15 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   that `load_state_dict` loads (which waits on the general path in any case), `Rollout.observed(rows)` and
   `StateRows.take(indices)` of a list, a seed array for `InstanceSampler.sample`. torch waits for the device when it
   copies them; give device tensors to a call that must not wait. A Python integer (a seed, a count) is no copy;
-- `BatchedEnv.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins with an idle device.
+- `mymyr.rl.torch.BatchSearch`: `reset`, `running` (and so `run`), `result().plans()` and `result().check()`, and every
+  step over a table whose expansion needs the host ([searches in a batch](search.md#searches-of-a-batch-with-torch));
+- `BatchedEnv.capture`, `BatchSearch.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins
+  with an idle device.
 
 A few cases are counted without being warned of or refused:
 
-- the construction of a `Context`, a table, an encoder, device goal templates or a `BatchedEnv`, and the first use of a
+- the construction of a `Context`, a table, an encoder, device goal templates, a `BatchedEnv` or a `BatchSearch`, and
+  the first use of a
   table, an encoder or a `rl.RowHeuristic` on a device or a stream, which uploads what it needs: the first `encode` of an
   encoder, the first runs of a jitted function that uses it (the first, and the one in which XLA records its command
   buffers, usually the second or the third; an eager JAX call is such a function for its shapes and options), the first

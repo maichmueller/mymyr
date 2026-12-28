@@ -1,5 +1,6 @@
-// mymyr._core._rl_search: the host engine of mymyr.rl.BatchSearch over NumPy arrays that Python owns
-// (mymyr/rl/_search.py).
+// mymyr._core._rl_search: the engines of mymyr.rl.BatchSearch over arrays that Python owns: NumPy arrays
+// (mymyr/rl/_search.py) and, in a CUDA build, torch tensors on a device (mymyr/rl/torch/_search.py), whose pointers the
+// device engine takes.
 
 #include "arrays.hpp"
 #include "py_landmarks.hpp"
@@ -9,6 +10,10 @@
 #include "py_task.hpp"
 
 #include "mymyr/rl/batch_search.hpp"
+#if defined(MYMYR_HAS_CUDA)
+#include "cuda_stream.hpp"
+#include "mymyr/cuda/batch_search.hpp"
+#endif
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -17,14 +22,21 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace mymyr::python
 {
 using namespace nb::literals;
+#if defined(MYMYR_HAS_CUDA)
+cuda::ContextPtr process_context(int device);  // cuda_bindings.cpp
+#endif
 
 namespace
 {
@@ -128,10 +140,10 @@ void run(F&& f)
     }
 }
 
-void init(PyBatchSearch& self, PyBatchArrays& arrays, nb::handle task_ids, nb::handle states, nb::handle goals)
+/// Checks the host inputs of init for n searches and calls f(ids, starts, goals masks or null).
+template<class F>
+void with_starts(const rl::TaskSuite& suite, u32 n, nb::handle task_ids, nb::handle states, nb::handle goals, F&& f)
 {
-    const rl::TaskSuite& suite = *self.engine->suite();
-    const u32 n = arrays.a.searches;
     const HostArray ids_array = host_array(task_ids, "task_ids", rl::DType::I32, n);
     const i32* ids = static_cast<const i32*>(ids_array.data());
     for (u32 b = 0; b < n; ++b)
@@ -157,7 +169,7 @@ void init(PyBatchSearch& self, PyBatchArrays& arrays, nb::handle task_ids, nb::h
         std::vector<u64> rows(usize{n} * (W + NN));
         for (u32 b = 0; b < n; ++b)
             suite.initial_row(static_cast<u32>(ids[b]), rows.data() + usize{b} * (W + NN), W, NN);
-        run([&] { self.engine->init(arrays.a, ids, {rows.data(), n, W, W + NN, NN}, given); });
+        f(ids, rl::StateBatchView{rows.data(), n, W, W + NN, NN}, given);
         return;
     }
     const StateBatch in = import_table_states(states, suite);
@@ -166,13 +178,299 @@ void init(PyBatchSearch& self, PyBatchArrays& arrays, nb::handle task_ids, nb::h
                                std::to_string(n) + " searches")
                                   .c_str());
     const TaskIds checked(task_ids, in, suite);
-    run([&] { self.engine->init(arrays.a, ids, in.view, given); });
+    f(ids, in.view, given);
 }
+
+std::vector<std::tuple<std::string, std::string, std::vector<i64>, std::string>>
+described(const std::vector<rl::BatchSearchArray>& layout)
+{
+    std::vector<std::tuple<std::string, std::string, std::vector<i64>, std::string>> out;
+    for (const rl::BatchSearchArray& s : layout)
+        out.emplace_back(s.name, dtype_name(s.dtype), s.shape,
+                         s.scope == rl::BatchSearchArray::Scope::Search ? "search"
+                         : s.scope == rl::BatchSearchArray::Scope::Set  ? "set"
+                                                                        : "scratch");
+    return out;
+}
+
+rl::BatchSearchConfig config_of(const std::string& algorithm, const std::string& scores, u32 searches, u32 width,
+                                u32 max_states, u32 parents, u32 successors, u32 evaluations, double weight,
+                                bool reopen, const IntArg& max_expanded, const IntArg& max_depth, bool unit_costs)
+{
+    rl::BatchSearchConfig c;
+    c.algorithm = algorithm == "beam"   ? bs::Algorithm::Beam
+                  : algorithm == "gbfs" ? bs::Algorithm::Gbfs
+                                        : bs::Algorithm::Astar;
+    c.scores = scores == "state"    ? bs::Scores::State
+               : scores == "action" ? bs::Scores::Action
+                                    : bs::Scores::Policy;
+    c.searches = searches;
+    c.width = width;
+    c.max_states = max_states;
+    c.parents = parents;
+    c.successors = successors;
+    c.evaluations = evaluations;
+    c.weight = weight;
+    c.reopen = reopen;
+    if (!max_expanded.is_none())
+        c.max_expanded = int_arg<u64>(max_expanded, "max_expanded", 0);
+    if (!max_depth.is_none())
+        c.max_depth = int_arg<u32>(max_depth, "max_depth", 0);
+    c.unit_costs = unit_costs;
+    return c;
+}
+
+template<class Plan>
+nb::typed<nb::list, PyAction> actions_of(const SuiteRef& table, u32 instance, const Plan& plan)
+{
+    const Owner owner = table.owner(instance);
+    nb::typed<nb::list, PyAction> out{nb::list()};
+    for (const Action& a : plan)
+        out.append(action_object(owner, a));
+    return out;
+}
+
+#if defined(MYMYR_HAS_CUDA)
+struct PyDeviceSearch
+{
+    std::shared_ptr<cuda::DeviceBatchSearch> engine;
+    SuiteRef table;
+};
+
+/// The device pointers of the arrays and the scratch of one set of searches (Python keeps the tensors).
+struct PyDeviceArrays
+{
+    rl::BatchSearchArrays a;
+    cuda::BatchSearchScratch d;
+};
+
+PyDeviceArrays device_arrays(const PyDeviceSearch& self, nb::dict pointers, u32 searches, u32 pad_instance)
+{
+    PyDeviceArrays out;
+    if (searches > self.engine->host().config().searches)
+        throw nb::value_error("mymyr: BatchSearch: more searches than the engine holds");
+    out.a.searches = searches;
+    out.a.pad_instance = pad_instance;
+    auto pointer = [&](const char* name)
+    {
+        if (!pointers.contains(name))
+            throw nb::value_error((std::string("mymyr: BatchSearch: there is no array '") + name + "'").c_str());
+        return reinterpret_cast<void*>(nb::cast<std::uintptr_t>(pointers[name]));
+    };
+    for (const rl::BatchSearchArray& s : self.engine->host().layout())
+        rl::HostBatchSearch::assign(out.a, s.name, pointer(s.name));
+    for (const rl::BatchSearchArray& s : self.engine->scratch_layout())
+        cuda::DeviceBatchSearch::assign_scratch(out.d, s.name, pointer(s.name));
+    return out;
+}
+
+/// The engines that captured graphs held until their last launch: CUDA's callbacks may not call CUDA, so a thread of
+/// its own lets go of them.
+class Reclaimer
+{
+public:
+    struct Item
+    {
+        std::shared_ptr<cuda::DeviceBatchSearch> engine;
+        Item* next = nullptr;
+    };
+
+    static Reclaimer& get()
+    {
+        static auto* instance = new Reclaimer;  // (CUDA releases graphs after static destructors too)
+        return *instance;
+    }
+
+    void release(Item* item) noexcept
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            item->next = m_head;
+            m_head = item;
+        }
+        m_ready.notify_one();
+    }
+
+private:
+    Reclaimer()
+    {
+        std::thread(
+            [this]
+            {
+                for (;;)
+                {
+                    Item* items = nullptr;
+                    {
+                        std::unique_lock lock(m_mutex);
+                        m_ready.wait(lock, [this] { return m_head != nullptr; });
+                        items = std::exchange(m_head, nullptr);
+                    }
+                    while (items)
+                        delete std::exchange(items, items->next);
+                }
+            })
+            .detach();
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_ready;
+    Item* m_head = nullptr;
+};
+
+/// The graph that the stream captures keeps the engine until its last launch completes.
+void retain(const PyDeviceSearch& self, std::intptr_t stream)
+{
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t graph = nullptr;
+    cuda::check(cudaStreamGetCaptureInfo(cuda_stream(stream), &status, nullptr, &graph), "cudaStreamGetCaptureInfo");
+    if (status != cudaStreamCaptureStatusActive)
+        throw nb::value_error("mymyr: BatchSearch: the stream captures no graph");
+    (void)Reclaimer::get();
+    auto item = std::make_unique<Reclaimer::Item>();
+    item->engine = self.engine;
+    cudaUserObject_t object = nullptr;
+    cuda::check(cudaUserObjectCreate(&object, item.get(),
+                                     [](void* p) { Reclaimer::get().release(static_cast<Reclaimer::Item*>(p)); }, 1,
+                                     cudaUserObjectNoDestructorSync),
+                "cudaUserObjectCreate");
+    (void)item.release();  // the user object owns it
+    const cudaError_t retained = cudaGraphRetainUserObject(graph, object, 1, cudaGraphUserObjectMove);
+    if (retained != cudaSuccess)
+        (void)cudaUserObjectRelease(object);
+    cuda::check(retained, "cudaGraphRetainUserObject");
+}
+
+template<class T>
+T* at(std::uintptr_t pointer)
+{
+    return reinterpret_cast<T*>(pointer);
+}
+
+void bind_device(nb::module_& m)
+{
+    nb::class_<PyDeviceArrays>(m, "DeviceBatchArrays", "The device pointers of a set of searches.");
+    nb::class_<PyDeviceSearch>(m, "DeviceBatchSearch",
+                               "The device engine of mymyr.rl.torch.BatchSearch for one domain.")
+        .def(
+            "__init__",
+            [](PyDeviceSearch* self, SuiteArg table, const std::string& algorithm, const std::string& scores,
+               u32 searches, u32 width, u32 max_states, u32 parents, u32 successors, u32 evaluations, double weight,
+               bool reopen, IntArg max_expanded, IntArg max_depth, bool unit_costs, u32 domain, int device)
+            {
+                const rl::BatchSearchConfig c =
+                    config_of(algorithm, scores, searches, width, max_states, parents, successors, evaluations, weight,
+                              reopen, max_expanded, max_depth, unit_costs);
+                SuiteRef ref = suite_of(table);
+                std::shared_ptr<cuda::DeviceBatchSearch> engine;
+                run(
+                    [&]
+                    {
+                        engine = std::make_shared<cuda::DeviceBatchSearch>(process_context(device), ref.suite,
+                                                                           domain, c);
+                    });
+                new (self) PyDeviceSearch{std::move(engine), std::move(ref)};
+            },
+            "table"_a, "algorithm"_a, "scores"_a, "searches"_a, "width"_a, "max_states"_a, "parents"_a, "successors"_a,
+            "evaluations"_a, "weight"_a, "reopen"_a, "max_expanded"_a.none(), "max_depth"_a.none(), "unit_costs"_a,
+            "domain"_a, "device"_a)
+        .def("layout", [](const PyDeviceSearch& self) { return described(self.engine->host().layout()); })
+        .def("scratch_layout", [](const PyDeviceSearch& self) { return described(self.engine->scratch_layout()); })
+        .def("async_unsupported", [](const PyDeviceSearch& self, u64 rows)
+             { return self.engine->async_unsupported(rows); }, "rows"_a)
+        .def("chunk_rows", [](const PyDeviceSearch& self, u32 rows) { return self.engine->chunk_rows(rows); }, "rows"_a)
+        .def(
+            "arrays",
+            [](const PyDeviceSearch& self, nb::dict pointers, u32 searches, u32 pad_instance)
+            { return device_arrays(self, pointers, searches, pad_instance); },
+            "pointers"_a, "searches"_a, "pad_instance"_a)
+        .def(
+            "init",
+            [](PyDeviceSearch& self, PyDeviceArrays& x, nb::handle task_ids, nb::handle states, GoalsArg goals,
+               std::intptr_t stream)
+            {
+                with_starts(*self.engine->host().suite(), x.a.searches, task_ids, states, goals,
+                            [&](const i32* ids, rl::StateBatchView starts, const rl::RowGoalMasks* masks)
+                            { run([&] { self.engine->init(x.a, x.d, ids, starts, masks, cuda_stream(stream)); }); });
+            },
+            "arrays"_a, "task_ids"_a, "states"_a.none(), "goals"_a.none(), "stream"_a)
+        .def(
+            "advance",
+            [](PyDeviceSearch& self, PyDeviceArrays& x, bool goals, bool sync, std::intptr_t stream)
+            {
+                run(
+                    [&]
+                    {
+                        if (sync)
+                            self.engine->advance_sync(x.a, x.d, goals, cuda_stream(stream));
+                        else
+                            self.engine->advance(x.a, x.d, goals, cuda_stream(stream));
+                    });
+            },
+            "arrays"_a, "goals"_a, "sync"_a, "stream"_a)
+        .def(
+            "supply",
+            [](PyDeviceSearch& self, PyDeviceArrays& x, std::uintptr_t values, std::uintptr_t overflow,
+               std::intptr_t stream)
+            {
+                run([&]
+                    { self.engine->supply(x.a, x.d, at<const f32>(values), at<const i64>(overflow),
+                                          cuda_stream(stream)); });
+            },
+            "arrays"_a, "values"_a, "overflow"_a, "stream"_a)
+        .def(
+            "paths",
+            [](PyDeviceSearch& self, PyDeviceArrays& x, std::uintptr_t node, u32 steps, std::uintptr_t schema,
+               std::uintptr_t binding, std::uintptr_t index, std::uintptr_t length, std::intptr_t stream)
+            {
+                run(
+                    [&]
+                    {
+                        self.engine->paths(x.a, x.d, at<const i32>(node), steps, at<i32>(schema), at<i32>(binding),
+                                           at<i32>(index), at<i32>(length), cuda_stream(stream));
+                    });
+            },
+            "arrays"_a, "node"_a, "steps"_a, "schema"_a, "binding"_a, "index"_a, "length"_a, "stream"_a)
+        .def(
+            "plan",
+            [](const PyDeviceSearch& self, u32 instance, nb::handle start, double start_cost, nb::handle schema,
+               nb::handle binding)
+            {
+                const rl::TaskSuite& suite = *self.engine->host().suite();
+                if (instance >= suite.size())
+                    throw nb::index_error("mymyr: BatchSearch: no such instance");
+                const usize L = suite.label_width();
+                const HostArray row = host_array(start, "start", rl::DType::U64,
+                                                 suite.words() + suite.numeric_words());
+                const HostArray schemas = host_array(schema, "schema", rl::DType::I32, 0);
+                const usize n = schemas.size();
+                const HostArray bindings = host_array(binding, "binding", rl::DType::I32, n * L);
+                const auto* k = static_cast<const i32*>(schemas.data());
+                const auto* objects = static_cast<const ObjectId*>(bindings.data());
+                const std::vector<u32>& arities = suite.table_of(instance).schema_arities();
+                std::vector<Action> actions;
+                actions.reserve(n);
+                for (usize i = 0; i < n; ++i)
+                    actions.emplace_back(SchemaId{static_cast<u32>(k[i])},
+                                         std::vector<ObjectId>(objects + i * L, objects + i * L + arities[k[i]]));
+                std::vector<Action> plan;
+                run(
+                    [&]
+                    {
+                        const u64* first = static_cast<const u64*>(row.data());
+                        plan = self.engine->host().finish_plan(instance, first, start_cost, std::move(actions));
+                    });
+                return actions_of(self.table, instance, plan);
+            },
+            "instance"_a, "start"_a, "start_cost"_a, "schema"_a, "binding"_a)
+        .def("retain", [](const PyDeviceSearch& self, std::intptr_t stream) { retain(self, stream); }, "stream"_a,
+             "The graph that the stream captures keeps this engine.");
+}
+#endif
 }  // namespace
 
 void bind_rl_search(nb::module_& parent)
 {
-    nb::module_ m = parent.def_submodule("_rl_search", "The host engine of the searches of a batch (use mymyr.rl).");
+    nb::module_ m = parent.def_submodule("_rl_search", "The engines of the searches of a batch (use mymyr.rl).");
     nb::class_<PyBatchArrays>(m, "BatchArrays", "The arrays of a set of searches (BatchSearch.arrays).");
     nb::class_<PyBatchSearch>(m, "BatchSearch", "The host engine of mymyr.rl.BatchSearch.")
         .def(
@@ -181,26 +479,9 @@ void bind_rl_search(nb::module_& parent)
                u32 searches, u32 width, u32 max_states, u32 parents, u32 successors, u32 evaluations, double weight,
                bool reopen, IntArg max_expanded, IntArg max_depth, bool unit_costs, PoolArg pool)
             {
-                rl::BatchSearchConfig c;
-                c.algorithm = algorithm == "beam" ? bs::Algorithm::Beam
-                              : algorithm == "gbfs" ? bs::Algorithm::Gbfs
-                                                    : bs::Algorithm::Astar;
-                c.scores = scores == "state" ? bs::Scores::State
-                           : scores == "action" ? bs::Scores::Action
-                                                : bs::Scores::Policy;
-                c.searches = searches;
-                c.width = width;
-                c.max_states = max_states;
-                c.parents = parents;
-                c.successors = successors;
-                c.evaluations = evaluations;
-                c.weight = weight;
-                c.reopen = reopen;
-                if (!max_expanded.is_none())
-                    c.max_expanded = int_arg<u64>(max_expanded, "max_expanded", 0);
-                if (!max_depth.is_none())
-                    c.max_depth = int_arg<u32>(max_depth, "max_depth", 0);
-                c.unit_costs = unit_costs;
+                const rl::BatchSearchConfig c =
+                    config_of(algorithm, scores, searches, width, max_states, parents, successors, evaluations, weight,
+                              reopen, max_expanded, max_depth, unit_costs);
                 PyPool* p = pool_arg(pool);
                 SuiteRef ref = suite_of(table);
                 std::unique_ptr<rl::HostBatchSearch> engine;
@@ -212,17 +493,7 @@ void bind_rl_search(nb::module_& parent)
             "evaluations"_a, "weight"_a, "reopen"_a, "max_expanded"_a.none(), "max_depth"_a.none(), "unit_costs"_a,
             "pool"_a.none())
         .def(
-            "layout",
-            [](const PyBatchSearch& self)
-            {
-                std::vector<std::tuple<std::string, std::string, std::vector<i64>, std::string>> out;
-                for (const rl::BatchSearchArray& s : self.engine->layout())
-                    out.emplace_back(s.name, dtype_name(s.dtype), s.shape,
-                                     s.scope == rl::BatchSearchArray::Scope::Search ? "search"
-                                     : s.scope == rl::BatchSearchArray::Scope::Set  ? "set"
-                                                                                    : "scratch");
-                return out;
-            },
+            "layout", [](const PyBatchSearch& self) { return described(self.engine->layout()); },
             "(name, dtype, shape, scope) of every array; scope 'search' arrays have one row per search.")
         .def(
             "arrays",
@@ -232,7 +503,11 @@ void bind_rl_search(nb::module_& parent)
         .def(
             "init",
             [](PyBatchSearch& self, PyBatchArrays& arrays, nb::handle task_ids, nb::handle states, GoalsArg goals)
-            { init(self, arrays, task_ids, states, goals); },
+            {
+                with_starts(*self.engine->suite(), arrays.a.searches, task_ids, states, goals,
+                            [&](const i32* ids, rl::StateBatchView starts, const rl::RowGoalMasks* masks)
+                            { run([&] { self.engine->init(arrays.a, ids, starts, masks); }); });
+            },
             "arrays"_a, "task_ids"_a, "states"_a.none(), "goals"_a.none())
         .def(
             "advance",
@@ -277,12 +552,11 @@ void bind_rl_search(nb::module_& parent)
                     throw nb::index_error("mymyr: BatchSearch: no such search");
                 std::vector<Action> plan;
                 run([&] { plan = self.engine->plan(arrays.a, search); });
-                const Owner owner = self.table.owner(static_cast<u32>(arrays.a.task_ids[search]));
-                nb::typed<nb::list, PyAction> out{nb::list()};
-                for (const Action& a : plan)
-                    out.append(action_object(owner, a));
-                return out;
+                return actions_of(self.table, static_cast<u32>(arrays.a.task_ids[search]), plan);
             },
             "arrays"_a, "search"_a, "The plan to the goal node of a search ([] without one).");
+#if defined(MYMYR_HAS_CUDA)
+    bind_device(m);
+#endif
 }
 }  // namespace mymyr::python

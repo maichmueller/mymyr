@@ -64,6 +64,8 @@ class _WithSuccessors(NamedTuple):
 class SearchBatch(NamedTuple):
     """What the function of a :class:`BatchSearch` sees: the rows to value in one step. The arrays have the same shapes
     on every call and are read-only views of the search's memory, which the next call overwrites: copy what is kept.
+    With :class:`mymyr.rl.torch.BatchSearch` they are torch tensors on its device (``states`` int64, the words' bits),
+    also views of the search's memory: read them only.
 
     With ``scores="state"`` the rows are the E states that wait for a value: ``obs`` is their encoding (None without an
     ``observation``), ``states`` the state words [E, W], ``task_ids`` their instances (int32 [E]) and ``actions`` None;
@@ -99,6 +101,10 @@ class SearchBatch(NamedTuple):
         if self.actions is None or self.obs is None:
             raise _error("scores_of_targets takes the values of the targets of an observation with actions: it needs "
                          "scores='action' or 'policy' and an observation")
+        if not isinstance(self.states, np.ndarray):
+            from mymyr.rl.torch._search import scores_of_targets
+
+            return scores_of_targets(self, values)
         rows = np.asarray(encoding.action_rows(self.obs, self.actions)).reshape(-1)
         values = np.asarray(values)
         if values.ndim == 2 and values.shape[1] == 1:
@@ -289,7 +295,14 @@ class BatchSearch:
             max_depth = _whole(max_depth, "max_depth", 0)
         if max_expanded is not None:
             max_expanded = _whole(max_expanded, "max_expanded", 0, 2**63 - 1)
-        parents = min(searches * width, _PARENTS) if parents is None else _whole(parents, "parents", 1)
+        if not isinstance(table, (rl.TaskSuite, rl.TaskTable)):
+            table = rl.as_table(table)
+        options = (weight, bool(reopen), max_expanded, max_depth, costs == "unit")
+        if parents is None:
+            parents = self._fit_parents(table, algorithm, scores, searches, width, max_states,
+                                        min(searches * width, _PARENTS), options)
+        else:
+            parents = _whole(parents, "parents", 1)
         most_values = min(_SUCCESSORS_PER_PARENT * parents, _PARENTS)
         successors = (min(max(_SUCCESSORS_PER_PARENT * parents, _LEAST_SUCCESSORS), _MOST) if successors is None
                       else _whole(successors, "successors", 1))
@@ -301,33 +314,60 @@ class BatchSearch:
                          "successors of its parents")
         else:
             evaluations = parents
-        if not isinstance(table, (rl.TaskSuite, rl.TaskTable)):
-            table = rl.as_table(table)
 
         self.table = table
         self.algorithm, self.scores, self.searches, self.width, self.max_states = (algorithm, scores, searches, width,
                                                                                   max_states)
         self.parents, self.successors, self.evaluations = parents, successors, evaluations
         self._rows = evaluations if scores == "state" else parents  # the rows of a batch
-        self._engine = _rl_search.BatchSearch(table, algorithm, scores, searches, width, max_states, parents,
-                                              successors, evaluations, weight, bool(reopen), max_expanded, max_depth,
-                                              costs == "unit", pool)
+        arguments = (table, algorithm, scores, searches, width, max_states, parents, successors, evaluations,
+                     *options)
+        self._make_engine(arguments, pool)
         self._domains = self._domain_parts(table, observation)
         self._default_capacities(obs_capacities)
-
-        layout = self._engine.layout()
-        self._search_arrays = {name: np.zeros(shape, dtype)
-                               for name, dtype, shape, scope in layout if scope == "search"}
-        scratch = {name: np.zeros(shape, dtype) for name, dtype, shape, scope in layout if scope == "scratch"}
-        self._scratch = scratch
-        for part in self._domains:
-            part.set_arrays = {name: np.zeros(shape, dtype) for name, dtype, shape, scope in layout if scope == "set"}
+        self._allocate()
         self._parts: list[_Part] = []  # the domains that the current searches have instances of
         self._order = np.arange(searches)  # the search of each place in the arrays
         self._places = np.arange(searches)  # and the place of each search
         self._has_goals = False
         self._generation = 0
         self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------------------------------ the arrays
+    # What a class over other arrays (mymyr.rl.torch.BatchSearch) replaces.
+
+    def _fit_parents(self, table: Any, algorithm: str, scores: str, searches: int, width: int, max_states: int,
+                     parents: int, options: tuple) -> int:
+        """The default parents of a step, at most ``parents``."""
+        return parents
+
+    def _make_engine(self, arguments: tuple, pool: Any) -> None:
+        self._engine = _rl_search.BatchSearch(*arguments, pool)
+
+    def _allocate(self) -> None:
+        layout = self._engine.layout()
+        self._search_arrays = {name: np.zeros(shape, dtype)
+                               for name, dtype, shape, scope in layout if scope == "search"}
+        self._scratch = {name: np.zeros(shape, dtype) for name, dtype, shape, scope in layout if scope == "scratch"}
+        for part in self._domains:
+            part.set_arrays = {name: np.zeros(shape, dtype) for name, dtype, shape, scope in layout if scope == "set"}
+
+    def _bind(self, part: _Part, order: np.ndarray) -> Any:
+        """The engine's arrays of a domain whose searches are order[part.begin:part.end]."""
+        arrays = {name: a[part.begin:part.end] for name, a in self._search_arrays.items()}
+        arrays.update(part.set_arrays)
+        arrays.update(self._scratch)
+        return self._engine.arrays(arrays, part.end - part.begin, part.pad)
+
+    def _init(self, part: _Part, arrays: Any, ids: np.ndarray, states: Any, goals: Optional[tuple]) -> None:
+        self._engine.init(arrays, ids, states, goals)
+
+    def _resume(self, part: _Part) -> None:
+        """Lets the searches of a domain whose observation did not fit go on."""
+        part.halted = None
+        part.set_arrays["batch_control"][_HALTED] = 0
+
+    # ------------------------------------------------------------------------------------------ construction
 
     def _domain_parts(self, table: Any, observation: Any) -> list[_Part]:
         suite = isinstance(table, TaskSuite)
@@ -394,8 +434,7 @@ class BatchSearch:
         with self._exclusive():
             self._default_capacities(given)
             for part in self._domains:
-                part.halted = None
-                part.set_arrays["batch_control"][_HALTED] = 0
+                self._resume(part)
 
     @property
     def nbytes(self) -> int:
@@ -464,20 +503,17 @@ class BatchSearch:
         prepared = []
         for part in parts:
             idx = order[part.begin:part.end]
-            arrays = {name: a[part.begin:part.end] for name, a in self._search_arrays.items()}
-            arrays.update(part.set_arrays)
-            arrays.update(self._scratch)
             own = None
             if states is not None:
                 own = ([states[i] for i in idx] if isinstance(states, (list, tuple))
                        else np.ascontiguousarray(states[idx]))
             masks = None if goals is None else tuple(np.ascontiguousarray(g[idx]) for g in goals)
-            prepared.append((part, self._engine.arrays(arrays, len(idx), part.pad), ids[idx], own, masks))
+            prepared.append((part, self._bind(part, order), ids[idx], own, masks))
 
         self._generation += 1
         self._parts = []  # nothing to step unless every part starts
         for part, arrays, own_ids, own_states, masks in prepared:
-            self._engine.init(arrays, np.ascontiguousarray(own_ids), own_states, masks)
+            self._init(part, arrays, np.ascontiguousarray(own_ids), own_states, masks)
             part.arrays, part.halted = arrays, None
         self._parts, self._order = parts, order
         self._places = np.argsort(order, kind="stable")

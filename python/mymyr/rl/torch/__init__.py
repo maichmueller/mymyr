@@ -17,6 +17,11 @@ of one):
   ``restore(snapshot, index=..., mask=...)`` continues them from any of its rows (:class:`EnvSnapshot`);
   ``state_dict()`` and ``load_state_dict()`` save them, for any device.
 
+- :class:`BatchSearch`: the searches of :class:`mymyr.rl.BatchSearch` (beam search, GBFS and weighted A*, many at
+  once, with one call of a model per step) with torch tensors. On a CUDA device a step waits for nothing, and
+  ``BatchSearch.capture(fn, steps)`` runs steps as one CUDA graph (:class:`CapturedBatchSearch`); its ops are
+  ``batch_search_advance / batch_search_supply / batch_search_paths`` (:mod:`mymyr.rl.torch._search_ops`).
+
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once, in the
   environments of a BatchedEnv (:func:`mymyr.rl.evaluate`).
 
@@ -110,6 +115,13 @@ from ._ops import (
     step_sync,
     unregister,
 )
+from ._search import BatchSearch, CapturedBatchSearch
+from ._search_ops import (
+    batch_search_advance,
+    batch_search_advance_sync,
+    batch_search_paths,
+    batch_search_supply,
+)
 from ._state import EnvSnapshot
 
 __all__ = [
@@ -123,7 +135,13 @@ __all__ = [
     "match_first",
     "her_relabel_lifted",
     "ActionRows",
+    "BatchSearch",
     "BatchedEnv",
+    "CapturedBatchSearch",
+    "batch_search_advance",
+    "batch_search_advance_sync",
+    "batch_search_paths",
+    "batch_search_supply",
     "CapturedRollout",
     "Env",
     "EnvSnapshot",

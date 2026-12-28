@@ -877,7 +877,9 @@ edges are in.
 
 `rl.BatchSearch` runs many searches at once, over the instances of a table or suite, and calls a function of
 yours once per step for the values of all of them: one call of a model sees the states of a thousand searches, and no
-search is a Python object. It runs on the host and takes and returns NumPy arrays.
+search is a Python object. It runs on the host and takes and returns NumPy arrays;
+[`mymyr.rl.torch.BatchSearch`](#searches-of-a-batch-with-torch) is the same search with torch tensors, on the CPU or a
+GPU.
 
 ```python
 import numpy as np
@@ -977,3 +979,70 @@ task, and refuses negative costs and costs that depend on the state.
 
 In a training loop that owns the steps, `batch.reset(task_ids)`, `batch.step(fn)` while `batch.running`, and
 `batch.result()` do what `run` does.
+
+### Searches of a batch with torch
+
+`mymyr.rl.torch.BatchSearch` takes the arguments of `rl.BatchSearch` and `device=` (`"cuda"` by default), and its
+searches, results and plans are the same, byte for byte, on every device. The function sees an `rl.SearchBatch` of
+tensors on the device, with `batch.obs` as the encoder gives it there; it runs under `torch.no_grad` and returns a
+tensor of values on the device (`batch.scores_of_targets` takes and gives tensors, too). The tensors of a batch are the
+search's memory, which the next step overwrites.
+
+```python needs-torch
+import torch
+from mymyr.rl.torch import BatchSearch
+
+
+def model(b):
+    """A stand-in for a trained model: a value per state, as tensor operations on the device."""
+    return (b.states.sum(1) % 97).to(torch.float32)
+
+
+on_cpu = BatchSearch(table, "gbfs", searches=64, width=4, max_states=5000, device="cpu")
+result = on_cpu.run(model, task_ids=torch.arange(64, dtype=torch.int32) % len(table))
+
+# the searches of rl.BatchSearch with the same values
+want = rl.BatchSearch(table, "gbfs", searches=64, width=4, max_states=5000).run(
+    lambda b: (b.states.sum(1) % 97).astype(np.float32), task_ids=ids)
+assert np.array_equal(result.expanded.numpy(), want.expanded) and result.plans() == want.plans()
+```
+
+On a CUDA device the searches and their trees stay on the device, and a step waits for nothing:
+
+```python skip-if-no-cuda
+ids = torch.arange(64, dtype=torch.int32, device="cuda") % len(table)
+on_gpu = BatchSearch(table, "gbfs", searches=64, width=4, max_states=5000)  # device="cuda"
+there = on_gpu.run(model, task_ids=ids)          # reads every 8 steps whether searches still run
+assert torch.equal(there.expanded.cpu(), result.expanded)
+
+captured = on_gpu.capture(model, steps=8)        # 8 steps as one CUDA graph
+again = captured.run(task_ids=ids)               # a reset, then replays until no search runs
+assert torch.equal(again.expanded, there.expanded)
+assert again.plans() == result.plans()
+```
+
+| Call on a CUDA device | Waits for the device |
+|---|---|
+| `step`, `result()`, `result().paths(T)`, `captured.replay()` | no |
+| `reset` | yes: it checks its inputs on the host |
+| `running`, and `run` every `check_every` steps | yes: it reads how many searches run |
+| `result().plans()`, `result().check()` | yes |
+| `step` over a table whose expansion needs the host (numeric fluents, CPU-fallback schemas) | yes, in every step |
+| `capture` | yes: a CUDA graph capture begins with an idle device |
+
+**What differs from the CPU** follows from the steps that do not wait:
+
+- A step calls the function once per domain on every step, also for a batch without a row to value (`batch.count` is 0).
+- An observation that does not fit `obs_capacities` raises nothing in `step`. The searches of its domain halt and stay
+  as they are, and `running` and `run` raise the ValueError; set larger capacities and go on with `step`.
+- `parents` is at most what one pass of the expansion takes, so its default can be smaller than on the CPU.
+- `pool=` is for `device="cpu"`.
+
+**`capture(fn, steps=8)`** returns the steps as a graph. `replay()` runs them on torch's current stream with one launch,
+and `run(task_ids=, states=, goals=, check_every=)` resets and replays until no search runs. The function and the
+encoder must be capturable: tensor operations of fixed shapes that read nothing on the host. They run twice on a side
+stream before the capture, on searches that are all stopped, so that the searches stay as they are. The graph reads the
+parameters of the model where they are, so an optimizer's in-place updates act on the next replay, while Python values
+and branches are those of the capture. A suite needs a `reset` before `capture`; the capture stays valid while the
+searches of a reset have the same number of instances of each domain and goals given or not, and until
+`obs_capacities` are set. Tables whose expansion needs the host are refused: `run` steps them.
