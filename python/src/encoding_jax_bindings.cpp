@@ -983,7 +983,7 @@ void encode_host(EncoderEntry& e, const Call& c, i64 threads)
         for (usize k = 0; k < array::count; ++k)
             if (c.arrays[k])
                 std::memset(c.arrays[k], 0, c.bytes[k]);
-        std::memset(c.sizes, 0, c.size_words * 8);
+        std::memset(static_cast<void*>(c.sizes), 0, c.size_words * 8);
         c.sizes->overflow = refused;
         if (shared)
         {
