@@ -1991,7 +1991,10 @@ device: the device encoder on CUDA, the host encoder on the CPU, with the same a
 those rows on the host. A `mymyr.rl.jax.Env` raises `ValueError` when it is made with an encoder whose batches have [no
 form in JAX](encoding.md#encoding-inside-jax): the Simple graph with numeric relations, `index_dtype='int64'` or
 `numeric_dtype='float64'` without `jax_enable_x64`, or, in a mymyr built with the CUDA backend and on every JAX device,
-derived atoms whose axioms the device encoder cannot evaluate (an environment does not pass `derived=`).
+derived atoms whose axioms the device encoder cannot evaluate (an environment does not pass `derived=`). The device
+encodes no actions with [the Simple graph](encoding.md#the-simple-graph): a `mymyr.rl.jax.Env` with `obs_actions=True`
+refuses such an encoder when it is made (where JAX has a CUDA device), and a torch environment on CUDA at its first
+observation.
 
 - **What is encoded.** The next observation's states, instances and, with `goals=True`, the per-environment goal
   masks as the goal relations (`goals=(goal_pos, goal_neg)` of `encode`). The reached states before the autoreset are

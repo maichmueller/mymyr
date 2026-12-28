@@ -38,7 +38,8 @@ args).
 
 What the target encodes: what the device encodes, on both platforms (a function gives the same arrays wherever it
 runs): the rows with their goals, subgoal layers, history steps, previous states (``previous=``, for a schema that
-``reads_previous``) and the actions of their expansion, but no schema the device refuses, and the rows'
+``reads_previous``) and the actions of their expansion, but no schema the device refuses, no actions with the Simple
+graph (the device encodes actions into the relation arrays alone), and the rows'
 derived words are required where the device cannot evaluate the axioms a graph reads (an axiom that reads a numeric
 value, a body or object set beyond the device's matcher limits). Such calls raise ``ValueError``
 (``mymyr: encoding: ...``) when the function is traced.
@@ -260,18 +261,34 @@ def _check(reg: _Registration) -> None:
                      "numeric_dtype='float32'")
 
 
-def _check_observation(encoder: Any, goals: bool) -> None:
+def _check_actions(reg: _Registration, instead: str) -> None:
+    """Raises for actions with the Simple graph where JAX has a CUDA device: the device encodes actions into the
+    relation arrays alone. ``instead``: what the caller can do."""
+    if reg.layout.simple and reg.info["cuda"] and _cuda_device() is not None:
+        raise _error(f"the device does not encode actions with the Simple graph: {instead}")
+
+
+def _check_observation(encoder: Any, goals: bool, actions: bool = False) -> None:
     """Raises ``ValueError`` for an encoder that no ``encode(encoder, states, task_ids)`` takes, with the goal masks
-    ``(goal_pos, goal_neg)`` (``goals``) or without: what an environment, which gives no derived words, asks before it
-    has rows to encode."""
+    ``(goal_pos, goal_neg)`` (``goals``) or without, and with the actions of the states (``actions``) or without: what
+    an environment, which gives no derived words, asks before it has rows to encode."""
     if encoder.options["horizon_mode"] is not None:
         raise _error("a horizon or transition encoder encodes trees, not the rows of an environment")
     _, reg = _registration(encoder)
     _check(reg)
+    if actions:
+        _check_actions(reg, "leave obs_actions off, or use an encoder with outputs=('relations',)")
     need = reg.info["needs_derived"]
     if need and need[int(goals)]:
         raise _error(_NEEDS_DERIVED + "; without the derived relations (include_derived=False) only a goal over "
                      "derived atoms does")
+
+
+def _check_search_actions(encoder: Any, scores: str) -> None:
+    """``_check_actions`` for a search with ``scores`` other than 'state', before it has rows to encode."""
+    _, reg = _registration(encoder)
+    _check_actions(reg, f"scores={scores!r} encodes the actions of each row: use an encoder with "
+                        "outputs=('relations',), or scores='state'")
 
 
 def _registration(encoder: Any) -> tuple[int, _Registration]:
@@ -1450,6 +1467,7 @@ def _action_operands(encoder: Any, reg: _Registration, actions: Any, rows: Any, 
 
     if not encoder.reads_actions:
         raise _error("actions are given, but the schema has no action relations")
+    _check_actions(reg, "leave the actions out (actions=None), or encode them with outputs=('relations',)")
     table = table_of(encoder)
     graphs = int(rows.shape[0])
     if actions is not True:

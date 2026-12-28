@@ -346,6 +346,76 @@ def test_simple_horizons_are_refused(outputs):
             ej.encode(encoder, *args)
 
 
+# the device encodes actions into the relation arrays alone: where JAX has a CUDA device they are refused with the
+# Simple graph on either platform, and without one the CPU target encodes them
+ACTIONS_REFUSED = "cuda" in PLATFORMS
+REFUSAL = "the device does not encode actions with the Simple graph: "
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("outputs", [("simple",), BOTH])
+def test_actions_with_the_simple_graph(outputs, platform):
+    task = text_task("gripper__prob05")
+    encoder = encoding.FlatRelationEncoder(task, outputs=outputs)
+    states = np.asarray(task.encode(walk(task, steps=4, walks=1)))[:3]
+    rows = put(halves(states), platform)
+    expansion = rl.expand(task, states)
+    labels = tuple(put(np.asarray(x, np.int32), platform)
+                   for x in (expansion.schema, expansion.binding, expansion.offsets))
+    given = dict(graphs=3, entities=400, args=2000)
+    values = dict(given, successors=100)
+    calls = [  # of the host encoder and in JAX: expanded in the call (exact and traced), and rows the caller made
+        (lambda: encoder.encode(states, actions=True), lambda: ej.encode(encoder, rows, actions=True)),
+        (lambda: encoder.encode(states, actions=True, capacities=values),
+         lambda: jax.jit(lambda r: ej.encode(encoder, r, actions=True, capacities=values))(rows)),
+        (lambda: encoder.encode(states, actions=expansion, capacities=given),
+         lambda: jax.jit(lambda r, a: ej.encode(encoder, r, actions=a, capacities=given))(rows, labels)),
+    ]
+    for of_host, of_jax in calls:
+        if ACTIONS_REFUSED:
+            with pytest.raises(ValueError, match=f"^mymyr: encoding: {REFUSAL}leave the actions out"):
+                of_jax()
+        else:
+            same_batch(of_host(), of_jax())
+    same_batch(encoder.encode(states), ej.encode(encoder, rows))  # without actions both platforms encode
+
+    options = dict(device=platform, observation=encoder, obs_capacities=dict(entities=400, args=2000))
+    rl.jax.Env(task, **options).reset(jax.random.key(0), 3)
+    if ACTIONS_REFUSED:
+        with pytest.raises(ValueError, match=f"^mymyr: observation: {REFUSAL}leave obs_actions off"):
+            rl.jax.Env(task, obs_actions=True, **options)
+    else:
+        env = rl.jax.Env(task, obs_actions=True, **options)
+        _, obs = env.reset(jax.random.key(0), 3)
+        seen = np.ascontiguousarray(np.asarray(obs.states)).view(np.uint64)
+        same_batch(encoder.encode(seen, actions=True, capacities=given), obs.encoding)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("scores", ["action", "policy"])
+@pytest.mark.parametrize("outputs", [("simple",), BOTH])
+def test_a_search_that_values_actions_over_the_simple_graph(outputs, scores, platform):
+    task = text_task("gripper__prob05")
+    table = rl.as_table(task)
+    encoder = encoding.FlatRelationEncoder(task, outputs=outputs)
+    options = dict(searches=2, width=4, observation=encoder, scores=scores, max_states=300, parents=8)
+    if ACTIONS_REFUSED:
+        with pytest.raises(ValueError,
+                           match=f"^mymyr: encoding: {REFUSAL}scores='{scores}' .*or scores='state'"):
+            rl.jax.BatchSearch(table, "beam", device=platform, **options)
+        return
+
+    def value(np_like, batch):
+        return np_like.zeros(batch.actions.schema.shape[0], np_like.float32)
+
+    want = rl.BatchSearch(table, "beam", **options).run(lambda b: value(np, b), task_ids=np.zeros(2, np.int32))
+    search = rl.jax.BatchSearch(table, "beam", device=platform, **options)
+    got = search.result(search.run(search.init(np.zeros(2, np.int32)), lambda b: value(jnp, b), max_steps=300))
+    np.testing.assert_array_equal(got.status, want.status)
+    np.testing.assert_array_equal(got.cost, want.cost)
+    np.testing.assert_array_equal(got.expanded, want.expanded)
+
+
 @pytest.mark.parametrize("platform", PLATFORMS)
 def test_a_search_over_the_simple_graph_is_the_hosts(platform):
     task = text_task("gripper__prob05")

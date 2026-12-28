@@ -193,6 +193,16 @@ class BatchSearch(base.BatchSearch):
 
     # ------------------------------------------------------------------------------------------ construction
 
+    def _domain_parts(self, table: Any, observation: Any) -> list:
+        parts = super()._domain_parts(table, observation)
+        if self.scores != "state":  # their observations hold the actions of the rows
+            for part in parts:
+                if part.encoder is not None:
+                    from mymyr.encoding import jax as encoding_jax  # (it imports this package)
+
+                    encoding_jax._check_search_actions(part.encoder, self.scores)
+        return parts
+
     def _fit_parents(self, table: Any, algorithm: str, scores: str, searches: int, width: int, max_states: int,
                      parents: int, options: tuple) -> int:
         if self._index is None:

@@ -46,7 +46,8 @@ the library as it is.
   `jit`, `vmap` and `scan`, on the CPU and on CUDA, with the results of the NumPy and torch calls.
 - [`mymyr.encoding.jax.encode`](encoding.md#encoding-inside-jax) encodes the [Simple graph](encoding.md#the-simple-graph),
   alone and beside the relations, and [shared statics](encoding.md#shared-statics), with the arrays of the host and torch
-  batches, so the observations of the JAX `Env` and `BatchSearch` and `encoding.wl` take them too.
+  batches, so the observations of the JAX `Env` and `BatchSearch` and `encoding.wl` take them too. Actions are not
+  encoded with the Simple graph on a device, in JAX as with torch.
 
 ### What is fixed
 

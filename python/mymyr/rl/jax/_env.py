@@ -307,7 +307,9 @@ class Env:
     ``obs_actions=True`` adds the action relations of the observed states, for an encoder with ``include_actions``, and
     their expansion comes along as ``Observation.actions`` (:class:`ActionRows`: labels, successor hashes and no-op
     flags, without a second expansion): exactly the actions ``step`` takes, also with ``witness_pruning``
-    (``canonical_order=False``, whose indices are in another order, is refused).
+    (``canonical_order=False``, whose indices are in another order, is refused). Where JAX has a CUDA device, an encoder
+    with the Simple graph is refused with ``obs_actions=True``, whatever the environments' device: the device encodes
+    actions into the relation arrays alone.
     ``mymyr.encoding.action_of_target(obs.encoding, slots)`` gives the action of a target that a policy chose. With
     ``track_visited`` and an encoder that lists targets, ``Observation.action_visited`` marks the targets whose
     successor is in the environment's visited table, the table after the step and its autoreset.
@@ -1206,7 +1208,7 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
             raise ValueError("mymyr: obs_capacities['successors'] bounds the expansion of obs_actions=True")
     for d, encoder in enumerate(encoders):
         try:
-            encoding_jax._check_observation(encoder, goals and encoder.reads_goals)
+            encoding_jax._check_observation(encoder, goals and encoder.reads_goals, actions)
         except ValueError as error:
             which = f"encoder {d}: " if suite else ""
             raise ValueError(f"mymyr: observation: {which}{str(error).removeprefix('mymyr: encoding: ')}") from None

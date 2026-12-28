@@ -1593,6 +1593,15 @@ horizon or transition encoder (the CPU encoder makes both). A `SimpleEncoder` is
 `outputs=('simple',)`, so it goes wherever such an encoder does, as the `observation=` of a torch
 [`BatchedEnv`](rl.md#encoded-observations) or of a JAX [`Env`](rl.md) too.
 
+**Actions** with the Simple graph are encoded on the host alone: the device encodes actions into the relation arrays
+only, so a call with `actions=` (`True` or an expansion) and `outputs` holding `'simple'` raises `ValueError` for rows
+in CUDA memory, and so do, on a CUDA device, the observations of a torch `BatchedEnv` with `obs_actions=True` and of a
+torch `BatchSearch` with `scores='action'` or `'policy'`. The encoder in JAX refuses them where JAX has a CUDA device,
+on either platform: `encode` when the function is traced, an [`Env`](rl.md) with `obs_actions=True` and a `BatchSearch`
+with those scores when they are made. Without `actions=` a `SimpleEncoder` encodes on every backend; its action
+relations then have no tuples, and `include_actions=False` leaves them out of the schema. A policy over actions takes
+the relation arrays (`outputs=('relations',)`).
+
 ```python needs-torch_geometric
 import torch_geometric
 
@@ -2693,9 +2702,9 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | History steps: literals, actions (`history_actions`), order (`history_order`) | Yes, also in device rows streams and collation | Yes |
 | Graph/relation layouts, int32/int64 indices, omitted counts/entities | Yes | Yes; int64 needs `jax_enable_x64` |
 | Numeric relations and values | Yes | Yes; `numeric_dtype='float64'` needs `jax_enable_x64` |
-| Simple alone or beside relations | Yes; refused with numeric relations (`include_numeric=False` encodes it) | Yes; refused as on the device |
+| Simple alone or beside relations | Yes, without actions; refused with numeric relations (`include_numeric=False` encodes it) | Yes; refused as on the device |
 | Shared static blocks | Yes, including streams and collation | Yes |
-| Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output; on numeric tables `actions=True` waits for the host and takes no capacities; the rows of an expansion also in device row streams | Yes, for the same tables |
+| Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output (none with [the Simple graph](#the-simple-graph)); on numeric tables `actions=True` waits for the host and takes no capacities; the rows of an expansion also in device row streams | Yes, for the same tables |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Yes, as the [definitions](#rows-that-refer-to-each-other) of their options over padded trees; predicate virtual nodes and `repeated_literals` other than `"every"` with subgoal levels refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
 | Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2` |
@@ -3223,7 +3232,9 @@ assert np.array_equal(np.asarray(jax_batch.action_rows.schema)[found], host.acti
   instance of the table has axioms the device cannot evaluate, a call with rows but without `derived` raises
   `ValueError` when traced, whichever its rows (the torch path flags those rows in `invalid_input` instead). Otherwise
   the device evaluates missing derived words, as the CPU encoder does. In a mymyr built without the CUDA backend, only
-  the CPU target exists, and no device refusal applies, except those of the Simple graph (above).
+  the CPU target exists, and no device refusal applies, except those of [the Simple graph](#the-simple-graph) with
+  numeric relations or of a horizon or transition encoder: that target encodes actions with the Simple graph, as the CPU
+  encoder does, and so does a JAX without a CUDA device.
 - **Handles and lifetime.** The target finds its encoder through the handle registry of the FFI targets.
   `ej.register(encoder)` returns the encoder's handle (`encode` registers it on first use, and takes the handle in place
   of the encoder, so a function can hold the integer only). The registration lasts while the encoder lives: the
