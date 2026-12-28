@@ -82,7 +82,7 @@ def _exercise_ops(task_path, traced=None):
                 "batch_search_advance_sync": (*searching, False),
                 "batch_search_supply": (*searching, values, None),
                 "batch_search_paths": (*searching, numbers(2), numbers(2, 5), numbers(2, 5, label_width),
-                                       numbers(2, 5), numbers(2)),
+                                       numbers(2, 5), numbers(2), numbers(2, 5)),
                 "reset": (env.handle, states, None, env.steps, env.episode_return, env.episode_cost, env.episode_over,
                           env.counts, env.views, None, None, env.count, env.at_goal, None, False, env.visited,
                           env.visited_count, env.visited_status),
