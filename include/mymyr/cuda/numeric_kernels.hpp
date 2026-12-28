@@ -3,6 +3,7 @@
 // rows contain out_words - numeric.slots atom words followed by the same numeric block.
 
 #include "mymyr/cuda/cost_program.hpp"
+#include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/cuda/lifted.hpp"
 #include "mymyr/cuda/kernels.hpp"
 
@@ -82,6 +83,23 @@ struct Pick
     u32* numeric_error = nullptr;  // a value of i32 storage that is not an int32
 };
 cudaError_t launch_pick_multi(const Pick& pick, cudaStream_t stream);
+/// What the label-mode step over rows with numeric values adds to envk::LabelStep, whose `words` are then the atom
+/// words of rows of row_words words and whose `views` are the instances' of the table.
+struct LabelNumeric
+{
+    u32 ow = 1;               // the launch moves the rows of instances of this object-bitset width class (1..8)
+    u32 row_words = 0;        // atom words, then numeric words
+    lifted::Views views;      // of the rows before the move, which conditional effects read (data null: none does)
+    f32* cost = nullptr;      // [rows] (null: none): the costs of the moves, as in Pick
+    const u8* dynamic = nullptr;
+    u32 num_schemas = 0;      // the columns of dynamic
+    const Metric* metrics = nullptr;
+    const costs::Program* programs = nullptr;
+    u32* numeric_error = nullptr;  // a value of i32 storage that is not an int32
+};
+/// envk::launch_label_step over rows with numeric values: a row moves where its label's action applies, the numeric
+/// preconditions and the rules of the numeric effects included.
+cudaError_t launch_label_step(const envk::LabelStep& step, const LabelNumeric& numeric, cudaStream_t stream);
 /// The status word of an expansion with a successor value that is not an int32 (*error): bits 1 and 2, and *live = 0
 /// (the batch writes nothing). A batch that is invalid already (bit 1) keeps its status.
 cudaError_t launch_status(const u32* error, u32* live, u32* status, cudaStream_t stream);

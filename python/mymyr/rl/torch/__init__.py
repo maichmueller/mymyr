@@ -88,7 +88,7 @@ every step), and for numeric tables a numeric value in every instance and states
 general path (a device expansion per step, which synchronizes on the successor count). Over a suite the device groups each step's rows by domain and runs every domain
 on its table's path, on a stream of its own (captured graphs included). Label mode (``actions="label"``) runs on
 the fast path only, without host synchronization: ``fast_unsupported(table, actions="label")`` says why a table cannot
-(numeric fluents, axioms, conditional effects, schemas of more than 16 parameters).
+(axioms, conditional effects of classical tables, schemas of more than 16 parameters).
 """
 
 from mymyr._core._rl_torch import Env, fast_unsupported

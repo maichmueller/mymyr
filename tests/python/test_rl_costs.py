@@ -62,7 +62,7 @@ LAKES = {  # name: (effects of go, effects of dry, metric)
     "metric": ("", "(increase (load) (+ 0.3 (height ?a)))", "(:metric minimize (+ (* 0.1 (load)) (level)))"),
 }
 GENERAL = ("conditional",)  # classical tables whose costs depend on the state: the general path
-HOST_ONLY = ("conditional", "fluent", "metric")  # what the device's label step refuses
+HOST_ONLY = ("conditional",)  # what the device's label step refuses
 
 
 @functools.cache

@@ -20,6 +20,7 @@ import pytest
 import mymyr
 from mymyr import rl
 from conftest import ROOT, SMALL_TASKS, cuda_graph, no_host_waits, text_task, walk
+import numeric_levels_task
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
@@ -402,6 +403,30 @@ def test_device_masks_of_values_beyond_int32(values):
     assert ("objects" in raised) == bool(big)
 
 
+@pytest.mark.parametrize("actions", ["index", "label"])
+def test_device_env_reports_values_beyond_int32(actions):
+    """The CPU environments raise in the step; on a device the step marks the environment and check_errors raises."""
+    dev = gpu()
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    problem = """(define (problem counts-p) (:domain counts) (:objects a - item)
+      (:init (= (f a) 2147482000)) (:goal (>= (f a) 2147483600)))"""
+    task = mymyr.Task(mymyr.Domain.from_string(COUNTS).instantiate_string(problem), numeric_storage="i32")
+    for device in ("cpu", dev):
+        env = rt.BatchedEnv(task, 2, device=device, actions=actions, max_steps=5)
+        label = (torch.zeros(2, dtype=torch.int32, device=device), torch.zeros((2, 1), dtype=torch.int32, device=device))
+        action = label if actions == "label" else torch.zeros(2, dtype=torch.int64, device=device)
+        if device == "cpu":
+            with pytest.raises(OverflowError, match="int32"):
+                env.step(action)
+            continue
+        assert env.core.fast if actions == "index" else env.capturable
+        with no_host_waits():
+            env.step(action)
+        with pytest.raises(OverflowError, match="int32"):
+            env.check_errors()
+
+
 @pytest.mark.needs_gil
 @pytest.mark.torch_compile
 def test_mask_ops_compile_and_capture():
@@ -478,18 +503,26 @@ def expect_equal(host_env, dev_env, a, b, where):
         assert (x is None and y is None) or torch.equal(x, y.cpu()), (where, f)
 
 
-@pytest.mark.parametrize("name", DEVICE_TASKS + ["suite"])
+@pytest.mark.parametrize("name", DEVICE_TASKS + ["suite", "numeric", "levels", "gauges"])
 @pytest.mark.parametrize("goals", [False, True])
 def test_label_env_device_equals_host(name, goals):
     dev = gpu()
     if name == "suite":
         table = rl.TaskSuite.group([text_task("gripper__prob05"), text_task("blocks__probBLOCKS-8-0")])
+    elif name in ("levels", "gauges"):
+        table = numeric_levels_task.table() if name == "levels" else numeric_levels_task.gauges()
     else:
-        table = text_task(name)
+        table = numeric_task() if name == "numeric" else text_task(name)
     n = 24
-    ids = torch.arange(n, dtype=torch.int32) % (len(table) if name == "suite" else 1)
+    several = name in ("suite", "levels", "gauges")
+    ids = torch.arange(n, dtype=torch.int32) % (len(table) if several else 1)
     kwargs = dict(actions="label", max_steps=6, seed=19, step_reward=-1.0, goal_reward=5.0, dead_end_reward=-3.0,
-                  goals=goals, task_ids=ids, sampler="uniform" if name == "suite" else None)
+                  goals=goals, task_ids=ids, sampler="uniform" if several else None, costs=True)
+    if goals and name in ("numeric", "gauges"):  # goal masks cannot express goals with numeric conditions
+        for device in ("cpu", dev):
+            with pytest.raises(ValueError, match="goal masks cannot express"):
+                rt.BatchedEnv(table, n, device=device, **kwargs)
+        return
     host_env = rt.BatchedEnv(table, n, **kwargs)
     dev_env = rt.BatchedEnv(table, n, device=dev, **kwargs)
     assert dev_env.capturable
@@ -510,7 +543,7 @@ def test_label_env_device_equals_host(name, goals):
         if t % 4 == 1:  # applicable objects in another schema, or objects outside the instance
             schema[::5] = (schema[::5] + 1) % (table.num_schemas + 1)
             binding[1::7, 0] = 1000
-        nxt = None if name != "suite" or t % 3 else (torch.arange(n, dtype=torch.int32) + t) % len(table)
+        nxt = None if not several or t % 3 else (torch.arange(n, dtype=torch.int32) + t) % len(table)
         final = t % 2 == 0
         a = host_env.step((schema, binding), next_task_ids=nxt, final=final)
         labels, nxt = (schema.to(dev), binding.to(dev)), None if nxt is None else nxt.to(dev)
@@ -531,8 +564,10 @@ def test_label_env_device_refusals():
         assert why
         with pytest.raises(ValueError, match="label"):
             rt.BatchedEnv(task, 2, actions="label", device=dev)
+    suite = rl.TaskSuite.group([numeric_task(), text_task("gripper__prob05")])
+    assert "several domains" in rt.fast_unsupported(suite, actions="label")
     with pytest.raises(ValueError, match="label"):
-        rt.BatchedEnv(numeric_task(), 2, actions="label", device=dev)
+        rt.BatchedEnv(suite, 2, actions="label", device=dev)
     env = rt.BatchedEnv(text_task("blocks__probBLOCKS-8-0"), 4, actions="label", device=dev)
     with pytest.raises(ValueError, match="label"):
         env.step(None)
@@ -551,7 +586,7 @@ def mask_policy(table):
     task = table if isinstance(table, mymyr.Task) else table[0]
     arity = torch.tensor([s.arity for s in task.formalism.schemas], dtype=torch.int32)
     S, L = len(arity), int(arity.max())
-    O = task.num_objects
+    O = table.num_objects if isinstance(table, mymyr.Task) else table.max_objects
     on_device = {}  # the arities per device, copied outside the capture (the warm-up calls)
 
     def policy(env, obs):
@@ -559,14 +594,14 @@ def mask_policy(table):
         if dev not in on_device:
             on_device[dev] = arity.to(dev)
         ar = on_device[dev]
-        smask, _ = torch.ops.mymyr.applicable_schemas(h, env.states)
+        smask, _ = torch.ops.mymyr.applicable_schemas(h, env.states, env.task_ids)
         rot = (torch.arange(S, device=dev)[None, :] + env.steps[:, None]) % S
         schema = torch.argmax(smask.to(torch.int32) * (S - rot), dim=1).to(torch.int32)
         binding = torch.zeros((env.num_envs, L), dtype=torch.int32, device=dev)
         orot = (torch.arange(O, device=dev)[None, :] + env.states[:, :1]) % O
         for d in range(L):
             sd = torch.where(ar[schema.long()] > d, schema, torch.full_like(schema, -1))
-            omask, _ = torch.ops.mymyr.applicable_objects(h, env.states, sd, binding, d)
+            omask, _ = torch.ops.mymyr.applicable_objects(h, env.states, sd, binding, d, env.task_ids)
             binding[:, d] = torch.argmax(omask[:, :O].to(torch.int64) * (O - orot), dim=1).to(torch.int32)
         return schema, binding
 
@@ -574,12 +609,14 @@ def mask_policy(table):
 
 
 @pytest.mark.needs_gil
-@pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "gripper__prob05"])
+@pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "gripper__prob05", "gauges"])
 def test_label_capture_equals_eager_and_host(name):
     dev = gpu()
-    task = text_task(name)
+    task = numeric_levels_task.gauges() if name == "gauges" else text_task(name)
     n, K = 64, 4
-    kwargs = dict(actions="label", max_steps=7, seed=3, goal_reward=1.0, dead_end_reward=-2.0)
+    kwargs = dict(actions="label", max_steps=7, seed=3, goal_reward=1.0, dead_end_reward=-2.0, costs=True)
+    if name == "gauges":
+        kwargs["sampler"] = "uniform"
     a = rt.BatchedEnv(task, n, device=dev, **kwargs)
     b = rt.BatchedEnv(task, n, device=dev, **kwargs)
     c = rt.BatchedEnv(task, n, **kwargs)
@@ -603,7 +640,7 @@ def test_label_capture_equals_eager_and_host(name):
                 eager = b.step(labels, final=True)
             host = c.step((labels[0].cpu(), labels[1].cpu()), final=True)
             for f in ("reward", "terminated", "truncated", "goal", "invalid", "schema", "binding", "final_states",
-                      "count", "states", "task_ids", "at_goal"):
+                      "count", "states", "task_ids", "at_goal", "cost"):
                 x = getattr(out, f)[k]
                 assert torch.equal(x, getattr(eager, f)), (name, r, k, f)
                 assert torch.equal(x.cpu(), getattr(host, f)), (name, r, k, f)

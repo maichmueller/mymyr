@@ -58,6 +58,8 @@ the library as it is.
 - The action masks `applicable_schemas`, `applicable_objects` and `is_applicable` run on CUDA over numeric tables, with
   the numeric preconditions and the applicability rules of numeric effects of the host, without a wait in torch and JAX.
   A successor value that is not an int32 sets status bit 128.
+- Label steps (`actions="label"`) of the torch `BatchedEnv` and the JAX `Env` run on CUDA over numeric tables, with the
+  results of the CPU environments, without a wait and in CUDA graphs.
 
 ### What is fixed
 

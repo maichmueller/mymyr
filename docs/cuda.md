@@ -544,7 +544,10 @@ computed on the host from copies of the rows.
 `DeviceEnv::step(batch, outputs, rl::Labels{schema, binding, stride})`) apply each row's label where it is applicable.
 They then test the moved rows for an applicable action with the existence matchers and finish like the fast path: goal
 tests, rewards, truncation and same-step autoresets. A step does not synchronize and can be captured into a CUDA graph.
-Label mode needs tasks the masks run whose schemas have no conditional effects.
+Label mode needs tasks the masks run: classical ones whose schemas have no conditional effects, or a numeric table with
+a numeric value in every instance, whose moves apply the label with the writer of the numeric expansion (conditional
+effects included) and compute the costs that depend on the state. A successor value that is not an int32 (i32 storage)
+is a sticky error that `check_errors()` raises as `OverflowError`.
 
 ```python skip-if-no-cuda
 from pathlib import Path

@@ -141,12 +141,25 @@ std::string label_why(const rl::TaskSuite& suite)
 {
     if (std::string why = DeviceMasks::unsupported(suite); !why.empty())
         return why;
-    if (suite.numeric_words())
-        return "numeric fluents (the label-mode step applies no numeric effects)";
+    const bool numeric = suite.numeric_words() != 0;
+    if (numeric && !suite.single_domain())
+        return "a suite of several domains with numeric values";
+    u32 slots = 0;
     for (u32 g = 0; g < suite.size(); ++g)
-        if (suite.task(g)->compiled().has_conditional_effects)
-            return (suite.size() > 1 ? "instance " + std::to_string(g) + ": " : std::string()) +
-                   "conditional effects (the label-mode step applies effects without conditions)";
+        slots = std::max(slots, suite.task(g)->numeric_slots());
+    if (numeric && lifted::wide_row(suite.words() + slots))
+        return "numeric states of " + std::to_string(suite.words() + slots) + " words (the numeric kernels take at most " +
+               std::to_string(lifted::k_max_words) + ")";
+    for (u32 g = 0; g < suite.size(); ++g)
+    {
+        const Task& task = *suite.task(g);
+        const std::string at = suite.size() > 1 ? "instance " + std::to_string(g) + ": " : std::string();
+        if (numeric && !task.numeric_slots())
+            return at + "no numeric value, beside instances with values";
+        // the numeric writer applies conditional effects; the classical label step does not
+        if (!numeric && task.compiled().has_conditional_effects)
+            return at + "conditional effects (the label-mode step applies effects without conditions)";
+    }
     return {};
 }
 
@@ -214,6 +227,7 @@ struct DeviceEnv::Impl
     // label mode (rl::ActionSpace::Label): the existence matchers and the instances' views, and the matcher views of a
     // step's reached states (scratch); the count cache is one column, the 0/1 count, and the batch has no views
     bool label = false;
+    std::vector<u32> label_ows;  // numeric label mode: the width classes of the instances
     std::unique_ptr<DeviceMasks> masks;
     DeviceBuffer label_views;
     u32 I = 1, D = 1, W = 1, L = 0, S = 0;  // instances (global), domains, row words, label width, segments per state
@@ -599,7 +613,7 @@ struct DeviceEnv::Impl
     [[nodiscard]] u64* device_rows(const u64* states, u64 n, const u32* ids)
     {
         auto* d = grow<u64>(num_rows, n * RD);
-        check(numeric::launch_convert_multi(parts[0].dt->device_views(), I, reinterpret_cast<const i32*>(ids), states,
+        check(numeric::launch_convert_multi(numeric_device_views(), I, reinterpret_cast<const i32*>(ids), states,
                                             W + NN, W, d, RD, W, n, true, s),
               "numeric input");
         return d;
@@ -639,7 +653,7 @@ struct DeviceEnv::Impl
     [[nodiscard]] const u8* numeric_goals(const u64* rows, u64 n, const u32* ids, const u64* derived)
     {
         auto* flags = grow<u8>(goal_flag, n);
-        check(numeric::launch_goals_multi(parts[0].dt->device_views(), I, reinterpret_cast<const i32*>(ids), rows, RD, W,
+        check(numeric::launch_goals_multi(numeric_device_views(), I, reinterpret_cast<const i32*>(ids), rows, RD, W,
                                           n, derived, derived ? DW : 0, flags, nullptr, s),
               "numeric goals");
         return flags;
@@ -1020,15 +1034,16 @@ struct DeviceEnv::Impl
         priced_programs = costs::build_suite(ctx, *suite, *step_costs, s, dynamic);
         if (dynamic)
         {
-            std::vector<u8> by_state(u64{I} * std::max<u32>(S, 1), 0);
+            const u32 columns = suite->max_schemas();
+            std::vector<u8> by_state(u64{I} * std::max<u32>(columns, 1), 0);
             std::vector<numeric::Metric> metrics(I);
             for (u32 g = 0; g < I; ++g)
             {
                 const heuristics::ActionCosts& c = step_costs->of(g);
                 const auto& metric = suite->task(g)->compiled().num.metric;
                 metrics[g] = {static_cast<u32>(c.kind()), metric.begin, metric.end};
-                for (u32 x = 0; x < S && x < suite->task(g)->num_schemas(); ++x)
-                    by_state[u64{g} * S + x] = c.step_needs_state(x) ? 1 : 0;
+                for (u32 x = 0; x < suite->task(g)->num_schemas(); ++x)
+                    by_state[u64{g} * columns + x] = c.step_needs_state(x) ? 1 : 0;
             }
             num_dynamic = upload(ctx, by_state, s);
             num_metrics = upload(ctx, metrics, s);
@@ -1187,6 +1202,14 @@ struct DeviceEnv::Impl
     void setup_label()
     {
         masks = std::make_unique<DeviceMasks>(ctx, suite);
+        RD = W;
+        for (u32 g = 0; numeric && g < I; ++g)
+        {
+            RD = std::max(RD, W + suite->task(g)->numeric_slots());
+            const u32 ow = suite->task(g)->compiled().ow;
+            if (std::find(label_ows.begin(), label_ows.end(), ow) == label_ows.end())
+                label_ows.push_back(ow);
+        }
         S = 1;
         C0 = C = 1;
         V = 0;
@@ -1198,7 +1221,7 @@ struct DeviceEnv::Impl
         iota = upload(ctx, ids, s);
         DeviceBuffer got(ctx, u64{I} * sizeof(u32), s);
         DeviceBuffer views(ctx, std::max<u64>(1, u64{I} * masks->view_words()) * sizeof(u64), s);
-        const DeviceMasks::Batch rows{static_cast<const u64*>(init_row.data()), I, W, W,
+        const DeviceMasks::Batch rows{static_cast<const u64*>(init_row.data()), I, W, W + NN,
                                       static_cast<const i32*>(iota.data())};
         masks->any(rows, nullptr, static_cast<u32*>(got.data()), 1, static_cast<u64*>(views.data()), s);
         std::vector<u32> counts(I);
@@ -1216,8 +1239,45 @@ struct DeviceEnv::Impl
     /// matcher views (scratch).
     void label_counts(const u64* states, u64 n, const i32* ids, const u8* skip, u32* counts)
     {
-        const DeviceMasks::Batch rows{states, n, W, W, ids};
-        masks->any(rows, skip, counts, C, grow<u64>(label_views, std::max<u64>(1, n * masks->view_words())), s);
+        const DeviceMasks::Batch rows{states, n, W, W + NN, ids};
+        masks->any(rows, skip, counts, C, grow<u64>(label_views, std::max<u64>(1, n * masks->view_words())), s,
+                   numeric ? dctl() + k_numeric : nullptr);
+    }
+
+    /// The label step's moves over rows with numeric values, one launch per width class of the instances; returns the
+    /// costs it wrote (null: the costs are the programs').
+    [[nodiscard]] f32* numeric_label_moves(const rl::EnvBatch& b, const envk::LabelStep& ls)
+    {
+        const u64 n = b.rows;
+        numeric::LabelNumeric ln;
+        ln.row_words = W + NN;
+        ln.views.words = masks->view_words();
+        if (masks->applicable_view_words())  // conditional effects read the views of the rows before the moves
+        {
+            ln.views.data = grow<u64>(label_views, n * masks->view_words());
+            masks->views_of({b.states, n, W, W + NN, b.task_ids}, ln.views.data, s);
+        }
+        if (num_dynamic.size())
+        {
+            ln.cost = grow<f32>(move_cost, n);
+            ln.dynamic = static_cast<const u8*>(num_dynamic.data());
+            ln.num_schemas = suite->max_schemas();
+            ln.metrics = static_cast<const numeric::Metric*>(num_metrics.data());
+            ln.programs = static_cast<const costs::Program*>(priced_programs.views.data());
+        }
+        ln.numeric_error = dctl() + k_numeric;
+        for (const u32 ow : label_ows)
+        {
+            ln.ow = ow;
+            check(numeric::launch_label_step(ls, ln, s), "numeric label step");
+        }
+        return ln.cost;
+    }
+
+    /// The device views of the instances of a numeric table.
+    [[nodiscard]] const rl::dev::TaskView* numeric_device_views() const
+    {
+        return label ? masks->device_views() : parts[0].dt->device_views();
     }
 
     /// The fast path's axiom evaluator over the suite's instances (global ids) and the derived words of a row.
@@ -1445,7 +1505,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         throw std::invalid_argument("mymyr: device env: the fast path cannot run this " + std::string(I.suite->noun()) +
                                     ": " + why);
     I.fast = path != Path::General && why.empty();
-    I.numeric = I.fast && !I.label && !I.several() && I.suite->table(0)->numeric();
+    I.numeric = I.fast && !I.several() && I.suite->table(0)->numeric();
     if (I.cfg.costs)
         I.step_costs = std::make_unique<const rl::StepCosts>(I.suite);
     DeviceGuard g(I.ctx->device());
@@ -1677,11 +1737,6 @@ void DeviceEnv::reserve(u64 rows)
     (void)I.grow_restarts(rows);
     if (I.cfg.costs && !I.label)
         (void)I.move_labels({}, rows);
-    if (I.label)
-    {
-        (void)I.grow<u64>(I.label_views, std::max<u64>(1, rows * I.masks->view_words()));
-        return;
-    }
     if (I.numeric)
     {
         (void)I.grow<u64>(I.num_rows, rows * I.RD);
@@ -1689,6 +1744,11 @@ void DeviceEnv::reserve(u64 rows)
         (void)I.ids_of(nullptr, rows);
         if (I.num_dynamic.size())
             (void)I.grow<f32>(I.move_cost, rows);
+    }
+    if (I.label)
+    {
+        (void)I.grow<u64>(I.label_views, std::max<u64>(1, rows * I.masks->view_words()));
+        return;
     }
     if (I.fast)
     {
@@ -2041,7 +2101,11 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
     ls.out_width = out.binding ? out.label_width : 0;
     ls.label_width = I.suite->label_width();
     ls.error = ctl + k_words_needed;
-    check(envk::launch_label_step(ls, s), "launch_label_step");
+    f32* cost = nullptr;
+    if (I.numeric)
+        cost = I.numeric_label_moves(b, ls);
+    else
+        check(envk::launch_label_step(ls, s), "launch_label_step");
     // 2. the reached states' 0/1 counts (the rows that moved)
     I.label_counts(b.states, N, b.task_ids, status, b.counts);
     // 3. finish: goal test of the goal words; autoresets copy their instance's initial count
@@ -2049,6 +2113,12 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
     f.move_schema = labels.schema;  // (a row that moved took the given label)
     f.move_binding = labels.binding;
     f.move_width = labels.binding ? labels.stride : 0;
+    f.move_cost = cost;
+    if (I.numeric && !b.goal_pos)  // goals with numeric conditions
+    {
+        const u32* ids = I.ids_of(b.task_ids, N);
+        f.goal_flag = I.numeric_goals(I.device_rows(b.states, N, ids), N, ids, nullptr);
+    }
     f.counts = b.counts;
     f.num_schemas = 1;
     f.count_stride = I.C;

@@ -1879,8 +1879,9 @@ raises.
 same states, rewards, flags, autoresets, final states and goal masks as the CPU environment. Its 0/1 `count` comes from
 each schema's existence matcher. Label steps capture into CUDA graphs: `env.capture(K, policy)` with a
 [policy](#rollouts-with-a-policy) `policy(env, obs)` that returns `(schema, binding)` keeps the policy's labels in the
-rollout's `action_schema` and `action_binding`. Label mode needs tables without numeric fluents, axioms and
-conditional effects whose schemas have at most 16 parameters.
+rollout's `action_schema` and `action_binding`. Label mode needs tables without axioms whose schemas have at most 16
+parameters: classical ones without conditional effects, or a numeric table with a numeric value in every instance,
+states of at most 64 words, at most 512 objects and no schema on the CPU fallback (its conditional effects included).
 `mymyr.rl.torch.fast_unsupported(table, actions="label")` explains why a table does not qualify, and the constructor
 raises `ValueError` for it.
 

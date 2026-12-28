@@ -55,8 +55,9 @@
 // (envk::launch_label_step), then tests the moved rows for an applicable action with the existence matchers of the
 // device masks (cuda/masks.hpp, from the rows' matcher views in the env's scratch) and finishes as the fast path does.
 // The count cache is one column, the 0/1 count (cache_schemas() 1, cache_view_words() 0). It needs the device masks'
-// tasks (no numeric fluents or axioms) whose schemas have no conditional effects (fast_unsupported() says why not);
-// there is no general path in label mode.
+// tasks (no axioms) whose schemas have no conditional effects, or a numeric table of them with a numeric value in every
+// instance, whose moves run the numeric successor writer (conditional effects included; fast_unsupported() says why
+// not). There is no general path in label mode.
 // Both paths keep the batch's at_goal flags (rl::EnvBatch::at_goal, required): reset() writes them, a step reads them
 // for its absorbing rows instead of testing the current states, and writes those of the reached states (the goal test
 // of its finish, or the flat expansion's goal flags) and of autoresets (the initial state's), so no step tests a state
@@ -68,7 +69,7 @@
 // the status on the device (no host read). The keys are State::hash of the rows (an instance's own numeric words).
 // Costs (rl::EnvConfig::costs): a step's finish evaluates the cost program (mymyr/cuda/cost_program.hpp) of the row's
 // instance at the label of its move. A cost that depends on the state (conditional total-cost effects, costs or metrics
-// over numeric fluents) is computed by the pick of a numeric table on the fast path, from the states before and after
+// over numeric fluents) is computed by the move of a numeric table on the fast path, from the states before and after
 // the move; on the general path on the host, from the states before the move, for every row of the batch. The costs
 // never decide the path.
 // The results do not depend on the path, the chunk sizes, the bucket launches or the launch configuration, and an

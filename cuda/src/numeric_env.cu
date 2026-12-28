@@ -1,6 +1,6 @@
-// The moves of the environment steps over numeric tables (include/mymyr/cuda/numeric_kernels.hpp, Pick): the successor
-// of a picked (schema, rank), found by searching the row's bindings of the schema again. Compiled with --fmad=false, as
-// numeric.cu.
+// The moves of the environment steps over numeric tables (include/mymyr/cuda/numeric_kernels.hpp): by index (Pick),
+// the successor of a picked (schema, rank), found by searching the row's bindings of the schema again; by label
+// (LabelNumeric), the successor of the given binding. Compiled with --fmad=false, as numeric.cu.
 
 #include "numeric_writer.cuh"
 
@@ -11,6 +11,45 @@ namespace
 constexpr u32 pick_block = 128;
 /// The keys a pass over the bindings keeps when the successors are numbered in the sorted order.
 constexpr u32 k_pick_keys = 32;
+
+/// The cost of the move by `schema` and `binding` from the device row `before` to the writer's values, of instance k:
+/// of a schema whose cost depends on the state (dynamic), as heuristics::ActionCosts::step_cost over the step's writes:
+/// the sum of the increases of total-cost, the change of the metric, or 1; else by the instance's program.
+template<u32 OW>
+__device__ __forceinline__ f32 numeric_move_cost(const ActionWriter<OW>& writer, const TaskView& t, u32 k, u32 schema,
+                                                 const u32* binding, const u64* before_values, bool dynamic,
+                                                 const Metric* metrics, const costs::Program* programs)
+{
+    if (!dynamic)
+        return costs::step_at(programs, nullptr, nullptr, k, schema, binding);
+    const Metric metric = metrics[k];
+    f64 value = 1;
+    if (metric.kind == 1)
+        value = writer.aux_value;
+    else if (metric.kind == 2)
+    {
+        const f64 before = numeric_eval(t.numeric, metric.begin, metric.end, before_values, nullptr, t.num_objects);
+        const f64 after = numeric_eval(t.numeric, metric.begin, metric.end, writer.values, nullptr, t.num_objects);
+        value = 0.0 + (after - before);
+    }
+    return static_cast<f32>(value);
+}
+
+/// The row y in the CPU encoding ([words atom words | numeric words], row_words together) of the device row d
+/// [nw atom words | one double per slot].
+__device__ __forceinline__ void cpu_row(const TaskView& t, const u64* d, u32 nw, u64* y, u32 words, u32 row_words)
+{
+    for (u32 w = 0; w < nw; ++w)
+        y[w] = d[w];
+    for (u32 w = nw; w < row_words; ++w)
+        y[w] = 0;
+    for (u32 slot = 0; slot < t.numeric.slots; ++slot)
+        if (t.numeric.storage)
+            y[words + (slot >> 1)] |= u64{static_cast<u32>(static_cast<i32>(numeric_value(d + nw, slot)))}
+                                      << ((slot & 1) * 32);
+        else
+            y[words + slot] = d[nw + slot];
+}
 
 /// One thread per (launch position), over the rows of m.ow.
 template<u32 OW>
@@ -122,28 +161,8 @@ __global__ void pick_multi(Pick a)
         return;
     }
     if (a.cost)
-    {
-        f32 cost;
-        if (a.dynamic[u64{k} * a.m.num_schemas + schema])
-        {
-            // as heuristics::ActionCosts::step_cost over the step's writes: the sum of the increases of total-cost, the
-            // change of the metric, or 1
-            const Metric metric = a.metrics[k];
-            f64 value = 1;
-            if (metric.kind == 1)
-                value = writer.aux_value;
-            else if (metric.kind == 2)
-            {
-                const f64 before = numeric_eval(t.numeric, metric.begin, metric.end, row + p.words, nullptr, t.num_objects);
-                const f64 after = numeric_eval(t.numeric, metric.begin, metric.end, writer.values, nullptr, t.num_objects);
-                value = 0.0 + (after - before);
-            }
-            cost = static_cast<f32>(value);
-        }
-        else
-            cost = costs::step_at(a.programs, nullptr, nullptr, k, schema, chosen);
-        a.cost[li] = cost;
-    }
+        a.cost[li] = numeric_move_cost(writer, t, k, schema, chosen, row + p.words,
+                                       a.dynamic[u64{k} * a.m.num_schemas + schema] != 0, a.metrics, a.programs);
     if (a.out_schema)
         a.out_schema[li] = static_cast<i32>(schema);
     if (a.out_binding)
@@ -151,17 +170,74 @@ __global__ void pick_multi(Pick a)
             a.out_binding[u64{li} * a.label_width + i] = i < arity ? static_cast<i32>(chosen[i]) : -1;
     writer.put(li);
     // the successor in the CPU encoding
-    u64* y = a.states + u64{li} * a.row_words;
-    for (u32 w = 0; w < p.words; ++w)
-        y[w] = row[w];
-    for (u32 w = p.words; w < a.row_words; ++w)
-        y[w] = 0;
-    for (u32 slot = 0; slot < t.numeric.slots; ++slot)
-        if (t.numeric.storage)
-            y[p.words + (slot >> 1)] |=
-                u64{static_cast<u32>(static_cast<i32>(numeric_value(row + p.words, slot)))} << ((slot & 1) * 32);
-        else
-            y[p.words + slot] = row[p.words + slot];
+    cpu_row(t, row, p.words, a.states + u64{li} * a.row_words, p.words, a.row_words);
+}
+
+/// One thread per row, over the rows of instances of width class n.ow: envk's label step with numeric values.
+template<u32 OW>
+__global__ void label_step(envk::LabelStep p, LabelNumeric n)
+{
+    u64 row[k_max_words], next[k_max_words];
+    u32 bind[k_max_depth];
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < p.rows; i += u64{gridDim.x} * blockDim.x)
+    {
+        u32 k = p.inst ? static_cast<u32>(p.inst[i]) : 0u;
+        if (k >= p.instances)
+            k = 0;  // launch_finish reports the task id
+        const TaskView& t = p.views[k];
+        if (t.ow != OW)
+            continue;
+        u8 st = envk::k_goal;
+        if (!p.at_goal[i])
+        {
+            st = p.any[i * p.any_stride] ? envk::k_invalid : envk::k_stuck;
+            const i32 sc = p.schema[i];
+            if (st == envk::k_invalid && sc >= 0 && static_cast<u32>(sc) < t.num_schemas)
+            {
+                const u32 schema = static_cast<u32>(sc);
+                const u32 arity = t.schema[u64{schema} * k_sc_count + k_sc_arity];
+                bool ok = arity <= k_max_depth;
+                for (u32 j = 0; j < arity && ok; ++j)
+                {
+                    bind[j] = static_cast<u32>(p.binding[i * p.binding_stride + j]);
+                    ok = bind[j] < t.num_objects;
+                }
+                u64* x = p.states + i * n.row_words;
+                const u32 nw = ok ? device_row(t, x, p.words, row) : 0u;
+                if (ok && is_applicable(t, schema, bind, row, nw, nullptr, 0) &&
+                    numeric_preconditions(t, schema, row, nw, bind))
+                {
+                    const Parents parents{row, 0, nw, 1, nullptr, 0};
+                    const Views views{n.views.data ? n.views.data + i * n.views.words : nullptr, n.views.words};
+                    SuccessorRows out;
+                    out.words = next;
+                    out.out_words = nw + t.numeric.slots;
+                    ActionWriter<OW> writer{t, parents, views, out, row, nullptr, schema, 0, n.numeric_error, nw};
+                    if (writer.collect(bind))
+                    {
+                        st = envk::k_ok;
+                        if (writer.needed_words() > nw && p.error)
+                            atomicOr(p.error, 8u);
+                        if (n.cost)
+                            n.cost[i] = numeric_move_cost(writer, t, k, schema, bind, row + nw,
+                                                          n.dynamic[u64{k} * n.num_schemas + schema] != 0, n.metrics,
+                                                          n.programs);
+                        writer.put(0);
+                        cpu_row(t, next, nw, x, p.words, n.row_words);
+                        if (p.out_schema)
+                            p.out_schema[i] = sc;
+                        if (p.out_binding)
+                            for (u32 j = 0; j < p.out_width; ++j)
+                                p.out_binding[i * p.out_width + j] =
+                                    j < p.label_width && j < arity ? static_cast<i32>(bind[j]) : -1;
+                    }
+                }
+            }
+        }
+        if (p.draws)
+            ++p.draws[i];
+        p.status[i] = st;
+    }
 }
 }  // namespace
 
@@ -177,6 +253,26 @@ cudaError_t launch_pick_multi(const Pick& p, cudaStream_t stream)
     {
 #define RUN(OW)                                                                                                     \
     case OW: pick_multi<OW><<<grid, pick_block, 0, stream>>>(p); break
+        RUN(1); RUN(2); RUN(3); RUN(4); RUN(5); RUN(6); RUN(7); RUN(8);
+#undef RUN
+        default: return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
+
+cudaError_t launch_label_step(const envk::LabelStep& p, const LabelNumeric& n, cudaStream_t stream)
+{
+    if (!p.rows)
+        return cudaSuccess;
+    if (!p.states || !p.views || !p.at_goal || !p.any || !p.schema || (p.binding_stride && !p.binding) || !p.status ||
+        (p.out_binding && p.out_width < p.label_width) || n.row_words < p.words ||
+        (n.cost && (!n.dynamic || !n.metrics || !n.programs)))
+        return cudaErrorInvalidValue;
+    const unsigned grid = static_cast<unsigned>((p.rows + pick_block - 1) / pick_block);
+    switch (n.ow)
+    {
+#define RUN(OW)                                                                                                     \
+    case OW: label_step<OW><<<grid, pick_block, 0, stream>>>(p, n); break
         RUN(1); RUN(2); RUN(3); RUN(4); RUN(5); RUN(6); RUN(7); RUN(8);
 #undef RUN
         default: return cudaErrorInvalidValue;
