@@ -91,7 +91,7 @@ class IwTrees:
         engine = self._look._engine
         ids = self._array("task_ids")
         if isinstance(engine.table, TaskSuite):
-            ids = jnp.asarray(np.asarray(engine.table.local_ids, np.int32))[ids]
+            ids = jnp.asarray(engine.table.local_ids, jnp.int32)[ids]
         return ids
 
     @property

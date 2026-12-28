@@ -46,7 +46,7 @@ def _exercise_ops(task_path, traced=None):
     if torch.cuda.is_available() and hasattr(mymyr._core, "_cuda"):
         torch.cuda.set_per_process_memory_fraction(4 * 1024**3 / torch.cuda.get_device_properties(0).total_memory, 0)
         devices.append("cuda:0")
-    cuda_only = {"encode_flat", "literal_slots", "literal_masks"}
+    cuda_only = {"encode_flat", "literal_slots", "literal_masks", "batch_search_start"}
     try:
         for device in devices:
             if device != "cpu":
@@ -71,6 +71,9 @@ def _exercise_ops(task_path, traced=None):
             search = rt.BatchSearch(table, "beam", device=device, searches=2, width=2, max_states=20)
             search.reset(task_ids=[0, 0])
             searching = search._parts[0].arrays  # (the handle of the engine and its arrays)
+            lookahead = rt.IwLookahead(table, device=device, searches=2, max_nodes=20)
+            lookahead()
+            starting = lookahead._engine._parts[0].arrays
             values = torch.zeros(search.evaluations, device=device)
             label_width = table.label_width
 
@@ -78,6 +81,7 @@ def _exercise_ops(task_path, traced=None):
                 return torch.zeros(shape, dtype=torch.int32, device=device)
 
             args = {
+                "batch_search_start": (*starting, None, None, 0, None, None),
                 "batch_search_advance": (*searching, False),
                 "batch_search_advance_sync": (*searching, False),
                 "batch_search_supply": (*searching, values, None),
