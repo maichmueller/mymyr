@@ -1038,6 +1038,10 @@ assert again.plans() == result.plans()
 - `parents` is at most what one pass of the expansion takes, so its default can be smaller than on the CPU.
 - `pool=` is for `device="cpu"`.
 
+The observation of a step has the shapes of `obs_capacities`, and a network computes over all of them. The default
+bounds the largest batch that there can be, often several times what the searches reach: for speed and memory, set
+`obs_capacities` near the sizes that they do reach (`batch.obs.sizes`).
+
 **`capture(fn, steps=8)`** returns the steps as a graph. `replay()` runs them on torch's current stream with one launch,
 and `run(task_ids=, states=, goals=, check_every=)` resets and replays until no search runs. The function and the
 encoder must be capturable: tensor operations of fixed shapes that read nothing on the host. They run twice on a side
