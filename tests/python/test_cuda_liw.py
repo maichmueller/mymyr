@@ -359,6 +359,30 @@ F 2
         batch = mc.liw(task, starts, ctx=ctx, landmarks=graph, max_width=2, chunk_states=chunk)
         for i in range(3):
             assert_equal(batch, i, expected[i])
+    # a budget that the earlier passes used up ends the search before the pass, with atoms at the start or without
+    for budget in ("max_expanded", "max_states", "max_expanded_local"):
+        for value in range(sum(p.expanded for p in expected[0].passes) + 4):
+            batch = mc.liw(task, starts, ctx=ctx, landmarks=graph, max_width=2, **{budget: value})
+            for i, start in enumerate(starts):
+                assert_equal(batch, i, search.liw(task, start=start, landmarks=graph, max_width=2, **{budget: value}))
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_liw_used_up_budget_comes_before_a_table_that_does_not_fit(ctx, width):
+    task = text_task("blocks__probBLOCKS-8-0")
+    atoms = list(task.initial_state.atoms())
+    graphs = [search.FactLandmarkGraph(task, []), search.FactLandmarkGraph(task, atoms[:8])]
+    table_bytes = 8 * 2 * (task.words + 1) if width == 1 else liw_two_bytes(task.words, 1)
+    # what the passes below `width` expand: nothing is left for the pass whose table the second search lacks room for
+    budget = sum(p.expanded for p in search.liw(task, landmarks=graphs[1], max_width=width).passes[:width])
+    cpu = [search.liw(task, landmarks=graph, max_width=width, max_expanded=budget) for graph in graphs]
+    assert cpu[1].status == search.Status.OUT_OF_STATES and len(cpu[1].passes) == width
+    for group in (1, 2):
+        batch = mc.liw(task, [task.initial_state] * 2, ctx=ctx, landmarks=graphs, max_width=width, max_expanded=budget,
+                       table_bytes=table_bytes, max_searches=group)
+        for i, expected in enumerate(cpu):
+            assert_equal(batch, i, expected)
+        assert batch.message == ""
 
 
 def meet_task(tmp_path, marks, length=12, objects=80):

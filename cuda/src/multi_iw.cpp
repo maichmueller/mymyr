@@ -1267,6 +1267,34 @@ void DeviceMultiIw::Impl::run_group(DeviceStarts starts, u32 g0, u32 count, std:
             sv.reached = reached.ensure(ctx, u64{count} * W, s);
             sv.reached_words = W - task->numeric_slots();
         }
+        // the budgets first, as search.liw: a search whose earlier passes used them up does not reach this pass,
+        // whether or not it would mark pairs or its table would fit
+        {
+            std::vector<u32> running;
+            for (u32 id : pending)
+            {
+                constexpr u64 k_unlimited = std::numeric_limits<u64>::max();
+                u64 me = o.max_expanded_local, ms = k_unlimited;
+                if (o.budget.max_expanded != k_unlimited)
+                    me = std::min(me, o.budget.max_expanded - std::min(o.budget.max_expanded, spent_expanded[id]));
+                if (o.budget.max_states != k_unlimited)
+                    ms = o.budget.max_states - std::min(o.budget.max_states, spent_states[id]);
+                if (spent_states[id] > 0 && (ms == 0 || me == 0))
+                {
+                    out.status[g0 + id] = search::SearchStatus::OutOfStates;  // the earlier passes used up the budget
+                    continue;
+                }
+                pass_expanded[id] = me;
+                pass_states[id] = ms >= k_none ? k_none : static_cast<u32>(ms);
+                running.push_back(id);
+            }
+            pending.swap(running);
+            if (pending.empty())
+                break;
+            // (indexed by search: the filters below only drop entries of pending)
+            to_device(sv.max_expanded, pass_expanded.data(), count, s);
+            to_device(sv.max_states, pass_states.data(), count, s);
+        }
         if (o.landmarks && k == 2)
         {
             // as search.liw: LIW(2)'s root marks pairs of atoms, so a start without atoms does not enter the pass
@@ -1304,31 +1332,6 @@ void DeviceMultiIw::Impl::run_group(DeviceStarts starts, u32 g0, u32 count, std:
             pending.swap(fits);
             if (pending.empty())
                 break;
-        }
-        {
-            std::vector<u32> running;
-            for (u32 id : pending)
-            {
-                constexpr u64 k_unlimited = std::numeric_limits<u64>::max();
-                u64 me = o.max_expanded_local, ms = k_unlimited;
-                if (o.budget.max_expanded != k_unlimited)
-                    me = std::min(me, o.budget.max_expanded - std::min(o.budget.max_expanded, spent_expanded[id]));
-                if (o.budget.max_states != k_unlimited)
-                    ms = o.budget.max_states - std::min(o.budget.max_states, spent_states[id]);
-                if (spent_states[id] > 0 && (ms == 0 || me == 0))
-                {
-                    out.status[g0 + id] = search::SearchStatus::OutOfStates;  // the earlier passes used up the budget
-                    continue;
-                }
-                pass_expanded[id] = me;
-                pass_states[id] = ms >= k_none ? k_none : static_cast<u32>(ms);
-                running.push_back(id);
-            }
-            pending.swap(running);
-            if (pending.empty())
-                break;
-            to_device(sv.max_expanded, pass_expanded.data(), count, s);
-            to_device(sv.max_states, pass_states.data(), count, s);
         }
         try
         {
