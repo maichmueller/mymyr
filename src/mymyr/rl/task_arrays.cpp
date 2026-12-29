@@ -821,7 +821,7 @@ u32 device_view_rows(const Task& task) { return compact_view_of(task.compiled())
 
 bool exports_mask_matchers(const Task& task)
 {
-    if (task.numeric_slots() || task.has_axioms())
+    if (task.has_axioms())
         return false;
     for (const plan::Schema& ps : task.compiled().schemas)
         if (ps.arity > dev::k_max_matcher_depth)

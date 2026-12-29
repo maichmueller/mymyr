@@ -342,11 +342,15 @@ and needs `stream=`, the stream that reads its outputs (for instance `torch.cuda
 on it, so the outputs are ready in that stream's order, and without `stream` the call raises `ValueError`. The total
 stays in `offsets[N]` (true counts), and `status[0]` gets bit 0 when the successors exceed the capacity and bit 1 when a
 row is invalid (a task id outside the table, bits its instance has no slot for, a successor wider than `succ`; nothing
-is written then); successor rows past the total are zero. The result holds only `capacity`, unless the table's
-expansion needs the host (instances expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows, suites of several
-domains, batches beyond one chunk of views), which waits as without `status` and returns the usual keys (`total`
-among them): then rows past the total keep what the destination held, and an invalid row raises `ValueError` instead
-of setting bit 1.
+is written then); successor rows past the total are zero. Bit 2 (value 4), set with bit 1, says that a successor of a
+numeric table has a value that is not an int32 (i32 storage), which makes the batch invalid; a call that waits raises
+`OverflowError` for it. The result holds only `capacity`, unless the table's expansion needs the host (instances
+expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words or
+instances of more than 512 objects,
+[numeric conditions or effects without a numeric value](cuda.md) in one instance, suites of several domains, batches
+beyond one chunk of views), which waits as without `status` and returns the usual keys (`total` among them): then rows
+past the total keep what the destination held, and an invalid row raises `ValueError` instead of setting bit 1.
+A table of several numeric instances, mixed widths included, expands in one batch, as a classical table does.
 The optional `row_count=` is a contiguous int32 or uint32 CUDA array `[1]`, read as an unsigned count clamped to
 `N`. Only that prefix is expanded or validated; offsets past it repeat the live total. This needs `status=` and an
 asynchronous device table: host expansion is rejected when a device live count is supplied.
@@ -526,13 +530,17 @@ over the environment's table in its own successor order, so that a row's positio
 
 `status` (int32 `[1]`) tells what a traced call cannot raise. Bit 0: there are more than `M` successors before
 `drop_noops` drops any, or a state has more than `k`; the first `M` are there, none with `drop_noops`, and `generated`
-counts them all. Bit 1: a state or a task id is invalid, and the expansion is empty. A missing or malformed capacity
-raises `ValueError` when the call is traced.
+counts them all. Bit 1: a state or a task id is invalid, and the expansion is empty. Bit 2 (value 4), set with bit 1:
+a successor's numeric value is not an int32 (i32 storage). A missing or malformed capacity raises `ValueError` when the
+call is traced.
 
 On a CUDA device an expansion waits for nothing and XLA may record it in its command buffers, unless the table needs
-the host: `expand_unsupported(table, N)` says why (numeric state rows, several instances with schemas that the CPU
-expands, a batch above one chunk of the device's scratch, a suite of several domains), and `""` where the call does not
-wait. An expansion with a reason runs all the same, as a call that reads the number of successors back every time.
+the host: `expand_unsupported(table, N)` says why (numeric state rows of more than 64 words or of more than 512 objects, several instances with
+schemas that the CPU expands, an instance with numeric conditions or effects and no numeric value, a batch above one
+chunk of the device's scratch, a suite of several domains), and `""` where the call does not wait. An expansion with a
+reason runs all the same, as a call that reads the number of successors back every time. `expand_unsupported` answers
+for rows of the table's width; state rows with more atom words than the table wait where, with the numeric values, they
+are wider than 64 words.
 A trace does not know where JAX will run it, so it holds for the CPU and for CUDA, whatever JAX's default device is.
 Where JAX has a CUDA device, the trace uploads the table there to ask for the reason; `device="cpu"` leaves that out for
 a function that runs on the CPU only.
@@ -684,8 +692,9 @@ for _ in range(50):
 
 On a CUDA device `costs=True` keeps an environment on the path that it takes without costs: the costs of the fast path
 and of label steps are functions of the instance and the action, which the step evaluates on the device, so it waits
-for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents, whose
-tasks take the general path; the host evaluates them there.
+for nothing and can be captured. Costs that depend on the state come from conditional effects and numeric fluents. The
+fast path of a numeric table computes them on the device as well; classical tables with such costs take the general
+path, where the host evaluates them.
 
 ### Costs of expanded actions
 
@@ -732,8 +741,8 @@ print(expansion_costs(rl.initial_states(counters, ids), ids)[:8])
 
 On a CUDA device the costs that do not depend on the state are one kernel, which waits for nothing; the first use of a
 table there uploads its costs. Costs that depend on the state (conditional effects on `total-cost`, costs over numeric
-fluents, a metric over them) are evaluated on the host, as in the environments: the call waits for the device, and a
-CUDA graph capture refuses it.
+fluents, a metric over them) are evaluated on the host: the call waits for the device, and a CUDA graph capture
+refuses it.
 
 The actions are taken to be applicable in their states, as those of an expansion are. `action_costs` raises for no
 other action, on any backend: where the cost of its schema does not depend on the state it gives the cost of the
@@ -1793,9 +1802,10 @@ shipping a list of ids.
 
 On CUDA, array exchange uses DLPack without copying and follows the producer/consumer stream protocol. Host and device
 environments and expansion support numeric fluents, preconditions, effects and goals, preserving the CPU I32/F64 row
-encoding. Numeric tables and suites run per-instance kernels. Numeric environments use the general path, which
-synchronizes; the environment fast path and CUDA graph capture require tasks that path can run. mymyr supplies
-expansion, environment and interoperability primitives and [native classical encodings](encoding.md), not replay buffers.
+encoding. A table of numeric instances expands in one batch, and its environments step on the fast path, without a
+wait, as classical ones do (see [the CUDA guide](cuda.md) for the tables that take the general path, which
+synchronizes); CUDA graph capture requires the fast path. mymyr supplies expansion, environment and interoperability
+primitives and [native classical encodings](encoding.md), not replay buffers.
 
 The following JAX rollout uses CUDA and the JAX/CUDA package in the optional CUDA environment:
 
@@ -1875,8 +1885,10 @@ refused step or rollout has not moved the environments ([Host waits](cuda.md#hos
 atom words and then the numeric words of each row). `task_ids`, a per-row `schema`, `prefix` and `binding` are then
 int32 CUDA arrays on the same device; a scalar schema stays an integer. The masks equal the host's bit for bit and
 come back as device arrays of the states' framework. These calls wait for the device and raise the host's errors.
-The kernels run tasks without numeric fluents and axioms whose schemas have at most 16 parameters. Rows of other
-tasks are copied to the host, computed there and copied back.
+The kernels run tasks without axioms whose schemas have at most 16 parameters. Over numeric values they evaluate the
+numeric preconditions and the applicability rules of numeric effects (conflicting effects, undefined values, division
+by zero) as the host does, for states of at most 64 words, at most 512 objects and no schema on the CPU fallback. Rows
+of other tasks are copied to the host, computed there and copied back.
 
 The torch custom ops `mymyr.rl.torch.applicable_schemas(handle, states, task_ids=None)`,
 `applicable_objects(handle, states, schema, prefix, depth, task_ids=None, num_objects=None)` and
@@ -1885,16 +1897,18 @@ return `(mask, status)`. On a device they run on torch's current stream and do n
 outputs and scratch, so they trace under `torch.compile` (fake implementations) and capture into CUDA graphs once
 warmed. Instead of raising, they OR bits into the int32 `status` scalar: 1 for a task id outside the table, 2 for a
 row with atom slots its instance does not have, 4 for rows narrower than an instance's atom words, 8 for a depth not
-below a selected schema's arity, and 16 for a binding narrower than a selected schema's arity. The mask rows these
-inputs concern are unspecified. Over tasks the kernels do not run, the ops take the host path, which waits and
+below a selected schema's arity, 16 for a binding narrower than a selected schema's arity, and 128 for an applicable
+action whose successor has a numeric value that is not an int32 (i32 storage), where the host raises `OverflowError`.
+The mask rows these inputs concern are unspecified. Over tasks the kernels do not run, the ops take the host path, which waits and
 raises.
 
 `BatchedEnv(table, N, actions="label", device="cuda")` steps labels on the device without a host round trip, with the
 same states, rewards, flags, autoresets, final states and goal masks as the CPU environment. Its 0/1 `count` comes from
 each schema's existence matcher. Label steps capture into CUDA graphs: `env.capture(K, policy)` with a
 [policy](#rollouts-with-a-policy) `policy(env, obs)` that returns `(schema, binding)` keeps the policy's labels in the
-rollout's `action_schema` and `action_binding`. Label mode needs tables without numeric fluents, axioms and
-conditional effects whose schemas have at most 16 parameters.
+rollout's `action_schema` and `action_binding`. Label mode needs tables without axioms whose schemas have at most 16
+parameters: classical ones without conditional effects, or a numeric table with a numeric value in every instance,
+states of at most 64 words, at most 512 objects and no schema on the CPU fallback (its conditional effects included).
 `mymyr.rl.torch.fast_unsupported(table, actions="label")` explains why a table does not qualify, and the constructor
 raises `ValueError` for it.
 
@@ -2025,9 +2039,8 @@ observation.
   the successors before `obs_drop_noops` drops the no-op rows (default: the same rows), so with the drop set it to the
   most successors an observed state batch has; it is at most 2**31 - 1, and with the drop a device holds that many
   working rows of about `38 + 8 * label_width` bytes each.
-  A numeric table observes its actions the same way, with its numeric values, on the CPU, in JAX on both platforms and
-  in torch on a device without `obs_capacities`: the expansion of numeric rows waits for the host, so the capacity
-  form, which expands without waiting, is refused for it in torch (`ValueError`: encode without capacities).
+  A numeric table observes its actions the same way, with its numeric values, on the CPU and on a device, with and
+  without `obs_capacities`.
   More kept rows or more successors is an overflow, and the CPU environment reports it as a device does, for the same
   capacities: the capacity overflow flag, every output array and the batch's sizes zero (the encoding does not run).
   This requires a table whose expansion runs asynchronously on the device; tables needing host expansion are rejected

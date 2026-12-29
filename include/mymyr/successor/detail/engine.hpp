@@ -281,7 +281,10 @@ public:
         {
             u64* lvl0 = x.fc_doms.data();
             for (u32 v : m.free_params)
+            {
+                x.bound[v] = 0;  // an emit that threw left its parameters marked
                 std::memcpy(lvl0 + static_cast<usize>(v) * OW, x.dom1.data() + static_cast<usize>(v) * OW, OW * sizeof(u64));
+            }
             for (usize i = 0; i < x.fc_pre.size(); ++i)
             {
                 const ExecRow& r = x.fc_pre[i];

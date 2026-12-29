@@ -564,8 +564,12 @@ TEST(DeviceEnvStep, Refusals)
 {
     SKIP_WITHOUT_GPU();
     auto ctx = context();
+    // a numeric table on the fast path, and one with a schema on the CPU fallback (the general path)
     const auto numeric = Task::from_text_file(std::string(MYMYR_TEST_DATA_DIR) + "/numeric_tasks/cs-counters.txt");
-    cuda::DeviceEnv general(ctx, rl::TaskTable::single(numeric), {});
+    cuda::DeviceEnv counters(ctx, rl::TaskTable::single(numeric), {});
+    EXPECT_TRUE(counters.fast());
+    const auto fallback = Task::from_text_file(std::string(MYMYR_TEST_DATA_DIR) + "/numeric_tasks/cs-block-grouping.txt");
+    cuda::DeviceEnv general(ctx, rl::TaskTable::single(fallback), {});
     EXPECT_FALSE(general.fast());
     // axioms the device evaluates run on the fast path (test_device_task_suite.cpp: the ones beyond it)
     const auto axioms = load("philosophers__p03-phil4", true);

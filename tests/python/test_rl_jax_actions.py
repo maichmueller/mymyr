@@ -17,6 +17,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, assert_same, no_host_waits, text_task, walk
 from encoding_options import THREE_GOALS
+import numeric_levels_task
 from python_children import run_code
 from test_encoding_action_maps import TASKS, Loops, check, task_of
 from test_rl_table import mixed_batch, sets  # noqa: F401
@@ -410,13 +411,14 @@ def test_the_reasons_of_an_expansion_that_waits(sets, dev):  # noqa: F811
     suite = rl.TaskSuite([rl.TaskTable(sets["gripper"][:2]), rl.TaskTable(sets["blocks"][:2])])
     task = numeric_task()
     reasons = {"suite": rj.expand_unsupported(suite, 4, device=dev),
-               "numeric": rj.expand_unsupported(task, 4, device=dev),
+               "wide": rj.expand_unsupported(numeric_levels_task.task(70), 4, device=dev),
                "chunks": rj.expand_unsupported(table, 1 << 30, device=dev)}
+    assert rj.expand_unsupported(task, 4, device=dev) == ""
     if dev == "cpu":
         assert set(reasons.values()) == {""}
     else:
         assert "domains" in reasons["suite"]
-        assert "numeric" in reasons["numeric"]
+        assert "more than 64 words" in reasons["wide"]
         assert "chunks" in reasons["chunks"]
     # the expansion runs all the same
     own = [t.initial_state for t in (sets["gripper"][1], sets["blocks"][0])]
@@ -438,7 +440,7 @@ def test_the_reasons_of_an_expansion_that_waits(sets, dev):  # noqa: F811
 
 def waiting_tables(sets):  # noqa: F811
     """Tables whose expansions wait on CUDA, each with rows and task ids: a suite of several domains, several instances
-    with conditional effects, numeric state rows."""
+    with conditional effects, numeric state rows wider than the numeric kernels hold."""
     suite = rl.TaskSuite([rl.TaskTable(sets["gripper"][:2]), rl.TaskTable(sets["blocks"][:2])])
     rows = np.zeros((4, suite.words), np.uint64)
     for r, t in enumerate((*sets["gripper"][:2], *sets["blocks"][:2])):
@@ -446,7 +448,7 @@ def waiting_tables(sets):  # noqa: F811
     yield suite, rows, np.arange(4, dtype=np.int32)
     adl = rl.TaskTable(sets["miconic-simpleadl"][:3])
     yield adl, *mixed_batch(adl, sets["miconic-simpleadl"][:3], per=2)
-    task = numeric_task()
+    task = numeric_levels_task.task(70)
     yield task, np.ascontiguousarray(np.asarray(task.encode([task.initial_state] * 2))), np.zeros(2, np.int32)
 
 
@@ -545,7 +547,9 @@ def test_a_trace_for_the_cpu_asks_no_device():
     asked = []
 
     class Asked:
-        def async_unsupported(self, rows, index, witness_pruning):
+        numeric_words = 0
+
+        def async_unsupported(self, rows, index, witness_pruning, words):
             asked.append(index)
             return "a reason"
 
@@ -554,10 +558,10 @@ def test_a_trace_for_the_cpu_asks_no_device():
     traced = []
 
     def trace(device):
-        jax.make_jaxpr(lambda *a: traced.append(_expand._waits(Asked(), len(states), a, device, False)))(x, i)
+        jax.make_jaxpr(lambda *a: traced.append(_expand._waits(Asked(), a, device, False)))(x, i)
         return traced.pop()
 
-    assert not _expand._waits(Asked(), len(states), (x, i), None, False) and not trace("cpu") and not asked
+    assert not _expand._waits(Asked(), (x, i), None, False) and not trace("cpu") and not asked
     assert trace(None) == ("cuda" in devices()) == bool(asked)
 
 

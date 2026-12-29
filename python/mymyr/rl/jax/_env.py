@@ -168,10 +168,8 @@ def key_seed(key: Any) -> Any:
     return jnp.stack([data[..., 1], data[..., 0]], axis=-1)
 
 
-def _jax_device(device: Any, numeric: bool) -> jax.Device:
+def _jax_device(device: Any) -> jax.Device:
     if device is None:
-        if numeric:
-            return jax.devices("cpu")[0]
         return jax.devices()[0]
     if isinstance(device, jax.Device):
         return device
@@ -182,11 +180,6 @@ def _jax_device(device: Any, numeric: bool) -> jax.Device:
         kind = {"cuda": "gpu"}.get(kind, kind)
         return jax.devices(kind)[int(index) if index else 0]
     raise TypeError(f"mymyr: device must be None, a jax.Device, 'cpu', 'cuda[:i]' or a CUDA index, not {device!r}")
-
-
-def _numeric(table: Any) -> bool:
-    numeric_words = getattr(table, "numeric_words", 0)
-    return bool(numeric_words)
 
 
 def _actions(action: Any, name: Optional[str] = None) -> Any:
@@ -272,8 +265,8 @@ class Env:
     ``env_ids`` entry and its draw counter only, not on the batch, the device or ``vmap``. Passing the same key to every
     step reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
 
-    ``device``: None (JAX's default device; the CPU for numeric tables), a ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or
-    a CUDA index; the arrays of a jitted rollout must live there. Numeric tables use the general expansion path on a CUDA device. ``path`` chooses the device path ('auto': the fast path where the table allows it; 'general': the
+    ``device``: None (JAX's default device), a ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or a CUDA index; the arrays
+    of a jitted rollout must live there. ``path`` chooses the device path ('auto': the fast path where the table allows it; 'general': the
     device expansion, which synchronizes on the successor count every step). ``labels=False`` skips the binding labels,
     and ``final=False`` of a step its final states.
 
@@ -352,9 +345,8 @@ class Env:
         costs: bool = False,
         actions: str = "index",
     ) -> None:
-        numeric = _numeric(table)
         self._sampler = _instance_sampler(sampler, _num_instances(table))
-        self.device: jax.Device = _jax_device(device, numeric)
+        self.device: jax.Device = _jax_device(device)
         on_gpu = self.device.platform in ("gpu", "cuda")
         index = getattr(self.device, "local_hardware_id", None)
         if index is None:

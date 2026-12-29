@@ -57,7 +57,7 @@ set_source_files_properties(src/runtime.cpp PROPERTIES COMPILE_DEFINITIONS
 # the environment step on the device (cuda/env.hpp, cuda/env_kernels.hpp)
 target_sources(mymyr_cuda PRIVATE src/env.cu src/env_state.cu src/env.cpp)
 # lifted action masks and label applicability on the device (cuda/masks.hpp, cuda/mask_kernels.hpp)
-target_sources(mymyr_cuda PRIVATE src/masks.cu src/masks.cpp)
+target_sources(mymyr_cuda PRIVATE src/masks.cu src/masks_numeric.cu src/masks.cpp)
 # novelty rewards, prefix masks and hindsight relabels on the device (cuda/rl_ops.hpp)
 target_sources(mymyr_cuda PRIVATE src/rl_ops.cu src/rl_match.cu)
 # batched grounded heuristics, device A* and GBFS (cuda/heuristics.hpp, cuda/astar.hpp, cuda/gbfs.hpp)
@@ -108,12 +108,13 @@ target_sources(mymyr_cuda PRIVATE src/suite.cu src/suite_expand.cpp)
 # device action costs (cuda/cost_program.hpp: programs over static functions, the state spaces and A*)
 target_sources(mymyr_cuda PRIVATE src/cost_program.cpp src/row_costs.cu src/row_costs.cpp)
 # Numeric programs use the CPU's operation order and rounding at every arithmetic instruction.
-target_sources(mymyr_cuda PRIVATE src/numeric.cu src/numeric_pad.cu src/goal_program.cpp)
+target_sources(mymyr_cuda PRIVATE src/numeric.cu src/numeric_multi.cu src/numeric_env.cu src/numeric_pad.cu src/goal_program.cpp)
 # goals of state rows, numeric constraints included (cuda/row_goals.hpp)
 target_sources(mymyr_cuda PRIVATE src/row_goals.cu src/row_goals.cpp)
 # the searches of a batch (cuda/batch_search.hpp), with the host engine's arithmetic in their keys and costs
 target_sources(mymyr_cuda PRIVATE src/batch_search.cu src/batch_search.cpp)
-set_source_files_properties(src/numeric.cu src/row_goals.cu src/batch_search.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
+set_source_files_properties(src/numeric.cu src/numeric_multi.cu src/numeric_env.cu src/masks_numeric.cu src/row_goals.cu src/batch_search.cu
+                            PROPERTIES COMPILE_OPTIONS "--fmad=false")
 # Most of what the encode kernels write is read by later kernels, not by the encoder: their global stores are
 # cache-streaming (evict-first), which leaves the L2 to the rows and to the kernels around an encode.
 set_source_files_properties(src/encoding.cu src/encoding_goal_nodes.cu src/encoding_previous.cu src/encoding_sets.cu src/encoding_previous_sets.cu src/encoding_links.cu src/encoding_horizon_nodes.cu ${_mymyr_encoding_sources} ${_mymyr_encoding_heavy_sources} PROPERTIES COMPILE_OPTIONS "-Xptxas=-dscm=cs")

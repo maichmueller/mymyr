@@ -48,6 +48,24 @@ the library as it is.
   alone and beside the relations, and [shared statics](encoding.md#shared-statics), with the arrays of the host and torch
   batches, so the observations of the JAX `Env` and `BatchSearch` and `encoding.wl` take them too. Actions are not
   encoded with the Simple graph on a device, in JAX as with torch.
+- Expansion of numeric tables on CUDA without a wait: [`rl.expand_into` with `status=`](rl.md#derived-words),
+  `mymyr.rl.jax.expand` and `expand_flat`, the searches of a batch and the lookaheads in torch and JAX, `capture`
+  included, and the observations of expansion actions with `obs_capacities`. A table of several numeric instances,
+  mixed widths included, expands in one batch. As over a classical table such a call returns no `total` and reports an
+  invalid row in the status instead of raising; a successor value that is not an int32 (i32 storage) sets status bits 1
+  and 2 (value 6), which the searches and lookaheads report as an `OverflowError` from `check()`. CPU-fallback schemas,
+  axioms with numeric comparisons, numeric rows of more than 64 words, numeric instances of more than 512 objects and
+  tables with an instance that has numeric conditions or effects and no numeric value still wait.
+- CUDA environments over numeric tables step without a wait (the torch `BatchedEnv`, the JAX `Env` and
+  `cuda::DeviceEnv`, of one or several instances): costs that depend on the state, goals with numeric conditions,
+  truncation, autoresets, visited tables, `step_path`, snapshots and observations included, and `capture` runs their
+  steps as one CUDA graph. A successor value that is not an int32 (i32 storage) is then reported by `check_errors()`.
+  The JAX `Env` of a numeric table takes JAX's default device, as that of a classical one, where it took the CPU.
+- The action masks `applicable_schemas`, `applicable_objects` and `is_applicable` run on CUDA over numeric tables, with
+  the numeric preconditions and the applicability rules of numeric effects of the host, without a wait in torch and JAX.
+  A successor value that is not an int32 sets status bit 128.
+- Label steps (`actions="label"`) of the torch `BatchedEnv` and the JAX `Env` run on CUDA over numeric tables, with the
+  results of the CPU environments, without a wait and in CUDA graphs.
 
 ### What is fixed
 
@@ -56,6 +74,10 @@ the library as it is.
 - `rl.jax.expand` and `expand_flat` take task ids in unsigned NumPy arrays, which raised an `OverflowError`.
 - A `BatchSearch` whose observations of shared statics do not fit `static_instances` or `static_args` names the capacity
   and the size it needs, on every backend.
+- On CUDA, expansions and environments of numeric tasks with more than 512 objects raised `cudaErrorInvalidValue`; such
+  instances run on the host.
+- After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
+  same task could raise it as well, return wrong values or lose successors.
 
 ## 0.5.0
 

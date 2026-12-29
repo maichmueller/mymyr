@@ -20,8 +20,6 @@ std::string task_why(const Task& task)
 {
     if (std::string why = ChunkGenerator::unsupported(task); !why.empty())
         return why;
-    if (task.numeric_slots())
-        return "numeric fluents (their numeric effect rules run on the host)";
     if (task.has_axioms())
         return "axioms (derived atoms are evaluated on the host)";
     for (const plan::Schema& ps : task.compiled().schemas)
@@ -29,8 +27,20 @@ std::string task_why(const Task& task)
         if (ps.arity > lifted::k_max_depth)
             return "a schema of " + std::to_string(ps.arity) + " parameters (the device masks take at most " +
                    std::to_string(lifted::k_max_depth) + ")";
-        if (ps.cost_decides)
+        if (ps.cost_decides && !task.numeric_slots())
             return "a total-cost effect that decides in the state whether its action applies (it runs on the host)";
+    }
+    if (const u32 slots = task.numeric_slots())
+    {
+        // the numeric kernels hold whole rows and run object bitsets of up to 8 words
+        if (lifted::wide_row(task.words() + slots))
+            return "numeric states of " + std::to_string(task.words() + slots) + " words (the numeric kernels take at most " +
+                   std::to_string(lifted::k_max_words) + ")";
+        if (task.compiled().ow > 8)
+            return "numeric values with more than 512 objects";
+        for (const bool witness : {true, false})
+            if (ChunkGenerator::place(task, witness).host_count)
+                return "a schema on the CPU fallback";
     }
     if (!rl::exports_mask_matchers(task))
         return "a device layout without mask matchers";
@@ -80,8 +90,10 @@ DeviceMasks::DeviceMasks(ContextPtr ctx, rl::TaskSuitePtr suite) : m_ctx(std::mo
         words[k] = task.words();
         slots[k] = task.atoms().fluent_slots();
         m_view_words = std::max<u64>(m_view_words, u64{views[k].view_rows} * views[k].ow);
-        if (std::find(m_ows.begin(), m_ows.end(), views[k].ow) == m_ows.end())
-            m_ows.push_back(views[k].ow);
+        std::vector<u32>& ows = task.numeric_slots() ? m_numeric_ows : m_ows;
+        if (std::find(ows.begin(), ows.end(), views[k].ow) == ows.end())
+            ows.push_back(views[k].ow);
+        m_applicable_views = m_applicable_views || (task.numeric_slots() && task.compiled().has_conditional_effects);
     }
     m_view0 = views.at(0);
     m_views = upload(m_ctx, views, s);
@@ -165,6 +177,9 @@ void DeviceMasks::schemas(const Batch& b, u8* out, u64* views, u32* status, cuda
     const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, device_views(), m_suite->size()};
     for (const u32 ow : m_ows)
         cuda::check(maskk::launch_schema_masks(r, {views, m_view_words}, ow, S, out, s), "launch_schema_masks");
+    for (const u32 ow : m_numeric_ows)
+        cuda::check(maskk::launch_numeric_schema_masks(r, {views, m_view_words}, ow, S, out, status, s),
+                    "launch_numeric_schema_masks");
 }
 
 void DeviceMasks::objects(const Batch& b, Schemas schema, const i32* prefix, u32 stride, u32 depth, u8* out,
@@ -188,14 +203,19 @@ void DeviceMasks::objects(const Batch& b, Schemas schema, const i32* prefix, u32
     const maskk::ObjectMasks m{{schema.schema, schema.value}, prefix, stride, depth, out, num_objects};
     for (const u32 ow : m_ows)
         cuda::check(maskk::launch_object_masks(r, {views, m_view_words}, ow, m, status, s), "launch_object_masks");
+    for (const u32 ow : m_numeric_ows)
+        cuda::check(maskk::launch_numeric_object_masks(r, {views, m_view_words}, ow, m, status, s),
+                    "launch_numeric_object_masks");
 }
 
-void DeviceMasks::applicable(const Batch& b, Schemas schema, const i32* binding, u32 width, u8* out, u32* status,
-                             cudaStream_t s) const
+void DeviceMasks::applicable(const Batch& b, Schemas schema, const i32* binding, u32 width, u8* out, u64* views,
+                             u32* status, cudaStream_t s) const
 {
     validate(*this, b, out, status, "is_applicable");
     if (b.rows && width && !binding)
         throw std::invalid_argument("mymyr: is_applicable: null binding");
+    if (b.rows && applicable_view_words() && !views)
+        throw std::invalid_argument("mymyr: is_applicable: null views scratch");
     DeviceGuard g(m_ctx->device());
     use(s);
     cuda::check(cudaMemsetAsync(status, 0, sizeof(u32), s), "cudaMemsetAsync");
@@ -205,9 +225,16 @@ void DeviceMasks::applicable(const Batch& b, Schemas schema, const i32* binding,
     const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, device_views(), m_suite->size()};
     cuda::check(maskk::launch_applicable(r, {schema.schema, schema.value}, binding, width, out, status, s),
                 "launch_applicable");
+    if (m_applicable_views)
+        views_of(b, views, s);
+    for (const u32 ow : m_numeric_ows)
+        cuda::check(maskk::launch_numeric_applicable(r, {m_applicable_views ? views : nullptr, m_view_words}, ow,
+                                                     {schema.schema, schema.value}, binding, width, out, status, s),
+                    "launch_numeric_applicable");
 }
 
-void DeviceMasks::any(const Batch& b, const u8* skip, u32* out, u64 out_stride, u64* views, cudaStream_t s) const
+void DeviceMasks::any(const Batch& b, const u8* skip, u32* out, u64 out_stride, u64* views, cudaStream_t s,
+                      u32* error) const
 {
     if (b.rows == 0)
         return;
@@ -221,5 +248,8 @@ void DeviceMasks::any(const Batch& b, const u8* skip, u32* out, u64 out_stride, 
     for (const u32 ow : m_ows)
         cuda::check(maskk::launch_any(r, {views, m_view_words}, ow, m_suite->max_schemas(), skip, out, out_stride, s),
                     "launch_any");
+    for (const u32 ow : m_numeric_ows)
+        cuda::check(maskk::launch_numeric_any(r, {views, m_view_words}, ow, skip, out, out_stride, error, s),
+                    "launch_numeric_any");
 }
 }  // namespace mymyr::cuda

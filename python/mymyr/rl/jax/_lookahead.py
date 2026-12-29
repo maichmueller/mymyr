@@ -103,7 +103,8 @@ class IwTrees:
                      for x in (self._array("goal_pos"), self._array("goal_neg")))
 
     def check(self) -> None:
-        """ValueError for the first tree with status ``FAILED``, saying why (on a device: a wait)."""
+        """ValueError for the first tree with status ``FAILED``, saying why (on a device: a wait); OverflowError if a
+        numeric value of a successor was not an int32."""
         status, reason = self.status, self._array("control")[:, base._REASON]
         if _traced(status):
             raise _error("check() reads the trees on the host; call it outside of traced functions")
@@ -113,6 +114,8 @@ class IwTrees:
         failed = np.flatnonzero(status == BatchSearchResult.FAILED)
         if len(failed):
             i = int(failed[0])
+            if int(reason[i]) == base._NOT_INT32:
+                raise OverflowError(base._NOT_INT32_MESSAGE)
             raise _error(f"search {int(search[i])}: "
                          f"{base.failure(int(reason[i]), self._look.successors, self._look.max_nodes)}")
 

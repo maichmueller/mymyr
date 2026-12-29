@@ -17,10 +17,13 @@
 //   - Multi: one pass of the multi-instance kernels over the mixed batch (each thread resolves its row's instance;
 //     launches per object-bitset width group, concurrently on the expander's auxiliary streams, and row-width bucket,
 //     set_launch; rows grouped by instance), when every
-//     instance runs completely on the multi-instance kernels (no numeric fluents, CPU-fallback schema or conditional
-//     effects, and axioms only within the device's evaluator: detail::multi_unsupported). With axioms, the parents' and
-//     the successors' derived atoms are closed on the device (the evaluator of the device environment and encoder);
-//     the successors' goal flags read their derived words;
+//     instance runs completely on the multi-instance kernels (no CPU-fallback schema, no conditional effects in a
+//     classical table, and axioms only within the device's evaluator: detail::multi_unsupported). With axioms, the
+//     parents' and the successors' derived atoms are closed on the device (the evaluator of the device environment and
+//     encoder); the successors' goal flags read their derived words. A numeric table runs the numeric kernels in this
+//     mode (numeric_kernels.hpp; mixed widths included): the rows are converted to [atom words | one double per slot of
+//     the widest instance], each by its instance's slots, and the successors converted back. An instance with numeric
+//     conditions or effects and no slot is beyond the device's kernels (ChunkGenerator::unsupported);
 //   - PerInstance: otherwise each instance's rows are gathered and expanded apart by the single-instance path (below),
 //     and the results are scattered back into batch order (one synchronization per instance in count() and write()).
 // A table of one instance (Single) runs the single-instance path: the task's kernels, conditional effects and axioms on
@@ -29,8 +32,8 @@
 // beyond the kernels. An instance the kernels cannot run at all (ChunkGenerator::unsupported: more than 2048 objects,
 // numeric states wider than 64 words) is expanded on the host (Host; in a table of several instances, a part of
 // PerInstance): its rows are copied down, rl::expand runs on the host's threads and the results are copied up (count()
-// and write() synchronize). So are a numeric instance's batches whose rows (the batch's atom words and the numeric
-// slots) are wider than 64 words.
+// and write() synchronize). So are the batches of numeric tables whose rows (the batch's atom words and the numeric
+// slots of the widest instance) are wider than 64 words.
 //
 // Optional succ_hash/noop destinations digest the actual successor while it is built, including when succ is null.
 // Hashes equal State::hash(), with public packed numeric words; noop compares fluent and numeric bits. With
@@ -51,6 +54,8 @@
 // (the total and the validation), write() once more (words_needed; lazy slots may add one round per chunk), pad() once
 // (overflow). expand_async() synchronizes nothing: into destinations of a fixed capacity, it leaves the total, the
 // overflow and the validation on the device (Single and Multi batches of one chunk whose work stays on the device).
+// A successor value of a numeric table that is not an int32 (i32 storage) is found by count() (std::overflow_error) or
+// reported in expand_async()'s status word.
 //
 // One DeviceExpander serves one thread at a time; its scratch is reused across calls.
 
@@ -131,24 +136,29 @@ public:
     /// the caller zeroes their derived rows first, as SuiteExpander does.
     void write(rl::Expansion& out, const RowMap& map);
 
-    /// Why expand_async() of a batch of `rows` rows would need the host (empty: it does not): an instance the kernels
-    /// cannot run, instances expanded apart (PerInstance), numeric rows, CPU-fallback schemas or axioms on the CPU, or
-    /// more rows than one chunk of views holds.
-    [[nodiscard]] std::string async_unsupported(u64 rows, const rl::ExpandOptions& options = {}) const;
+    /// Why expand_async() of a batch of `rows` rows of `words` atom words (0: the table's) would need the host (empty:
+    /// it does not): an instance the kernels cannot run, instances expanded apart (PerInstance; both with the instance's
+    /// ChunkGenerator::unsupported text or what else detail::multi_unsupported names), numeric rows wider
+    /// than the numeric kernels hold, CPU-fallback schemas, axioms on the CPU or atoms without a slot (atoms='lazy'),
+    /// or more rows than one chunk of views holds.
+    [[nodiscard]] std::string async_unsupported(u64 rows, const rl::ExpandOptions& options = {}, u32 words = 0) const;
     /// The expansion of a batch into destinations of a fixed capacity, without waiting for the device: count() and
     /// write() in stream order, with what they read back kept on the device. out.offsets is required and gets the true
     /// counts while the total is at most 2^31 - 1 (offsets[rows] is the total, even past the capacity); above that,
     /// the offsets leave the range of i32: read as uint32 words they still do not decrease and are exact below 2^32 - 1,
-    /// where they saturate, and status bit 0 reports the overflow. Rows past the capacity are not written.
+    /// where they saturate, and status bit 0 reports the overflow. Rows past the capacity are not written, and on an
+    /// overflow the rows of the (parent, schema) that crosses the capacity are unspecified.
     /// *status (a device u32, required) gets bit 0 when the successors exceed the capacity, bit 1 when the batch is
     /// invalid (a task id outside the table, a row with bits its instance has no slot for, a successor wider than
-    /// out.words); an invalid batch writes no successor or label. Once the running total saturates at UINT32_MAX,
-    /// successor widths past it are not counted: bit 1's width check is exact only while the batch fits; bit 0 is
-    /// always exact. Successor rows past the total are zero, and goal flags and derived words cover every row below
-    /// the capacity (past the total: those of zero rows in Single mode, zero in Multi mode). out.total, out.generated and out.words_needed are not set,
-    /// and a later write() needs a count() first. With rows_dev (device u32), only min(*rows_dev, in.rows) rows are
-    /// present; padding contributes neither successors nor validation errors, and its offsets equal the live total.
-    /// Needs async_unsupported() empty (std::invalid_argument otherwise).
+    /// out.words); an invalid batch writes no successor or label. Bit 2 (value 4), set with bit 1: a successor's
+    /// numeric value is not an int32 (i32 storage), which makes the batch invalid (count() throws
+    /// std::overflow_error). Once the running total saturates at UINT32_MAX, successor widths past it are not counted:
+    /// bit 1's width check is exact only while the batch fits; bit 0 is always exact. Successor rows past the total
+    /// are zero, and goal flags and derived words cover every row below the capacity (past the total: those of zero
+    /// rows in Single mode, zero in Multi mode). out.total, out.generated and out.words_needed are not set, and a
+    /// later write() needs a count() first. With rows_dev (device u32), only min(*rows_dev, in.rows) rows are present;
+    /// padding contributes neither successors nor validation errors, and its offsets equal the live total. Needs
+    /// async_unsupported() empty (std::invalid_argument otherwise).
     void expand_async(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, u32* status,
                       const rl::ExpandOptions& options = {}, const u32* rows_dev = nullptr);
 

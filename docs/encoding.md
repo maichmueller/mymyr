@@ -1717,14 +1717,13 @@ named as here, and `device_sizes` has the numeric count as its seventh word.
 The action rows of a numeric table (`actions=True`, or the labels of an expansion) are encoded on the device and in JAX
 as they are on the CPU, exact and with capacities: the rows of the states and the states after the actions (`succ`, read
 by a definition through `spec.actions.after`) have their numeric words, and the actions are over atoms, so that the
-numeric values and the action rows of a batch come from the same rows. The expansion of numeric rows waits for the host
-(`rl.jax.expand_unsupported` says why), so that a call with capacities that has to expand the rows itself is refused on
-CUDA, and so is `actions=True` in a captured graph: expand the rows first and pass the labels (`actions=rl.expand(...)`
-or the rows of `rl.jax.expand_flat`), which a captured call and the JAX encoder under `jax.jit` take. The derived atoms
+numeric values and the action rows of a batch come from the same rows. A call with capacities expands the rows itself
+without waiting, also in a captured graph. A successor value that is not an int32 (i32 storage) raises `OverflowError`
+in an exact call; a capacity call on a device reports it as an invalid input (status 6 of `batch.action_rows`). The
+derived atoms
 of the states after the actions are evaluated on the device where no axiom of the table reads a numeric value; where one
 does, the call asks for the derived words of the expansion (`rl.expand(..., derived=True)`). An environment with
-`obs_actions=True` over a numeric table observes the actions of its states, in torch without `obs_capacities` (its
-observation then expands the states itself) and in JAX with or without.
+`obs_actions=True` over a numeric table observes the actions of its states, with or without `obs_capacities`.
 
 ## Shared statics
 
@@ -2704,7 +2703,7 @@ assert not fixed.sizes["overflow"]                       # explicitly reads devi
 | Numeric relations and values | Yes | Yes; `numeric_dtype='float64'` needs `jax_enable_x64` |
 | Simple alone or beside relations | Yes, without actions; refused with numeric relations (`include_numeric=False` encodes it) | Yes; refused as on the device |
 | Shared static blocks | Yes, including streams and collation | Yes |
-| Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output (none with [the Simple graph](#the-simple-graph)); on numeric tables `actions=True` waits for the host and takes no capacities; the rows of an expansion also in device row streams | Yes, for the same tables |
+| Supplied action labels, `actions=True`, `batch.action_rows` and action targets | Yes, relational output (none with [the Simple graph](#the-simple-graph)); the rows of an expansion also in device row streams | Yes, for the same tables |
 | Horizons, rooted horizons, transitions | Yes, classical relational output | Yes, as the [definitions](#rows-that-refer-to-each-other) of their options over padded trees; predicate virtual nodes and `repeated_literals` other than `"every"` with subgoal levels refused |
 | HGraph view | Relation-major batches, created outside capture | View a host or torch batch |
 | Relation definitions (`spec=`), their inputs (`inputs=`) and relation / collection views | Yes: exact, capacity and captured calls, the op `mymyr::encode_flat_v2`, collation with their collections, and device row streams (`input_shapes=`) | Yes, through `mymyr_encode_flat_v2` |

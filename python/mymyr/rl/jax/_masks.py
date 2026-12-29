@@ -80,7 +80,8 @@ def _mask_call(native: Any, kind: int, depth: int, columns: int) -> Callable[...
         return out[0], out[1]
 
     def run(*arrays: Any) -> tuple[Any, Any]:
-        scratch = 0 if kind == _APPLICABLE or native.host or not _ffi.on_cuda() else native.view_words
+        words = native.applicable_view_words if kind == _APPLICABLE else native.view_words
+        scratch = 0 if native.host or not _ffi.on_cuda() else words
         if not scratch:
             return call(0, *arrays)
         return jax.lax.platform_dependent(*arrays, cpu=functools.partial(call, 0),
@@ -132,10 +133,12 @@ def applicable_schemas(table: Any, states: Any, task_ids: Optional[Any] = None) 
     Under ``jit``, ``vmap`` and ``scan`` too. On a CUDA device the call waits for nothing and compiles into command
     buffers: instead of raising, inputs that the host functions refuse set bits of ``status`` (1: a task id outside the
     table; 2: a row sets atom slots its instance does not have; 4: rows with fewer atom words than an instance's; 8:
-    ``depth`` not below a selected schema's arity; 16: a binding narrower than a selected schema's arity), and the mask
-    rows they concern are unspecified. The kernels run tables without numeric fluents and axioms whose schemas have at
-    most 16 parameters; over other tables the rows are copied to the host and computed there, which waits and raises.
-    On the CPU these are the host functions (status 0)."""
+    ``depth`` not below a selected schema's arity; 16: a binding narrower than a selected schema's arity; 128: an
+    applicable action's successor has a numeric value that is not an int32, i32 storage), and the mask rows they concern
+    are unspecified. The kernels run tables without axioms whose schemas have at most 16 parameters and, over numeric
+    tables, states of at most 64 words, at most 512 objects and no schema on the CPU fallback; over other tables the
+    rows are copied to the host and computed there, which waits and raises. On the CPU these are the host functions
+    (status 0)."""
     masks = _masks_of(table)
     states, ids = _rows_of("applicable_schemas", masks, states, task_ids)
     rows, columns = states.shape[0], masks.native.num_schemas

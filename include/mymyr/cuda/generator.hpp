@@ -121,8 +121,8 @@ public:
     ~ChunkGenerator();
 
     /// Empty if the device can run the task (with CPU fallback for some schemas), otherwise the reason: object
-    /// bitsets wider than lifted::k_max_ow words, numeric conditions or effects without numeric state values, or
-    /// numeric states wider than lifted::k_max_words words.
+    /// bitsets wider than lifted::k_max_ow words (than 8 with numeric state values), numeric conditions or effects
+    /// without numeric state values, or numeric states wider than lifted::k_max_words words.
     [[nodiscard]] static std::string unsupported(const Task& task);
     /// The device searches' support check: classical rows have runtime width; numeric rows retain unsupported()'s
     /// whole-row limit.
@@ -206,12 +206,16 @@ public:
     /// u32s.
     void count_goal_states(u32* out);
     /// Counts and scans: seg_offsets() [rows * S + 1] holds every (state, schema) segment's first row; the last entry
-    /// is the chunk's total.
-    void count();
+    /// is the chunk's total. A successor value that is not an int32 (i32 storage) throws std::overflow_error, which
+    /// takes a wait for the device; numeric_errors = false leaves the flag on the device (numeric_error()).
+    void count(bool numeric_errors = true);
     /// count() in two steps (begin_device() above): the device schemas' counts, then the host work's counts
     /// and the scan.
     void count_device();
-    void count_host();
+    void count_host(bool numeric_errors = true);
+    /// Numeric tasks, after count(): the device word that is nonzero when a successor value is not an int32 (null for
+    /// other tasks).
+    [[nodiscard]] const u32* numeric_error() const noexcept { return static_cast<const u32*>(m_numeric_error.data()); }
     [[nodiscard]] const u32* seg_offsets() const noexcept { return static_cast<const u32*>(m_offsets.data()); }
     /// Writes the rows [labels.first, labels.capacity) at their index minus labels.first: labels (the arrays that are
     /// set) and successor rows into `words` (out_words wide; null: none), the device schemas' by the kernels, the
@@ -261,10 +265,15 @@ public:
     // ------------------------------------------------------------------------------------------ capture
     /// Whether a chunk's launches (begin() .. write()) can be captured into a CUDA graph: no host work and no
     /// synchronization inside (the CPU fallback, host axioms and derived atoms under lazy slots have them).
-    /// Numeric tasks check overflow synchronously and cannot be captured.
+    /// Numeric tasks cannot: count() reads their int32 errors back (async_capable() for a caller that leaves them).
     [[nodiscard]] bool capturable(bool witness) const noexcept
     {
-        return !m_task->numeric_slots() && !needs_host(witness) && !(m_device_axioms && m_task->has_axioms() && m_missing_words);
+        return !m_task->numeric_slots() && async_capable(witness);
+    }
+    /// capturable() for a caller that counts with numeric_errors = false and reads numeric_error() on the device.
+    [[nodiscard]] bool async_capable(bool witness) const noexcept
+    {
+        return !needs_host(witness) && !(m_device_axioms && m_task->has_axioms() && m_missing_words);
     }
     /// Sizes the scratch for chunks of up to `rows` parents and refreshes the upload, so that begin() .. write() of
     /// such a chunk allocate nothing (a capture must not).

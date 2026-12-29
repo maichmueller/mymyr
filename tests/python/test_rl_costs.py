@@ -61,7 +61,9 @@ LAKES = {  # name: (effects of go, effects of dry, metric)
     "fluent": ("(increase (total-cost) (+ (height ?a) (* 0.7 (load))))", "(increase (load) 1)"),
     "metric": ("", "(increase (load) (+ 0.3 (height ?a)))", "(:metric minimize (+ (* 0.1 (load)) (level)))"),
 }
-GENERAL = ("conditional", "fluent", "metric")  # their costs depend on the state: the general path
+GENERAL = ("conditional",)  # classical tables whose costs depend on the state: the general path
+HOST_ONLY = ("conditional",)  # what the device's label step refuses
+ON_HOST = ("conditional", "fluent", "metric")  # state-dependent costs: rl.action_costs of device rows waits
 
 
 @functools.cache
@@ -132,7 +134,7 @@ def test_steps_cost_what_the_searches_count(name, backend, autoreset):
     """Random walks, some of their actions invalid: a step costs what its transition costs in the state space of the
     instance it was made in, to the bit, and 0 without a move; an episode's cost is the sum of its steps' costs, and
     does not grow after its end."""
-    if backend == "label-cuda" and name in GENERAL:
+    if backend == "label-cuda" and name in HOST_ONLY:
         pytest.skip("label mode on a device takes no conditional or numeric effects")
     table, n = TABLES[name](), 32
     env = open_env(backend, table, n, max_steps=12, costs=True, autoreset=autoreset)

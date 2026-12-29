@@ -9,6 +9,7 @@ import pytest
 from mymyr import encoding, rl
 from conftest import ROOT, no_host_waits
 from test_rl_batch_search_jax import DEVICES, device_of, halves
+from test_rl_batch_search import past_int32
 from test_rl_lookahead import load, mymyr, starts_of
 from test_rl_lookahead_torch import TASKS, rows_of
 
@@ -85,6 +86,16 @@ def test_tree_inputs_encode_like_the_horizons(device, mode):
     assert small["nodes"]["state"].shape == (4, 8, 2 * table.words) and small["edges"]["src"].shape == (4, 7)
 
 
+@pytest.mark.parametrize("jitted", [False, True])
+def test_a_value_past_int32_fails_the_lookahead(jitted):
+    device = device_of("cuda")
+    look = rj.IwLookahead(rl.as_table(past_int32()), searches=3, max_nodes=10, device=device)
+    trees = (jax.jit(look.__call__) if jitted else look)()
+    assert np.all(np.asarray(trees.status) == rl.BatchSearchResult.FAILED)
+    with pytest.raises(OverflowError, match="not an int32"):
+        trees.check()
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_suites_goals_numeric_tables_and_invalid_starts(device):
     device = device_of(device)
@@ -129,10 +140,20 @@ def test_suites_goals_numeric_tables_and_invalid_starts(device):
     table = rl.as_table(task)
     starts = rows_of(table, starts_of(task, seed=9))
     want = rl.IwLookahead(table, searches=4, max_nodes=100)(starts)
-    got = rj.IwLookahead(table, searches=4, max_nodes=100, device=device)(starts)
+    look = rj.IwLookahead(table, searches=4, max_nodes=100, device=device)
+    got = look(starts)
     equal_trees(got, want)
     with pytest.raises(ValueError, match="numeric state rows"):
         got.tree()
+    # a jitted lookahead over a numeric table waits for nothing
+    other = rows_of(table, starts_of(task, seed=12))
+    run = jax.jit(look.__call__)
+    run(jax.device_put(halves(starts), device))
+    jax.block_until_ready(run(jax.device_put(halves(starts), device)).count)
+    given = jax.device_put(halves(other), device)
+    with no_host_waits(device.platform == "gpu"):
+        got = run(given)
+    equal_trees(got, rl.IwLookahead(table, searches=4, max_nodes=100)(other))
 
 
 @pytest.mark.parametrize("device", DEVICES)

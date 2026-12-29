@@ -197,6 +197,10 @@ std::string ChunkGenerator::unsupported(const Task& task)
     if (C.ow > lifted::k_max_ow)
         return "object bitsets of " + std::to_string(C.ow) + " words (the device kernels take at most " +
                std::to_string(lifted::k_max_ow) + ", i.e. " + std::to_string(64 * lifted::k_max_ow) + " objects)";
+    // the numeric kernels are built for object bitsets of up to 8 words
+    if (task.numeric_slots() && C.ow > 8)
+        return "numeric states over object bitsets of " + std::to_string(C.ow) +
+               " words (the numeric kernels take at most 8, i.e. 512 objects)";
     // the numeric kernels hold whole rows
     if (task.numeric_slots() &&
         (lifted::wide_row(task.numeric_slots()) ||
@@ -749,10 +753,10 @@ void ChunkGenerator::count_goal_states(u32* out)
         check(lifted::launch_count_goal_states(m_view, m_parents, out, m_s), "launch_count_goal_states");
 }
 
-void ChunkGenerator::count()
+void ChunkGenerator::count(bool numeric_errors)
 {
     count_device();
-    count_host();
+    count_host(numeric_errors);
 }
 
 void ChunkGenerator::count_device()
@@ -791,11 +795,11 @@ void ChunkGenerator::count_device()
                 check(lifted::launch_count(m_view, m_parents, views, set, counts, m_s), "launch_count");
 }
 
-void ChunkGenerator::count_host()
+void ChunkGenerator::count_host(bool numeric_errors)
 {
     if (m_host_pending)
         throw std::logic_error("mymyr: ChunkGenerator::count_host: the chunk's host work has not run (host_work)");
-    if (m_task->numeric_slots())
+    if (numeric_errors && m_task->numeric_slots())
     {
         u32 error = 0;
         const HostWait wait("the errors of numeric effects");
@@ -986,6 +990,8 @@ void ChunkGenerator::prepare(u32 rows)
     (void)m_scan.ensure(m_ctx, lifted::scan_temp_bytes(n), m_s);
     if (m_device_axioms && m_task->has_axioms())
         (void)m_dev_derived.ensure(m_ctx, r * std::max<u32>(1, bits::words_for(m_view.derived_slots)) * sizeof(u64), m_s);
+    if (m_task->numeric_slots())
+        (void)m_numeric_error.ensure(m_ctx, sizeof(u32), m_s);
     if (const u32 most = std::max(m_place[0].deep_count, m_place[1].deep_count); most > 0)
         (void)m_deep_work.ensure(m_ctx, lifted::deep_work_words(r * most) * sizeof(u32), m_s);
 }
@@ -1005,7 +1011,7 @@ u64 ChunkGenerator::capture_key() const noexcept
     u64 h = 0x9E3779B97F4A7C15ull ^ m_uploads ^ (u64{m_deep_budget} << 32);
     const void* const addresses[] = {m_views.data(),   m_counts.data(),      m_offsets.data(),     m_scan.data(),
                                      m_dev_derived.data(), m_missing.data(), m_schema_sets.data(), m_axiom_reads.data(),
-                                     m_put_mask.data(), m_deep_work.data(), m_dt.get()};
+                                     m_put_mask.data(), m_deep_work.data(), m_dt.get(), m_numeric_error.data()};
     for (const void* p : addresses)
     {
         h ^= reinterpret_cast<std::uintptr_t>(p) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);

@@ -328,7 +328,7 @@ TOGGLES = """(define (domain toggles) (:requirements :strips :negative-precondit
  (:action down :parameters () :precondition (p) :effect (not (p)))
  (:action finish :parameters () :precondition (p) :effect (q)))"""
 TOGGLES_PROBLEMS = ["(:init) (:goal (q))", "(:init (q)) (:goal (q))", "(:init (p)) (:goal (and (q) (not (p))))"]
-# a derived goal (the device closes the axiom on the fast path) and numeric goals (the general path): without goal masks
+# a derived goal (the device closes the axiom on the fast path) and numeric goals: without goal masks
 RELAY = """(define (domain relay) (:requirements :strips :derived-predicates)
  (:predicates (at ?x) (link ?x ?y) (exit ?x) (out ?x) (alive))
  (:derived (out ?x) (and (at ?x) (exit ?x)))
@@ -348,7 +348,7 @@ LEVEL_PROBLEMS = [
     "(:init (alive) (= (level) 0)) (:goal (>= (level) 2))",
     "(:init (= (level) 1)) (:goal (>= (level) 3))",
 ]
-FAST_KINDS = ("corridor", "toggles", "suite", "derived")
+FAST_KINDS = ("corridor", "toggles", "suite", "derived", "numeric")
 MASK_KINDS = ("corridor", "toggles", "suite")  # goals of fluent atoms, which per-env goal masks carry
 CONFIG = dict(max_steps=5, step_reward=-1.0, goal_reward=5.0, dead_end_reward=-2.0)
 DEAD_ENDS = [("no_successors", True), ("no_successors", False), ("none", True)]
@@ -401,8 +401,8 @@ def absorbing_rollout(env, steps, autoreset):
 @pytest.mark.parametrize("autoreset", [False, True])
 def test_device_absorbing_rollout_equals_host(absorbing_tables, dead_end, terminal, autoreset):
     """Solved and dead-end rows on the device, general and fast path (both bucket launches), tables and a suite, with
-    and without per-env goals, derived and numeric goals on the general path: absorbing steps, solved resets, sampled
-    partial resets and autoresets, and the goal query equal the host environment's."""
+    and without per-env goals, and with derived and numeric goals: absorbing steps, solved resets, sampled partial resets
+    and autoresets, and the goal query equal the host environment's."""
     from test_rl_table import gpu_device
 
     dev = gpu_device()
@@ -467,7 +467,7 @@ def test_captured_sampled_rollout_equals_host(absorbing_tables):
 @pytest.mark.parametrize("autoreset", [False, True])
 def test_jax_device_absorbing_scan_equals_cpu(absorbing_tables, dead_end, terminal, autoreset):
     """A jitted scan over solved and dead-end rows (given and random actions, sampled resets) on the GPU, general and
-    fast path (numeric goals: the general path), equals the same scan on the CPU."""
+    fast path, equals the same scan on the CPU."""
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
 

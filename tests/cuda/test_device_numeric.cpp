@@ -16,6 +16,7 @@
 #include "env_harness.hpp"
 #include "mymyr/cuda/multi_iw.hpp"
 #include "mymyr/cuda/numeric.hpp"
+#include "mymyr/cuda/waits.hpp"
 #include "mymyr/frontend/domain.hpp"
 #include "mymyr/rl/task_arrays.hpp"
 #include "mymyr/search/brfs.hpp"
@@ -196,11 +197,13 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
             if (custom && !table->instance(0).goal_undecided.empty()) continue;  // no goal masks
             rl::EnvConfig cfg; cfg.autoreset = autoreset; cfg.max_steps = {7}; cfg.seed = 17;
             cfg.costs = test::has_step_costs(rl::TaskSuite::of(table));
-            cuda::DeviceEnv device(ctx, table, cfg);
-            if (task->numeric_slots())
+            const bool fast = cuda::DeviceEnv::fast_unsupported(*rl::TaskSuite::of(table), cfg).empty();
+            for (const auto path : {cuda::DeviceEnv::Path::Auto, cuda::DeviceEnv::Path::General})
             {
-                EXPECT_FALSE(device.fast());
-            }
+            if (path == cuda::DeviceEnv::Path::General && !fast) continue;  // (auto is the general path)
+            SCOPED_TRACE(path == cuda::DeviceEnv::Path::Auto ? "auto" : "general");
+            cuda::DeviceEnv device(ctx, table, cfg, path);
+            EXPECT_EQ(device.fast(), path == cuda::DeviceEnv::Path::Auto && fast);
             rl::HostEnv host(table, cfg);
             const std::vector<i32> ids(4, 0);
             test::HostEnvs h(*table, ids, custom, cfg.costs);
@@ -225,6 +228,7 @@ void compare_env_and_rollouts(const cuda::ContextPtr& ctx, const TaskPtr& task)
                 test::expect_equal(d.snapshot(), h.v, step);
             }
             EXPECT_NO_THROW(device.check_errors());
+            }
         }
     for (u32 next : {3u, ~u32{0}})
     {
@@ -404,7 +408,11 @@ TEST_P(DeviceNumeric, EnvAndRolloutsEqualCpu)
     for (const auto storage : {TaskOptions::NumericStorageMode::Auto, TaskOptions::NumericStorageMode::F64})
     {
         TaskOptions options; options.numeric_storage = storage;
-        compare_env_and_rollouts(ctx, task_of(GetParam(), options));
+        const auto task = task_of(GetParam(), options);
+        // the fast path, but for schemas on the CPU fallback and axioms with numeric comparisons
+        const bool general = GetParam() == "cs-block-grouping" || GetParam() == "m-refuel-adl";
+        EXPECT_EQ(cuda::DeviceEnv::fast_unsupported(*rl::TaskTable::single(task), {}).empty(), !general);
+        compare_env_and_rollouts(ctx, task);
     }
 }
 
@@ -842,6 +850,85 @@ void mixed_expand(const cuda::ContextPtr& ctx, const rl::TaskSuitePtr& suite, co
     }
 }
 }  // namespace
+
+// The environment over numeric tables against rl::HostEnv: several instances of one domain (their numbers of objects and
+// so of numeric values differ) and one instance, in a canonical and a matcher order, with and without witness pruning;
+// costs that depend on the state, goals, truncation and autoresets into other instances occur.
+TEST(DeviceNumericRules, EnvStepsOfNumericTablesEqualHost)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    for (const auto storage : {TaskOptions::NumericStorageMode::I32, TaskOptions::NumericStorageMode::F64})
+    {
+        const std::vector<rl::TaskTablePtr> tables{
+            rl::TaskTable::create({instance(2, storage, TaskOptions::Atoms::Dense),
+                                   instance(5, storage, TaskOptions::Atoms::Dense),
+                                   instance(3, storage, TaskOptions::Atoms::Dense)}),
+            rl::TaskTable::single(instance(4, storage, TaskOptions::Atoms::Dense))};
+        for (const auto& table : tables)
+            for (u32 variant = 0; variant < 4; ++variant)
+            {
+                SCOPED_TRACE(std::to_string(table->size()) + " instances, variant " + std::to_string(variant));
+                rl::EnvConfig cfg;
+                cfg.seed = 31 + variant;
+                cfg.max_steps = {9};
+                cfg.costs = true;
+                cfg.canonical_order = (variant & 1) == 0;
+                cfg.witness_pruning = (variant & 2) != 0;
+                cuda::DeviceEnv device(ctx, table, cfg);
+                ASSERT_TRUE(device.fast()) << cuda::DeviceEnv::fast_unsupported(*rl::TaskSuite::of(table), cfg);
+                EXPECT_EQ(device.capture_unsupported(), "");
+                rl::HostEnv host(table, cfg);
+                std::vector<i32> ids(384);
+                for (u32 i = 0; i < ids.size(); ++i)
+                    ids[i] = static_cast<i32>(i % table->size());
+                test::HostEnvs h(*table, ids, false, true);
+                test::DeviceEnvs d(ctx, device, ids, false);
+                host.reset(h.b, nullptr, h.v.count.data());
+                device.reset(d.b, nullptr, static_cast<i32*>(d.count.data()));
+                u64 goals = 0, truncated = 0, invalid = 0;
+                std::vector<i32> next(ids.size());
+                for (int step = 0; step < 24; ++step)
+                {
+                    const i32* host_next = nullptr;
+                    const i32* device_next = nullptr;
+                    if (step % 5 == 4)
+                    {
+                        for (u32 i = 0; i < next.size(); ++i)
+                            next[i] = static_cast<i32>((i + static_cast<u32>(step)) % table->size());
+                        test::upload(d.next.data(), next, d.s);
+                        host_next = next.data();
+                        device_next = static_cast<const i32*>(d.next.data());
+                    }
+                    if (step % 2)
+                    {
+                        const auto actions = test::actions(h.v.count, step);
+                        test::upload(d.action.data(), actions, d.s);
+                        host.step(h.b, h.out, rl::Actions{actions.data(), nullptr}, host_next);
+                        device.step(d.b, d.out, rl::Actions{static_cast<const i64*>(d.action.data()), nullptr}, device_next);
+                    }
+                    else
+                    {
+                        host.step(h.b, h.out, rl::Actions{}, host_next);
+                        device.step(d.b, d.out, rl::Actions{}, device_next);
+                    }
+                    test::expect_equal(d.snapshot(), h.v, step);
+                    if (::testing::Test::HasFatalFailure())
+                        return;
+                    for (u32 i = 0; i < ids.size(); ++i)
+                    {
+                        goals += h.v.goal[i];
+                        truncated += h.v.truncated[i];
+                        invalid += h.v.invalid[i];
+                    }
+                }
+                EXPECT_NO_THROW(device.check_errors());
+                EXPECT_GT(goals, 0u);
+                EXPECT_GT(truncated, 0u);
+                EXPECT_GT(invalid, 0u);
+            }
+    }
+}
 
 TEST(DeviceNumericRules, MixedTablesAndSuitesPreserveInstanceEncodings)
 {
@@ -1334,4 +1421,464 @@ TEST(DeviceExpandDerived, NumericTasksWithAxiomsEqualHost)
             EXPECT_EQ(cuda::ChunkGenerator(ctx, task).device_axioms(), !numeric_axiom);
             expect_derived_equal_host(ctx, task, walks(*task, 6));
         }
+}
+
+// ------------------------------------------------------------------------------------------------ asynchronous
+
+namespace
+{
+/// The rows [N, W + NN] of walks of every instance of a table, the instances interleaved, and their task ids.
+struct Batch
+{
+    std::vector<u64> rows;
+    std::vector<i32> ids;
+};
+
+Batch table_walks(const rl::TaskTable& table, u32 steps)
+{
+    const u32 W = table.words(), RW = W + table.numeric_words();
+    std::vector<std::vector<State>> walked;
+    for (u32 i = 0; i < table.size(); ++i)
+        walked.push_back(walks(*table.task(i), steps));
+    Batch b;
+    for (u32 k = 0; k < steps; ++k)
+        for (u32 i = 0; i < table.size(); ++i)
+        {
+            const State& state = walked[(i + 1) % table.size()][k];
+            const u32 g = (i + 1) % table.size();
+            b.rows.resize(b.rows.size() + RW, 0);
+            u64* row = b.rows.data() + b.rows.size() - RW;
+            std::copy(state.words().begin(), state.words().end(), row);
+            std::copy(state.numeric().begin(), state.numeric().end(), row + W);
+            b.ids.push_back(static_cast<i32>(g));
+        }
+    return b;
+}
+
+/// The arrays of an expansion of N rows into `cap` rows: on the host, or copied down from the device.
+struct Expanded
+{
+    std::vector<u64> succ, hashes;
+    std::vector<i32> parent, schema, binding, offsets;
+    std::vector<u8> goal, noop;
+};
+
+struct Shape
+{
+    u64 N = 0, cap = 0;
+    u32 W = 0, NN = 0, L = 1;
+    [[nodiscard]] u32 RW() const { return W + NN; }
+};
+
+rl::Expansion arrays(const Shape& s, u64* succ, u64* hashes, i32* parent, i32* schema, i32* binding, i32* offsets,
+                     u8* goal, u8* noop)
+{
+    rl::Expansion x;
+    x.capacity = s.cap;
+    x.words = s.W;
+    x.numeric_words = s.NN;
+    x.label_width = s.L;
+    x.succ = succ;
+    x.succ_hash = hashes;
+    x.parent = parent;
+    x.schema = schema;
+    x.binding = binding;
+    x.offsets = offsets;
+    x.goal = goal;
+    x.noop = noop;
+    return x;
+}
+
+Expanded on_host(const rl::TaskTable& table, const Batch& b, const Shape& s, const rl::ExpandOptions& options,
+                 u64& total)
+{
+    const u64 c = std::max<u64>(s.cap, 1);
+    Expanded e{std::vector<u64>(c * s.RW()), std::vector<u64>(c), std::vector<i32>(c), std::vector<i32>(c),
+               std::vector<i32>(c * s.L), std::vector<i32>(s.N + 1), std::vector<u8>(c), std::vector<u8>(c)};
+    rl::Expansion x = arrays(s, e.succ.data(), e.hashes.data(), e.parent.data(), e.schema.data(), e.binding.data(),
+                             e.offsets.data(), e.goal.data(), e.noop.data());
+    rl::expand(table, {b.rows.data(), s.N, s.W, s.RW(), s.NN}, b.ids.data(), x, options);
+    total = x.total;
+    return e;
+}
+
+/// Device destinations poisoned with 0x5A bytes.
+struct Destinations
+{
+    cuda::DeviceBuffer succ, hashes, parent, schema, binding, offsets, goal, noop, status;
+    Destinations(const cuda::ContextPtr& ctx, const Shape& s, cudaStream_t stream)
+    {
+        const u64 c = std::max<u64>(s.cap, 1);
+        const auto poisoned = [&](u64 bytes)
+        {
+            cuda::DeviceBuffer d(ctx, bytes, stream);
+            cuda::check(cudaMemsetAsync(d.data(), 0x5A, bytes, stream), "poison");
+            return d;
+        };
+        succ = poisoned(c * s.RW() * 8);
+        hashes = poisoned(c * 8);
+        parent = poisoned(c * 4);
+        schema = poisoned(c * 4);
+        binding = poisoned(c * s.L * 4);
+        offsets = poisoned((s.N + 1) * 4);
+        goal = poisoned(c);
+        noop = poisoned(c);
+        status = poisoned(4);
+    }
+    [[nodiscard]] rl::Expansion expansion(const Shape& s) const
+    {
+        const auto ints = [](const cuda::DeviceBuffer& d) { return static_cast<i32*>(d.data()); };
+        return arrays(s, static_cast<u64*>(succ.data()), static_cast<u64*>(hashes.data()), ints(parent), ints(schema),
+                      ints(binding), ints(offsets), static_cast<u8*>(goal.data()), static_cast<u8*>(noop.data()));
+    }
+    [[nodiscard]] Expanded down(const Shape& s, cudaStream_t stream) const
+    {
+        const u64 c = std::max<u64>(s.cap, 1);
+        return {test::to_host<u64>(succ.data(), c * s.RW(), stream), test::to_host<u64>(hashes.data(), c, stream),
+                test::to_host<i32>(parent.data(), c, stream), test::to_host<i32>(schema.data(), c, stream),
+                test::to_host<i32>(binding.data(), c * s.L, stream),
+                test::to_host<i32>(offsets.data(), s.N + 1, stream),
+                test::to_host<u8>(goal.data(), c, stream), test::to_host<u8>(noop.data(), c, stream)};
+    }
+};
+
+/// The rows below v of two expansions, and their offsets.
+void expect_same(const Expanded& got, const Expanded& want, const Shape& s, u64 v)
+{
+    const auto same = [](const auto& a, const auto& b, u64 n)
+    { return std::equal(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n), b.begin()); };
+    EXPECT_TRUE(same(got.succ, want.succ, v * s.RW())) << "successor rows";
+    EXPECT_TRUE(same(got.hashes, want.hashes, v)) << "hashes";
+    EXPECT_TRUE(same(got.parent, want.parent, v)) << "parents";
+    EXPECT_TRUE(same(got.schema, want.schema, v)) << "schemas";
+    EXPECT_TRUE(same(got.binding, want.binding, v * s.L)) << "bindings";
+    EXPECT_TRUE(same(got.goal, want.goal, v)) << "goal flags";
+    EXPECT_TRUE(same(got.noop, want.noop, v)) << "no-op flags";
+    EXPECT_EQ(got.offsets, want.offsets);
+}
+
+/// The host, the waiting call and the call that does not wait, into capacities around the total.
+void compare_tables(const cuda::ContextPtr& ctx, const rl::TaskTablePtr& table, u32 steps = 6, bool waits = false)
+{
+    const Batch b = table_walks(*table, steps);
+    Shape s{b.ids.size(), 0, table->words(), table->numeric_words(), std::max<u32>(1, table->label_width())};
+    cuda::DeviceExpander expander(ctx, table);
+    const cudaStream_t stream = expander.stream();
+    const auto rows = test::to_device(ctx, b.rows, stream);
+    const auto ids = test::to_device(ctx, b.ids, stream);
+    const rl::StateBatchView in{static_cast<const u64*>(rows.data()), s.N, s.W, s.RW(), s.NN};
+    for (const bool witness : {false, true})
+    {
+        const rl::ExpandOptions options{true, witness, true};
+        u64 total = 0;
+        (void)on_host(*table, b, s, options, total);
+        for (const u64 cap : {total + 3, total, total ? total - 1 : 0, total / 2, u64{0}})
+        {
+            SCOPED_TRACE(std::format("witness {} capacity {} of {}", witness, cap, total));
+            s.cap = cap;
+            u64 n = 0;
+            const Expanded want = on_host(*table, b, s, options, n);
+            const u64 v = std::min(n, cap);
+            // the whole batch at once, and in chunks, whose views the write builds again
+            for (const u64 chunk : {u64{0}, u64{3}})
+            {
+                SCOPED_TRACE(std::format("chunks of {} rows", chunk));
+                expander.set_chunk_rows(chunk);
+                const Destinations d(ctx, s, stream);
+                rl::Expansion x = d.expansion(s);
+                expander.expand(in, static_cast<const i32*>(ids.data()), x, options);
+                EXPECT_EQ(x.total, n);
+                expect_same(d.down(s, stream), want, s, v);
+            }
+            expander.set_chunk_rows(0);
+            const std::string why = expander.async_unsupported(s.N, options);
+            ASSERT_EQ(why.empty(), !waits) << why;
+            if (waits)
+                continue;
+            const Destinations d(ctx, s, stream);
+            rl::Expansion x = d.expansion(s);
+            {
+                const cuda::SyncModeScope strict(cuda::SyncMode::Error);
+                expander.expand_async(in, static_cast<const i32*>(ids.data()), x, static_cast<u32*>(d.status.data()),
+                                      options);
+            }
+            EXPECT_EQ(test::to_host<u32>(d.status.data(), 1, stream)[0], n > cap ? 1u : 0u);
+            const Expanded got = d.down(s, stream);
+            u64 written = v;  // an overflow leaves the (parent, schema) that crosses the capacity unspecified
+            if (n > cap)
+            {
+                Shape all = s;
+                all.cap = n;
+                u64 m = 0;
+                const Expanded full = on_host(*table, b, all, options, m);
+                while (written && full.parent[written - 1] == full.parent[cap] &&
+                       full.schema[written - 1] == full.schema[cap])
+                    --written;
+            }
+            expect_same(got, want, s, written);
+            const auto past = got.succ.begin() + static_cast<std::ptrdiff_t>(v * s.RW());
+            EXPECT_TRUE(std::all_of(past, got.succ.begin() + static_cast<std::ptrdiff_t>(cap * s.RW()),
+                                    [](u64 w) { return w == 0; }))
+                << "successor rows past the total";
+        }
+    }
+    if (waits)
+        return;
+    // a batch of no rows: every successor row is past the total
+    s.N = 0;
+    s.cap = 6;
+    const Destinations d(ctx, s, stream);
+    rl::Expansion x = d.expansion(s);
+    expander.expand_async({nullptr, 0, s.W, s.RW(), s.NN}, nullptr, x, static_cast<u32*>(d.status.data()));
+    EXPECT_EQ(test::to_host<u32>(d.status.data(), 1, stream)[0], 0u);
+    const Expanded none = d.down(s, stream);
+    EXPECT_EQ(none.offsets, std::vector<i32>{0});
+    EXPECT_TRUE(std::all_of(none.succ.begin(), none.succ.end(), [](u64 w) { return w == 0; }))
+        << "successor rows of an empty batch";
+}
+}  // namespace
+
+class DeviceNumericAsync : public testing::TestWithParam<std::string> {};
+
+TEST_P(DeviceNumericAsync, OneAndSeveralInstancesEqualCpu)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    // schemas that run on the CPU, and axioms with numeric comparisons
+    const bool waits = GetParam() == "cs-block-grouping" || GetParam() == "m-refuel-adl";
+    for (const auto storage : {TaskOptions::NumericStorageMode::Auto, TaskOptions::NumericStorageMode::F64})
+        for (const auto matching : {TaskOptions::Matching::FixedOrder, TaskOptions::Matching::ForwardChecking})
+        {
+            TaskOptions options;
+            options.numeric_storage = storage;
+            options.matching = matching;
+            const auto task = task_of(GetParam(), options);
+            SCOPED_TRACE("one instance");
+            compare_tables(ctx, rl::TaskTable::single(task), 6, waits);
+            const auto three = rl::TaskTable::create({task, task_of(GetParam(), options), task});
+            const cuda::DeviceExpander expander(ctx, three);
+            using Mode = cuda::DeviceExpander::Mode;
+            EXPECT_EQ(expander.mode(), waits ? Mode::PerInstance : Mode::Multi);
+            SCOPED_TRACE("three instances");
+            compare_tables(ctx, three, 6, waits);
+        }
+}
+
+INSTANTIATE_TEST_SUITE_P(Tasks, DeviceNumericAsync, testing::ValuesIn(numeric_tasks()),
+    [](const auto& info)
+    {
+        std::string name = info.param;
+        std::replace(name.begin(), name.end(), '-', '_');
+        return name;
+    });
+
+// Instances of different numbers of slots and widths, with conditional effects, in one batch.
+TEST(DeviceNumericRules, InstancesOfDifferentWidthsExpandInOneBatch)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    for (const auto atoms : {TaskOptions::Atoms::Dense, TaskOptions::Atoms::Reachable})
+        for (const auto storage : {TaskOptions::NumericStorageMode::I32, TaskOptions::NumericStorageMode::F64})
+        {
+            const auto table = rl::TaskTable::create({instance(2, storage, atoms), instance(7, storage, atoms),
+                                                      instance(3, storage, atoms), instance(70, storage, atoms)});
+            const cuda::DeviceExpander expander(ctx, table);
+            // 71 slots (the cost beside them) are wider than the numeric kernels hold
+            EXPECT_NE(expander.async_unsupported(8), "");
+            const auto narrow = rl::TaskTable::create({table->task(0), table->task(1), table->task(2)});
+            compare_tables(ctx, narrow);
+            // rows with more atom words than the table: with the slots, wider than the numeric kernels hold
+            const cuda::DeviceExpander held(ctx, narrow);
+            EXPECT_EQ(held.async_unsupported(8), "");
+            EXPECT_NE(held.async_unsupported(8, {}, 64).find("more than 64 words"), std::string::npos);
+        }
+}
+
+// An instance with numeric conditions or effects but no numeric value keeps its table from the device's numeric
+// kernels, and the reason says which instance and why.
+TEST(DeviceNumericRules, AnInstanceWithoutSlotsExpandsTheTableApart)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    const auto domain = frontend::Domain::from_string(R"(
+(define (domain d) (:requirements :strips :typing :numeric-fluents) (:types a b) (:predicates (p ?x - a))
+ (:functions (g ?y - b))
+ (:action fill :parameters (?y - b) :precondition (and) :effect (and (increase (g ?y) 1)))
+ (:action mark :parameters (?x - a) :precondition (and) :effect (p ?x)))
+)", "d.pddl");
+    const auto of = [&](const std::string& objects, const std::string& init)
+    {
+        return Task::create(*domain->instantiate_string(
+            "(define (problem p) (:domain d) (:objects " + objects + ") (:init " + init + ") (:goal (p a1)))",
+            "p.pddl"));
+    };
+    const TaskPtr with = of("a1 a2 - a b1 - b", "(= (g b1) 0)"), without = of("a1 a2 a3 - a", "");
+    ASSERT_EQ(with->numeric_slots(), 1u);
+    ASSERT_EQ(without->numeric_slots(), 0u);
+    const std::string why = "numeric conditions or effects without numeric state values";
+    const auto table = rl::TaskTable::create({with, without});
+    const cuda::DeviceExpander expander(ctx, table);
+    EXPECT_EQ(expander.mode(), cuda::DeviceExpander::Mode::PerInstance);
+    EXPECT_NE(expander.async_unsupported(8).find("instance 1: " + why), std::string::npos)
+        << expander.async_unsupported(8);
+    compare_tables(ctx, table, 4, true);
+    const cuda::DeviceExpander alone(ctx, rl::TaskTable::single(without));
+    EXPECT_EQ(alone.mode(), cuda::DeviceExpander::Mode::Host);
+    EXPECT_NE(alone.async_unsupported(8).find(why), std::string::npos) << alone.async_unsupported(8);
+}
+
+// Undefined functions, divisions by zero, scale-downs by zero and canonical zeros, asynchronously and over several
+// instances.
+TEST(DeviceNumericRules, AsynchronousEffectRulesEqualCpu)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    compare_tables(ctx, rl::TaskTable::single(rules_task()), 16);
+    const auto task = rules_task();
+    compare_tables(ctx, rl::TaskTable::create({task, rules_task()}), 16);
+}
+
+// A successor value that is not an int32: count() throws, the status word of expand_async says so, and nothing is
+// written.
+TEST(DeviceNumericRules, Int32OverflowSetsTheStatus)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    const auto domain = frontend::Domain::from_string(R"(
+(define (domain overflow) (:requirements :strips :numeric-fluents)
+ (:predicates (p))
+ (:functions (x))
+ (:action inc :parameters () :precondition (and) :effect (and (increase (x) 1)))
+)
+)", "overflow.pddl");
+    const auto at = [&](const char* value)
+    {
+        const std::string problem = std::string("(define (problem o) (:domain overflow) (:init (= (x) ") + value +
+                                    ")) (:goal (and (>= (x) 1))))";
+        return Task::create(*domain->instantiate_string(problem, "overflow1.pddl"));
+    };
+    const auto top = at("2147483647"), low = at("0");
+    for (const auto& table : {rl::TaskTable::single(top), rl::TaskTable::create({low, top})})
+    {
+        const Batch b = table_walks(*rl::TaskTable::create({low, low}), 1);
+        std::vector<u64> rows;
+        std::vector<i32> ids;
+        for (u32 i = 0; i < table->size(); ++i)
+        {
+            const State state = table->task(i)->initial_state();
+            const u64 before = rows.size();
+            rows.resize(before + table->words() + table->numeric_words(), 0);
+            std::copy(state.words().begin(), state.words().end(), rows.begin() + static_cast<std::ptrdiff_t>(before));
+            std::copy(state.numeric().begin(), state.numeric().end(),
+                      rows.begin() + static_cast<std::ptrdiff_t>(before + table->words()));
+            ids.push_back(static_cast<i32>(i));
+        }
+        const Shape s{ids.size(), 4, table->words(), table->numeric_words(), 1};
+        cuda::DeviceExpander expander(ctx, table);
+        const cudaStream_t stream = expander.stream();
+        const auto d_rows = test::to_device(ctx, rows, stream);
+        const auto d_ids = test::to_device(ctx, ids, stream);
+        const rl::StateBatchView in{static_cast<const u64*>(d_rows.data()), s.N, s.W, s.RW(), s.NN};
+        EXPECT_THROW((void)expander.count(in, static_cast<const i32*>(d_ids.data())), std::overflow_error);
+        const Destinations d(ctx, s, stream);
+        rl::Expansion x = d.expansion(s);
+        expander.expand_async(in, static_cast<const i32*>(d_ids.data()), x, static_cast<u32*>(d.status.data()));
+        EXPECT_EQ(test::to_host<u32>(d.status.data(), 1, stream)[0], 6u);
+        const Expanded got = d.down(s, stream);
+        EXPECT_TRUE(std::all_of(got.succ.begin(), got.succ.end(), [](u64 w) { return w == 0; }));
+        EXPECT_TRUE(std::all_of(got.parent.begin(), got.parent.end(), [](i32 w) { return w == 0x5A5A5A5A; }));
+        EXPECT_TRUE(std::all_of(got.schema.begin(), got.schema.end(), [](i32 w) { return w == 0x5A5A5A5A; }));
+    }
+}
+
+// Bad rows, bad task ids, a live prefix, and a captured graph that replays with other rows.
+TEST(DeviceNumericRules, AsynchronousStatusLivePrefixAndReplay)
+{
+    if (cuda::device_count() == 0) GTEST_SKIP();
+    const auto ctx = context();
+    const auto a = instance(2, TaskOptions::NumericStorageMode::I32, TaskOptions::Atoms::Dense);
+    const auto b2 = instance(3, TaskOptions::NumericStorageMode::I32, TaskOptions::Atoms::Dense);
+    for (const auto& table : {rl::TaskTable::single(b2), rl::TaskTable::create({a, b2})})
+    {
+        const Batch b = table_walks(*table, 4);
+        cuda::Stream capture;  // outlives the expander, whose buffers remember the streams that used them
+        Shape s{b.ids.size(), 64, table->words(), table->numeric_words(), std::max<u32>(1, table->label_width())};
+        cuda::DeviceExpander expander(ctx, table);
+        const cudaStream_t stream = expander.stream();
+        const auto rows = test::to_device(ctx, b.rows, stream);
+        const auto ids = test::to_device(ctx, b.ids, stream);
+        const rl::StateBatchView in{static_cast<const u64*>(rows.data()), s.N, s.W, s.RW(), s.NN};
+        const auto* d_ids = static_cast<const i32*>(ids.data());
+        const Destinations d(ctx, s, stream);
+        rl::Expansion x = d.expansion(s);
+        const auto run = [&](const u32* live = nullptr)
+        {
+            expander.expand_async(in, d_ids, x, static_cast<u32*>(d.status.data()), {}, live);
+            return test::to_host<u32>(d.status.data(), 1, stream)[0];
+        };
+        u64 total = 0;
+        const Expanded want = on_host(*table, b, s, {}, total);
+        ASSERT_LE(total, s.cap);
+        EXPECT_EQ(run(), 0u);
+        expect_same(d.down(s, stream), want, s, total);
+
+        // a live prefix: the successors of the first rows, and the offsets past them repeat their total
+        const auto live = test::to_device(ctx, std::vector<u32>{3}, stream);
+        EXPECT_EQ(run(static_cast<const u32*>(live.data())), 0u);
+        const Expanded first = d.down(s, stream);
+        for (u64 i = 0; i <= s.N; ++i)
+            EXPECT_EQ(first.offsets[i], want.offsets[std::min<u64>(i, 3)]) << i;
+
+        // an invalid batch writes no successor or label
+        std::vector<u64> bad = b.rows;
+        bad[0] |= u64{1} << 63;
+        test::upload(rows.data(), bad, stream);
+        Destinations clean(ctx, s, stream);
+        rl::Expansion y = clean.expansion(s);
+        expander.expand_async(in, d_ids, y, static_cast<u32*>(clean.status.data()));
+        EXPECT_EQ(test::to_host<u32>(clean.status.data(), 1, stream)[0] & 6u, 2u);
+        const Expanded none = clean.down(s, stream);
+        EXPECT_TRUE(std::all_of(none.succ.begin(), none.succ.end(), [](u64 w) { return w == 0; }));
+        EXPECT_TRUE(std::all_of(none.schema.begin(), none.schema.end(), [](i32 w) { return w == 0x5A5A5A5A; }));
+        test::upload(rows.data(), b.rows, stream);
+        std::vector<i32> wrong = b.ids;
+        wrong[1] = 17;
+        test::upload(ids.data(), wrong, stream);
+        EXPECT_EQ(run() & 6u, 2u);
+        test::upload(ids.data(), b.ids, stream);
+
+        // a captured graph expands the rows that are at its inputs when it runs
+        cuda::check(cudaStreamSynchronize(stream), "sync");
+        expander.set_stream(capture.get());
+        cudaGraph_t graph = nullptr;
+        cuda::check(cudaStreamBeginCapture(capture.get(), cudaStreamCaptureModeThreadLocal), "begin capture");
+        {
+            const cuda::SyncModeScope strict(cuda::SyncMode::Error);
+            expander.expand_async(in, d_ids, x, static_cast<u32*>(d.status.data()));
+        }
+        cuda::check(cudaStreamEndCapture(capture.get(), &graph), "end capture");
+        cudaGraphExec_t exec = nullptr;
+        cuda::check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        for (u32 replay = 0; replay < 3; ++replay)
+        {
+            Batch next = b;
+            const u32 RW = s.RW();
+            for (u64 i = 0; i < s.N; ++i)  // the rows of each instance in another order
+            {
+                const u64 from = (i + table->size() * (replay + 1)) % s.N;
+                std::copy_n(b.rows.begin() + static_cast<std::ptrdiff_t>(from * RW), RW,
+                            next.rows.begin() + static_cast<std::ptrdiff_t>(i * RW));
+            }
+            test::upload(rows.data(), next.rows, stream);
+            cuda::check(cudaGraphLaunch(exec, capture.get()), "launch");
+            cuda::check(cudaStreamSynchronize(capture.get()), "sync");
+            u64 n = 0;
+            const Expanded expected = on_host(*table, next, s, {}, n);
+            SCOPED_TRACE(replay);
+            expect_same(d.down(s, stream), expected, s, std::min<u64>(n, s.cap));
+        }
+        cuda::check(cudaGraphExecDestroy(exec), "destroy");
+        cuda::check(cudaGraphDestroy(graph), "destroy");
+        expander.set_stream(stream);
+    }
 }

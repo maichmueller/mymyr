@@ -23,8 +23,10 @@ namespace mymyr::cuda::detail
 /// Empty if the multi-instance kernels run every instance of the table completely under both witness settings (every
 /// schema on the device without conditional effects, frozen slots, and no axioms, or with `device_axioms` axioms the
 /// device evaluates: ChunkGenerator::axioms_unsupported, for callers that close the derived atoms themselves); else
-/// why not, for the first instance that does not ("instance i: ...").
-[[nodiscard]] std::string multi_unsupported(const rl::TaskTable& table, bool device_axioms = false);
+/// why not, for the first instance that does not ("instance i: ..."). Numeric tables need `numeric`, for callers that
+/// run the numeric kernels (numeric_kernels.hpp), which take conditional effects too.
+[[nodiscard]] std::string multi_unsupported(const rl::TaskTable& table, bool device_axioms = false,
+                                            bool numeric = false);
 
 struct TableLaunch
 {

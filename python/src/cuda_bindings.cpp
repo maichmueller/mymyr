@@ -1347,7 +1347,7 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
             ExpanderLease ex(ref, c, os.s);
             nb::gil_scoped_release release;
             ex->set_stream(os.s);
-            if (const std::string why = ex->async_unsupported(w.rows, opt); why.empty())
+            if (const std::string why = ex->async_unsupported(w.rows, opt, view.words); why.empty())
             {
                 ex->expand_async(view, ids, x, status, opt, rows_dev);
                 ex.warmed(shape);
@@ -1544,7 +1544,7 @@ void run_masks(const rl::TaskSuite& suite, const cuda::DeviceMasks* dm, const st
         dm->objects(m.b, m.schema, m.labels, m.width, m.depth, m.out, m.num_objects, m.views, m.status, s);
         break;
     case MaskKind::Applicable:
-        dm->applicable(m.b, m.schema, m.labels, m.width, m.out, m.status, s);
+        dm->applicable(m.b, m.schema, m.labels, m.width, m.out, m.views, m.status, s);
         break;
     }
     if (!raise)
@@ -1641,7 +1641,7 @@ nb::object device_action_masks(const MaskArgs& a)
     auto out = device_output(*c, checked_mul({w.rows, cols}, "action masks"), os);
     auto status = device_output(*c, sizeof(u32), os);
     std::shared_ptr<cuda::DeviceBuffer> views;
-    if (dm && a.kind != MaskKind::Applicable)
+    if (dm && (a.kind != MaskKind::Applicable || dm->applicable_view_words()))
         views = device_output(*c, checked_mul({w.rows, dm->view_words(), sizeof(u64)}, "action masks"), os);
     m.out = static_cast<u8*>(out->data());
     m.status = static_cast<u32*>(status->data());
@@ -2571,12 +2571,13 @@ void bind_cuda(nb::module_& parent)
             std::string why;
             const auto dm = table_masks(ref, table_context(ref, nb::none(), device), &why);
             return std::make_tuple(dm ? dm->view_words() : u64{0}, why, ref.suite->max_schemas(),
-                                   ref.suite->max_objects());
+                                   ref.suite->max_objects(), dm ? dm->applicable_view_words() : u64{0});
         },
         "table"_a, "device"_a,
-        "(views words per row, why not, schema columns, object columns) of the table's device masks on a device: the "
-        "scratch the mask ops take, an empty string if the kernels run every instance (else the ops run the host "
-        "functions, which wait and raise), and the widths of the schema and object masks.");
+        "(views words per row, why not, schema columns, object columns, views words per row of is_applicable) of the "
+        "table's device masks on a device: the scratch the mask ops take, an empty string if the kernels run every "
+        "instance (else the ops run the host functions, which wait and raise), and the widths of the schema and object "
+        "masks.");
     m.def(
         "_masks_ptrs",
         [](SuiteArg table, int kind, int device, std::intptr_t stream, u64 rows, u32 row_words, std::uintptr_t states,

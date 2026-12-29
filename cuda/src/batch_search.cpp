@@ -411,6 +411,8 @@ void DeviceBatchSearch::advance(const rl::BatchSearchArrays& a, const BatchSearc
     rl::Expansion out = I.successors(x, d, goals);
     I.expander->expand_async(I.parents(x, I.c.P), d.d.ids, out, d.d.status, Impl::k_options,
                              d.d.words + searchk::k_used);
+    if (I.numeric)
+        Impl::ran(searchk::launch_numeric_failures(x, s));
     I.after(x, d, s);
 }
 

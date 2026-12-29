@@ -15,7 +15,9 @@ import pytest
 
 from mymyr import encoding, rl
 from conftest import no_host_waits
-from test_rl_batch_search import blocks_table, gains_encoder, load, padded_by_a_larger_instance, task_from_strings
+from test_rl_batch_search import (blocks_table, gains_encoder, load, padded_by_a_larger_instance, past_int32,
+                                  task_from_strings)
+import numeric_levels_task
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -730,10 +732,9 @@ def deep_condition():
 
 
 @pytest.mark.parametrize("algorithm, scores", [("beam", "state"), ("gbfs", "action"), ("astar", "state")])
-@pytest.mark.parametrize("name", ["numeric", "fallback"])
-def test_tables_whose_expansion_needs_the_host(name, algorithm, scores):
+def test_tables_whose_expansion_needs_the_host(algorithm, scores):
     device = device_of("cuda")
-    table = rl.as_table(load("counters", "p02") if name == "numeric" else deep_condition())
+    table = rl.as_table(deep_condition())
     options = dict(searches=3, width=3, max_states=60, scores=scores)
     ref, search, _ = lockstep(table, algorithm, device, options)
     lockstep(table, algorithm, device, options, jitted=True)
@@ -741,6 +742,43 @@ def test_tables_whose_expansion_needs_the_host(name, algorithm, scores):
     before = search._ffi.stats()
     assert_results(want, search.result(search.run(search.init(), hashed)), search)
     assert search._ffi.stats()["captured_calls"] == before["captured_calls"]
+
+
+@pytest.mark.parametrize("algorithm, scores", [("beam", "state"), ("gbfs", "action"), ("astar", "state")])
+@pytest.mark.parametrize("name", ["one", "several"])
+def test_numeric_tables_step_without_a_wait(name, algorithm, scores):
+    device = device_of("cuda")
+    table = rl.as_table(tanks()) if name == "one" else numeric_levels_task.table((2, 4, 3), "f64")
+    options = dict(searches=3, width=3, max_states=60, scores=scores, costs="unit")
+    start = ids(3, len(table))
+    lockstep(table, algorithm, device, options, start={"task_ids": start})
+    lockstep(table, algorithm, device, options, start={"task_ids": start}, jitted=True)
+    search = rj.BatchSearch(table, algorithm, device=device, **options)
+    assert not search._waits
+    want = rl.BatchSearch(table, algorithm, **options).run(reference_values(hashed), task_ids=start)
+    state = search.init(start)
+    one, many, to_end = loops(search, hashed)
+    with no_host_waits(first=True):
+        search.step(state, hashed)
+        for compiled in (one, many, to_end):
+            jax.block_until_ready(compiled(compiled(state)).trees)
+    with no_host_waits():
+        result = search.result(to_end(many(one(state))))
+    assert_results(want, result, search)
+
+
+@pytest.mark.parametrize("jitted", [False, True])
+def test_a_value_past_int32_fails_the_search(jitted):
+    device = device_of("cuda")
+    table = rl.as_table(past_int32())
+    search = rj.BatchSearch(table, "beam", device=device, searches=3, width=2, max_states=20)
+    assert not search._waits
+    run = functools.partial(search.run, fn=hashed)
+    state = (jax.jit(run) if jitted else run)(search.init(ids(3, len(table))))
+    result = search.result(state)
+    assert np.all(np.asarray(result.status) == rl.BatchSearchResult.FAILED)
+    with pytest.raises(OverflowError, match="not an int32"):
+        result.check()
 
 
 @pytest.mark.parametrize("scores", ["action", "policy"])

@@ -76,7 +76,7 @@ __global__ void k_schema_masks(Rows r, ViewRows v, u32 S, u8* out)
         if (inst >= r.instances)
             continue;
         const TaskView& t = r.views[inst];
-        if (t.ow != OW || k >= t.num_schemas)
+        if (t.ow != OW || k >= t.num_schemas || t.numeric.slots)
             continue;
         const lifted::StateRef st{r.data + i * r.stride, r.words, nullptr, 0};
         bool found = false;
@@ -105,7 +105,7 @@ __global__ void k_object_masks(Rows r, ViewRows v, ObjectMasks m, u32* status)
             continue;
         const TaskView& t = r.views[inst];
         const i32 sc = schema_of(m.schema, i);
-        if (t.ow != OW || sc < 0 || static_cast<u32>(sc) >= t.num_schemas)
+        if (t.ow != OW || sc < 0 || static_cast<u32>(sc) >= t.num_schemas || t.numeric.slots)
             continue;
         const u32 k = static_cast<u32>(sc), arity = t.schema[u64{k} * k_sc_count + k_sc_arity];
         if (m.depth >= arity)
@@ -144,6 +144,8 @@ __global__ void k_applicable(Rows r, SchemaArg a, const i32* binding, u32 width,
     for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < r.rows; i += u64{gridDim.x} * blockDim.x)
     {
         const u32 inst = instance_of(r, i);
+        if (inst < r.instances && r.views[inst].numeric.slots)
+            continue;  // (launch_numeric_applicable)
         const i32 sc = schema_of(a, i);
         bool ok = inst < r.instances && sc >= 0;
         const TaskView* t = ok ? r.views + inst : nullptr;
@@ -179,7 +181,7 @@ __global__ void k_any(Rows r, ViewRows v, const u8* skip, u32* out, u64 stride, 
         if ((skip && skip[i]) || inst >= r.instances)
             continue;
         const TaskView& t = r.views[inst];
-        if (t.ow != OW || k >= t.num_schemas)
+        if (t.ow != OW || k >= t.num_schemas || t.numeric.slots)
             continue;
         const lifted::StateRef st{r.data + i * r.stride, r.words, nullptr, 0};
         bool found = false;

@@ -354,28 +354,21 @@ def test_expansions_equal_rl_expand():
         assert np.array_equal(np.asarray(v.schema).reshape(32, 16), p.schema)
 
 
-def test_numeric_tasks_on_the_cpu():
+def test_numeric_tasks():
     task = mymyr.Task.from_text(str(NUMERIC / "cs-counters.txt"))
     assert task.numeric_slots > 0
-    env = rj.Env(task, max_steps=10)
-    assert env.device.platform == "cpu"
-    ref = HostRef(task, 8, 4, max_steps=10)
+    assert rj.Env(task, max_steps=10).device == jax.devices()[0]  # as for a classical task
     key = jax.random.key(4)
-    state, _ = env.reset(key, 8)
-    for t in range(12):
-        ref.last = ref.step()
-        out = jax.jit(env.step)(key, state)
-        check_equal(ref, out, state, None, t)
-        state = out[0]
-    if "cuda" in devices():
-        device = rj.Env(task, device="cuda", max_steps=10)
-        state, _ = device.reset(key, 8)
+    for name in devices():
+        env = rj.Env(task, device=name, max_steps=10)
         ref = HostRef(task, 8, 4, max_steps=10)
+        state, _ = env.reset(key, 8)
         for t in range(12):
             ref.last = ref.step()
-            out = jax.jit(device.step)(key, state)
+            out = jax.jit(env.step)(key, state)
             check_equal(ref, out, state, None, t)
             state = out[0]
+        assert env.fast == (name == "cuda")
 
 
 @pytest.mark.parametrize("name", ["cs-drone", "cs-tpp", "m-refuel-adl"])

@@ -35,9 +35,13 @@ namespace
 constexpr u64 k_view_budget = u64{256} << 20;
 
 // control words (device and pinned host); k_axioms_refused: the axiom evaluator's flag for instances it cannot
-// evaluate (never set: a Multi table's axioms are within the device's evaluator)
+// evaluate (never set: a Multi table's axioms are within the device's evaluator); k_numeric: nonzero when a
+// successor value of a numeric Multi table is not an int32 (i32 storage; Single has the generator's word)
 constexpr u32 k_bad_row = 0, k_words_needed = 1, k_error = 2, k_overflow = 3, k_bad_id = 4, k_live = 5,
-              k_axioms_refused = 6, k_ctl_words = 7;
+              k_axioms_refused = 6, k_numeric = 7, k_ctl_words = 8;
+
+constexpr const char* k_not_int32 =
+    "mymyr: a numeric value is not an int32; build the task with 64-bit float numeric storage";
 
 template<class T>
 T* scratch_of(Scratch& sc, const ContextPtr& ctx, u64 n, cudaStream_t s)
@@ -51,6 +55,8 @@ struct DeviceExpander::Impl
     ContextPtr ctx;
     rl::TaskTablePtr table;
     Mode mode = Mode::Single;
+    std::string apart;  // Host, PerInstance: what keeps the table from the device's kernels
+    u32 slots = 0;  // the numeric slots of the widest instance (0: a classical table)
     BucketLaunch launch = BucketLaunch::PerBucket;
     cudaStream_t s = nullptr;
     u64 chunk_rows = 0;  // set_chunk_rows
@@ -186,7 +192,6 @@ struct DeviceExpander::Impl
     ChunkInput input(const Chunk& c) const
     {
         ChunkInput x;
-        const u32 slots = table->task(0)->numeric_slots();
         const u32 row_words = in.words + slots;
         x.states = slots ? static_cast<const u64*>(numeric_in.data()) + c.first * row_words : in.data + c.first * stride;
         x.stride = slots ? row_words : stride;
@@ -199,23 +204,35 @@ struct DeviceExpander::Impl
         return x;
     }
 
-    void prepare_single(const Chunk& c)
+    /// Numeric tables: the batch's rows in the device's format [atom words | one double per slot], in numeric_in
+    /// (a row without an instance is zero).
+    void convert_input()
+    {
+        const u32 W = in.words + slots;
+        auto* rows = scratch_of<u64>(numeric_in, ctx, in.rows * W, s);
+        if (mode == Mode::Single)
+            check(numeric::launch_convert(gen->view(), in.data, stride, in.words, rows, W, in.words, in.rows, true, s),
+                  "numeric input");
+        else
+            check(numeric::launch_convert_multi(dt->device_views(), plan.instances, ids, in.data, stride, in.words,
+                                                rows, W, in.words, in.rows, true, s),
+                  "numeric input");
+    }
+
+    /// numeric_errors = false: a value that is not an int32 stays on the device (gen->numeric_error()).
+    void prepare_single(const Chunk& c, bool numeric_errors = true)
     {
         gen->begin(input(c), opt.witness_pruning, opt.canonical_order);
         gen->views();
-        gen->count();
+        gen->count(numeric_errors);
     }
 
     u64 count_single()
     {
         u32* d = reset_ctl();
-        const u32 slots = table->task(0)->numeric_slots(), row_words = in.words + slots;
+        const u32 row_words = in.words + slots;
         if (slots)
-        {
-            auto* rows = static_cast<u64*>(numeric_in.ensure(ctx, in.rows * row_words * sizeof(u64), s));
-            check(numeric::launch_convert(gen->view(), in.data, stride, in.words, rows, row_words, in.words, in.rows, true, s),
-                  "numeric input");
-        }
+            convert_input();
         // the parents on the host for the CPU fallback and the axioms
         host_states.clear();
         if (gen->needs_host(opt.witness_pruning) && in.rows)
@@ -253,7 +270,7 @@ struct DeviceExpander::Impl
         const Task& task = *table->task(0);
         u32* d = dctl();
         check(cudaMemsetAsync(d + k_words_needed, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
-        const u32 slots = task.numeric_slots(), W = out.words + slots, S = gen->num_schemas();
+        const u32 W = out.words + slots, S = gen->num_schemas();
         u64* successor_rows = out.succ;
         if (slots && out.succ)
             successor_rows = static_cast<u64*>(numeric_out.ensure(ctx, std::min(total, out.capacity) * W * sizeof(u64), s));
@@ -379,7 +396,10 @@ struct DeviceExpander::Impl
     {
         // axioms: the derived words of the chunk's parents, from prepare_multi's closure
         const u64* der = axioms ? static_cast<const u64*>(parent_derived.data()) : nullptr;
-        return lifted::Parents{in.data + c.first * stride, stride, in.words, static_cast<u32>(c.rows),
+        // numeric tables: the converted rows (convert_input)
+        const u64 row_words = slots ? in.words + slots : stride;
+        const u64* rows = slots ? static_cast<const u64*>(numeric_in.data()) : in.data;
+        return lifted::Parents{rows + c.first * row_words, row_words, in.words, static_cast<u32>(c.rows),
                                der, axioms ? closure.words : 0u, rows_dev};
     }
 
@@ -418,8 +438,8 @@ struct DeviceExpander::Impl
                 check(detail::launch_widen_count(rows_dev, l, s), "launch_widen_count");
                 live = l;
             }
-            closure.run(p.data, stride, in.words, n, ids + c.first, v.data, v.words, der, dctl() + k_axioms_refused, s, 0,
-                        live);
+            closure.run(p.data, p.stride, in.words, n, ids + c.first, v.data, v.words, der,
+                        dctl() + k_axioms_refused, s, 0, live);
         }
         else
             check(lifted::launch_view_multi(m, p, v, s), "launch_view_multi");
@@ -433,10 +453,18 @@ struct DeviceExpander::Impl
         const lifted::SchemaSet fc = plan.set(opt.witness_pruning, opt.canonical_order, true);
         // the OW groups concurrently
         const auto groups = static_cast<u32>(plan.ows.size());
+        u32* numeric_error = slots ? dctl() + k_numeric : nullptr;
         fan.fork(s, groups);
         for (u32 gi = 0; gi < groups; ++gi)
         {
             m.ow = plan.ows[gi];
+            if (slots)
+            {
+                check(numeric::launch_count_multi(m, p, v, opt.witness_pruning, opt.canonical_order, cnt,
+                                                  m.num_schemas, numeric_error, fan.lane(s, gi)),
+                      "numeric count");
+                continue;
+            }
             if (fixed.count)
                 check(lifted::launch_count_multi(m, p, v, fixed, cnt, fan.lane(s, gi)), "launch_count_multi");
             if (fc.count && m.ow <= lifted::k_max_fc_ow)
@@ -454,6 +482,8 @@ struct DeviceExpander::Impl
                                          opt.validate ? in.data : nullptr, stride, in.words, in.rows, d + k_bad_id,
                                          d + k_bad_row, s),
               "launch_check_multi");
+        if (slots)
+            convert_input();
         make_chunks(plan.view_words, plan.num_schemas);
         u64 nseg = 0;
         for (Chunk& c : chunks)
@@ -473,12 +503,134 @@ struct DeviceExpander::Impl
         copy_pinned(hctl(), d, k_ctl_words * sizeof(u32), cudaMemcpyDeviceToHost, s);
         wait(s, "the number of successors");
         throw_bad_rows();
+        if (hctl()[k_numeric])
+            throw std::overflow_error(k_not_int32);
         sum_chunks();
         return total;
     }
 
+    /// The sort scratch of a canonical write over Multi's plan whose longest chunk (or bounded batch) has `rows` rows
+    /// of L label words.
+    [[nodiscard]] u32* sort_scratch(u64 rows, u32 L)
+    {
+        if (!opt.canonical_order || !plan.w[opt.witness_pruning ? 0 : 1][0].sorts || !rows)
+            return nullptr;
+        return static_cast<u32*>(sort.ensure(ctx, rows * L * sizeof(u32), s));
+    }
+
+    /// Numeric tables: the labels and successor rows of chunk c's counts through the numeric kernels.
+    void launch_write_numeric(const Chunk& c, const u32* sg, const lifted::Labels& lab,
+                              const lifted::SuccessorRows& rows, u32 atoms)
+    {
+        const lifted::Parents p = parents_of(c);
+        const lifted::Views v{static_cast<u64*>(views.data()), plan.view_words};
+        lifted::Multi m = multi_of(c);
+        const auto groups = static_cast<u32>(plan.ows.size());
+        u32* numeric_error = dctl() + k_numeric;
+        fan.fork(s, groups);
+        for (u32 gi = 0; gi < groups; ++gi)
+        {
+            m.ow = plan.ows[gi];
+            check(numeric::launch_write_multi(m, p, v, opt.witness_pruning, opt.canonical_order, sg, lab, rows, atoms,
+                                              numeric_error, fan.lane(s, gi)),
+                  "numeric write");
+        }
+        fan.join(s, groups);
+    }
+
+    /// Numeric tables: the derived words, goal flags and rows in the CPU encoding of the successor rows [0, n) in the
+    /// device's format (`device_rows`, row_words wide, the outputs' atom words first). `live` (may be null): a device
+    /// word that is 0 for an invalid batch, whose goal flags stay zero.
+    void finish_numeric_rows(rl::Expansion& out, u64 n, const u64* device_rows, u32 row_words, const u32* live)
+    {
+        if (!n || !device_rows)
+            return;
+        const i32* sid = successor_instances(nullptr, n);
+        u64* der = nullptr;
+        u32 dw = 0;
+        if (axioms && (out.derived || out.goal))
+        {
+            dw = out.derived ? out.derived_words : closure.words;
+            der = out.derived ? out.derived : scratch_of<u64>(succ_derived, ctx, n * dw, s);
+            close_successors(device_rows, row_words, out.words, sid, n, der, dw);
+        }
+        if (out.goal)
+        {
+            check(cudaMemsetAsync(out.goal, 0, n, s), "cudaMemsetAsync");
+            check(numeric::launch_goals_multi(dt->device_views(), plan.instances, sid, device_rows, row_words,
+                                              out.words, n, der, dw, out.goal, live, s),
+                  "numeric goals");
+        }
+        if (out.succ)
+            check(numeric::launch_convert_multi(dt->device_views(), plan.instances, sid, device_rows, row_words,
+                                                out.words, out.succ, out.words + out.numeric_words, out.words, n,
+                                                false, s),
+                  "numeric output");
+    }
+
+    /// write() of a numeric Multi table: the successors in the device's format in numeric_out, then
+    /// finish_numeric_rows.
+    void write_multi_numeric(rl::Expansion& out)
+    {
+        u32* d = dctl();
+        check(cudaMemsetAsync(d + k_words_needed, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
+        const u32 W = out.words, row_words = W + slots, S = plan.num_schemas, L = label_columns(out);
+        u64 widest = 0;
+        for (const Chunk& c : chunks)
+            widest = std::max(widest, c.total);
+        u32* sc = sort_scratch(widest, L);
+        if (out.offsets && chunks.empty())
+            check(cudaMemsetAsync(out.offsets, 0, sizeof(i32), s), "cudaMemsetAsync");
+        const u64 n = std::min(total, out.capacity);
+        if (out.derived && out.derived_words && n)
+            check(cudaMemsetAsync(out.derived, 0, n * out.derived_words * sizeof(u64), s), "cudaMemsetAsync");
+        u64* device_rows = (out.succ || out.goal || out.derived) && n
+                               ? scratch_of<u64>(numeric_out, ctx, n * row_words, s)
+                               : nullptr;
+        // the last chunk first: count() left its views
+        for (usize ci = chunks.size(); ci-- > 0;)
+        {
+            const Chunk& c = chunks[ci];
+            if (!segs_kept)
+                prepare_multi(c, false);
+            else if (views_chunk != static_cast<i64>(ci))
+                prepare_multi(c, true);
+            const u64 base = c.base;
+            const u64 cap = base < out.capacity ? std::min(out.capacity - base, c.total) : 0;
+            lifted::SuccessorRows rows;
+            rows.words = device_rows && cap ? device_rows + base * row_words : nullptr;
+            rows.hash = out.succ_hash && cap ? out.succ_hash + base : nullptr;
+            rows.noop = out.noop && cap ? out.noop + base : nullptr;
+            rows.out_words = row_words;
+            rows.words_needed = d + k_words_needed;
+            lifted::Labels lab;
+            lab.binding = out.binding ? reinterpret_cast<u32*>(out.binding) + base * L : nullptr;
+            lab.schema = out.schema ? reinterpret_cast<u32*>(out.schema) + base : nullptr;
+            lab.parent = out.parent ? reinterpret_cast<u32*>(out.parent) + base : nullptr;
+            lab.capacity = cap;
+            lab.label_width = L;
+            lab.parent_base = static_cast<u32>(c.first);
+            lab.scratch = sc;
+            lab.scratch_rows = sc ? c.total : 0;
+            lab.scratch_indexed = 1;
+            lab.error = d + k_error;
+            const auto* sg = static_cast<const u32*>(seg.data()) + c.seg_base;
+            launch_write_numeric(c, sg, lab, rows, W);
+            if (out.offsets)
+                check(lifted::launch_state_offsets(sg, S, c.rows, base, out.offsets + c.first, s),
+                    "launch_state_offsets");
+        }
+        finish_numeric_rows(out, n, device_rows, row_words, nullptr);
+        finish_write(out, 0);
+    }
+
     void write_multi(rl::Expansion& out, const RowMap* map)
     {
+        if (slots)
+        {
+            write_multi_numeric(out);  // (a mapped write of a numeric table goes through write_mapped)
+            return;
+        }
         u32* d = dctl();
         check(cudaMemsetAsync(d + k_words_needed, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
         const u32 W = out.words, S = plan.num_schemas;
@@ -487,9 +639,7 @@ struct DeviceExpander::Impl
         u64 widest = 0;
         for (const Chunk& c : chunks)
             widest = std::max(widest, c.total);
-        u32* sc = nullptr;
-        if (opt.canonical_order && plan.w[opt.witness_pruning ? 0 : 1][0].sorts && widest)
-            sc = static_cast<u32*>(sort.ensure(ctx, widest * L * sizeof(u32), s));
+        u32* sc = sort_scratch(widest, L);
         if (out.offsets && chunks.empty() && !map)
             check(cudaMemsetAsync(out.offsets, 0, sizeof(i32), s), "cudaMemsetAsync");
         // derived words: those of instances without axioms are zero, the others' successor_axioms() below sets (a
@@ -593,6 +743,24 @@ struct DeviceExpander::Impl
         if (!axioms || n == 0 || !out.succ || !(out.derived || out.goal))
             return;
         const u32 W = out.words;
+        const i32* sid = successor_instances(map, n);
+        const u32 dw = out.derived ? out.derived_words : closure.words;
+        u64* der = out.derived ? out.derived : scratch_of<u64>(succ_derived, ctx, n * dw, s);
+        close_successors(out.succ, W, W, sid, n, der, dw);
+        if (!out.goal)
+            return;
+        if (!map)
+            check(cudaMemsetAsync(out.goal, 0, n, s), "cudaMemsetAsync");
+        check(detail::launch_goal_rows_derived_multi(dt->device_views(), plan.instances, sid, out.succ, W,
+            W, n, der, dw,
+                                                     out.goal, s),
+              "launch_goal_rows_derived_multi");
+    }
+
+    /// The instance of every successor row below n, its parent's (Multi, after the counts; -1: no successor of the
+    /// batch; mapped: at the batch rows of `map`).
+    const i32* successor_instances(const RowMap* map, u64 n)
+    {
         auto* sid = scratch_of<i32>(succ_ids, ctx, n, s);
         check(cudaMemsetAsync(sid, 0xFF, n * sizeof(i32), s), "cudaMemsetAsync");
         const auto* sg = static_cast<const u32*>(seg.data());
@@ -601,21 +769,18 @@ struct DeviceExpander::Impl
                                                map ? map->rows + c.first : nullptr, map ? map->batch_offsets : nullptr,
                                                n, sid, s),
                   "launch_successor_ids");
-        const u32 dw = out.derived ? out.derived_words : closure.words;
-        u64* der = out.derived ? out.derived : scratch_of<u64>(succ_derived, ctx, n * dw, s);
-        // the successors' views in chunks within the view budget
+        return sid;
+    }
+
+    /// The derived words (dw each) of successor rows of `words` atom words, `row_stride` apart, from the axioms of
+    /// their instances, in chunks of views within the view budget.
+    void close_successors(const u64* rows, u64 row_stride, u32 words, const i32* sid, u64 n, u64* der, u32 dw)
+    {
         const u64 per = std::max<u64>(1, k_view_budget / std::max<u64>(8, plan.view_words * 8));
         auto* v = scratch_of<u64>(succ_views, ctx, std::min(per, n) * plan.view_words, s);
         for (u64 b = 0; b < n; b += per)
-            closure.run(out.succ + b * W, W, W, std::min(per, n - b), sid + b, v, plan.view_words, der + b * dw,
-                        dctl() + k_axioms_refused, s, dw);
-        if (!out.goal)
-            return;
-        if (!map)
-            check(cudaMemsetAsync(out.goal, 0, n, s), "cudaMemsetAsync");
-        check(detail::launch_goal_rows_derived_multi(dt->device_views(), plan.instances, sid, out.succ, W, W, n, der, dw,
-                                                     out.goal, s),
-              "launch_goal_rows_derived_multi");
+            closure.run(rows + b * row_stride, row_stride, words, std::min(per, n - b), sid + b, v, plan.view_words,
+                        der + b * dw, dctl() + k_axioms_refused, s, dw);
     }
 
     /// The counted batch's CSR offsets (Multi: from the kept segment offsets).
@@ -635,22 +800,31 @@ struct DeviceExpander::Impl
     }
 
     // ------------------------------------------------------------------------------------------ asynchronous
-    [[nodiscard]] std::string async_unsupported(u64 rows, const rl::ExpandOptions& o) const
+    /// Whether numeric rows of `words` atom words are wider than the numeric kernels hold.
+    [[nodiscard]] bool wide_numeric(u32 words) const { return slots && lifted::wide_row(words + slots); }
+
+    [[nodiscard]] std::string async_unsupported(u64 rows, const rl::ExpandOptions& o, u32 words) const
     {
+        const std::string wide = "numeric states of more than " + std::to_string(lifted::k_max_words) +
+                                 " words are expanded on the host";
         switch (mode)
         {
-            case Mode::Host: return "the device kernels cannot run the table's instance: it is expanded on the host";
-            case Mode::PerInstance:
-                return "the table's instances are expanded apart (numeric fluents, CPU-fallback schemas, conditional "
-                       "effects or axioms beyond the device's evaluator over several instances)";
+            case Mode::Host:
+                return wide_numeric(words ? words : table->words())
+                           ? wide
+                           : "the device kernels cannot run the table's instance, which is expanded on the host: " +
+                                 apart;
+            case Mode::PerInstance: return "the table's instances are expanded apart: " + apart;
             case Mode::Single:
-                if (table->task(0)->numeric_slots())
-                    return "numeric state rows are converted and checked on the host";
-                if (!gen->capturable(o.witness_pruning) || gen->missing_flag())
+                if (wide_numeric(words ? words : table->words()))
+                    return wide;
+                if (!gen->async_capable(o.witness_pruning) || gen->missing_flag())
                     return "schemas or axioms of the task run on the CPU";
                 return rows > chunk_limit(gen->view_words(), gen->num_schemas()) ? "the batch needs several chunks of views"
                                                                                    : "";
             case Mode::Multi:
+                if (wide_numeric(words ? words : table->words()))
+                    return wide;
                 return rows > chunk_limit(plan.view_words, plan.num_schemas) ? "the batch needs several chunks of views" : "";
         }
         return "";
@@ -682,7 +856,8 @@ struct DeviceExpander::Impl
                   "launch_check_multi");
         // rows past the total stay zero rows, whose goal flags and derived words the evaluations below compute
         if (out.succ && out.capacity)
-            check(cudaMemsetAsync(out.succ, 0, out.capacity * out.words * sizeof(u64), s), "cudaMemsetAsync");
+            check(cudaMemsetAsync(out.succ, 0, out.capacity * (out.words + out.numeric_words) * sizeof(u64), s),
+                  "cudaMemsetAsync");
         if (chunks.empty())
         {
             check(cudaMemsetAsync(out.offsets, 0, sizeof(i32), s), "cudaMemsetAsync");
@@ -695,9 +870,11 @@ struct DeviceExpander::Impl
         }
         const Chunk& c = chunks[0];
         const u32* sg = nullptr;
+        if (slots)
+            convert_input();
         if (single)
         {
-            prepare_single(c);
+            prepare_single(c, false);
             sg = gen->seg_offsets();
         }
         else
@@ -709,7 +886,14 @@ struct DeviceExpander::Impl
         check(lifted::launch_expansion_status(sg + c.rows * S, out.capacity, d + k_bad_id, d + k_bad_row, d + k_live,
                                               status, s),
               "launch_expansion_status");
-        if (single)
+        if (slots)
+            check(numeric::launch_status(single ? gen->numeric_error() : d + k_numeric, d + k_live, status, s),
+                  "numeric status");
+        if (slots && single)
+            write_single_numeric_async(out, d);
+        else if (slots)
+            write_multi_numeric_async(out, d, sg);
+        else if (single)
             write_single_async(out, d);
         else
             write_multi_async(out, d, sg);
@@ -734,6 +918,69 @@ struct DeviceExpander::Impl
         lab.error = d + k_error;
         lab.live = d + k_live;
         return lab;
+    }
+
+    /// The numeric writes of an asynchronous expansion go to numeric_out, the whole capacity in the device's format,
+    /// zero where nothing is written (rows past the total; every row of an invalid batch).
+    u64* bounded_device_rows(const rl::Expansion& out, u32 row_words)
+    {
+        const u64 n = out.capacity;
+        if (!n || !(out.succ || out.goal || out.derived))
+            return nullptr;
+        auto* rows = scratch_of<u64>(numeric_out, ctx, n * row_words, s);
+        check(cudaMemsetAsync(rows, 0, n * row_words * sizeof(u64), s), "cudaMemsetAsync");
+        return rows;
+    }
+
+    void write_single_numeric_async(rl::Expansion& out, u32* d)
+    {
+        const Task& task = *table->task(0);
+        const u32 W = out.words + slots, L = out.binding ? out.label_width : gen->label_width();
+        const u64 n = out.capacity;
+        u32* sc = nullptr;
+        if (opt.canonical_order && gen->sorts(opt.witness_pruning) && n)
+            sc = static_cast<u32*>(sort.ensure(ctx, n * L * sizeof(u32), s));
+        u64* rows = bounded_device_rows(out, W);
+        gen->write(async_labels(out, d, L, sc), rows, W, d + k_words_needed, out.succ_hash, out.noop);
+        if (out.derived && n)
+            gen->derived_rows(rows, W, W, n, out.derived, out.derived_words);
+        if (out.goal && n)
+        {
+            if (out.derived && out.derived_words && task.compiled().goal.uses_derived)
+            {
+                const lifted::Parents p{rows, W, out.words, static_cast<u32>(n), out.derived, out.derived_words};
+                check(numeric::launch_goals(gen->view(), p, nullptr, nullptr, n, out.goal, s), "numeric goals");
+            }
+            else
+                gen->goal_flags(rows, W, W, n, nullptr, n, out.goal);
+        }
+        if (out.succ && n)
+            check(numeric::launch_convert(gen->view(), rows, W, out.words, out.succ,
+                out.words + out.numeric_words, out.words,
+                                          n, false, s),
+                  "numeric output");
+    }
+
+    void write_multi_numeric_async(rl::Expansion& out, u32* d, const u32* sg)
+    {
+        const Chunk& c = chunks[0];
+        const u32 W = out.words, row_words = W + slots, L = label_columns(out);
+        const u64 n = out.capacity;
+        u32* sc = sort_scratch(n, L);
+        // the rows past the total: zero derived words and goal flags
+        if (out.derived && out.derived_words && n)
+            check(cudaMemsetAsync(out.derived, 0, n * out.derived_words * sizeof(u64), s), "cudaMemsetAsync");
+        if (out.goal && n)
+            check(cudaMemsetAsync(out.goal, 0, n, s), "cudaMemsetAsync");
+        u64* device_rows = bounded_device_rows(out, row_words);
+        lifted::SuccessorRows rows;
+        rows.words = device_rows;
+        rows.hash = n ? out.succ_hash : nullptr;
+        rows.noop = n ? out.noop : nullptr;
+        rows.out_words = row_words;
+        rows.words_needed = d + k_words_needed;
+        launch_write_numeric(c, sg, async_labels(out, d, L, sc), rows, W);
+        finish_numeric_rows(out, n, device_rows, row_words, d + k_live);
     }
 
     void write_single_async(rl::Expansion& out, u32* d)
@@ -763,9 +1010,7 @@ struct DeviceExpander::Impl
         const Chunk& c = chunks[0];
         const u32 W = out.words, L = label_columns(out);
         const u64 n = out.capacity;
-        u32* sc = nullptr;
-        if (opt.canonical_order && plan.w[opt.witness_pruning ? 0 : 1][0].sorts && n)
-            sc = static_cast<u32*>(sort.ensure(ctx, n * L * sizeof(u32), s));
+        u32* sc = sort_scratch(n, L);
         // the rows past the total: zero derived words and goal flags
         if (out.derived && out.derived_words && n)
             check(cudaMemsetAsync(out.derived, 0, n * out.derived_words * sizeof(u64), s), "cudaMemsetAsync");
@@ -824,8 +1069,7 @@ struct DeviceExpander::Impl
     {
         if (mode == Mode::Host)
             return true;
-        const u32 slots = mode == Mode::Single ? table->task(0)->numeric_slots() : 0;
-        return slots && lifted::wide_row(in.words + slots);
+        return (mode == Mode::Single || mode == Mode::Multi) && wide_numeric(in.words);
     }
 
     /// rl::expand of the host's copy of the batch on the host's threads (bit for bit the single-threaded call's).
@@ -1119,7 +1363,8 @@ struct DeviceExpander::Impl
 
     /// Single's mapped write: the expansion into scratch at the table's widths (ChunkGenerator writes at its rows), then
     /// scattered to the batch rows, widened.
-    void write_single_mapped(rl::Expansion& out, const RowMap& map)
+    /// write() into a larger batch through scratch: Single, Host and numeric Multi.
+    void write_mapped(rl::Expansion& out, const RowMap& map)
     {
         const u64 T = total;
         const bool any = out.succ || out.schema || out.binding || out.parent || out.goal || out.derived || out.succ_hash || out.noop;
@@ -1135,11 +1380,15 @@ struct DeviceExpander::Impl
         e.goal = out.goal ? scratch_of<u8>(t_goal, ctx, T, s) : nullptr;
         e.succ_hash = out.succ_hash ? scratch_of<u64>(t_hash, ctx, T, s) : nullptr;
         e.noop = out.noop ? scratch_of<u8>(t_noop, ctx, T, s) : nullptr;
-        e.derived_words = out.derived ? own_derived_words(0) : 0;
+        e.derived_words = 0;
+        for (u32 i = 0; out.derived && i < table->size(); ++i)
+            e.derived_words = std::max(e.derived_words, own_derived_words(i));
         e.derived = e.derived_words ? scratch_of<u64>(t_derived, ctx, T * e.derived_words, s) : nullptr;
         e.offsets = scratch_of<i32>(t_offsets, ctx, in.rows + 1, s);
         if (on_host)
             write_host(e);
+        else if (mode == Mode::Multi)
+            write_multi(e, nullptr);
         else
             write_single(e);
         out.total = e.total;
@@ -1228,14 +1477,19 @@ DeviceExpander::DeviceExpander(ContextPtr ctx, rl::TaskTablePtr table, cudaStrea
     I.s = stream ? stream : I.ctx->stream();
     DeviceGuard g(I.ctx->device());
     const PassiveWaits constructing;
-    if (I.table->size() == 1 && !ChunkGenerator::unsupported(*I.table->task(0)).empty())
+    I.slots = I.max_numeric_slots();
+    if (I.table->size() == 1)
+        I.apart = ChunkGenerator::unsupported(*I.table->task(0));
+    else
+        I.apart = detail::multi_unsupported(*I.table, true, true);
+    if (I.table->size() == 1 && !I.apart.empty())
         I.mode = Mode::Host;
     else if (I.table->size() == 1)
     {
         I.mode = Mode::Single;
         I.gen = std::make_unique<ChunkGenerator>(I.ctx, I.table->task(0), I.s);
     }
-    else if (detail::multi_unsupported(*I.table, true).empty())
+    else if (I.apart.empty())
     {
         I.mode = Mode::Multi;
         I.dt = DeviceTaskTable::upload(I.ctx, I.table);
@@ -1446,8 +1700,13 @@ void DeviceExpander::write(rl::Expansion& out, const RowMap& map)
     switch (I.on_host ? Mode::Host : I.mode)
     {
         case Mode::Single:
-        case Mode::Host: I.write_single_mapped(out, map); break;
-        case Mode::Multi: I.write_multi(out, &map); break;
+        case Mode::Host: I.write_mapped(out, map); break;
+        case Mode::Multi:
+            if (I.slots)
+                I.write_mapped(out, map);
+            else
+                I.write_multi(out, &map);
+            break;
         case Mode::PerInstance: I.write_parts(out, &map); break;
     }
 }
@@ -1459,9 +1718,9 @@ void DeviceExpander::expand(rl::StateBatchView in, const i32* task_ids, rl::Expa
     write(out);
 }
 
-std::string DeviceExpander::async_unsupported(u64 rows, const rl::ExpandOptions& options) const
+std::string DeviceExpander::async_unsupported(u64 rows, const rl::ExpandOptions& options, u32 words) const
 {
-    return m->async_unsupported(rows, options);
+    return m->async_unsupported(rows, options, words);
 }
 
 void DeviceExpander::expand_async(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, u32* status,
@@ -1469,7 +1728,7 @@ void DeviceExpander::expand_async(rl::StateBatchView in, const i32* task_ids, rl
 {
     Impl& I = *m;
     DeviceGuard guard(I.ctx->device());
-    if (const std::string why = I.async_unsupported(in.rows, options); !why.empty())
+    if (const std::string why = I.async_unsupported(in.rows, options, in.words); !why.empty())
         throw std::invalid_argument("mymyr: device expand: the expansion needs the host: " + why);
     if (!status || !out.offsets)
         throw std::invalid_argument("mymyr: device expand: an asynchronous expansion needs a status word and offsets");

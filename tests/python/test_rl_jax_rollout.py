@@ -10,6 +10,7 @@ import pytest
 
 from mymyr import encoding, rl
 from conftest import no_host_waits
+import numeric_levels_task
 from test_rl_inputs import definition, table  # noqa: F401
 from test_rl_table import sets  # noqa: F401
 
@@ -47,7 +48,7 @@ def suite(sets):  # noqa: F811
     return rl.TaskSuite([rl.TaskTable(sets["gripper"][:2]), rl.TaskTable(sets["blocks"][:2])])
 
 
-CASES = ["states", "records", "relations", "actions", "history", "suite", "absorbing"]
+CASES = ["states", "records", "relations", "actions", "history", "suite", "absorbing", "numeric"]
 
 
 @pytest.fixture
@@ -71,6 +72,10 @@ def make(gripper, suite, table):  # noqa: F811
         if case == "suite":
             encoders = [encoding.FlatRelationEncoder(t) for t in suite.tables]
             return rj.Env(suite, observation=encoders, obs_capacities=CAPS, **options), None
+        if case == "numeric":  # numeric goals, dead ends and costs that depend on the state
+            source = numeric_levels_task.gauges()
+            return rj.Env(source, observation=encoding.FlatRelationEncoder(source), obs_actions=True, costs=True,
+                          track_visited=16, obs_capacities=dict(CAPS, numeric=1 << 11), **options), None
         encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
         if case != "relations":
             options |= dict(obs_actions=True, track_visited=True, autoreset=case != "absorbing")
@@ -141,7 +146,7 @@ def test_a_rollout_is_the_loop_of_steps(make, case, final, dev):
     env, inputs = make(case, dev)
     state, _ = env.reset(SEED, N, inputs=inputs)
     run = jax.jit(lambda state: env.rollout(SEED, state, K, policy, inputs=inputs, final=final, bootstrap=last_state))
-    ends = 0
+    ends, outcomes = 0, set()
     for t in range(3):
         want = by_steps(env, SEED, state, K, policy, inputs=inputs, final=final, bootstrap=last_state)
         with no_host_waits(dev == "cuda" and t > 0):
@@ -149,11 +154,14 @@ def test_a_rollout_is_the_loop_of_steps(make, case, final, dev):
         equal(got, want, t)
         state, rollout = got
         ends += int((np.asarray(rollout.outcome) != 0).sum())
+        outcomes |= set(np.asarray(rollout.outcome).ravel().tolist())
         assert rollout.action.shape == (K, N) and bool(rollout.invalid.any())
         if env.observation_encoders is not None:
             sizes = rollout.obs_sizes if isinstance(rollout.obs_sizes, tuple) else (rollout.obs_sizes,)
             assert all(x.shape[0] == K + 1 and not np.asarray(x)[:, 5].any() for x in sizes)
     assert ends > 0
+    if case == "numeric":
+        assert {rl.Outcome.GOAL, rl.Outcome.DEAD_END, rl.Outcome.STEP_LIMIT} <= outcomes, outcomes
     env.check_errors()
 
 
@@ -183,12 +191,14 @@ def test_rollouts_without_recorded_observations(make, case, dev):
 
 
 @pytest.mark.parametrize("dev", devices())
-@pytest.mark.parametrize("case", ["states", "records", "suite"])
+@pytest.mark.parametrize("case", ["states", "records", "suite", "numeric"])
 def test_the_random_policy_of_torch(gripper, suite, case, dev):
     """The same seed gives the rollouts of a BatchedEnv, one after the other."""
     torch, rt = pytest.importorskip("torch"), pytest.importorskip("mymyr.rl.torch")
-    source = suite if case == "suite" else gripper
+    source = suite if case == "suite" else numeric_levels_task.gauges() if case == "numeric" else gripper
     options = dict(max_steps=4)
+    if case == "numeric":
+        options = dict(max_steps=4, costs=True, track_visited=16, step_reward=-0.1, dead_end_reward=-0.5)
     if case == "records":
         options = dict(goals=True, costs=True, track_visited=32, max_steps=[4, 2, 3], step_reward=-0.1,
                        sampler=rl.InstanceSampler(3, [1, 4, 2]))

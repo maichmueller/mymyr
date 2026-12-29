@@ -19,6 +19,7 @@ import mymyr
 from mymyr import encoding, rl
 from conftest import ROOT, assert_same, no_host_waits, text_task
 from test_rl_evaluate import walks
+import numeric_levels_task
 from test_rl_inputs import table as rollout_table  # noqa: F401
 
 # the fields of a step that the three environments report under one name
@@ -27,8 +28,6 @@ STEP = ("reward", "terminated", "truncated", "goal", "invalid", "revisited", "sc
 STATE = ("states", "task_ids", "steps", "count", "at_goal")
 BACKENDS = ["pool", "torch-cpu", "torch-cuda", "jax-cpu", "jax-cuda"]
 NUMERIC = ROOT / "tests/data/numeric_tasks/cs-counters.txt"
-# what the device's label step refuses
-HOST_ONLY = ("numeric",)
 
 
 def torch_of(device):
@@ -68,6 +67,8 @@ def tables(name, n=12):
         table = walks()  # one instance starts in its goal, one in a dead end, the others are a few steps from the goal
     elif name in ("suite", "sampled"):
         table = rl.TaskSuite.group([text_task("gripper__prob05"), text_task("blocks__probBLOCKS-8-0")])
+    elif name in ("levels", "gauges"):
+        table = numeric_levels_task.table() if name == "levels" else numeric_levels_task.gauges()
     else:
         table = rl.TaskTable([numeric_task() if name == "numeric" else text_task(name)])
     return table, (np.arange(n) % len(table)).astype(np.int32)
@@ -205,23 +206,19 @@ def walk_options(autoreset):
 
 @pytest.mark.parametrize("autoreset", [False, True])
 @pytest.mark.parametrize("name", ["gripper__prob05", "logistics00__probLOGISTICS-6-1", "suite", "sampled", "numeric",
-                                  "walks", "walks-stuck"])
+                                  "levels", "gauges", "walks", "walks-stuck"])
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_one_walk_one_result(backend, name, autoreset):
     """A label-mode environment against an index-mode CpuEnvPool on the same walk, field by field, byte for byte.
-    "sampled": the autoresets draw their instances. "walks": goals and dead ends are reached; "walks-stuck": the dead
-    ends do not end their episodes."""
+    "sampled": the autoresets draw their instances. "numeric", "levels", "gauges": numeric values, with conditional
+    effects and costs that depend on the state in the last two. "walks", "gauges": goals and dead ends are reached;
+    "walks-stuck": the dead ends do not end their episodes."""
     table, ids = tables(name)
     options = walk_options(autoreset)
     if name == "sampled":
         options["sampler"] = "uniform"
     if name == "walks-stuck":
         options["dead_end_terminal"] = False
-    if backend.endswith("cuda") and name in HOST_ONLY:
-        make(backend.replace("cuda", "cpu"), table, ids, actions="label", **options)  # (skips without the framework)
-        with pytest.raises(ValueError, match="^mymyr: device env: label actions run on the device's fast path only"):
-            make(backend, table, ids, actions="label", **options)
-        return
     reference = Pool(table, ids, **options)
     env = make(backend, table, ids, actions="label", **options)
     now, got = reference.state(), env.state()
@@ -247,7 +244,7 @@ def test_one_walk_one_result(backend, name, autoreset):
         seen["dead_end"] += int((want["reward"] == options["step_reward"] + options["dead_end_reward"]).sum())
         seen["stuck"] += int((want["count"] == 0).sum())
     assert seen["invalid"] and seen["truncated"] and seen["moved"], seen
-    if name.startswith("walks"):  # (the other tables' goals are too far for this walk)
+    if name.startswith("walks") or name == "gauges":  # (the other tables' goals are too far for this walk)
         assert seen["goal"] and seen["terminated"] and seen["dead_end"] and seen["stuck"], seen
 
 
@@ -481,7 +478,8 @@ def mask_policy(rj, env):
     return policy
 
 
-@pytest.mark.parametrize("name", ["gripper__prob05", "logistics00__probLOGISTICS-6-1", "suite", "numeric"])
+@pytest.mark.parametrize("name", ["gripper__prob05", "logistics00__probLOGISTICS-6-1", "suite", "numeric", "levels",
+                                  "gauges"])
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
 def test_jax_masks_equal_the_host(dev, name):
     """rl.jax.applicable_schemas / applicable_objects / is_applicable, eager and jitted, against rl's on host rows."""
@@ -562,7 +560,7 @@ def test_jax_mask_refusals(dev):
     assert empty.shape == (0,) and int(status) == 0
 
 
-@pytest.mark.parametrize("name", ["gripper__prob05", "suite"])
+@pytest.mark.parametrize("name", ["gripper__prob05", "suite", "levels", "gauges"])
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
 def test_jax_rollout_with_mask_policy_equals_the_pool(dev, name):
     jax, rj = jax_of(dev)
@@ -572,7 +570,9 @@ def test_jax_rollout_with_mask_policy_equals_the_pool(dev, name):
     state, _ = env.reset(5, ids)
     policy = mask_policy(rj, env)
     collect = jax.jit(lambda key, state: env.rollout(key, state, 12, policy, final=True))
-    state, out = collect(jax.random.key(1), state)
+    collect(jax.random.key(1), state)
+    with no_host_waits(dev == "cuda"):
+        state, out = collect(jax.random.key(1), state)
     assert out.action is None and out.action_schema.shape == (12, 8)
     assert out.action_binding.shape == (12, 8, env.label_width)
     pool = Pool(table, ids, actions="label", **options)
@@ -587,6 +587,9 @@ def test_jax_rollout_with_mask_policy_equals_the_pool(dev, name):
     before = np.concatenate((np.ones((1, 8), np.int32), np.asarray(out.count[:-1])))
     assert not (np.asarray(out.invalid) & (before > 0)).any()
     assert (np.asarray(out.schema) >= 0).any()
+    if name == "gauges":
+        assert np.asarray(out.goal).any() and np.asarray(out.truncated).any() and (np.asarray(out.count) == 0).any()
+    env.check_errors()
 
 
 # A scan of label steps whose labels the masks choose, traced into XLA's command buffers (argv[2] "on") or run without
@@ -595,13 +598,15 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import jax
 import jax.numpy as jnp
+import numeric_levels_task
 from conftest import text_task
 from mymyr import cuda
 from mymyr.rl import jax as rj
 from mymyr.rl.jax._masks import _masks_of
 
-task = text_task("blocks__probBLOCKS-8-0")
-env = rj.Env(task, device="cuda", actions="label", max_steps=4)
+table = numeric_levels_task.table() if sys.argv[3] == "levels" else text_task("blocks__probBLOCKS-8-0")
+env = rj.Env(table, device="cuda", actions="label", max_steps=4, costs=True)
+task = table[0] if sys.argv[3] == "levels" else table
 arity = jnp.asarray([schema.arity for schema in task.formalism.schemas])
 state, _ = env.reset(0, 8)
 
@@ -613,14 +618,15 @@ def first(mask):
 @jax.jit
 def steps(key, state):
     def body(state, key):
-        schemas, _ = rj.applicable_schemas(env.table, state.states)
+        ids = state.task_ids
+        schemas, _ = rj.applicable_schemas(env.table, state.states, ids)
         schema = first(schemas)
         binding = jnp.full((8, env.label_width), -1, jnp.int32)
         for depth in range(env.label_width):
             selected = jnp.where(arity[schema] > depth, schema, -1)
-            objects, _ = rj.applicable_objects(env.table, state.states, selected, binding, depth)
+            objects, _ = rj.applicable_objects(env.table, state.states, selected, binding, depth, ids)
             binding = binding.at[:, depth].set(first(objects))
-        applicable, status = rj.is_applicable(env.table, state.states, schema, binding)
+        applicable, status = rj.is_applicable(env.table, state.states, schema, binding, ids)
         state, _, _, _, _, info = env.step(key, state, (schema, binding))
         return state, (applicable, info["invalid"], status)
     return jax.lax.scan(body, state, jax.random.split(key, 6))
@@ -642,8 +648,9 @@ print("ok")
 """
 
 
+@pytest.mark.parametrize("name", ["blocks", "levels"])
 @pytest.mark.parametrize("mode", ["on", "off"])
-def test_command_buffers_hold_masks_and_label_steps(mode):
+def test_command_buffers_hold_masks_and_label_steps(mode, name):
     """The masks and the label step run in XLA's command buffers, and the replays wait for nothing."""
     jax_of("cuda")
     from python_children import run_code
@@ -651,7 +658,7 @@ def test_command_buffers_hold_masks_and_label_steps(mode):
     flags = ("--xla_gpu_enable_command_buffer=FUSION,CUSTOM_CALL,WHILE,CONDITIONAL --xla_gpu_graph_min_graph_size=1"
              if mode == "on" else "--xla_gpu_enable_command_buffer=")
     env = dict(os.environ, XLA_FLAGS=f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip())
-    run = run_code(CAPTURED, str(ROOT / "tests/python"), mode, env=env, timeout=None, capture_output=True,
+    run = run_code(CAPTURED, str(ROOT / "tests/python"), mode, name, env=env, timeout=None, capture_output=True,
                    check=False)
     assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-4000:]
     assert run.stdout.strip().endswith("ok")
@@ -794,9 +801,10 @@ def paths(table, states, ids, T):
     return schema, binding
 
 
+@pytest.mark.parametrize("name", ["suite", "levels"])
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_step_paths_of_labels(backend):
-    table, ids = tables("suite", 8)
+def test_step_paths_of_labels(backend, name):
+    table, ids = tables(name, 8)
     options = dict(walk_options(True), actions="label")
     env, single = make(backend, table, ids, **options), Pool(table, ids, **options)
     T = 9

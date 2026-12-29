@@ -1031,7 +1031,9 @@ def expand_flat(
     """Flat CSR expansion: succ, parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status.
 
     Absent fields are empty tensors. Capacity bounds the count before dropping; status bit 0 reports overflow,
-    bit 1 invalid input or insufficient row width. A CUDA capacity call has no host wait and captures after warm-up.
+    bit 1 invalid input or insufficient row width, bit 2 (with bit 1) a successor's numeric value that is not an int32
+    (i32 storage; where the call waits for the device, it raises ``OverflowError`` instead). A CUDA capacity call has
+    no host wait and captures after warm-up.
     Label-only calls (rows=False) build requested digests without storing successor rows. ``canonical_order`` and
     ``witness_pruning`` are ``rl.expand``'s; pass an environment's own to list its successors by action index.
     """

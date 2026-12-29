@@ -166,8 +166,8 @@ class BatchedEnv:
     a task without action costs, the sum of what the action adds to ``total-cost``, or the change of a metric over the
     state's numeric fluents. A row that does not move costs 0; the reward does not include the cost. ValueError for a
     metric that is maximized or adds other terms to ``total-cost``, and for actions that decrease, assign or scale it.
-    Costs of conditional effects and of numeric fluents depend on the state: they need tables whose steps synchronize
-    anyway (the general path).
+    Costs of conditional effects and of numeric fluents depend on the state: a device computes them in the step over
+    numeric tables, and on the host, which waits, on the general path.
 
     ``sampler="auto"`` samples instances uniformly unless constructor ``task_ids`` pin the assignment. ``sampler=None``
     keeps instances, ``"uniform"`` always samples, and ``rl.InstanceSampler(I, weights)`` specifies a weighted
@@ -186,8 +186,8 @@ class BatchedEnv:
     ``random_actions`` are unavailable. Inapplicable labels do not move and set ``invalid`` in a nonterminal state with
     applicable actions. Padding past a schema's arity is ignored. Labels use each row's domain's schemas and instance's
     objects. On a device, label steps make no host round trip and can be captured (``rollout`` and ``capture`` with a
-    policy returning the labels); they need tables without numeric fluents, axioms and conditional effects whose schemas
-    have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why not).
+    policy returning the labels); they need tables without axioms (classical ones without
+    conditional effects) whose schemas have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why not).
 
     ``track_visited=H`` keeps hash tables ``visited`` int64 [N, H], ``visited_count`` int32 [N], and
     ``visited_status`` int32 [N] (sticky bit 0: overflow) on ``device``. H is a power of two in [2, 2^20]; True selects

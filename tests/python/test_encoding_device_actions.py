@@ -8,7 +8,7 @@ import pytest
 
 import mymyr
 from mymyr import encoding, rl
-from conftest import ROOT, cuda_graph, no_host_waits, split_task, text_task, walk
+from conftest import ROOT, assert_same, cuda_graph, no_host_waits, split_task, text_task, walk
 from test_rl_table import sets  # noqa: F401
 from encoding_options import GOAL_FORMS
 
@@ -214,8 +214,8 @@ def test_torch_op_actions_compile_and_capture():
 
 @pytest.mark.needs_gil
 def test_a_numeric_call_with_labels_expanded_before_the_capture_is_captured():
-    """The labels of rows with numeric words, expanded before the capture, are encoded in a captured graph with
-    numeric values (``actions=True`` of a numeric table is not: its expansion waits for the host)."""
+    """The labels of rows with numeric words, expanded before the capture or by the call (``actions=True``), are encoded
+    in a captured graph with numeric values."""
     device = gpu()
     import mymyr.rl.torch as rt
     task = mymyr.Task.from_text(str(ROOT / NUMERIC_TASK))
@@ -246,6 +246,32 @@ def test_a_numeric_call_with_labels_expanded_before_the_capture_is_captured():
         same(expected, encoding.DeviceFlatBatch.from_arrays(encoder, arrays))
     finally:
         rt.unregister(handle)
+
+
+@pytest.mark.needs_gil
+def test_a_numeric_call_that_expands_its_states_is_captured_and_replays_with_other_states():
+    device = gpu()
+    task = mymyr.Task.from_text(str(ROOT / NUMERIC_TASK))
+    rows, _ = numeric_rows(task)
+    other = rows[::-1].copy()
+    words = tensor(rows, device)
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",), goal_derivations=())
+    expected = [encoder.encode(x, actions=rl.expand(task, x)) for x in (rows, other)]
+    capacity = {name: max(a[name] for a in (caps(e) for e in expected)) for name in caps(expected[0])}
+    capacity["numeric"] = max(len(e.numeric_values) for e in expected)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        encoder.encode(words, actions=True, capacities=capacity)
+        graph = torch.cuda.CUDAGraph()
+        with cuda_graph(graph, stream=stream):
+            batch = encoder.encode(words, actions=True, capacities=capacity)
+    torch.cuda.current_stream().wait_stream(stream)
+    for x, want in ((other, expected[1]), (rows, expected[0])):
+        words.copy_(tensor(x, device))
+        with no_host_waits():
+            graph.replay()
+        assert_same(batch, want)
 
 
 def test_environment_transition_encoding_equals_host():
@@ -556,9 +582,8 @@ def test_the_derived_atoms_after_the_actions_of_a_numeric_table_are_evaluated_wh
     same(expected, encoder.encode(words, task_ids, actions=given))
     same(expected, encoder.encode(words, task_ids, actions=given, capacities=caps(expected)))
     same(expected, encoder.encode(words, task_ids, actions=True))
-    # the expansion of numeric rows waits for the host: a call with capacities that makes it itself says what to do
-    with pytest.raises(ValueError, match="needs an asynchronous backend: .*numeric fluents.*waits for the host.*expand the rows first"):
-        encoder.encode(words, task_ids, actions=True, capacities=caps(expected))
+    # with capacities the call makes the expansion itself, which does not wait
+    same(expected, encoder.encode(words, task_ids, actions=True, capacities=caps(expected)))
 
 
 def test_numeric_expansion_rows_overflow_in_the_numeric_capacity_alone():

@@ -2003,7 +2003,7 @@ void bind_rl(nb::module_& parent)
         }, "The storage of the numeric columns, the same in every row: 'f64' (one double per word) or 'i32' (two "
            "int32 per word, slot 2k in the low half); None for a classical table.")
         .def_prop_ro("numeric", [](const PyTable& t) { return t.table->numeric(); },
-                     "Whether an instance has numeric fluents (numeric tables run on the CPU only).")
+                     "Whether an instance has numeric fluents.")
         .def_prop_ro("fingerprint", [](const PyTable& t) { return t.table->fingerprint(); },
                      "A hash of the instances' fingerprints in table order.")
         .def_prop_ro(
@@ -2191,7 +2191,7 @@ void bind_rl(nb::module_& parent)
         .def_prop_ro("max_objects", [](const PySuite& t) { return t.suite->max_objects(); },
                      "The most objects of an instance (the columns of rl.prefix_masks over the suite).")
         .def_prop_ro("numeric", [](const PySuite& t) { return t.suite->numeric(); },
-                     "Whether an instance of some domain has numeric fluents (numeric suites run on the CPU only).")
+                     "Whether an instance of some domain has numeric fluents.")
         .def_prop_ro("fingerprint", [](const PySuite& t) { return t.suite->fingerprint(); },
                      "A hash of the domains' table fingerprints and the global ids (a one-domain suite: its table's).")
         .def_prop_ro(

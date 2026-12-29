@@ -28,6 +28,9 @@ _STATUS, _NODES, _EXPANDED, _GENERATED, _EVALUATIONS, _REOPENED, _GOAL_NODE, _RE
 _HALTED, _RUNNING = 0, 1
 # why a search failed (rl::batch_search::Failure)
 _VALUE, _SUCCESSORS, _TABLE, _NEGATIVE_COST = 1, 2, 3, 4
+_NOT_INT32 = 6  # a numeric value of a successor, found by a step on a device
+# the exact calls' OverflowError of that value (rl.expand, a waiting step)
+_NOT_INT32_MESSAGE = "mymyr: a numeric value is not an int32; build the task with 64-bit float numeric storage"
 
 
 def _error(message: str) -> ValueError:
@@ -180,11 +183,14 @@ class BatchSearchResult:
             raise _error(f"{what} reads the search's trees, which a later reset has replaced; call it before")
 
     def check(self) -> None:
-        """ValueError for the first search with status ``FAILED``, saying why."""
+        """ValueError for the first search with status ``FAILED``, saying why; OverflowError if a numeric value of a
+        successor was not an int32 (on the CPU and on a waiting step, the step itself raises it)."""
         failed = np.flatnonzero(self.status == self.FAILED)
         if not len(failed):
             return
         i, search = int(failed[0]), self._search
+        if int(self._reason[i]) == _NOT_INT32:
+            raise OverflowError(_NOT_INT32_MESSAGE)
         why = {
             _VALUE: ("the function returned NaN or a value above 1e-5 (policy scores are log-probabilities)"
                      if search.scores == "policy" else "the function returned NaN or a negative value"),

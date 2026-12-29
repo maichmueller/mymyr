@@ -73,6 +73,8 @@ enum class Failure : u32
     NegativeCost,  // A*: a transition lowered g
     Start,         // IW: a start state, task id or goal mask that the instance does not have (inputs read on a device
                    // or under jax.jit, which a call cannot refuse)
+    NotInt32,      // a successor's numeric value is not an int32 (i32 storage), found by an expansion that does not
+                   // wait for the device (a waiting step raises std::overflow_error instead)
 };
 
 /// The bits of a node's flags (the low two: its state in the search).

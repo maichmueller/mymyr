@@ -5,8 +5,9 @@ from typing import Any, Optional
 import numpy as np
 
 from mymyr._core._rl import TaskSuite, ThreadPool
-from mymyr.rl._search import (_LEAST_SUCCESSORS, _MOST, _PARENTS, _SUCCESSORS_PER_PARENT, BatchPaths, BatchSearch,
-                              BatchSearchResult, _Part, _readonly, _whole)
+from mymyr.rl._search import (_LEAST_SUCCESSORS, _MOST, _NOT_INT32, _NOT_INT32_MESSAGE, _PARENTS,
+                              _SUCCESSORS_PER_PARENT, BatchPaths, BatchSearch, BatchSearchResult, _Part, _readonly,
+                              _whole)
 
 __all__ = ["IwLookahead", "IwTrees"]
 
@@ -132,11 +133,14 @@ class IwTrees:
         failed = np.flatnonzero(status == BatchSearchResult.FAILED)
         if len(failed):
             i = int(failed[0])
+            if int(reason[i]) == _NOT_INT32:
+                raise OverflowError(_NOT_INT32_MESSAGE)
             why = failure(int(reason[i]), self._look.successors, self._look.max_nodes)
             raise _error(f"search {int(search[i])}: {why}")
 
     def check(self) -> None:
-        """ValueError for the first tree with status ``FAILED``, saying why."""
+        """ValueError for the first tree with status ``FAILED``, saying why; OverflowError if a numeric value of a
+        successor was not an int32 (on the CPU and on a waiting step, the call itself raises it)."""
         self._raise_failed(self.status, self._reason, self.search)
 
     def paths(self, node: Any, max_length: int) -> BatchPaths:

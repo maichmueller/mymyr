@@ -187,8 +187,10 @@ outputs without allocation or synchronization; the torch op has fixed output sha
 
 CUDA upload, expansion, BrFS, multi-IW, rollouts, state spaces, RL environments and A*/GBFS support numeric fluent
 values, preconditions, effects, goals and metric costs. Public state rows preserve CPU I32/F64 encoding; internal
-numeric rows hold one canonical double per fluent slot. TaskTable/TaskSuite numeric batches use per-instance kernels
-with the shared atom/numeric row boundary. Classical tasks retain their atom-only layout and device kernels.
+numeric rows hold one canonical double per fluent slot. An expansion (`rl.expand` of device rows, and the searches,
+lookaheads and observations built on it) takes a table of several numeric instances in one batch, mixed widths
+included, as it takes a classical table: each row is read and written by the slots of its instance. Classical tasks
+retain their atom-only layout and device kernels.
 
 The device heuristic kinds are `"max"`, `"add"`, `"ff"`, `"h2"`, `"set_additive"` and `"lmcut"`; `"blind"` is also
 accepted by device A* and GBFS.
@@ -249,13 +251,21 @@ assert batch.plan(0) == reference.plan
 assert batch.expanded[0] == sum(p.expanded for p in reference.passes)
 ```
 
-Numeric searches and environments do not capture CUDA graphs, and numeric environments use the general path rather
-than the environment fast path, because these paths synchronize for counts, lazy atoms and overflow checks.
-Environments with `costs=True` stay on the path of their tables. Where the costs of a step depend on its state, which
-only tasks of the general path have, that path also copies the rows to the host, which evaluates the costs.
+Environments over numeric tables take the fast path as classical ones do: a step counts the applicable actions,
+selects, applies, tests the goals with their numeric conditions and resets without a wait, and it captures into CUDA
+graphs. So do expansion with `status=`, the [searches of a batch](search.md#searches-of-a-batch-with-torch) and
+[lookaheads](search.md#lookaheads-with-iw1) over them. The general path, which synchronizes, is left for tables with a
+schema on the CPU fallback, axioms beyond the device's evaluator (numeric comparisons among them), numeric rows of more
+than 64 words, numeric instances of more than 512 objects, an instance without a numeric value beside instances that
+have values, canonical-order keys wider than 64 bits, and suites of several domains with a numeric domain; `fast_unsupported(table)` names the reason. On the fast
+path a successor value that is not an int32 (i32 storage) is a sticky error that `check_errors()` raises as
+`OverflowError`; the CPU environments raise it in the step.
+Environments with `costs=True` stay on the path of their tables. Costs that depend on the state come from numeric
+fluents and conditional effects: the step over a numeric table computes them on the device, and the general path copies
+the rows to the host, which evaluates them.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
-up to 32 words). Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows of any width that fits memory.
-Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks; successors are built
+up to 32 words), numeric ones of up to 512. Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows
+of any width that fits memory. Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks; successors are built
 one chunk at a time. Numeric kernels hold whole rows and take states of at most 64 words; a numeric search raises
 `ValueError` when its states reach more (also when a lazy task's rows grow there during the search).
 When a state's successors exceed what the context can still allocate, the device BrFS deduplicates and stores them
@@ -279,7 +289,7 @@ only when no domain fits; `SuiteIwBatch.message` joins the domains' messages. Gr
 context can still allocate; a single search's table beyond it ends that search the same way, the `message` naming
 what holds the context's memory. Wide exact novelty uses full 32-bit atom slots and stable radix sorting, preserving
 CPU candidate order. A `DeviceExpander` expands an instance the
-kernels cannot run (more than 2048 objects, numeric rows wider than 64 words) on the host: its rows are copied to the
+kernels cannot run (more than 2048 objects, or 512 with numeric values; numeric rows wider than 64 words) on the host: its rows are copied to the
 host, expanded on the host's threads and the successors copied back, which synchronizes. In a table or suite only
 those instances take the host and the others stay on the device, so the environments' general path serves every
 table and suite; the fast path and CUDA graph capture need every instance on the device. Unsupported schema/axiom
@@ -301,10 +311,19 @@ per row, a warp per wide row), with int64 bit patterns for torch and uint32 pair
 
 With `status=` and `stream=`, device-complete Single and Multi tables keep counts, digests, compaction and every
 requested output on the caller's stream, without a host wait. Warm up the same shapes and options on that stream
-before capture; the graph retains its workspace across replays. Numeric conversion and CPU-fallback paths keep their
-host synchronization. The [JAX expansions](rl.md#jax-expansions) with a `capacity` are the same bounded calls inside
-`jax.jit`, on XLA's stream and with the same status word; `mymyr.rl.jax.expand_unsupported(table, rows)` names the
-reason where a table's expansion reads the number of successors back.
+before capture; the graph retains its workspace across replays. Numeric tables take the same path: the conversion
+between the CPU's row encoding and the device's doubles, the checks of the rows and the goal tests stay on the stream.
+A successor value that is not an int32 (i32 storage), which raises `OverflowError` where a call waits, sets status
+bits 1 and 2 (value 6) instead, and no successor or label of the batch is written. CPU-fallback schemas, axioms with
+numeric comparisons and numeric rows wider than 64 words keep their host synchronization. The
+[JAX expansions](rl.md#jax-expansions) with a `capacity` are the same bounded calls inside `jax.jit`, on XLA's stream
+and with the same status word; `mymyr.rl.jax.expand_unsupported(table, rows)` names the reason where a table's
+expansion reads the number of successors back.
+
+The device's numeric kernels evaluate numeric conditions and effects only alongside numeric state values. An instance
+that has such conditions or effects and no value (no ground fluent function has an initial value or an `assign` effect,
+as in a problem without an object of the type that carries the function) is run on the host, and with it the whole table
+is expanded instance by instance, with a wait, although its other instances have values.
 
 The torch ops `mymyr::expand` and `mymyr::expand_flat` take `derived`, `rows`, `hashes`, `noops` and `drop_noops`
 flags and return `(succ, parent, schema, binding, goal, offsets, derived, succ_hash, noop, index, status)`. Absent
@@ -508,8 +527,16 @@ one matcher per parameter, with the parameters before it bound from the prefix. 
 parameters after it. Schema masks take a thread per (row, schema) and stop at the first binding. Object masks take a
 warp per row whose lanes split the candidates of the asked parameter. Label checks take a thread per row. The results
 equal the host's bit for bit. The mask matchers are part of the device task layout, so the first call per table and
-context uploads the table and later calls allocate nothing beyond their outputs and scratch. Tasks with numeric
-fluents or axioms, schemas of more than 16 parameters, or conditional `total-cost` effects that may lack a value are
+context uploads the table and later calls allocate nothing beyond their outputs and scratch.
+
+Rows with numeric values have kernels of their own, one thread per row (schema masks: per (row, schema)), that convert
+the row to one double per numeric slot and count a binding where its action applies: the numeric preconditions and the
+rules of the numeric effects, run by the writer of the numeric expansion. They search the bindings in the host's
+order, so they meet a successor value that is not an int32 (i32 storage) where the host functions raise, and report it
+in the status (`OverflowError` from the calls that raise).
+
+Tasks with axioms, schemas of more than 16 parameters, classical tasks with conditional `total-cost` effects that may
+lack a value, and numeric tasks with states above 64 words, more than 512 objects or a schema on the CPU fallback are
 computed on the host from copies of the rows.
 
 `BatchedEnv(..., actions="label", device="cuda")` and the JAX `Env(..., actions="label", device="cuda")` (C++:
@@ -517,7 +544,10 @@ computed on the host from copies of the rows.
 `DeviceEnv::step(batch, outputs, rl::Labels{schema, binding, stride})`) apply each row's label where it is applicable.
 They then test the moved rows for an applicable action with the existence matchers and finish like the fast path: goal
 tests, rewards, truncation and same-step autoresets. A step does not synchronize and can be captured into a CUDA graph.
-Label mode needs tasks the masks run whose schemas have no conditional effects.
+Label mode needs tasks the masks run: classical ones whose schemas have no conditional effects, or a numeric table with
+a numeric value in every instance, whose moves apply the label with the writer of the numeric expansion (conditional
+effects included) and compute the costs that depend on the state. A successor value that is not an int32 (i32 storage)
+is a sticky error that `check_errors()` raises as `OverflowError`.
 
 ```python skip-if-no-cuda
 from pathlib import Path

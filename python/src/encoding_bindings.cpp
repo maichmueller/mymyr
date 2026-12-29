@@ -1942,6 +1942,9 @@ void import_action_rows(ImportedRows& rows, const GivenActionRows& given, u64 st
             x.derived = rows.imports.words_nd(given.derived, "actions.derived", {count}, false, lead, x.derived_words);
     }
     const i32* status = optional(given.status, "actions.status", 5, {1});
+    if (status && (*status & 6) == 6)
+        throw std::overflow_error(
+            "mymyr: a numeric value is not an int32; build the task with 64-bit float numeric storage");
     if (status && (*status & ~1) != 0)
         throw nb::value_error("mymyr: encoding: the actions are those of an expansion with an invalid row: a task id "
                               "outside its table, or a state row that is not one of its instance (its status bit 1)");

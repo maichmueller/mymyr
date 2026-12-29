@@ -50,8 +50,10 @@ class FlatExpansion(NamedTuple):
 
     ``status`` (int32 [1]) is 0 for a complete expansion. Bit 0: there are more than M successors (before
     ``drop_noops``); the first M of them are there, or none with ``drop_noops``, whose offsets then count the successors
-    before dropping. Bit 1: a state or a task id is invalid (alone: the batch has no rows and zero offsets). Above
-    2^31 - 1 successors the offsets are unusable."""
+    before dropping. Bit 1: a state or a task id is invalid (alone: the batch has no rows and zero offsets). Bit 2
+    (value 4), set with bit 1: a successor's numeric value is not an int32 (a numeric table with i32 storage), which
+    invalidates the batch; ``rl.expand`` raises ``OverflowError`` for it. Above 2^31 - 1 successors the offsets are
+    unusable."""
 
     succ: Any
     parent: Any
@@ -87,7 +89,7 @@ def _device_of(device: Any) -> jax.Device:
     if device is not None:
         from ._env import _jax_device
 
-        return _jax_device(device, False)
+        return _jax_device(device)
     default = jax.config.jax_default_device
     if default is None or isinstance(default, str):
         return jax.local_devices(backend=default)[0]
@@ -148,10 +150,10 @@ def _cuda_index(device: jax.Device) -> Optional[int]:
     return device.id if index is None else index
 
 
-def _waits(x: Any, rows: int, arrays: tuple, device: Any, witness_pruning: bool) -> bool:
-    """Whether a call over ``arrays`` takes the target that reads the number of successors back. Without ``device`` a
-    trace, which may run on either platform, answers for a CUDA device where the targets have one: the CPU runs both
-    targets alike."""
+def _waits(x: Any, arrays: tuple, device: Any, witness_pruning: bool) -> bool:
+    """Whether a call over ``arrays`` (the state rows first) takes the target that reads the number of successors back.
+    Without ``device`` a trace, which may run on either platform, answers for a CUDA device where the targets have one:
+    the CPU runs both targets alike."""
     place = _place_of(arrays) if device is None else _device_of(device)
     if place is None:
         if not _ffi.on_cuda():
@@ -160,13 +162,19 @@ def _waits(x: Any, rows: int, arrays: tuple, device: Any, witness_pruning: bool)
         if _cuda_index(place) is None:
             place = jax.local_devices(backend="gpu")[0]
     index = _cuda_index(place)
-    return index is not None and x.async_unsupported(rows, index, witness_pruning=bool(witness_pruning)) != ""
+    if index is None:
+        return False
+    # the rows' own width: they can have more atom words than the table
+    rows, words = arrays[0].shape[0], arrays[0].shape[1] // 2 - x.numeric_words
+    return x.async_unsupported(rows, index, witness_pruning=bool(witness_pruning), words=words) != ""
 
 
 def expand_unsupported(table: Any, rows: int, *, device: Any = None, witness_pruning: bool = False) -> str:
     """Why :func:`expand_flat` of ``rows`` states waits for the device: an empty string when it does not (always on the
-    CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows, several instances with schemas that
-    need the CPU, a batch above one chunk of the device's scratch, a suite of several domains. ``device`` as in
+    CPU). The reasons are those of ``cuda::DeviceExpander``: numeric state rows of more than 64 words or of
+    more than 512 objects, schemas or axioms that need the CPU, an instance with numeric conditions or effects and no numeric value, atoms of a lazy task
+    without a slot, a batch above one chunk of the device's scratch, a suite of several domains. It answers for rows of
+    the table's width (:func:`expand_flat` also asks for the width of the rows it gets). ``device`` as in
     :class:`Env` (None: JAX's default device). An expansion with a reason still runs, as a call that reads the number
     of successors back: a jitted function that holds it waits in every call."""
     index = _cuda_index(_device_of(device))
@@ -244,12 +252,12 @@ def expand_flat(
     (succ, parent, schema, binding, goal, offsets, status, generated, der, digest, noop, at) = _ffi.expand_flat(
         x.handle, states, ids, present, m, x.label_width, x.derived_words, rows=rows, derived=derived, hashes=hashes,
         noops=noops, canonical_order=canonical_order, witness_pruning=witness_pruning, drop_noops=drop_noops,
-        waits=_waits(x, n, (states, ids, present), device, witness_pruning),
+        waits=_waits(x, (states, ids, present), device, witness_pruning),
     )
     if count is not None:
         offsets = offsets[jnp.minimum(jnp.arange(n + 1), count)]
     invalid = (status & 2) != 0
-    status = jnp.where(invalid, 2, status)
+    status = jnp.where(invalid, status & 6, status)
     offsets = jnp.where(invalid, 0, offsets)
     generated = jnp.where(invalid, 0, generated)[0]
     nothing = (status[0] != 0) if drop_noops else invalid[0]
@@ -386,6 +394,9 @@ def exact_rows(table: Any, states: Any, ids: Any, held: int, *, succ: bool = Fal
         flat = expand_flat(table, states, ids, capacity=room, rows=succ, derived=derived, **options)
         host_wait("encode without capacities", "the number of successors", flat.status)
         status, generated, total = int(flat.status[0]), int(flat.generated), int(flat.offsets[-1])
+        if status & 4:
+            raise OverflowError("mymyr: a numeric value is not an int32; build the task with 64-bit float numeric "
+                                "storage")
         if status & 2:
             raise ValueError("mymyr: encoding: a row is invalid: a task id outside the table, or a state row that is "
                              "not one of its instance")
