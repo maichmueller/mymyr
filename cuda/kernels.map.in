@@ -13,6 +13,7 @@ global:
         mymyr::cuda::detail::kernel_library_*;
         mymyr::cuda::bfk::pop_temp_bytes*;
         mymyr::cuda::bfk::sort_temp_bytes*;
+        mymyr::cuda::bfk::wide_sort_temp_bytes*;
         mymyr::cuda::detail::custom_shared_bytes*;
         mymyr::cuda::detail::fill_shared_bytes*;
         mymyr::cuda::detail::live_scan_tiles*;
