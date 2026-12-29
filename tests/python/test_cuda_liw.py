@@ -176,6 +176,54 @@ def test_liw_task_table(ctx, width):
                 assert_equal(batch, i, cpu)
 
 
+def numeric_chains(tmp_path, places):
+    """Two walkers on a chain of places that share a fuel count and count their visits of each place: instances of
+    `places` places, whose numeric rows and, past 32 places, atom rows differ in width."""
+    domain = tmp_path / "walkers.pddl"
+    steps = "".join(f"""
+ (:action step-{w} :parameters (?p ?q - place)
+   :precondition (and (at-{w} ?p) (next ?p ?q) (>= (fuel) 1))
+   :effect (and (not (at-{w} ?p)) (at-{w} ?q) (decrease (fuel) 1) (increase (visits ?q) 1)))""" for w in "ab")
+    domain.write_text(f"""(define (domain walkers) (:requirements :strips :typing :numeric-fluents)
+ (:types place)
+ (:predicates (at-a ?p - place) (at-b ?p - place) (next ?p ?q - place))
+ (:functions (fuel) (visits ?p - place)){steps})""")
+    out = []
+    for n in places:
+        names = [f"p{i}" for i in range(n)]
+        init = " ".join(f"(next {p} {q}) (next {q} {p})" for p, q in zip(names, names[1:]))
+        visits = " ".join(f"(= (visits {p}) 0)" for p in names)
+        problem = tmp_path / f"walkers-{n}.pddl"
+        problem.write_text(f"""(define (problem walkers-{n}) (:domain walkers) (:objects {" ".join(names)} - place)
+ (:init (at-a p0) (at-b p0) {init} (= (fuel) {n}) {visits})
+ (:goal (and (at-a p{n - 1}) (at-b p{n - 1}))))""")
+        out.append(mymyr.Task.from_pddl(domain, problem, atoms="dense"))
+    return out
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_liw_numeric_task_table(ctx, tmp_path, width):
+    import mymyr.rl as rl
+
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    tasks = numeric_chains(tmp_path, [4, 40, 9])
+    table = rl.TaskTable(tasks)
+    assert len({task.numeric_words for task in tasks}) == 3 and len({task.words for task in tasks}) > 1
+    ids = [2, 0, 1, 0, 2]
+    starts = [walk(tasks[k], steps=i, seed=i, walks=1)[-1] for i, k in enumerate(ids)]
+    graphs = [search.FactLandmarkGraph(tasks[k], random_landmarks(tasks[k], i)) for i, k in enumerate(ids)]
+    cpu = [search.liw(tasks[k], start=starts[i], landmarks=graphs[i], max_width=width, max_states=200)
+           for i, k in enumerate(ids)]
+    assert any(r.passes[-1].width == width and r.passes[-1].expanded > 1 for r in cpu)
+    for options in ({"max_searches": 1, "chunk_states": 1}, {}):
+        batch = mc.liw(table, starts, ctx=ctx, task_ids=ids, landmarks=graphs, max_width=width, max_states=200,
+                       **options)
+        assert batch.task_ids == ids
+        for i, expected in enumerate(cpu):
+            assert_equal(batch, i, expected)
+
+
 @pytest.mark.parametrize("name, seed, steps", [("gripper__prob05", 3, 4), ("gripper__prob05", 1, 6),
                                               ("driverlog__p03", 2, 8)])
 def test_liw_reached_atoms_leave_the_emission_estimate_alone(ctx, name, seed, steps):
@@ -406,9 +454,9 @@ def test_liw_used_up_budget_comes_before_a_table_that_does_not_fit(ctx, width):
         assert batch.message == ""
 
 
-def meet_task(tmp_path, marks, length=12, objects=80):
+def meet_task(tmp_path, marks, length=12, objects=80, atoms="dense"):
     """Two walkers on a chain that mark a pair of positions when they meet, in states that hold `marks` further atoms.
-    The atoms are dense, so the rows have more than 64 words and the set bits fall anywhere in them."""
+    With dense atoms the rows have more than 64 words and the set bits fall anywhere in them."""
     rng = random.Random(0)
     filler = rng.sample([(x, y) for x in range(length, objects) for y in range(objects)], marks)
     text = f"O {objects}\nP 4\nS 2 next\nF 1 a\nF 1 b\nF 2 mark\nSI {length - 1}\n"
@@ -420,7 +468,39 @@ def meet_task(tmp_path, marks, length=12, objects=80):
     text += "meet 2\nL 2\n1 1 0\n2 1 1\nE 1\n0\nL 0\nF 1\n3 1 0 1\n"
     path = tmp_path / "meet.txt"
     path.write_text(text)
-    return mymyr.Task.from_text(path, atoms="dense")
+    return mymyr.Task.from_text(path, atoms=atoms)
+
+
+def outcome_across_tasks(status, plan, goal_state, passes):
+    """A search's result, comparable between two Task objects (whose lazy slots are numbered differently)."""
+    goal = None if goal_state is None else sorted(map(str, goal_state.atoms()))
+    return status, list(map(str, plan)), goal, [(p.width, p.status, p.expanded, p.generated, p.generated_in_tree,
+                                                 p.skipped) for p in passes]
+
+
+@pytest.mark.parametrize("interned", [0, 4040])
+def test_liw_two_rows_that_widen_during_the_pass(ctx, tmp_path, interned):
+    """Lazy atoms that only the LIW(2) pass reaches: its pair tables are laid out again for the wider rows, over one
+    word of rows and past 64 words."""
+
+    def make():
+        task = meet_task(tmp_path, marks=0, length=10, atoms="lazy")
+        if interned:  # (slots no state holds: the atoms of the search come after them)
+            task.state([f"(mark o{79 - i // 80} o{i % 80})" for i in range(interned)])
+        return task, search.FactLandmarkGraph(task, [])
+
+    for width in (1, 2):
+        task, graph = make()
+        words = task.words
+        batch = mc.liw(task, [task.initial_state] * 3, ctx=ctx, landmarks=graph, max_width=width)
+        # LIW(1) stays at the initial width, so what widens at width 2 is the pass of the pair tables
+        assert (task.words > words) == (width == 2) == (batch.counters["widenings"] > 0)
+        cpu_task, cpu_graph = make()
+        cpu = search.liw(cpu_task, landmarks=cpu_graph, max_width=width)
+        assert cpu.passes[-1].width == width and cpu.passes[-1].expanded > 1
+        for i in range(3):
+            assert outcome_across_tasks(batch.status[i], batch.plan(i), batch.goal_state(i), batch.passes(i)) == \
+                outcome_across_tasks(cpu.status, cpu.plan, cpu.goal_state, cpu.passes)
 
 
 @pytest.mark.parametrize("marks", [90, 300])
