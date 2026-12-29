@@ -33,9 +33,9 @@
 #                wheel requires it. A library of other sources is refused
 #   --jobs       parallel build jobs (default: the number of CPUs)
 #   --cuda-jobs  parallel nvcc compiles (default 2) besides those of the largest kernels; the compiler processes of
-#                one architecture take about 1.3 GB on average, up to 3.5 GB
+#                one architecture take about 1.3 GB on average, up to 5 GB
 #   --heavy-jobs parallel nvcc compiles of the eight units of the largest kernels (default 1), up to 4.8 GB per
-#                architecture
+#                architecture, and up to 18 GB for sm_100 and sm_120
 #   --nvcc-threads
 #                architectures that one nvcc compile builds at once (default 1: one after another), each with the
 #                memory above
@@ -43,7 +43,8 @@
 #                toolchain: step 1 only;
 #                kernels: steps 1 and 2, the device code alone;
 #                wheel: steps 1 and 3 to 5, with the device code of --kernels;
-#                compile: the kernels stage, stopping the build cleanly at the time limit if it has not finished by then;
+#                compile: the kernels stage, stopping the build cleanly at the time limit if it has not finished by
+#                then;
 #                resume: the build in --work that a compile or resume stage left (with the same --toolchain,
 #                unchanged, and the same paths), stopping it at the time limit like compile. Ninja resumes it: what
 #                compiled is not compiled again;

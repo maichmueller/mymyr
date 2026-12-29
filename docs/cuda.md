@@ -133,8 +133,10 @@ apptainer exec --containall --bind "$PWD":/src --bind ~/.cache/mymyr-cuda-toolch
 `--archs` takes `CMAKE_CUDA_ARCHITECTURES` (SASS for the GPUs you run on: `80-real` for every 8.x GPU, `90-real` for
 H100 and H200, `100-real` for B200; `75-real` for a T4), `--python` a CPython ABI of the image (`cp314`, `cp314t`,
 `cp315`, `cp315t`), and `--jobs`, `--cuda-jobs` and `--heavy-jobs` bound the parallel compiles (nvcc needs about
-1.3 GB per architecture of a compile on average, up to 3.5 GB, and up to 4.8 GB for the eight units of the largest
-kernels); `ci/cuda_wheel.sh --help` lists the options. The wheel lands in `--out`. To test it on the GPU, run
+1.3 GB per architecture of a compile on average and up to 5 GB; the eight units of the largest kernels need up to
+4.8 GB up to `90-real` and up to 18 GB with `100-real` or `120-real`, so give such a build 24 GB or more);
+`ci/cuda_wheel.sh --help` lists the options. The wheel lands in `--out`. To
+test it on the GPU, run
 `ci/attach_cuda_wheels.sh --dry-run --dir /scratch/mymyr-cuda-wheel/wheelhouse --python <python3.14t> --abis cp314t --archs 80 v<version>`
 from a checkout of the same version on a GPU node: it installs the pinned test requirements (torch 2.14 for CUDA 13.0
 among them) and the wheel into a fresh environment that also sees the interpreter's JAX, checks that the
@@ -154,10 +156,11 @@ ci/local_cuda_wheels.sh --toolchain ~/.cache/mymyr-cuda-toolchain --work /scratc
 ```
 
 It runs podman, docker or apptainer (`--engine`; the first installed by default). `--cpus` and `--memory-gb` are what
-all builds may use together (default: the online cores and the available memory). Every nvcc compile builds all
-architectures at once, so the device code's J jobs use up to 4 J cores, and it gets as many jobs as the cores and the
-memory allow (1.25 GB per architecture of a compile, 5 GB for the largest kernels, of which up to three compile at a
-time); then the wheels, host code and tests only, build side by side. podman and docker limit each container's memory.
+all builds may use together (default: the online cores and the available memory). The device code gets as many jobs
+as the cores and the memory allow: 1.5 GB per architecture of a compile, and for the largest kernels, of which up
+to three compile at a time, 5 GB, or 19 GB with `100-real` or `120-real` (ptxas takes up to 18 GB for them). The
+release's architectures thus need 21 GB or more. Then the wheels, host code and tests only, build side by side.
+podman and docker limit each container's memory.
 `--parallel`, `--jobs`, `--cuda-jobs`, `--heavy-jobs` and `--nvcc-threads` set these numbers instead, and `--dry-run`
 prints them with the container commands. `--kernels <dir>` takes the device code of an earlier run
 (`<work>/device-code/kernels`) instead of compiling it. The toolchain directory is filled by the first run and reused;
@@ -170,7 +173,7 @@ ci/attach_cuda_wheels.sh --dry-run --dir /scratch/mymyr-cuda-wheels/wheelhouse \
 
 tests every wheel on GPU 0, and the same command without `--dry-run` attaches them to the GitHub Release of the tag.
 Without such a host, a manual run of the CUDA wheel workflow (`cuda-wheels.yml`, with the tag as its input) builds
-the same wheels on GitHub's runners in a chain of jobs, the device code once in about 13 hours, and
+the same wheels on GitHub's runners in a chain of jobs, which compiles the device code once over up to 18 hours, and
 `ci/attach_cuda_wheels.sh --run <run id>` takes the wheels from the run's artifacts.
 
 ## Driver

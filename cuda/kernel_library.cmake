@@ -115,13 +115,13 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT MYMYR_SANITIZE)
 endif()
 install(TARGETS mymyr_cuda_kernels LIBRARY DESTINATION "${MYMYR_SDK_DIR}lib")
 
-# Device translation units need up to about 3.5 GB per architecture in nvcc's front end and ptxas (1.3 GB on average),
+# Device translation units need up to about 5 GB per architecture in nvcc's front end and ptxas (1.3 GB on average),
 # and the eight units of the largest kernels (conditional effects over 16 or more object-bitset words, the fills of
-# definitions whose rows refer to each other) up to about 4.8 GB; nvcc --threads=<t> builds t architectures of a unit at
-# once, with their memory added up. With Ninja, -DCMAKE_JOB_POOLS=cuda_compile=<n> runs at most n of the library's
-# compiles at a time while the rest of the build keeps its parallelism; cuda_compile_heavy=<m> additionally bounds the
-# compiles of the largest kernels (the units of mymyr_cuda_lifted_heavy and mymyr_cuda_encoding_heavy), which otherwise
-# share cuda_compile.
+# definitions whose rows refer to each other) up to about 4.8 GB, and up to 18 GB for sm_100 and sm_120; nvcc
+# --threads=<t> builds t architectures of a unit at once, with their memory added up. With Ninja,
+# -DCMAKE_JOB_POOLS=cuda_compile=<n> runs at most n of the library's compiles at a time while the rest of the build
+# keeps its parallelism; cuda_compile_heavy=<m> additionally bounds the compiles of the largest kernels (the units of
+# mymyr_cuda_lifted_heavy and mymyr_cuda_encoding_heavy), which otherwise share cuda_compile.
 if(CMAKE_JOB_POOLS MATCHES "(^|;)cuda_compile=[0-9]+")
     set_target_properties(mymyr_cuda_kernels mymyr_cuda_lifted_units PROPERTIES JOB_POOL_COMPILE cuda_compile)
     set_target_properties(mymyr_cuda_lifted_heavy mymyr_cuda_encoding_heavy PROPERTIES JOB_POOL_COMPILE cuda_compile)

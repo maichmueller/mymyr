@@ -375,35 +375,41 @@ DEFAULT_ARCHS = "80-real;90-real;100-real;120-real"
 
 
 def test_local_wheels_compile_the_device_code_once_for_every_abi(tmp_path: Path) -> None:
-    summary, commands = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "120"))
+    summary, commands = local_commands(local_wheels(tmp_path, "--cpus", "16", "--memory-gb", "64"))
 
-    # 16 compiles of 4 architectures at once. 2 GB, two heavy compiles of 4 * 5 GB each and 14 others of 4 * 1.25 GB are
-    # 112 GB; three heavy compiles would leave room for 11 others only
-    assert summary == ("== 64 cores and 120 GB: the device code with --jobs 16 --cuda-jobs 14 --heavy-jobs 2"
-                       " --nvcc-threads 4; 4 of 4 wheels at a time, each with --jobs 16 in 30 GB; the toolchain with"
-                       " --jobs 64")
+    # 16 compiles at a time, two of them of the largest kernels: 2 GB, two of 19 GB and 14 of 1.5 GB are 61 GB; three
+    # of the largest would leave room for 3 others only
+    assert summary == ("== 16 cores and 64 GB: the device code with --jobs 16 --cuda-jobs 14 --heavy-jobs 2"
+                       " --nvcc-threads 1; 4 of 4 wheels at a time, each with --jobs 4 in 16 GB; the toolchain with"
+                       " --jobs 16")
     library = tmp_path / "work" / "device-code" / "kernels"
     assert commands == [
-        [*podman(tmp_path, "toolchain", 120), "--stage", "toolchain", "--jobs", "64"],
-        [*podman(tmp_path, "device-code", 120), "--stage", "kernels", "--archs", DEFAULT_ARCHS, "--jobs", "16",
-         "--cuda-jobs", "14", "--heavy-jobs", "2", "--nvcc-threads", "4"],
-        *([*podman(tmp_path, abi, 30, library), "--stage", "wheel", "--kernels", "/kernels", "--python", abi,
-           "--archs", DEFAULT_ARCHS, "--out", "/out", "--jobs", "16"]
+        [*podman(tmp_path, "toolchain", 64), "--stage", "toolchain", "--jobs", "16"],
+        [*podman(tmp_path, "device-code", 64), "--stage", "kernels", "--archs", DEFAULT_ARCHS, "--jobs", "16",
+         "--cuda-jobs", "14", "--heavy-jobs", "2", "--nvcc-threads", "1"],
+        *([*podman(tmp_path, abi, 16, library), "--stage", "wheel", "--kernels", "/kernels", "--python", abi,
+           "--archs", DEFAULT_ARCHS, "--out", "/out", "--jobs", "4"]
           for abi in ["cp314", "cp314t", "cp315", "cp315t"]),
     ]
 
 
-def test_local_wheels_compile_the_largest_kernels_side_by_side_where_the_memory_allows(tmp_path: Path) -> None:
-    # 2 + 3 * 4 * 5 + 13 * 4 * 1.25 = 127 GB with 16 jobs, the cores' limit
-    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "130"))
-    assert "--jobs 16 --cuda-jobs 13 --heavy-jobs 3 --nvcc-threads 4" in summary
+@pytest.mark.parametrize(("args", "plan"), [
+    # 2 + 3 * 19 + 13 * 1.5 = 78.5 GB with 16 jobs, the cores' limit
+    (["--cpus", "16", "--memory-gb", "80"], "--jobs 16 --cuda-jobs 13 --heavy-jobs 3 --nvcc-threads 1"),
+    # 2 + 19 + 1.5 = 22.5 GB: one compile of the largest kernels and one other
+    (["--cpus", "64", "--memory-gb", "23"], "--jobs 2 --cuda-jobs 1 --heavy-jobs 1 --nvcc-threads 1"),
+    # without sm_100 and sm_120 the largest kernels take 5 GB
+    (["--cpus", "64", "--memory-gb", "16", "--archs", "80-real;89-real;90-real"],
+     "--jobs 7 --cuda-jobs 6 --heavy-jobs 1 --nvcc-threads 1"),
+    # nvcc builds four architectures of a unit at once, each compile with its memory
+    (["--cpus", "64", "--memory-gb", "90", "--nvcc-threads", "4"],
+     "--jobs 3 --cuda-jobs 2 --heavy-jobs 1 --nvcc-threads 4"),
+])
+def test_local_wheels_plan_the_device_code_within_the_cores_and_the_memory(
+        tmp_path: Path, args: list[str], plan: str) -> None:
+    summary, _ = local_commands(local_wheels(tmp_path, *args))
 
-    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "120", "--nvcc-threads", "1"))
-    assert "--jobs 64 --cuda-jobs 61 --heavy-jobs 3 --nvcc-threads 1" in summary
-
-    # 2 + 4 * 5 + 1 * 4 * 1.25 = 27 GB: one heavy compile and one other
-    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "27"))
-    assert "--jobs 2 --cuda-jobs 1 --heavy-jobs 1 --nvcc-threads 4" in summary
+    assert plan in summary
 
 
 def test_local_wheels_build_fewer_wheels_at_a_time_on_a_small_host(tmp_path: Path) -> None:
@@ -411,7 +417,7 @@ def test_local_wheels_build_fewer_wheels_at_a_time_on_a_small_host(tmp_path: Pat
     assert "2 of 4 wheels at a time, each with --jobs 4 in 32 GB" in summary
 
     summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "30"))
-    assert "3 of 4 wheels at a time, each with --jobs 6 in 10 GB" in summary
+    assert "3 of 4 wheels at a time, each with --jobs 5 in 10 GB" in summary
 
 
 def test_local_wheels_take_the_device_code_they_are_given(tmp_path: Path) -> None:
@@ -421,9 +427,9 @@ def test_local_wheels_take_the_device_code_they_are_given(tmp_path: Path) -> Non
     summary, commands = local_commands(local_wheels(
         tmp_path, "--cpus", "16", "--memory-gb", "16", "--python", "cp314t", "--kernels", str(library)))
 
-    assert f"the device code of {library}; 1 of 1 wheels at a time, each with --jobs 11 in 16 GB" in summary
+    assert f"the device code of {library}; 1 of 1 wheels at a time, each with --jobs 9 in 16 GB" in summary
     assert commands[1:] == [[*podman(tmp_path, "cp314t", 16, library), "--stage", "wheel", "--kernels", "/kernels",
-                             "--python", "cp314t", "--archs", DEFAULT_ARCHS, "--out", "/out", "--jobs", "11"]]
+                             "--python", "cp314t", "--archs", DEFAULT_ARCHS, "--out", "/out", "--jobs", "9"]]
 
 
 def test_local_wheels_take_the_numbers_they_are_given(tmp_path: Path) -> None:
@@ -452,7 +458,7 @@ def test_local_wheels_with_apptainer_bind_the_same_directories(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(("args", "status", "message"), [
-    (["--memory-gb", "16"], 1, "16 GB is less than the 22 GB that the build of the device code needs"),
+    (["--memory-gb", "16"], 1, "16 GB is less than the 21 GB that the build of the device code needs"),
     (["--heavy-jobs", "0"], 2, "must be positive integers"),
     (["--python", "cp314t py3"], 2, "expected CPython ABIs such as cp314t, got 'py3'"),
     (["--python", " "], 2, "--python names no ABI"),

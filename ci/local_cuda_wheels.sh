@@ -25,20 +25,20 @@
 #   --jobs          build jobs of the device code (default: from --cpus and --memory-gb)
 #   --cuda-jobs     parallel nvcc compiles besides those of the largest kernels (default: --jobs minus --heavy-jobs)
 #   --heavy-jobs    parallel nvcc compiles of the largest kernels (default: from the memory, at most 3)
-#   --nvcc-threads  architectures that one nvcc compile builds at once (default: all of --archs)
+#   --nvcc-threads  architectures that one nvcc compile builds at once (default 1: one after another)
 #   --engine        podman, docker or apptainer (default: the first of them that is installed)
 #   --image         the image (default: the one in pyproject.toml); for apptainer also a .sif file
 #   --dry-run       print the limits and the commands, run nothing
 #
 # Parallelism of the device code: an nvcc compile builds T = --nvcc-threads architectures at once (nvcc --threads), and
-# so takes up to T cores and the memory of T compiler processes, 1.25 GB each on average and up to 5 GB for the largest
-# kernels (the units of mymyr_cuda_lifted_heavy and mymyr_cuda_encoding_heavy, whose compiles run in a pool of
-# --heavy-jobs). J jobs, H of them heavy, thus take up to J T cores and about 2 + T (5 H + 1.25 (J - H)) GB, 2 GB for
-# Ninja, the linker and pip. The defaults are the most jobs that the cores allow, with the most heavy compiles (up to
-# 3) that leave room for them, and else fewer jobs and one heavy compile. The wheels compile no device code; they build
-# side by side as --parallel allows, each with its share of the cores and the memory. With podman and docker each
-# container is limited to its share of the memory; the cores are bounded only through the jobs. A first container
-# installs the toolchain.
+# so takes up to T cores and the memory of T compiler processes, planned at 1.5 GB each and, for the largest kernels
+# (the units of mymyr_cuda_lifted_heavy and mymyr_cuda_encoding_heavy, whose compiles run in a pool of --heavy-jobs),
+# at M = 5 GB, or 19 GB with sm_100 or sm_120 among the architectures. J jobs, H of them heavy, thus take up to J T
+# cores and about 2 + T (M H + 1.5 (J - H)) GB, 2 GB for Ninja, the linker and pip. The defaults are the most jobs that
+# the cores allow, with the most heavy compiles (up to 3) that leave room for them, and else fewer jobs and one heavy
+# compile. The wheels compile no device code; they build side by side as --parallel allows, each with its share of the
+# cores and the memory. With podman and docker each container is limited to its share of the memory; the cores are
+# bounded only through the jobs. A first container installs the toolchain.
 #
 # With rootful docker the files in --toolchain, --work and --out belong to root.
 set -euo pipefail
@@ -56,22 +56,23 @@ parallel=
 jobs=
 cuda_jobs=
 heavy_jobs=
-nvcc_threads=
+nvcc_threads=1
 engine=
 image=
 dry_run=0
 
-# Memory of the compiler processes, measured over a build of the three release architectures: a compiler process
-# (cicc or ptxas for one architecture of an nvcc compile, or GCC's cc1plus) takes 1.25 GB on average, in hundredths of
-# a GB (a busy build's mean per process was at most 1.32 GB, 1.2 GB in 95 of 100 samples); one architecture of the
-# largest kernels takes up to 5 GB (ptxas, 4.8 GB measured); Ninja, the linker and pip of one build 2 GB. Single
-# compiles above the average (ptxas up to 3 GB in 95 of 100 samples) fit because most are below it, and the podman
-# and docker memory limit stops a build that does not fit.
-compile_cgb=125
+# Memory of the compiler processes, in hundredths of a GB, measured over builds of the release architectures: a
+# compiler process (cicc or ptxas for one architecture of an nvcc compile, or GCC's cc1plus) is planned at 1.5 GB, above
+# its mean of about 1.2 GB, because single compiles take up to 5 GB (ptxas of the wide kernels for sm_100) and several
+# of them may run at once; one architecture of the largest kernels takes up to 4.8 GB up to sm_90 and up to 18.4 GB for
+# sm_100 (ptxas; 13.6 GB for sm_120); Ninja, the linker and pip of one build 2 GB. The podman and docker memory limit
+# stops a build that does not fit.
+compile_cgb=150
 heavy_cgb=500
+blackwell_heavy_cgb=1900
 reserve_gb=2
-# the largest kernels are eight units (cuda/lifted_units.cmake, cuda/encoding_units.cmake); at most three of them compile
-# at once
+# the largest kernels are eight units (cuda/lifted_units.cmake, cuda/encoding_units.cmake); at most three of them
+# compile at once
 max_heavy=3
 # the least share of a wheel built beside others, which compiles host code and runs the CPU test suite
 wheel_cpus=4
@@ -153,10 +154,9 @@ if [ -z "$memory_gb" ]; then
     memory_gb=$(($(sed -n 's/^MemAvailable: *\([0-9]*\) kB$/\1/p' /proc/meminfo) / 1024 / 1024))
 fi
 
-if [ -z "$nvcc_threads" ]; then
-    IFS=';' read -r -a arch_list <<< "$archs"
-    nvcc_threads=${#arch_list[@]}
-    [ "$nvcc_threads" -ge 1 ] || nvcc_threads=1
+# ptxas needs several times the memory for the largest kernels for sm_100 and sm_120
+if [[ ";$archs" =~ \;1[0-9][0-9] ]]; then
+    heavy_cgb=$blackwell_heavy_cgb
 fi
 
 # The plan of the device code's build, in plan_jobs and plan_heavy: the jobs J and heavy compiles H within the cores (J
