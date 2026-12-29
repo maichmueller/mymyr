@@ -175,6 +175,26 @@ def test_liw_task_table(ctx, width):
                 assert_equal(batch, i, cpu)
 
 
+@pytest.mark.parametrize("name, seed, steps", [("gripper__prob05", 3, 4), ("gripper__prob05", 1, 6),
+                                              ("driverlog__p03", 2, 8)])
+def test_liw_reached_atoms_leave_the_emission_estimate_alone(ctx, name, seed, steps):
+    """With truncated layers the reached atoms take further successors after a pass, which emits no novelty tuples. A
+    limit that truncates nothing changes no search: with it, the searches that follow a LIW(2) pass overflow and run
+    again as many chunks as without it."""
+    task = text_task(name)
+    graph = search.FactLandmarkGraph(task, [])
+    initial = set(map(str, task.initial_state.atoms()))
+    state = walk(task, steps=steps, seed=seed, walks=1)[-1]
+    goal = task.ground_condition([a for a in state.atoms() if str(a) not in initial][-2:])
+    plain, extracted = (mc.rollouts(task, range(32), ctx=ctx, landmarks=graph, goal=goal, max_width=2,
+                                    max_searches=4, max_next_layer_states=limit) for limit in (None, 1 << 30))
+    assert all(plain.solved) and all(plain.effective_width[i] == 2 for i in range(32))
+    for i in range(32):
+        assert plain.plan(i) == extracted.plan(i)
+    keys = ("chunks", "redone", "splits")
+    assert [extracted.counters[k] for k in keys] == [plain.counters[k] for k in keys]
+
+
 def test_liw_ipc_samples(ctx, rovers_task):
     task = rovers_task
     graph = search.approximate_fact_landmarks(task)

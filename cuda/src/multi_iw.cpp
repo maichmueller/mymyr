@@ -477,13 +477,22 @@ struct DeviceMultiIw::Impl
         return t;
     }
 
-    /// Swaps LIW(2)'s estimates in for the scope (`on`).
-    struct PairEstimates
+    /// The scope of a LIW(2) pass (`on`): pair_landmarks is set and LIW(2)'s estimates are swapped in. Both end with
+    /// the pass, so what follows it (the reached atoms of a rollout) leaves LIW(1)'s estimates alone.
+    struct PairPass
     {
-        PairEstimates(Impl& i, bool o) : impl(i), on(o) { swap(); }
-        ~PairEstimates() { swap(); }
-        PairEstimates(const PairEstimates&) = delete;
-        PairEstimates& operator=(const PairEstimates&) = delete;
+        PairPass(Impl& i, bool o) : impl(i), on(o)
+        {
+            impl.pair_landmarks = on;
+            swap();
+        }
+        ~PairPass()
+        {
+            impl.pair_landmarks = false;
+            swap();
+        }
+        PairPass(const PairPass&) = delete;
+        PairPass& operator=(const PairPass&) = delete;
         void swap() const
         {
             if (!on)
@@ -1335,7 +1344,7 @@ void DeviceMultiIw::Impl::run_group(DeviceStarts starts, u32 g0, u32 count, std:
         }
         try
         {
-            const PairEstimates pairs(*this, o.landmarks && k == 2);
+            const PairPass pair_pass(*this, o.landmarks && k == 2);
             run_pass(starts, k, rule, pending, k == first);
         }
         catch (const TableRefusal& e)
@@ -1768,7 +1777,6 @@ void DeviceMultiIw::Impl::run_pass(DeviceStarts starts, u32 arity, u32 root_rule
         starts = DeviceStarts{converted, W, W, starts.rows};
     }
     const u32 R = static_cast<u32>(roots.size());
-    pair_landmarks = o.landmarks && arity == 2;
     if (o.landmarks && arity)
         upload_landmarks(landmark_begin, B, roots);
     n_tail = 0;
