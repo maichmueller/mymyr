@@ -24,20 +24,20 @@
 //     instance runs completely on the fast kernels (no CPU-fallback schemas or conditional effects, and
 //     axioms only where the device evaluates them: ChunkGenerator::axioms_unsupported), frozen atom slots, and packed
 //     canonical-order keys within 64 bits (lifted::pick_keys_fit). Numeric tables (one domain, one or several
-//     instances) run the numeric kernels of a table's instances (cuda/numeric_kernels.hpp) over the rows in the device's
-//     format [W atom words | one double per slot of the widest instance], converted in the env's scratch by each call:
-//     the count cache is the successor counts per schema alone (no fingerprint, records or launch order), a step's pick
-//     searches the picked schema's bindings again for the rank-th that applies (in canonical order), writes the
-//     successor, its label and, where a cost depends on the state, its cost, and the goal flags of the reached states
-//     cover numeric conditions. They need what detail::multi_unsupported names (conditional effects and axioms
+//     instances) run the numeric kernels of a table's instances (cuda/numeric_kernels.hpp) over the rows in the
+//     device's format [W atom words | one double per slot of the widest instance], converted in the env's scratch by
+//     each call: the count cache is the successor counts per schema alone (no fingerprint, records or launch order), a
+//     step's pick searches the picked schema's bindings again for the rank-th that applies (in canonical order), writes
+//     the successor, its label and, where a cost depends on the state, its cost, and the goal flags of the reached
+//     states cover numeric conditions. They need what detail::multi_unsupported names (conditional effects and axioms
 //     without numeric comparisons included), a numeric value in every instance, rows of at most lifted::k_max_words
 //     words, and canonical-order keys of every schema within 64 bits. A successor value that is not an int32 (i32
-//     storage), which the host raises in the step, is flagged on the device and raised by check_errors(). Axioms: the views of a state hold its derived atoms
-//     too, and each row of the views cache ends in the state's derived words (cache_view_words() counts them): the
-//     reached states' views and derived words come from the device's axiom evaluation (lifted::launch_encoding_axioms,
-//     every row in batch order before the counts), the picks' and counts' matchers read the derived words, and goals
-//     with derived literals are tested over them. State rows, hashes and visited tables hold the fluent atoms only (the
-//     derived atoms are a function of them). Over a suite of
+//     storage), which the host raises in the step, is flagged on the device and raised by check_errors(). Axioms: the
+//     views of a state hold its derived atoms too, and each row of the views cache ends in the state's derived words
+//     (cache_view_words() counts them): the reached states' views and derived words come from the device's axiom
+//     evaluation (lifted::launch_encoding_axioms, every row in batch order before the counts), the picks' and counts'
+//     matchers read the derived words, and goals with derived literals are tested over them. State rows, hashes and
+//     visited tables hold the fluent atoms only (the derived atoms are a function of them). Over a suite of
 //     several domains every domain runs the multi-instance kernels of its table (detail::multi_unsupported
 //     empty): the launch order groups the rows by domain, then as each table's; each domain's picks and counts take its
 //     rows' positions only and run on a stream of their own (forked from the env's stream and joined back by events);
@@ -219,8 +219,8 @@ public:
     /// max_actions (~u32{0}: no limit), 0 where count[i] is 0.
     void random_actions(const u64* draws, const i32* count, u64 rows, u64 first_env, u32 max_actions, i64* out);
     /// Synchronizes the stream; throws std::logic_error if a fast-path step found a state whose cache did not match it
-    /// (states written without refresh()), std::overflow_error if a numeric table's fast path met a successor value that
-    /// is not an int32 (i32 storage), std::invalid_argument for task ids outside the suite (reset, next_task_ids),
+    /// (states written without refresh()), std::overflow_error if a numeric table's fast path met a successor value
+    /// that is not an int32 (i32 storage), std::invalid_argument for task ids outside the suite (reset, next_task_ids),
     /// per-env goal masks outside their instance's fluent slots, invalid instance weights or restored rows outside
     /// their source. Not during a capture (the flags of replayed graphs accumulate until the next check). The general
     /// path's step() and refresh() synchronize anyway: they raise the flagged arguments first.

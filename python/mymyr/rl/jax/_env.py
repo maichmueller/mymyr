@@ -266,9 +266,9 @@ class Env:
     step reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
 
     ``device``: None (JAX's default device), a ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or a CUDA index; the arrays
-    of a jitted rollout must live there. ``path`` chooses the device path ('auto': the fast path where the table allows it; 'general': the
-    device expansion, which synchronizes on the successor count every step). ``labels=False`` skips the binding labels,
-    and ``final=False`` of a step its final states.
+    of a jitted rollout must live there. ``path`` chooses the device path ('auto': the fast path where the table allows
+    it; 'general': the device expansion, which synchronizes on the successor count every step). ``labels=False`` skips
+    the binding labels, and ``final=False`` of a step its final states.
 
     ``track_visited=H`` enables per-episode visited hashes (H a power of two in [2, 2^20]); True chooses
     the next power of two at least 2 * (max_steps + 1), requiring bounded max_steps. The state carries ``visited``,

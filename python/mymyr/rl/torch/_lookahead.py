@@ -118,8 +118,8 @@ class IwLookahead(base.IwLookahead):
     whether trees still run. A start whose instance is unknown, or whose state or goal mask sets atoms that its instance
     does not have, then has status FAILED (:meth:`mymyr.rl.IwTrees.check`). Host inputs, and a suite of several domains,
     are checked and split on the host, with a wait. A table whose expansion needs the host (CPU-fallback schemas, axioms
-    with numeric comparisons, numeric rows of more than 64 words or 512 objects) is stepped with a wait in each step;
-    ``pool`` applies to ``device="cpu"`` only.
+    with numeric comparisons, numeric rows of more than 64 words, numeric instances of more than 512 objects) is stepped
+    with a wait in each step; ``pool`` applies to ``device="cpu"`` only.
 
     A call under a CUDA graph capture of your own needs ``steps``, one call before the capture (which sizes the scratch)
     and the lookahead alive as long as the graph; :meth:`capture` does all of it."""

@@ -1231,7 +1231,7 @@ must be concrete. Arrays of a GPU and traced values are not read, and a start th
 NumPy `task_ids` are always checked (`ValueError`); NumPy states and goals are checked when no input is such an array.
 
 Tables with numeric fluents, one instance or several, are stepped like classical ones. A table whose expansion needs
-the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words, numeric instances of
-more than 512 objects, an instance with
+the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words, numeric instances
+of more than 512 objects, an instance with
 [numeric conditions or effects and no numeric value](cuda.md)) is stepped with a wait for the device in each step, and
 `capture` is refused for it.

@@ -15,9 +15,9 @@
 // masks take the numeric preconditions and the applicability rules of numeric effects (conflicting effects, undefined
 // values, division by zero), and a successor value that is not an int32 sets maskk::k_overflow where the host raises.
 //
-// Tasks the kernels run: those of the device matchers (ChunkGenerator::unsupported) without axioms, whose schemas have at
-// most lifted::k_max_depth parameters and, with numeric values, states of at most 64 words, at most 512 objects and no
-// schema on the CPU fallback (unsupported() says why not). The object is immutable after
+// Tasks the kernels run: those of the device matchers (ChunkGenerator::unsupported) without axioms, whose schemas have
+// at most lifted::k_max_depth parameters and, with numeric values, states of at most 64 words, numeric instances of at
+// most 512 objects and no schema on the CPU fallback (unsupported() says why not). The object is immutable after
 // construction (the tables are uploaded and the context's stream synchronized), so any number of threads may call it
 // at once on their own streams.
 

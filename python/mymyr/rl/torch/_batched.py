@@ -187,7 +187,8 @@ class BatchedEnv:
     applicable actions. Padding past a schema's arity is ignored. Labels use each row's domain's schemas and instance's
     objects. On a device, label steps make no host round trip and can be captured (``rollout`` and ``capture`` with a
     policy returning the labels); they need tables without axioms (classical ones without
-    conditional effects) whose schemas have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why not).
+    conditional effects) whose schemas have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why
+    not).
 
     ``track_visited=H`` keeps hash tables ``visited`` int64 [N, H], ``visited_count`` int32 [N], and
     ``visited_status`` int32 [N] (sticky bit 0: overflow) on ``device``. H is a power of two in [2, 2^20]; True selects

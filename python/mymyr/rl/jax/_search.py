@@ -163,10 +163,10 @@ class BatchSearch(base.BatchSearch):
     function on a CUDA device wait, once, for a device engine of its own. On a CUDA device :meth:`step` waits for
     nothing; :meth:`run` without ``max_steps`` is a ``lax.while_loop``, in which XLA reads in every iteration whether
     searches still run, and with ``max_steps`` a ``lax.scan`` of that many steps, which reads nothing. A table whose
-    expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words
-    or 512 objects) is stepped with a wait for the number of successors in each step. The default ``parents`` is cut to what one pass of
-    the expansion takes. :meth:`init` waits (it computes the start states on the host). ``pool`` applies to the CPU
-    only.
+    expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of more than 64 words,
+    numeric instances of more than 512 objects) is stepped with a wait for the number of successors in each step. The
+    default ``parents`` is cut to what one pass of the expansion takes. :meth:`init` waits (it computes the start states
+    on the host). ``pool`` applies to the CPU only.
 
     When an observation does not fit ``obs_capacities``, the searches of its domain halt: eager :meth:`running` and
     :meth:`run` raise ValueError, and so does ``result(state).check()``. Set larger ``obs_capacities``, call
