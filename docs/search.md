@@ -196,6 +196,9 @@ A cost bound prunes by g, and with an admissible heuristic also by g + h, so an 
 when its open list runs dry; with an inadmissible heuristic such as h_FF the last iteration expands every state
 cheaper than the best plan before it proves the plan optimal, and a time budget usually ends the search first.
 
+On a GPU, [`cuda.astar`](cuda.md#device-searches) takes `weight=` and `cost_bound=` with the same meaning, and
+`cuda.anytime_astar` runs the same schedule (without `lazy=True`).
+
 ### Differences from Fast Downward and FF
 
 - Weighted A*: Fast Downward's `eager_wastar(..., w=...)` orders by f = g + w·h, then h, first in first out, as
@@ -501,8 +504,8 @@ costs: with a negative one, reopening a state can lower its g value without end 
 on every lap). They check every transition and stop with `FAILED` at the first one that lowers the metric value,
 naming both values in `message`. Greedy best-first search, the heuristic beam, enforced hill-climbing and the
 layer-based searches close each state once, so they terminate on such tasks; the plan they return is valid, and its
-`cost` is the metric value it reaches, which may be negative. The device A* and GBFS need non-negative costs: both
-stop with `FAILED` and a `message` at the first action of negative cost they generate.
+`cost` is the metric value it reaches, which may be negative. The device A*, GBFS and anytime search need
+non-negative costs: they stop with `FAILED` and a `message` at the first action of negative cost they generate.
 
 ```python
 domain = """(define (domain d) (:requirements :strips :negative-preconditions :action-costs)

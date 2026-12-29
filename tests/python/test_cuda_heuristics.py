@@ -1,6 +1,7 @@
 """The device heuristics and searches: rl.RowHeuristic on torch CUDA rows of walk states against
 mymyr.search.Heuristic; astar / gbfs at batch 1 against mymyr.search.astar /
-gbfs (statistics and plan), larger batches against the optimal cost with replayed plans; refusals.
+gbfs (statistics and plan), larger batches against the optimal cost with replayed plans; weights, cost bounds and
+anytime_astar against mymyr.search on suite tasks and random small tasks; refusals.
 
 Runs only when a GPU is made visible explicitly (conftest.py hides GPUs by default), e.g.
 
@@ -10,6 +11,7 @@ Runs only when a GPU is made visible explicitly (conftest.py hides GPUs by defau
 
 import math
 import os
+import random
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
@@ -410,3 +412,269 @@ def test_best_first_in_a_tiny_context_equals_cpu_or_names_its_bytes(tmp_path):
         need, room = map(int, re.search(r"need (\d+) bytes.*allocate (\d+) bytes", str(refused.value)).groups())
         assert 0 < room < need
     tiny.synchronize()
+
+
+# ---------------------------------------------------------------- weights, cost bounds and the anytime search
+
+
+def random_task(seed, costs=(1,), derived=False, conditional=False, start_cost=0):
+    """A small random STRIPS task: actions of one or two parameters with random preconditions and effects; `costs` the
+    values of their total-cost effects (all 1: unit costs), with a derived predicate and conditional effects on
+    demand."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    rng = random.Random(seed)
+    objects = [f"o{i}" for i in range(rng.randint(3, 4))]
+    predicates = ["p0", "p1", "p2", "p3"]
+
+    def atom(*variables):
+        if rng.random() < 0.25:
+            return f"(r {rng.choice(variables)} {rng.choice(variables)})"
+        return f"({rng.choice(predicates)} {rng.choice(variables)})"
+
+    actions = []
+    for i in range(rng.randint(4, 7)):
+        variables = ["?x", "?y"][: rng.randint(1, 2)]
+        pre = [atom(*variables) for _ in range(rng.randint(1, 2))]
+        pre = [a if rng.random() < 0.7 else f"(not {a})" for a in pre]
+        if derived and rng.random() < 0.4:
+            pre.append(f"(d {rng.choice(variables)})")
+        effects = [atom(*variables) for _ in range(rng.randint(1, 2))]
+        if rng.random() < 0.6:
+            effects.append(f"(not {atom(*variables)})")
+        if conditional and rng.random() < 0.6:
+            effects.append(f"(when {atom(*variables)} {atom(*variables)})")
+        cost = f"(increase (total-cost) {rng.choice(costs)})"
+        parameters = " ".join(f"{v} - item" for v in variables)
+        actions.append(f"(:action a{i} :parameters ({parameters}) :precondition (and {' '.join(pre)}) "
+                       f":effect (and {' '.join(effects)} {cost}))")
+    axiom = "(:derived (d ?x - item) (exists (?y - item) (and (r ?x ?y) (p0 ?y))))" if derived else ""
+    domain = (f"(define (domain random) (:requirements :adl :derived-predicates :action-costs) (:types item) "
+              f"(:predicates {' '.join(f'({p} ?x - item)' for p in predicates)} (r ?x - item ?y - item)"
+              f"{' (d ?x - item)' if derived else ''}) (:functions (total-cost)) {axiom} {' '.join(actions)})")
+    init = {f"({rng.choice(predicates)} {rng.choice(objects)})" for _ in range(rng.randint(2, 5))}
+    init |= {f"(r {rng.choice(objects)} {rng.choice(objects)})" for _ in range(rng.randint(1, 4))}
+    goal = [f"({rng.choice(predicates)} {o})" for o in rng.sample(objects, rng.randint(2, 3))]
+    if derived and rng.random() < 0.5:
+        goal.append(f"(d {rng.choice(objects)})")
+    problem = (f"(define (problem p) (:domain random) (:objects {' '.join(objects)} - item) "
+               f"(:init {' '.join(sorted(init))} (= (total-cost) {start_cost})) (:goal (and {' '.join(goal)})) "
+               f"(:metric minimize (total-cost)))")
+    return mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem))
+
+
+def random_numeric_task(seed):
+    """A small random numeric task: bounded counters that step and transfer, costs that read them."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    rng = random.Random(seed)
+    objects = [f"o{i}" for i in range(3)]
+    weights = [rng.choice([1, 2, 3, 1.5]) for _ in range(3)]
+    domain = f"""(define (domain counters) (:requirements :typing :numeric-fluents :action-costs)
+      (:types item) (:predicates (on ?x - item)) (:functions (v ?x - item) (total-cost))
+      (:action inc :parameters (?x - item) :precondition (< (v ?x) 5)
+        :effect (and (increase (v ?x) 1) (increase (total-cost) {weights[0]})))
+      (:action switch :parameters (?x - item) :precondition (>= (v ?x) 1)
+        :effect (and (on ?x) (increase (total-cost) (+ {weights[1]} (v ?x)))))
+      (:action move :parameters (?x - item ?y - item) :precondition (and (on ?x) (>= (v ?x) 2) (< (v ?y) 4))
+        :effect (and (increase (v ?y) 2) (decrease (v ?x) 2) (increase (total-cost) {weights[2]}))))"""
+    init = " ".join(f"(= (v {o}) {rng.randint(0, 2)})" for o in objects)
+    goal = " ".join(f"(>= (v {o}) {rng.randint(2, 4)})" for o in objects[: rng.randint(2, 3)])
+    problem = (f"(define (problem p) (:domain counters) (:objects {' '.join(objects)} - item) "
+               f"(:init {init} (= (total-cost) 0)) (:goal (and {goal} (on {rng.choice(objects)}))) "
+               f"(:metric minimize (total-cost)))")
+    return mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem))
+
+
+RANDOM = {
+    "unit": dict(),
+    "costs": dict(costs=(1, 2, 5)),
+    "zero": dict(costs=(0, 0, 1, 3), start_cost=7),
+    "conditional": dict(costs=(1, 2), conditional=True),
+    "derived": dict(costs=(1, 3), derived=True, conditional=True),
+}
+
+
+def solvable_random(kind, count, first=0):
+    """`count` solvable random tasks of RANDOM[kind] (or numeric ones) with their optimal costs: those whose optimal
+    plan has at least three actions."""
+    out = []
+    for seed in range(first, first + 400):
+        task = random_numeric_task(seed) if kind == "numeric" else random_task(seed, **RANDOM[kind])
+        r = mymyr.search.astar(task, heuristic="blind", max_expanded=3000)
+        if r.solved and len(r.plan) >= 3:
+            out.append((task, r.cost))
+            if len(out) == count:
+                return out
+    raise AssertionError(f"too few solvable random tasks of kind {kind}")
+
+
+def outcome(r):
+    """What a batch-1 device search shares with the CPU's."""
+    return (str(r.status), r.stats.expanded, r.stats.generated, r.stats.states, r.evaluations, r.dead_ends, r.reopened,
+            r.cost, r.initial_h, [str(a) for a in r.plan])
+
+
+@pytest.mark.parametrize("kind", ["unit", "costs", "zero", "conditional", "derived", "numeric"])
+def test_weighted_and_bounded_astar_at_batch_one_is_the_cpu_search(ctx, kind):
+    for task, optimum in solvable_random(kind, 3):
+        for heuristic in ("blind", "max", "ff"):
+            for weight, bound in [(1, optimum), (1, optimum + 1), (1.2, None), (2, None), (2.5, optimum + 2),
+                                  (5, 1.5 * optimum + 2), (1, -1.0)]:
+                options = dict(heuristic=heuristic, weight=weight, cost_bound=bound, max_expanded=4000)
+                cpu = mymyr.search.astar(task, **options)
+                dev = mc.astar(task, ctx=ctx, batch=1, **options)
+                assert outcome(dev) == outcome(cpu), (heuristic, weight, bound)
+
+
+@pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "depot__p02", "logistics00__probLOGISTICS-6-1",
+                                  "miconic-simpleadl__s10-2", "openstacks-opt08-adl__p03", "pegsol-08-strips__p22",
+                                  "sokoban-opt08-strips__p14"])
+def test_weighted_astar_of_suite_tasks_at_batch_one(ctx, name):
+    task = text_task(name)
+    for heuristic, weight, bound in [("ff", 2, None), ("max", 1.2, None), ("add", 5, None), ("ff", 2.5, 40.0),
+                                     ("max", 1, 20.0)]:
+        options = dict(heuristic=heuristic, weight=weight, cost_bound=bound, max_expanded=600)
+        cpu = mymyr.search.astar(task, **options)
+        dev = mc.astar(task, ctx=ctx, batch=1, **options)
+        assert outcome(dev) == outcome(cpu), (heuristic, weight, bound)
+
+
+@pytest.mark.parametrize("kind", ["unit", "costs", "zero", "conditional", "derived", "numeric"])
+def test_weights_and_bounds_hold_with_every_batch(ctx, kind):
+    for task, optimum in solvable_random(kind, 3, first=1000):
+        for batch in (3, 64, 1000):
+            for heuristic in ("blind", "max"):
+                for weight in (1, 1.2, 2.5):
+                    r = mc.astar(task, ctx=ctx, heuristic=heuristic, weight=weight, batch=batch)
+                    assert r.solved and r.cost <= weight * optimum + 1e-9, (batch, heuristic, weight)
+                    assert weight != 1 or r.cost == optimum
+                    assert replay(task, r.plan) == r.goal_state and task.is_goal(r.goal_state)
+                    # a bound at a weighted search's own reach: an optimal plan is below optimum + 1
+                    under = mc.astar(task, ctx=ctx, heuristic=heuristic, weight=weight, batch=batch,
+                                     cost_bound=optimum + 0.5)
+                    assert under.solved and under.cost == optimum, (batch, heuristic, weight)
+                    nothing = mc.astar(task, ctx=ctx, heuristic=heuristic, weight=weight, batch=batch,
+                                       cost_bound=optimum)
+                    assert nothing.status == mymyr.search.Status.EXHAUSTED and nothing.plan == []
+
+
+def test_weighted_suite_plans_stay_within_the_weight(ctx):
+    for name in ("blocks__probBLOCKS-8-0", "depot__p02", "gripper__prob05"):
+        task = text_task(name)
+        optimum = mymyr.search.astar(task, heuristic="lmcut").cost
+        for weight in (1.2, 2, 5):
+            r = mc.astar(task, ctx=ctx, heuristic="max", weight=weight, batch=500, max_expanded=300000)
+            assert r.status == mymyr.search.Status.OUT_OF_STATES or r.cost <= weight * optimum
+            r = mc.astar(task, ctx=ctx, heuristic="lmcut", weight=weight, batch=500)
+            assert r.solved and r.cost <= weight * optimum and replay(task, r.plan) == r.goal_state
+
+
+@pytest.mark.parametrize("weight", [65536, 65537, 2**31, 1e16, 1e300, 1.0000000001])
+def test_large_and_fine_weights(ctx, weight):
+    for task, _ in solvable_random("costs", 2, first=2000):
+        for heuristic in ("max", "ff"):
+            options = dict(heuristic=heuristic, weight=weight, max_expanded=2000)
+            assert outcome(mc.astar(task, ctx=ctx, batch=1, **options)) == outcome(mymyr.search.astar(task, **options))
+
+
+def test_an_f_past_32_bits_keeps_its_order(ctx):
+    # costs of 100000 and a weight of 65536: f does not fit the integer keys
+    found = 0
+    for seed in range(40):
+        task = random_task(seed, costs=(100000, 200000, 500000))
+        options = dict(heuristic="max", weight=65536, max_expanded=2000)
+        cpu = mymyr.search.astar(task, **options)
+        if not cpu.solved or len(cpu.plan) < 3:
+            continue
+        assert cpu.initial_h * 65536 >= 2**32
+        for batch in (1, 64):
+            dev = mc.astar(task, ctx=ctx, batch=batch, **options)
+            assert dev.solved and replay(task, dev.plan) == dev.goal_state
+            if batch == 1:
+                assert outcome(dev) == outcome(cpu)
+        found += 1
+        if found == 3:
+            break
+    assert found == 3
+
+
+def test_weight_and_bound_at_the_start(ctx):
+    task, optimum = solvable_random("zero", 1)[0]  # total-cost starts at 7
+    for bound in (-1.0, 6.5, 7.0, 7.5, optimum, math.inf):
+        for heuristic in ("blind", "max"):
+            options = dict(heuristic=heuristic, cost_bound=bound)
+            assert outcome(mc.astar(task, ctx=ctx, batch=1, **options)) == outcome(mymyr.search.astar(task, **options))
+    with pytest.raises(ValueError, match="weight must be"):
+        mc.astar(task, ctx=ctx, weight=0.5)
+    with pytest.raises(ValueError, match="weight"):
+        mc.astar(task, ctx=ctx, weight=math.inf)
+    with pytest.raises(ValueError, match="cost bound is NaN|cost_bound"):
+        mc.astar(task, ctx=ctx, cost_bound=math.nan)
+
+
+def anytime_record(r):
+    return (str(r.status), r.cost, r.optimal, [str(a) for a in r.plan], r.stats.expanded, r.stats.generated,
+            r.stats.states, r.evaluations,
+            [(i.weight, i.cost_bound, str(i.status), i.stats.expanded, i.stats.states, i.evaluations, i.cost)
+             for i in r.iterations],
+            [(s.cost, s.weight, s.iteration, s.expanded, s.length) for s in r.solutions])
+
+
+@pytest.mark.parametrize("kind", ["unit", "costs", "zero", "conditional", "derived", "numeric"])
+def test_anytime_at_batch_one_is_the_cpu_search(ctx, kind):
+    for task, optimum in solvable_random(kind, 3, first=3000):
+        for heuristic, weights in (("ff", (5, 3, 2, 1)), ("max", (2.5, 1.2, 1)), ("blind", (1,))):
+            cpu = mymyr.search.anytime_astar(task, heuristic=heuristic, weights=weights)
+            dev = mc.anytime_astar(task, ctx=ctx, heuristic=heuristic, weights=weights, batch=1)
+            assert anytime_record(dev) == anytime_record(cpu), (heuristic, weights)
+            assert dev.cost == optimum or heuristic == "ff"
+
+
+@pytest.mark.parametrize("name", ["blocks__probBLOCKS-8-0", "depot__p02", "gripper__prob05"])
+def test_anytime_finds_cheaper_plans_until_optimal(ctx, name):
+    task = text_task(name)
+    optimum = mymyr.search.astar(task, heuristic="lmcut").cost
+    for batch in (20, 200):
+        r = mc.anytime_astar(task, ctx=ctx, heuristic="lmcut", weights=(5, 2, 1), batch=batch)
+        assert r.solved and r.optimal and r.cost == optimum and r.algorithm == "anytime_astar (device)"
+        assert [s.cost for s in r.solutions] == sorted({s.cost for s in r.solutions}, reverse=True)
+        assert r.solutions[-1].cost == r.cost and replay(task, r.plan) == r.goal_state and task.is_goal(r.goal_state)
+        assert r.stats.expanded == sum(i.stats.expanded for i in r.iterations)
+        assert r.counters["steps"] > 0
+
+
+def test_anytime_budgets_bounds_and_refusals(ctx):
+    task = text_task("blocks__probBLOCKS-8-0")
+    for options in (dict(max_expanded=40), dict(max_expanded=400, max_expanded_local=60), dict(cost_bound=19.0),
+                    dict(cost_bound=18.0), dict(max_depth=17), dict(reopen=False),
+                    dict(start=walk(task, steps=6, seed=4, walks=1)[-1])):
+        # (h_FF is inadmissible: without a budget the last iteration expands every state cheaper than its plan)
+        options.setdefault("max_expanded", 1500)
+        cpu = mymyr.search.anytime_astar(task, heuristic="ff", **options)
+        dev = mc.anytime_astar(task, ctx=ctx, heuristic="ff", batch=1, **options)
+        assert anytime_record(dev) == anytime_record(cpu), options
+    # max_states bounds the states of the whole search (the device checks it between chunks)
+    out = mc.anytime_astar(task, ctx=ctx, heuristic="ff", max_states=300, batch=1)
+    assert out.iterations[-1].status == mymyr.search.Status.OUT_OF_STATES
+    assert sum(i.stats.states for i in out.iterations) < 320
+    out = mc.anytime_astar(task, ctx=ctx, max_seconds=0)
+    assert out.status == mymyr.search.Status.OUT_OF_TIME and not out.plan and not out.solutions
+    with pytest.raises(ValueError, match="mymyr: .*lazy"):
+        mc.anytime_astar(task, ctx=ctx, lazy=True)
+    for weights, message in (((), "the weights are empty"), ((2, 3), "must not increase"),
+                             ((2, 0.5), "weights must be")):
+        with pytest.raises(ValueError, match=message):
+            mc.anytime_astar(task, ctx=ctx, weights=weights)
+
+
+def test_anytime_grows_and_reuses_the_device_memory(ctx):
+    # tables and steps that grow in the first iteration serve the later ones
+    task = text_task("logistics00__probLOGISTICS-6-1")
+    r = mc.anytime_astar(task, ctx=ctx, heuristic="max", weights=(3, 1.5, 1), batch=2000)
+    assert r.solved and r.optimal and r.cost == mymyr.search.astar(task, heuristic="max").cost
+    for i, iteration in enumerate(r.iterations):
+        alone = mc.astar(task, ctx=ctx, heuristic="max", weight=iteration.weight, cost_bound=iteration.cost_bound,
+                         batch=2000)
+        assert (alone.stats.expanded, alone.stats.states, str(alone.status)) == (
+            iteration.stats.expanded, iteration.stats.states, str(iteration.status)), i

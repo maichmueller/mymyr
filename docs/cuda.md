@@ -150,7 +150,8 @@ run on and keep PTX only as the forward-compatible fallback for GPUs newer than 
 matching SASS nor loadable PTX fails at the first device call.
 
 Device operations include task upload and smoke kernels, BrFS, multi-IW, LIW(1) and rollouts; batched grounded
-h-max, h-add, h-FF, h² and set-additive; A* and GBFS; state-space generation; and the device path for
+h-max, h-add, h-FF, h² and set-additive; A*, weighted A*, GBFS and the anytime search; state-space generation; and
+the device path for
 `mymyr.rl.expand`. Device arrays can exchange data with JAX and torch through DLPack. `mymyr.cuda.Context` owns a stream-ordered memory pool; set `max_bytes=` to
 cap it. Arrays and device tasks keep their context alive.
 
@@ -200,9 +201,7 @@ searches support fractional and state-dependent action costs. Cost-only classica
 state-independent costs. Numeric A*/GBFS use
 a host double-priority heap for CPU eager ordering, with device successor, cost and heuristic evaluation: a step expands
 up to `batch` (at most 64) of the next open nodes together, and the plan, states and counts are the CPU search's whatever
-the batch. Weighted A*
-(`BestFirstOptions::weight` other than 1), a cost bound, enforced hill-climbing and the anytime search run on the CPU
-only: the device searches refuse a weight or a bound with `std::invalid_argument`.
+the batch. The [device searches](#device-searches) below take weights and cost bounds.
 
 Multi-IW, batched IW(1) and rollouts accept `(positive_slots, negative_slots)` tuples or `GroundCondition` goals with
 fluent and derived literals and numeric constraints. Multi-IW/batched IW lists select one conjunction per start;
@@ -389,6 +388,41 @@ for action in result.plan:
     state = task.apply(state, action)
 assert task.is_goal(state)
 ctx.synchronize()
+```
+
+## Device searches
+
+`cuda.astar`, `cuda.gbfs` and `cuda.anytime_astar` take the task's goal, a start state, budgets
+(`max_states`, `max_expanded`, `max_depth`, `max_seconds`; in C++ also cancellation), unit and integral
+state-independent action costs, numeric tasks, conditional effects and axioms. Other goals, blocked states, observers,
+a heuristic written by the caller and a memory budget (`max_bytes`) are searches of `mymyr.search`; the device searches
+refuse them with a `ValueError` that names what they do not support.
+
+**Weighted A* and cost bounds.** `cuda.astar(task, weight=w)` orders the open nodes as `mymyr.search.astar` does: by
+f = g + w·h, then lower h, goal states first, then first in, first out. With `reopen=True` (the default) and an
+admissible heuristic the plan costs at most w times the optimum with every batch, and at `batch=1` the search is the
+CPU's, node for node. Integer weights up to 65536 keep the integer buckets of A*; other weights sort by the double
+value of f, which costs a little more per step. `cost_bound=c` has the CPU's meaning: plans cost less than `c`, and
+`EXHAUSTED` means that the search space holds none.
+
+**Anytime search.** `cuda.anytime_astar` runs the schedule of
+[`search.anytime_astar`](search.md#anytime-search): weighted A* from the start state with the weights of `weights`,
+each iteration bounded by the best plan so far. The budgets cover the whole search, `solutions`, `iterations` and
+`optimal` are reported as on the CPU, and `counters` sums the iterations' device counters. The heuristic is grounded
+once, and the iterations reuse the device memory of the ones before. `lazy=True` is refused: the device evaluates the
+new states of a batch at once.
+
+```python skip-if-no-cuda
+from pathlib import Path
+
+import mymyr
+from mymyr import cuda
+
+data = Path("tests/data/pddl/gripper")
+task = mymyr.Task.from_pddl(data / "domain.pddl", data / "p01.pddl")
+weighted = cuda.astar(task, heuristic="ff", weight=2.5, batch=64)
+anytime = cuda.anytime_astar(task, heuristic="ff", max_seconds=10, batch=64)
+assert weighted.solved and anytime.solved and anytime.cost <= weighted.cost
 ```
 
 ## Host waits

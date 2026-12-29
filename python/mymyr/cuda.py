@@ -35,7 +35,10 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   Goals may be ground conjunctions of fluent/derived literals and numeric constraints, one per start; rollouts share
   one conjunction across their seeds. Callable goals and any-of alternatives within one search require CPU search.
 - :func:`astar`, :func:`gbfs`: A* and GBFS with batched expansion and batched grounded heuristics on the device (a
-  :class:`DeviceSearchResult`: with 'max', 'h2', 'lmcut' or 'blind' the plan cost of ``mymyr.search.astar``).
+  :class:`DeviceSearchResult`: with 'max', 'h2', 'lmcut' or 'blind' the plan cost of ``mymyr.search.astar``), also
+  weighted (``weight=``) and under a cost bound (``cost_bound=``).
+- :func:`anytime_astar`: ``mymyr.search.anytime_astar``'s schedule of weighted A* on the device (a
+  :class:`DeviceAnytimeResult`).
   Heuristic values of state rows on the device are :class:`mymyr.rl.RowHeuristic`'s.
 - :func:`state_space`, :func:`state_spaces`, :func:`generate_state_space`, :func:`generate_state_spaces`:
   ``mymyr.datasets``' state spaces generated on the device, for one task or for every instance of a
@@ -94,7 +97,9 @@ SuiteIwBatch = _suite.SuiteIwBatch
 rollouts = _impl.rollouts
 liw = _impl.liw
 DeviceSearchResult = _impl.DeviceSearchResult
+DeviceAnytimeResult = _impl.DeviceAnytimeResult
 astar = _impl.astar
+anytime_astar = _impl.anytime_astar
 gbfs = _impl.gbfs
 DeviceStateSpace = _impl.DeviceStateSpace
 DeviceGenerationResult = _impl.DeviceGenerationResult
@@ -185,6 +190,7 @@ def _set_torch_mode(mode: int) -> int:
 __all__ = [
     "BrfsResult",
     "Context",
+    "DeviceAnytimeResult",
     "DeviceExpansion",
     "DeviceGenerationResult",
     "DevicePaddedExpansion",
@@ -194,6 +200,7 @@ __all__ = [
     "IwBatch",
     "StateArena",
     "SuiteIwBatch",
+    "anytime_astar",
     "astar",
     "available",
     "batched_iw1",

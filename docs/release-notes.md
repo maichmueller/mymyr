@@ -7,6 +7,8 @@ the library as it is.
 
 ### What is new
 
+- [`cuda.astar`](cuda.md#device-searches) takes `weight=` (weighted A*) and `cost_bound=`, and the CUDA backend has
+  the [anytime search](cuda.md#device-searches) (`cuda.anytime_astar`) of `mymyr.search`.
 - [`rl.BatchSearch`](search.md#searches-in-a-batch): many beam, greedy best-first and weighted A* searches at once,
   with one call of your function per step for the values of all of them (heuristic values of states, action values or a
   policy), over the instances of a table or suite, with NumPy arrays on the host.

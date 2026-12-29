@@ -37,18 +37,52 @@ struct MinU32
 };
 __device__ __forceinline__ u64 min_u64(u64 a, u64 b) { return a < b ? a : b; }
 
-/// Whether run key `key` belongs to the step's pop (the runs of the step's keys form a prefix of the list from head).
-__device__ __forceinline__ bool eligible(const Pop& p, const Ctl& c, u64 key)
+/// f of a wide key: the CPU's (g - g0) + weight * h in the CPU's operations (no fused multiply-add).
+__device__ __forceinline__ f64 f_value(const Ctl& c, u32 g, u32 h)
+{
+    const f64 above = __dadd_rn(__dadd_rn(c.g0, static_cast<f64>(g)), -c.g0);
+    return __dadd_rn(above, __dmul_rn(c.weight, static_cast<f64>(h)));
+}
+__device__ __forceinline__ u64 f_bits(const Ctl& c, u32 g, u32 h)
+{
+    return static_cast<u64>(__double_as_longlong(f_value(c, g, h)));
+}
+/// The f of an entry to push or to compare: the wide key's bits, or the narrow key's integer (which may not fit).
+__device__ __forceinline__ u64 f_of(const Ctl& c, u32 g, u32 h)
+{
+    return c.wide ? f_bits(c, g, h) : u64{g} + c.iweight * h;
+}
+
+/// Whether a state of cost g - g0 = gc (and heuristic h; 0: its cost alone) is at or past the cost bound.
+__device__ __forceinline__ bool beyond_bound(const Ctl& c, u32 gc, u32 h)
+{
+    const f64 g = __dadd_rn(c.g0, static_cast<f64>(gc));
+    return g >= c.bound || (c.bound_h && __dadd_rn(g, static_cast<f64>(h)) >= c.bound);
+}
+
+/// (key, sub) order of runs; narrow keys have no sub-key (sub pointers null).
+__device__ __forceinline__ bool run_less(u64 ak, u32 as, u64 bk, u32 bs) { return ak != bk ? ak < bk : as < bs; }
+
+/// Whether run r belongs to the step's pop (the runs of the step's keys form a prefix of the list from head).
+__device__ __forceinline__ bool eligible(const Pop& p, const Ctl& c, u32 r)
 {
     if (p.mode == k_gbfs)
         return true;
+    const u64 key = p.runs.key[r];
+    if (p.runs.sub)
+    {
+        if (c.goal_pop || p.single_bucket)
+            return key == c.key0 && p.runs.sub[r] == c.sub0;
+        return key == c.key0 && p.runs.sub[r] != 0;
+    }
     if (c.goal_pop || p.single_bucket)
         return key == c.key0;
     return (key >> 32) == (c.key0 >> 32) && (key & 0xFFFFFFFFu) != 0;
 }
 
-/// Arena index of entry i of the round's window (binary search over the window's run prefix).
-__device__ __forceinline__ u64 entry_index(const Pop& p, u32 wruns, u32 i)
+/// Arena index of entry i of the round's window (binary search over the window's run prefix) and its run within the
+/// window.
+__device__ __forceinline__ u64 entry_index(const Pop& p, u32 wruns, u32 i, u32* run = nullptr)
 {
     u32 lo = 0, hi = wruns;  // wprefix[lo] <= i < wprefix[hi]
     while (hi - lo > 1)
@@ -59,6 +93,8 @@ __device__ __forceinline__ u64 entry_index(const Pop& p, u32 wruns, u32 i)
         else
             hi = mid;
     }
+    if (run)
+        *run = lo;
     return p.wbegin[lo] + (i - p.wprefix[lo]);
 }
 
@@ -92,7 +128,9 @@ __global__ void k_pop_plan(Pop p, Ctl* ctl)
             else
             {
                 c.key0 = p.runs.key[c.head];
-                c.goal_pop = p.mode == k_astar && (c.key0 & 0xFFFFFFFFu) == 0 ? 1u : 0u;
+                c.sub0 = p.runs.sub ? p.runs.sub[c.head] : 0;
+                const bool goal_key = p.runs.sub ? c.sub0 == 0 : (c.key0 & 0xFFFFFFFFu) == 0;
+                c.goal_pop = p.mode == k_astar && goal_key ? 1u : 0u;
                 c.n = 0;
                 if (!c.goal_pop && c.expanded >= p.max_expanded)
                 {
@@ -117,7 +155,7 @@ __global__ void k_pop_plan(Pop p, Ctl* ctl)
     for (u32 t0 = head;; t0 += k_block)
     {
         const u32 r = t0 + threadIdx.x;
-        const bool in = r < runs && eligible(p, c, p.runs.key[r]);
+        const bool in = r < runs && eligible(p, c, r);
         const u32 first_out = Reduce(red_tmp).Reduce(in ? 0xFFFFFFFFu : r, MinU32{});
         if (threadIdx.x == 0)
             s_end = first_out;  // the first run past the eligible ones in this tile (or none: 0xFFFFFFFF)
@@ -165,7 +203,7 @@ __global__ void k_pop_plan(Pop p, Ctl* ctl)
 
 __global__ void k_pop_flags(Pop p, Nodes n, const Ctl* ctl, u8* flags)
 {
-    const u32 window = ctl->window, wruns = ctl->wruns;
+    const u32 window = ctl->window, wruns = ctl->wruns, head = ctl->head;
     const u32 max_depth = ctl->goal_pop ? 0xFFFFFFFFu : p.max_depth;
     MYMYR_GRID_LOOP(i, u64{p.window_cap} + 1)
     {
@@ -174,9 +212,12 @@ __global__ void k_pop_flags(Pop p, Nodes n, const Ctl* ctl, u8* flags)
             flags[i] = 0;
             continue;
         }
-        const u64 e = p.entries[entry_index(p, wruns, static_cast<u32>(i))];
+        u32 run = 0;
+        const u64 e = p.entries[entry_index(p, wruns, static_cast<u32>(i), &run)];
         const u32 id = static_cast<u32>(e), g = static_cast<u32>(e >> 32);
-        const bool valid = status_of(n.flags[id]) == k_open && n.g[id] == g;
+        // (wide keys: an entry stands while its f does; a g that changes without it pushes no second entry, k_win)
+        const bool valid = status_of(n.flags[id]) == k_open &&
+                           (p.runs.sub ? f_bits(*ctl, n.g[id], n.h[id]) == p.runs.key[head + run] : n.g[id] == g);
         flags[i] = !valid ? 0 : n.depth[id] >= max_depth ? 2 : 1;
     }
 }
@@ -212,7 +253,7 @@ __global__ void k_pop_take(Pop p, Nodes n, Ctl* ctl, const u8* flags, const u32*
             continue;
         }
         batch_id[at + k] = id;
-        batch_g[at + k] = static_cast<u32>(e >> 32);
+        batch_g[at + k] = n.g[id];
         batch_depth[at + k] = n.depth[id];
     }
 }
@@ -293,6 +334,9 @@ __global__ void k_chunk_begin(Ctl* ctl, u32 k, u32 chunk_rows)
     c.goal_c = k_none;
     c.dead = 0;
     c.reopened_c = 0;
+    c.bound_evals = 0;
+    c.bound_dead = 0;
+    c.bound_pruned = 0;
 }
 
 __global__ void k_chunk_check(Ctl* ctl, const u32* total, u32 k, ChunkLimits lim)
@@ -410,13 +454,46 @@ __global__ void k_relax(Relax r, Nodes n, Ctl* ctl)
         bool part = id != k_none && id >= fresh_base;
         if (!part && id != k_none && r.mode == k_astar)
         {
+            // (a stored state of status k_new was pruned by the cost bound)
             const u8 st = status_of(n.flags[id]);
-            part = gc < n.g[id] && (st == k_open || (st == k_closed && r.reopen));
+            part = gc < n.g[id] && (st == k_open || st == k_new || (st == k_closed && r.reopen));
         }
         r.part[c] = part ? 1 : 0;
         if (part)
             atomicMin(reinterpret_cast<unsigned long long*>(n.best + id), relax_key(r, c, gc));
     }
+}
+
+/// A stored state the cost bound kept out, generated again at the lower cost gc: whether it is opened now. Counts as
+/// the CPU does.
+__device__ bool open_pruned(Nodes n, Ctl& c, u32 id, u32 gc)
+{
+    if (beyond_bound(c, gc, 0))
+    {
+        atomicAdd(&c.bound_pruned, 1u);
+        return false;
+    }
+    u8 f = n.flags[id];
+    const u32 h = n.h[id];
+    if (!(f & k_evaluated))
+    {
+        atomicAdd(&c.bound_evals, 1u);
+        f |= k_evaluated;
+        if (h == k_inf)
+        {
+            n.flags[id] = static_cast<u8>((f & ~3u) | k_dead);
+            atomicAdd(&c.bound_dead, 1u);
+            return false;
+        }
+    }
+    if (beyond_bound(c, gc, h))
+    {
+        n.flags[id] = f;
+        atomicAdd(&c.bound_pruned, 1u);
+        return false;
+    }
+    n.flags[id] = static_cast<u8>((f & ~3u) | k_open);
+    return true;
 }
 
 __global__ void k_win(Relax r, Nodes n, Ctl* ctl)
@@ -432,6 +509,7 @@ __global__ void k_win(Relax r, Nodes n, Ctl* ctl)
             {
                 won = 1;
                 const u32 pl = r.parent[c];
+                const u32 before = id < fresh_base ? n.g[id] : 0;
                 n.g[id] = gc;
                 n.parent[id] = r.batch_id[pl];
                 n.sidx[id] = static_cast<u32>(c) - r.seg_offsets[u64{pl - r.parent_base} * r.num_schemas];
@@ -439,9 +517,16 @@ __global__ void k_win(Relax r, Nodes n, Ctl* ctl)
                 if (id < fresh_base)
                 {
                     const u8 f = n.flags[id];
-                    if (status_of(f) == k_closed)
-                        atomicAdd(&ctl->reopened_c, 1u);
-                    n.flags[id] = static_cast<u8>((f & ~3u) | k_open);
+                    if (status_of(f) == k_new)
+                        won = open_pruned(n, *ctl, id, gc) ? 1 : 0;
+                    else
+                    {
+                        if (status_of(f) == k_closed)
+                            atomicAdd(&ctl->reopened_c, 1u);
+                        else if (ctl->wide && f_bits(*ctl, gc, n.h[id]) == f_bits(*ctl, before, n.h[id]))
+                            won = 0;  // its queued entry has this key: it stands
+                        n.flags[id] = static_cast<u8>((f & ~3u) | k_open);
+                    }
                 }
             }
         }
@@ -476,24 +561,65 @@ __global__ void k_settle(Nodes n, Ctl* ctl, const u32* h_fresh)
         const u32 h = h_fresh ? h_fresh[i] : 0;
         n.h[id] = h;
         const bool dead = h == k_inf;
-        n.flags[id] = static_cast<u8>((n.flags[id] & ~3u) | (dead ? k_dead : k_open));
+        u8 f = n.flags[id];
+        if (ctl->bounded)
+        {
+            // as the CPU: a state at the bound by its cost alone is not evaluated
+            if (beyond_bound(*ctl, n.g[id], 0))
+            {
+                atomicAdd(&ctl->bound_pruned, 1u);
+                continue;
+            }
+            atomicAdd(&ctl->bound_evals, 1u);
+            f |= k_evaluated;
+            if (!dead && beyond_bound(*ctl, n.g[id], h))
+            {
+                n.flags[id] = f;
+                atomicAdd(&ctl->bound_pruned, 1u);
+                continue;
+            }
+        }
+        n.flags[id] = static_cast<u8>((f & ~3u) | (dead ? k_dead : k_open));
         if (dead)
             atomicAdd(&ctl->dead, 1u);
     }
 }
 
-__global__ void k_count_dead(Nodes n, u64 first, u64 count, u32* out)
+__global__ void k_count_states(Nodes n, u64 first, u64 count, u32* out)
 {
     MYMYR_GRID_LOOP(i, count)
-    if (status_of(n.flags[first + i]) == k_dead)
-        atomicAdd(out, 1u);
+    {
+        const u8 f = n.flags[first + i];
+        if (f & k_evaluated)
+            atomicAdd(out + 0, 1u);
+        if (status_of(f) == k_dead)
+            atomicAdd(out + 1, 1u);
+        if (status_of(f) == k_new)
+            atomicAdd(out + 2, 1u);
+    }
 }
 
-__global__ void k_first_goal(Relax r, Nodes n, Ctl* ctl)
+__global__ void k_first_goal(Relax r, Nodes n, Ctl* ctl, FirstGoal q)
 {
     const u32 live = ctl->status == k_running ? ctl->live : 0;
     const u32 fresh_base = ctl->base;
-    const u64 max_f = ctl->key0 >> 32;
+    // the largest f of a goal that ends the chunk: the step's layer, and (exact_goal) the first keys of the chunk's
+    // entries and of the queued ones
+    u64 max_f = ctl->wide ? ctl->key0 : ctl->key0 >> 32;
+    u64 queued_goal_f = ~u64{0};
+    if (live && r.mode == k_astar && ctl->exact_goal)
+    {
+        const u64 chunk_f = ctl->wide ? q.runs_key[0] : q.runs_key[0] >> 32;
+        max_f = min_u64(max_f, chunk_f);
+        if (ctl->head < ctl->runs)
+        {
+            const u64 key = q.runs.key[ctl->head];
+            const u64 head_f = ctl->wide ? key : key >> 32;
+            max_f = min_u64(max_f, head_f);
+            if (ctl->wide ? q.runs.sub[ctl->head] == 0 : (key & 0xFFFFFFFFu) == 0)
+                queued_goal_f = head_f;  // a goal at this f is queued: it comes first
+        }
+    }
     MYMYR_GRID_LOOP(c, live)
     {
         if (!r.push[c])
@@ -502,8 +628,14 @@ __global__ void k_first_goal(Relax r, Nodes n, Ctl* ctl)
         const u8 f = n.flags[id];
         if (!(f & k_goal))
             continue;
-        if (r.mode == k_gbfs ? id < fresh_base : (status_of(f) == k_dead || u64{r.gc[c]} + n.h[id] > max_f))
+        if (r.mode == k_gbfs ? id < fresh_base : status_of(f) != k_open)
             continue;
+        if (r.mode == k_astar)
+        {
+            const u64 fc = f_of(*ctl, r.gc[c], n.h[id]);
+            if (fc > max_f || fc >= queued_goal_f)
+                continue;
+        }
         atomicMin(&ctl->goal_c, static_cast<u32>(c));
     }
 }
@@ -541,26 +673,48 @@ __global__ void k_push_keys(Push p, Nodes n, Ctl* ctl, u64 cands)
     MYMYR_GRID_LOOP(c, cands)
     {
         u64 key = k_no_key, entry = 0;
+        __uint128_t wide = ~__uint128_t{0};
         if (c < live)
         {
             const u32 id = p.id[c], g = p.gc[c];
             entry = (u64{g} << 32) | id;
-            if (p.push[c] && status_of(n.flags[id]) != k_dead)
+            if (p.push[c] && status_of(n.flags[id]) == k_open)
             {
                 const u32 h = n.h[id];
                 if (p.mode == k_astar)
                 {
-                    const u64 f = u64{g} + h;
-                    if (f >= k_inf)
-                        atomicOr(&ctl->error, k_err_overflow);
-                    key = (f << 32) | ((n.flags[id] & k_goal) ? 0u : h + 1u);
+                    const u32 sub = (n.flags[id] & k_goal) ? 0u : h + 1u;
+                    const u64 f = f_of(*ctl, g, h);
+                    if (p.wide_keys)
+                        wide = (static_cast<__uint128_t>(f) << 32) | sub;
+                    else
+                    {
+                        if (f >= k_inf)
+                            atomicOr(&ctl->error, k_err_key);
+                        key = (f << 32) | sub;
+                    }
                 }
                 else
                     key = (u64{h} << 32) | g;
             }
         }
-        p.keys[c] = key;
+        if (p.wide_keys)
+            static_cast<__uint128_t*>(p.wide_keys)[c] = wide;
+        else
+            p.keys[c] = key;
         p.entries[c] = entry;
+    }
+}
+
+/// The wide keys of the chunk's runs, split into the run list's key and sub-key.
+__global__ void k_split_runs(const __uint128_t* wide, const u32* runs, u64* key, u32* sub)
+{
+    const u32 nr = *runs;
+    MYMYR_GRID_LOOP(i, nr)
+    {
+        const __uint128_t k = wide[i];
+        key[i] = static_cast<u64>(k >> 32);
+        sub[i] = static_cast<u32>(k);
     }
 }
 
@@ -626,17 +780,20 @@ __global__ void k_merge_runs(Append a, const Ctl* ctl)
         if (i < old_n)
         {
             const u64 key = a.runs.key[head + i];
+            const u32 sub = a.runs.sub ? a.runs.sub[head + i] : 0;
             u32 lo = 0, hi = nr;  // new runs with keys < key
             while (lo < hi)
             {
                 const u32 mid = (lo + hi) / 2;
-                if (a.runs_key[mid] < key)
+                if (run_less(a.runs_key[mid], a.runs.sub ? a.runs_sub[mid] : 0, key, sub))
                     lo = mid + 1;
                 else
                     hi = mid;
             }
             const u64 at = i + lo;
             a.runs.key2[at] = key;
+            if (a.runs.sub)
+                a.runs.sub2[at] = sub;
             a.runs.begin2[at] = a.runs.begin[head + i];
             a.runs.count2[at] = a.runs.count[head + i];
         }
@@ -644,17 +801,20 @@ __global__ void k_merge_runs(Append a, const Ctl* ctl)
         {
             const u32 j = static_cast<u32>(i - old_n);
             const u64 key = a.runs_key[j];
+            const u32 sub = a.runs.sub ? a.runs_sub[j] : 0;
             u32 lo = 0, hi = old_n;  // old runs with keys <= key
             while (lo < hi)
             {
                 const u32 mid = (lo + hi) / 2;
-                if (a.runs.key[head + mid] <= key)
+                if (!run_less(key, sub, a.runs.key[head + mid], a.runs.sub ? a.runs.sub[head + mid] : 0))
                     lo = mid + 1;
                 else
                     hi = mid;
             }
             const u64 at = j + lo;
             a.runs.key2[at] = key;
+            if (a.runs.sub)
+                a.runs.sub2[at] = sub;
             a.runs.begin2[at] = a.new_begin[j];
             a.runs.count2[at] = a.runs_count[j];
         }
@@ -672,6 +832,8 @@ __global__ void k_copy_runs(Append a, const Ctl* ctl)
         a.runs.key[i] = a.runs.key2[i];
         a.runs.begin[i] = a.runs.begin2[i];
         a.runs.count[i] = a.runs.count2[i];
+        if (a.runs.sub)
+            a.runs.sub[i] = a.runs.sub2[i];
     }
 }
 
@@ -687,9 +849,9 @@ __global__ void k_chunk_end(Append a, Ctl* ctl, u32 k)
     const bool goal = c.status == k_goal_found && c.stop_chunk == k;
     if (goal && a.mode == k_gbfs)
         return;  // the host's stop at the goal counts the rest
-    c.evaluations += c.heur_n;
-    c.dead_ends += c.dead;
-    c.pruned += c.dead;
+    c.evaluations += c.bounded ? c.bound_evals : c.heur_n;
+    c.dead_ends += c.dead + c.bound_dead;
+    c.pruned += c.dead + c.bound_dead + c.bound_pruned;
     if (!c.merge)
         return;  // (a goal, or the search stopped)
     c.generated += c.M;
@@ -726,11 +888,13 @@ __global__ void k_step_end(Ctl* ctl, Pop p, ChunkLimits next, u32 chunks, u32 ch
         if (p.mode == k_astar && p.single_bucket && c.head < c.runs)
         {
             const u64 key = p.runs.key[c.head];
+            const u32 sub = p.runs.sub ? p.runs.sub[c.head] : 0;
+            const auto same = [&](u32 i) { return p.runs.key[i] == key && (!p.runs.sub || p.runs.sub[i] == sub); };
             u64 bucket = 0;
             u32 i = c.head;
-            for (; i < c.runs && i < c.head + k_bucket_scan && p.runs.key[i] == key && bucket < next_n; ++i)
+            for (; i < c.runs && i < c.head + k_bucket_scan && same(i) && bucket < next_n; ++i)
                 bucket += p.runs.count[i];
-            if (bucket < next_n && (i == c.runs || p.runs.key[i] != key))
+            if (bucket < next_n && (i == c.runs || !same(i)))
                 next_n = bucket;
         }
         const u64 rows = c.n < chunk ? c.n : chunk, next_rows = next_n < chunk ? next_n : chunk;
@@ -870,11 +1034,11 @@ cudaError_t launch_set_goals(Nodes n, const Ctl* ctl, const u8* goal, u64 capaci
     return cudaGetLastError();
 }
 
-cudaError_t launch_first_goal(Relax r, Nodes n, Ctl* ctl, u64 cands, cudaStream_t s)
+cudaError_t launch_first_goal(Relax r, Nodes n, Ctl* ctl, FirstGoal q, u64 cands, cudaStream_t s)
 {
     if (cands == 0)
         return cudaSuccess;
-    k_first_goal<<<grid_for(cands), k_block, 0, s>>>(r, n, ctl);
+    k_first_goal<<<grid_for(cands), k_block, 0, s>>>(r, n, ctl, q);
     return cudaGetLastError();
 }
 
@@ -898,11 +1062,11 @@ cudaError_t launch_settle(Nodes n, Ctl* ctl, const u32* h_fresh, u64 capacity, c
     return cudaGetLastError();
 }
 
-cudaError_t launch_count_dead(Nodes n, u64 first, u64 count, u32* out, cudaStream_t s)
+cudaError_t launch_count_states(Nodes n, u64 first, u64 count, u32* out, cudaStream_t s)
 {
     if (count == 0)
         return cudaSuccess;
-    k_count_dead<<<grid_for(count), k_block, 0, s>>>(n, first, count, out);
+    k_count_states<<<grid_for(count), k_block, 0, s>>>(n, first, count, out);
     return cudaGetLastError();
 }
 
@@ -935,6 +1099,41 @@ cudaError_t launch_sort_runs(const u64* keys, const u64* entries, u64 n, u64* ke
         return e;
     bytes = temp_bytes;
     return cub::DeviceRunLengthEncode::Encode(temp, bytes, keys_out, runs_key, runs_count, runs, static_cast<int>(n), s);
+}
+
+u64 wide_sort_temp_bytes(u64 n)
+{
+    size_t a = 0, b = 0;
+    cub::DeviceRadixSort::SortPairs(nullptr, a, static_cast<const __uint128_t*>(nullptr),
+                                    static_cast<__uint128_t*>(nullptr), static_cast<const u64*>(nullptr),
+                                    static_cast<u64*>(nullptr), static_cast<int>(n), 0, 96);
+    cub::DeviceRunLengthEncode::Encode(nullptr, b, static_cast<const __uint128_t*>(nullptr),
+                                       static_cast<__uint128_t*>(nullptr),
+                                       static_cast<u32*>(nullptr), static_cast<u32*>(nullptr), static_cast<int>(n));
+    return (a > b ? a : b);
+}
+
+cudaError_t launch_sort_wide_runs(const void* keys, const u64* entries, u64 n, void* keys_out, u64* entries_out,
+                                  void* runs_wide, u64* runs_key, u32* runs_sub, u32* runs_count, u32* runs, void* temp,
+                                  u64 temp_bytes, cudaStream_t s)
+{
+    if (n == 0)
+        return cudaMemsetAsync(runs, 0, sizeof(u32), s);
+    const auto* in = static_cast<const __uint128_t*>(keys);
+    auto* out = static_cast<__uint128_t*>(keys_out);
+    auto* wide = static_cast<__uint128_t*>(runs_wide);
+    size_t bytes = temp_bytes;
+    // (96 bits: the 64 of f and the 32 of the sub-key; all ones sorts last)
+    cudaError_t e = cub::DeviceRadixSort::SortPairs(temp, bytes, in, out, entries, entries_out, static_cast<int>(n), 0,
+                                                    96, s);
+    if (e != cudaSuccess)
+        return e;
+    bytes = temp_bytes;
+    e = cub::DeviceRunLengthEncode::Encode(temp, bytes, out, wide, runs_count, runs, static_cast<int>(n), s);
+    if (e != cudaSuccess)
+        return e;
+    k_split_runs<<<grid_for(n), k_block, 0, s>>>(wide, runs, runs_key, runs_sub);
+    return cudaGetLastError();
 }
 
 cudaError_t launch_append(Append a, Ctl* ctl, cudaStream_t s)

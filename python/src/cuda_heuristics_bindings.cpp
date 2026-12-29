@@ -1,9 +1,10 @@
-// mymyr.cuda: device A* and device GBFS (cuda/astar.hpp, cuda/gbfs.hpp): astar, gbfs and their result,
-// DeviceSearchResult. Registered by bind_cuda
+// mymyr.cuda: device A*, device GBFS and the device anytime search (cuda/astar.hpp, cuda/gbfs.hpp, cuda/anytime.hpp):
+// astar, gbfs, anytime_astar and their results, DeviceSearchResult and DeviceAnytimeResult. Registered by bind_cuda
 // (cuda_bindings.cpp), which passes the lookup of a task's device context.
 
 #include "py_task.hpp"
 
+#include "mymyr/cuda/anytime.hpp"
 #include "mymyr/cuda/astar.hpp"
 #include "mymyr/cuda/gbfs.hpp"
 #include "mymyr/cuda/heuristics.hpp"
@@ -14,6 +15,7 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -80,6 +82,7 @@ using KindArg = Arg<ann::DeviceKind>;
 using CostsArg = Arg<ann::HeuristicCosts>;
 using VariantArg = Arg<ann::HeuristicVariant>;
 using StateArg = Arg<PyState>;
+using WeightsArg = Arg<nb::typed<nb::sequence, double>>;
 using ActionList = nb::typed<nb::list, PyAction>;
 using StatsDict = nb::typed<nb::dict, std::string, std::variant<double, u64, bool, std::string>>;
 
@@ -146,6 +149,13 @@ struct PyDeviceSearchResult
     Owner o;
 };
 
+struct PyDeviceAnytimeResult : PyDeviceSearchResult
+{
+    std::vector<search::AnytimeSolution> solutions;
+    std::vector<search::AnytimeIteration> iterations;
+    bool optimal = false;
+};
+
 ActionList plan_list(const Owner& o, const std::vector<Action>& plan)
 {
     ActionList out{nb::list()};
@@ -160,48 +170,97 @@ ActionList plan_list(const Owner& o, const std::vector<Action>& plan)
     return out;
 }
 
-PyDeviceSearchResult run_search(bool greedy, TaskArg task, nb::handle heuristic, nb::handle costs, nb::handle ctx, nb::handle start,
-                                u32 batch, bool single_bucket, bool reopen, bool witness_pruning, bool canonical_order,
-                                nb::handle max_states, nb::handle max_expanded, nb::handle max_depth, nb::handle max_seconds,
-                                nb::handle chunk_states, nb::handle variant)
+/// The arguments every device search takes.
+struct SearchArgs
+{
+    nb::handle heuristic, costs, ctx, start;
+    u32 batch = 0;
+    bool single_bucket = true, reopen = true, witness_pruning = false, canonical_order = true;
+    nb::handle max_states, max_expanded, max_depth, max_seconds, chunk_states, variant;
+};
+
+/// The device options of `a` for the task of `o`.
+cuda::DeviceBestFirstOptions options_of(const Owner& o, const SearchArgs& a)
+{
+    cuda::DeviceBestFirstOptions opts;
+    search::BestFirstOptions& so = opts.search;
+    so.heuristic.kind = kind_of(a.heuristic, "heuristic");
+    so.heuristic.costs = costs_of(a.costs);
+    if (!a.start.is_none())
+        so.start = task_state(o, a.start, "start");
+    so.reopen = a.reopen;
+    so.witness_pruning = a.witness_pruning;
+    so.canonical_order = a.canonical_order;
+    if (!a.max_states.is_none())
+        so.control.budget.max_states = int_arg<u64>(a.max_states, "max_states");
+    if (!a.max_expanded.is_none())
+        so.control.budget.max_expanded = int_arg<u64>(a.max_expanded, "max_expanded");
+    if (!a.max_depth.is_none())
+        so.control.budget.max_depth = int_arg<u32>(a.max_depth, "max_depth");
+    if (const auto s = opt_float_arg(a.max_seconds, "max_seconds", 0))
+        so.control.budget.max_seconds = *s;
+    if (a.batch == 0)
+        throw nb::value_error("mymyr: batch must be positive");
+    opts.batch = a.batch;
+    opts.single_bucket = a.single_bucket;
+    if (!a.chunk_states.is_none())
+    {
+        opts.chunk_states = int_arg<u64>(a.chunk_states, "chunk_states");
+        if (opts.chunk_states == 0)
+            throw nb::value_error("mymyr: chunk_states must be positive");
+    }
+    opts.heuristic.variant = variant_of(a.variant);
+    return opts;
+}
+
+double cost_bound_of(nb::handle v)
+{
+    return opt_float_arg(v, "cost_bound").value_or(std::numeric_limits<double>::infinity());
+}
+
+PyDeviceSearchResult run_search(bool greedy, TaskArg task, const SearchArgs& a, double weight, double cost_bound)
 {
     const cuda::WaitScope scope(greedy ? "gbfs" : "astar", "the search's progress");
     const Owner o = owner_of(task);
     const TaskPtr& t = o.core->task;
-    const cuda::ContextPtr c = g_lookup(*o.core, ctx, 0);
-    cuda::DeviceBestFirstOptions opts;
-    search::BestFirstOptions& so = opts.search;
-    so.heuristic.kind = kind_of(heuristic, "heuristic");
-    so.heuristic.costs = costs_of(costs);
-    if (!start.is_none())
-        so.start = task_state(o, start, "start");
-    so.reopen = reopen;
-    so.witness_pruning = witness_pruning;
-    so.canonical_order = canonical_order;
-    if (!max_states.is_none())
-        so.control.budget.max_states = int_arg<u64>(max_states, "max_states");
-    if (!max_expanded.is_none())
-        so.control.budget.max_expanded = int_arg<u64>(max_expanded, "max_expanded");
-    if (!max_depth.is_none())
-        so.control.budget.max_depth = int_arg<u32>(max_depth, "max_depth");
-    if (const auto s = opt_float_arg(max_seconds, "max_seconds", 0))
-        so.control.budget.max_seconds = *s;
-    if (batch == 0)
-        throw nb::value_error("mymyr: batch must be positive");
-    opts.batch = batch;
-    opts.single_bucket = single_bucket;
-    if (!chunk_states.is_none())
-    {
-        opts.chunk_states = int_arg<u64>(chunk_states, "chunk_states");
-        if (opts.chunk_states == 0)
-            throw nb::value_error("mymyr: chunk_states must be positive");
-    }
-    opts.heuristic.variant = variant_of(variant);
+    const cuda::ContextPtr c = g_lookup(*o.core, a.ctx, 0);
+    cuda::DeviceBestFirstOptions opts = options_of(o, a);
+    opts.search.weight = weight;
+    opts.search.cost_bound = cost_bound;
     PyDeviceSearchResult x;
     x.o = o;
     {
         nb::gil_scoped_release release;
         x.r = greedy ? cuda::gbfs(c, t, opts) : cuda::astar(c, t, opts);
+    }
+    return x;
+}
+
+PyDeviceAnytimeResult run_anytime(TaskArg task, const SearchArgs& a, nb::handle weights, bool lazy, double cost_bound,
+                                  nb::handle max_expanded_local)
+{
+    const cuda::WaitScope scope("anytime_astar", "the search's progress");
+    const Owner o = owner_of(task);
+    const TaskPtr& t = o.core->task;
+    const cuda::ContextPtr c = g_lookup(*o.core, a.ctx, 0);
+    cuda::DeviceAnytimeOptions opts;
+    static_cast<cuda::DeviceBestFirstOptions&>(opts) = options_of(o, a);
+    opts.search.cost_bound = cost_bound;
+    opts.weights.clear();
+    for (nb::handle w : nb::iter(weights))
+        opts.weights.push_back(float_arg(w, "weights", 1.0));
+    opts.lazy = lazy;
+    opts.max_expanded_local = opt_int_arg<u64>(max_expanded_local, "max_expanded_local", 0).value_or(~u64{0});
+    PyDeviceAnytimeResult x;
+    x.o = o;
+    {
+        nb::gil_scoped_release release;
+        cuda::DeviceAnytimeResult r = cuda::anytime_astar(c, t, opts);
+        x.r.device = r.device;
+        x.r.result = std::move(static_cast<search::BestFirstResult&>(r.result));
+        x.solutions = std::move(r.result.solutions);
+        x.iterations = std::move(r.result.iterations);
+        x.optimal = r.result.optimal;
     }
     return x;
 }
@@ -230,6 +289,7 @@ StatsDict device_stats(const cuda::DeviceBestFirstStats& s)
     d["heuristic_ms"] = s.heuristic_ms;
     return d;
 }
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ bindings
@@ -289,43 +349,83 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
                    ", expanded=" + std::to_string(r.stats.expanded) + ", steps=" + std::to_string(x.r.device.steps) + ")";
         });
 
-#define MYMYR_DEVICE_SEARCH_ARGS                                                                                           \
-    "costs"_a = "auto", "ctx"_a = nb::none(), "start"_a = nb::none(), "batch"_a = 10000, "single_bucket"_a = true,       \
-        "reopen"_a = true, "witness_pruning"_a = false, "canonical_order"_a = true, "max_states"_a = nb::none(),         \
-        "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(),                        \
+    nb::class_<PyDeviceAnytimeResult, PyDeviceSearchResult>(
+        m, "DeviceAnytimeResult",
+        "The result of mymyr.cuda.anytime_astar: what mymyr.search.AnytimeResult reports, and the device counters "
+        "(summed over the iterations).")
+        .def_prop_ro("solutions", [](const PyDeviceAnytimeResult& x) { return x.solutions; },
+                     "The plans found, each cheaper than the one before (mymyr.search.AnytimeSolutions in the order "
+                     "found; the last is the result's plan).")
+        .def_prop_ro("iterations", [](const PyDeviceAnytimeResult& x) { return x.iterations; },
+                     "The weighted A* iterations in the order run (mymyr.search.AnytimeIterations).")
+        .def_prop_ro("optimal", [](const PyDeviceAnytimeResult& x) { return x.optimal; },
+                     "Whether the plan is proven optimal: an iteration with reopening exhausted the states cheaper "
+                     "than the plan, or one with weight 1 and an admissible heuristic found it.");
+
+#define MYMYR_DEVICE_SEARCH_ARGS                                                                                       \
+    "costs"_a = "auto", "ctx"_a = nb::none(), "start"_a = nb::none(), "batch"_a = 10000, "single_bucket"_a = true,     \
+        "reopen"_a = true, "witness_pruning"_a = false, "canonical_order"_a = true, "max_states"_a = nb::none(),       \
+        "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(),                       \
         "chunk_states"_a = nb::none(), "variant"_a = "auto"
+#define MYMYR_DEVICE_SEARCH_PARAMS                                                                                     \
+    CostsArg costs, ContextArg ctx, StateArg start, IntArg batch, bool single_bucket, bool reopen,                     \
+        bool witness_pruning, bool canonical_order, IntArg max_states, IntArg max_expanded, IntArg max_depth,          \
+        FloatArg max_seconds, IntArg chunk_states, VariantArg variant
+#define MYMYR_DEVICE_SEARCH_VALUES                                                                                     \
+    SearchArgs                                                                                                         \
+    {                                                                                                                  \
+        heuristic, costs, ctx, start, int_arg<u32>(batch, "batch", 1), single_bucket, reopen, witness_pruning,         \
+            canonical_order, max_states, max_expanded, max_depth, max_seconds, chunk_states, variant                   \
+    }
 
     m.def(
         "astar",
-        [](TaskArg task, KindArg heuristic, CostsArg costs, ContextArg ctx, StateArg start, IntArg batch_in, bool single_bucket,
-           bool reopen, bool witness_pruning, bool canonical_order, IntArg max_states, IntArg max_expanded, IntArg max_depth,
-           FloatArg max_seconds, IntArg chunk_states, VariantArg variant) {
-            const u32 batch = int_arg<u32>(batch_in, "batch", 1);
-            return run_search(false, task, heuristic, costs, ctx, start, batch, single_bucket, reopen, witness_pruning,
-                              canonical_order, max_states, max_expanded, max_depth, max_seconds, chunk_states, variant);
+        [](TaskArg task, KindArg heuristic, FloatArg weight, FloatArg cost_bound, MYMYR_DEVICE_SEARCH_PARAMS) {
+            return run_search(false, task, MYMYR_DEVICE_SEARCH_VALUES, float_arg(weight, "weight", 1.0),
+                              cost_bound_of(cost_bound));
         },
-        "task"_a, nb::kw_only(), "heuristic"_a = "max", MYMYR_DEVICE_SEARCH_ARGS,
+        "task"_a, nb::kw_only(), "heuristic"_a = "max", "weight"_a = 1.0, "cost_bound"_a = nb::none(),
+        MYMYR_DEVICE_SEARCH_ARGS,
         "A* on the device with batched expansion: every step expands up to `batch` open nodes of the lowest bucket "
         "(f, h; single_bucket=False: the whole lowest f layer), the heuristic of the new states in one batch. With "
-        "an admissible heuristic, costs='auto' (the default, the task's objective) and non-negative additive costs the plan "
-        "is optimal; at batch=1 it is mymyr.search.astar "
+        "an admissible heuristic, costs='auto' (the default, the task's objective) and non-negative additive costs "
+        "the plan is optimal; at batch=1 it is mymyr.search.astar "
         "(same statistics and plan). Numeric tasks evaluate fluent costs and state metrics on the device and use a "
-        "host double-priority heap, one parent per step, with CPU eager tie ordering; they do not capture graphs.");
+        "host double-priority heap, one parent per step, with CPU eager tie ordering; they do not capture graphs.\n\n"
+        "weight: weighted A*, f = g + weight * h (finite, >= 1), in mymyr.search.astar's order; with reopen=True "
+        "and an admissible heuristic the plan costs at most weight times the optimum, with every batch.\n\n"
+        "cost_bound: plans cost less than it; states with g >= cost_bound, and with an admissible heuristic those "
+        "with g + h >= cost_bound, are not opened, and the search ends EXHAUSTED when nothing is cheaper.");
 
     m.def(
         "gbfs",
-        [](TaskArg task, KindArg heuristic, CostsArg costs, ContextArg ctx, StateArg start, IntArg batch_in, bool single_bucket,
-           bool reopen, bool witness_pruning, bool canonical_order, IntArg max_states, IntArg max_expanded, IntArg max_depth,
-           FloatArg max_seconds, IntArg chunk_states, VariantArg variant) {
-            const u32 batch = int_arg<u32>(batch_in, "batch", 1);
-            return run_search(true, task, heuristic, costs, ctx, start, batch, single_bucket, reopen, witness_pruning,
-                              canonical_order, max_states, max_expanded, max_depth, max_seconds, chunk_states, variant);
+        [](TaskArg task, KindArg heuristic, MYMYR_DEVICE_SEARCH_PARAMS) {
+            return run_search(true, task, MYMYR_DEVICE_SEARCH_VALUES, 1.0, std::numeric_limits<double>::infinity());
         },
         "task"_a, nb::kw_only(), "heuristic"_a = "ff", MYMYR_DEVICE_SEARCH_ARGS,
         "Greedy best-first search on the device with batched expansion: every step expands the `batch` open nodes "
         "of the smallest (h, g); at batch=1 with 'max' or 'add' it is mymyr.search.gbfs. A batch expands many "
-        "more states than the sequential search would. Numeric tasks use one parent per step with a host double-priority "
-        "heap and device fluent/conditional cost and state-metric programs.");
+        "more states than the sequential search would. Numeric tasks use one parent per step with a host "
+        "double-priority heap and device fluent/conditional cost and state-metric programs.");
+
+    m.def(
+        "anytime_astar",
+        [](TaskArg task, WeightsArg weights, bool lazy, KindArg heuristic, FloatArg cost_bound,
+           IntArg max_expanded_local, MYMYR_DEVICE_SEARCH_PARAMS) {
+            return run_anytime(task, MYMYR_DEVICE_SEARCH_VALUES, weights, lazy, cost_bound_of(cost_bound),
+                               max_expanded_local);
+        },
+        "task"_a, nb::kw_only(), "weights"_a = nb::make_tuple(5, 3, 2, 1), "lazy"_a = false, "heuristic"_a = "ff",
+        "cost_bound"_a = nb::none(), "max_expanded_local"_a = nb::none(), MYMYR_DEVICE_SEARCH_ARGS,
+        "Anytime search on the device: mymyr.search.anytime_astar's schedule over mymyr.cuda.astar. Iteration k runs "
+        "weighted A* from the start state with the weight weights[min(k, len(weights) - 1)] and the cost bound of the "
+        "best plan so far (before the first plan: cost_bound), so each plan it finds is cheaper than the one before. "
+        "The heuristic and its grounding are built once and every iteration reuses the device memory of the ones "
+        "before.\n\nmax_seconds, max_states and max_expanded bound the whole search, max_expanded_local the expansions "
+        "of each iteration and max_depth the depth within each iteration. lazy=True is refused: the device evaluates "
+        "eagerly. The other options are astar's.");
 #undef MYMYR_DEVICE_SEARCH_ARGS
+#undef MYMYR_DEVICE_SEARCH_PARAMS
+#undef MYMYR_DEVICE_SEARCH_VALUES
 }
 }  // namespace mymyr::python
