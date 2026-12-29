@@ -184,7 +184,7 @@ TEST(DeviceMasks, EqualHostMasks)
                 std::vector<u8> happ(N);
                 rl::is_applicable(suite, view, ids.data(), schema.data(), binding.data(), L, happ.data());
                 masks.applicable(b, sa, static_cast<const i32*>(dbinding.data()), L, static_cast<u8*>(out.data()),
-                                 static_cast<u32*>(st.data()), s);
+                                 static_cast<u64*>(views.data()), static_cast<u32*>(st.data()), s);
                 EXPECT_EQ(to_host<u8>(out.data(), N, s), happ);
                 EXPECT_EQ(status(), 0u);
                 u64 yes = 0;
@@ -197,7 +197,8 @@ TEST(DeviceMasks, EqualHostMasks)
                 std::vector<i32> same(N, one);
                 rl::is_applicable(suite, view, ids.data(), same.data(), binding.data(), L, happ.data());
                 masks.applicable(b, {nullptr, one}, static_cast<const i32*>(dbinding.data()), L,
-                                 static_cast<u8*>(out.data()), static_cast<u32*>(st.data()), s);
+                                 static_cast<u8*>(out.data()), static_cast<u64*>(views.data()),
+                                 static_cast<u32*>(st.data()), s);
                 EXPECT_EQ(to_host<u8>(out.data(), N, s), happ);
             }
 
@@ -205,7 +206,7 @@ TEST(DeviceMasks, EqualHostMasks)
             if (L > 1)
             {
                 masks.applicable(b, {nullptr, 0}, static_cast<const i32*>(dids.data()), 0, static_cast<u8*>(out.data()),
-                                 static_cast<u32*>(st.data()), s);
+                                 static_cast<u64*>(views.data()), static_cast<u32*>(st.data()), s);
                 bool wide = false;
                 for (u64 i = 0; i < N; ++i)
                     wide = wide || suite.task(static_cast<u32>(ids[i]))->compiled().schemas.at(0).arity > 0;

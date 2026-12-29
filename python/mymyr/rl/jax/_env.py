@@ -266,9 +266,9 @@ class Env:
     step reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
 
     ``device``: None (JAX's default device), a ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or a CUDA index; the arrays
-    of a jitted rollout must live there. ``path`` chooses the device path ('auto': the fast path where the table allows it; 'general': the
-    device expansion, which synchronizes on the successor count every step). ``labels=False`` skips the binding labels,
-    and ``final=False`` of a step its final states.
+    of a jitted rollout must live there. ``path`` chooses the device path ('auto': the fast path where the table allows
+    it; 'general': the device expansion, which synchronizes on the successor count every step). ``labels=False`` skips
+    the binding labels, and ``final=False`` of a step its final states.
 
     ``track_visited=H`` enables per-episode visited hashes (H a power of two in [2, 2^20]); True chooses
     the next power of two at least 2 * (max_steps + 1), requiring bounded max_steps. The state carries ``visited``,
@@ -1119,7 +1119,8 @@ class Env:
         """Waits for this environment's device work and raises if a fast-path step met a stale cache (states written
         without :meth:`refresh`), task ids outside the table, goal masks outside their instance's fluent slots,
         instance weights that are negative, not finite or all zero, or an index outside the source of
-        :meth:`restore`."""
+        :meth:`restore`. Raises OverflowError if a step of a numeric table met a successor value that is not an int32
+        (i32 storage)."""
         self.native.check_errors()
 
 

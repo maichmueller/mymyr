@@ -345,8 +345,8 @@ row is invalid (a task id outside the table, bits its instance has no slot for, 
 is written then); successor rows past the total are zero. Bit 2 (value 4), set with bit 1, says that a successor of a
 numeric table has a value that is not an int32 (i32 storage), which makes the batch invalid; a call that waits raises
 `OverflowError` for it. The result holds only `capacity`, unless the table's expansion needs the host (instances
-expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words or
-instances of more than 512 objects,
+expanded apart, CPU-fallback schemas or axioms beyond the device's evaluator, numeric rows of more than 64 words,
+numeric instances of more than 512 objects,
 [numeric conditions or effects without a numeric value](cuda.md) in one instance, suites of several domains, batches
 beyond one chunk of views), which waits as without `status` and returns the usual keys (`total` among them): then rows
 past the total keep what the destination held, and an invalid row raises `ValueError` instead of setting bit 1.
@@ -535,12 +535,12 @@ a successor's numeric value is not an int32 (i32 storage). A missing or malforme
 call is traced.
 
 On a CUDA device an expansion waits for nothing and XLA may record it in its command buffers, unless the table needs
-the host: `expand_unsupported(table, N)` says why (numeric state rows of more than 64 words or of more than 512 objects, several instances with
-schemas that the CPU expands, an instance with numeric conditions or effects and no numeric value, a batch above one
-chunk of the device's scratch, a suite of several domains), and `""` where the call does not wait. An expansion with a
-reason runs all the same, as a call that reads the number of successors back every time. `expand_unsupported` answers
-for rows of the table's width; state rows with more atom words than the table wait where, with the numeric values, they
-are wider than 64 words.
+the host: `expand_unsupported(table, N)` says why (numeric state rows of more than 64 words, numeric instances of more
+than 512 objects, several instances with schemas that the CPU expands, an instance with numeric conditions or effects
+and no numeric value, a batch above one chunk of the device's scratch, a suite of several domains), and `""` where the
+call does not wait. An expansion with a reason runs all the same, as a call that reads the number of successors back
+every time. `expand_unsupported` answers for rows of the table's width; state rows with more atom words than the table
+wait where, with the numeric values, they are wider than 64 words.
 A trace does not know where JAX will run it, so it holds for the CPU and for CUDA, whatever JAX's default device is.
 Where JAX has a CUDA device, the trace uploads the table there to ask for the reason; `device="cpu"` leaves that out for
 a function that runs on the CPU only.
@@ -1887,8 +1887,8 @@ int32 CUDA arrays on the same device; a scalar schema stays an integer. The mask
 come back as device arrays of the states' framework. These calls wait for the device and raise the host's errors.
 The kernels run tasks without axioms whose schemas have at most 16 parameters. Over numeric values they evaluate the
 numeric preconditions and the applicability rules of numeric effects (conflicting effects, undefined values, division
-by zero) as the host does, for states of at most 64 words, at most 512 objects and no schema on the CPU fallback. Rows
-of other tasks are copied to the host, computed there and copied back.
+by zero) as the host does, for states of at most 64 words, numeric instances of at most 512 objects and no schema on the
+CPU fallback. Rows of other tasks are copied to the host, computed there and copied back.
 
 The torch custom ops `mymyr.rl.torch.applicable_schemas(handle, states, task_ids=None)`,
 `applicable_objects(handle, states, schema, prefix, depth, task_ids=None, num_objects=None)` and
@@ -1899,8 +1899,8 @@ warmed. Instead of raising, they OR bits into the int32 `status` scalar: 1 for a
 row with atom slots its instance does not have, 4 for rows narrower than an instance's atom words, 8 for a depth not
 below a selected schema's arity, 16 for a binding narrower than a selected schema's arity, and 128 for an applicable
 action whose successor has a numeric value that is not an int32 (i32 storage), where the host raises `OverflowError`.
-The mask rows these inputs concern are unspecified. Over tasks the kernels do not run, the ops take the host path, which waits and
-raises.
+The mask rows these inputs concern are unspecified. Over tasks the kernels do not run, the ops take the host path, which
+waits and raises.
 
 `BatchedEnv(table, N, actions="label", device="cuda")` steps labels on the device without a host round trip, with the
 same states, rewards, flags, autoresets, final states and goal masks as the CPU environment. Its 0/1 `count` comes from
@@ -1908,9 +1908,9 @@ each schema's existence matcher. Label steps capture into CUDA graphs: `env.capt
 [policy](#rollouts-with-a-policy) `policy(env, obs)` that returns `(schema, binding)` keeps the policy's labels in the
 rollout's `action_schema` and `action_binding`. Label mode needs tables without axioms whose schemas have at most 16
 parameters: classical ones without conditional effects, or a numeric table with a numeric value in every instance,
-states of at most 64 words, at most 512 objects and no schema on the CPU fallback (its conditional effects included).
-`mymyr.rl.torch.fast_unsupported(table, actions="label")` explains why a table does not qualify, and the constructor
-raises `ValueError` for it.
+states of at most 64 words, numeric instances of at most 512 objects and no schema on the CPU fallback (its conditional
+effects included). `mymyr.rl.torch.fast_unsupported(table, actions="label")` explains why a table does not qualify, and
+the constructor raises `ValueError` for it.
 
 #### Action masks and label steps in JAX
 
@@ -2513,7 +2513,9 @@ step limit `max_steps`, one or one per instance, end an episode as in the [episo
 [host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
 pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, which every call
 of `evaluate` compiles and an [`Evaluator`](#evaluating-during-training-in-jax) compiles once. Encodings without
-`obs_capacities` (torch) and tables whose steps wait anyway still wait in every step.
+`obs_capacities` (torch) and tables whose steps wait anyway still wait in every step. At the end both read the
+environments' errors (`check_errors()`), one more wait: a step on a device only marks a numeric value that is not an
+int32 (i32 storage), and the evaluation raises `OverflowError` for it.
 
 ```python needs-torch
 from pathlib import Path

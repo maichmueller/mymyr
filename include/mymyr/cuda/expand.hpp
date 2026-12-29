@@ -137,8 +137,8 @@ public:
     void write(rl::Expansion& out, const RowMap& map);
 
     /// Why expand_async() of a batch of `rows` rows of `words` atom words (0: the table's) would need the host (empty:
-    /// it does not): an instance the kernels cannot run, instances expanded apart (PerInstance; both with the instance's
-    /// ChunkGenerator::unsupported text or what else detail::multi_unsupported names), numeric rows wider
+    /// it does not): an instance the kernels cannot run, instances expanded apart (PerInstance; both with the
+    /// instance's ChunkGenerator::unsupported text or what else detail::multi_unsupported names), numeric rows wider
     /// than the numeric kernels hold, CPU-fallback schemas, axioms on the CPU or atoms without a slot (atoms='lazy'),
     /// or more rows than one chunk of views holds.
     [[nodiscard]] std::string async_unsupported(u64 rows, const rl::ExpandOptions& options = {}, u32 words = 0) const;

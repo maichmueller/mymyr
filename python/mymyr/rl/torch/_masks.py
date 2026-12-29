@@ -16,8 +16,9 @@ mask rows they concern are unspecified:
   storage), where the host functions raise OverflowError.
 
 The device kernels run tables without axioms whose schemas have at most 16 parameters and, over numeric tables, states
-of at most 64 words, at most 512 objects and no schema on the CPU fallback; over other tables the ops copy the rows to
-the host and run the host functions there (they wait, raise their errors, and cannot be captured). On the CPU the ops are the host functions (status 0).
+of at most 64 words, numeric instances of at most 512 objects and no schema on the CPU fallback; over other tables the
+ops copy the rows to the host and run the host functions there (they wait, raise their errors, and cannot be captured).
+On the CPU the ops are the host functions (status 0).
 
 Tensors, on the states' device and contiguous: ``states`` int64 [N, W] (the atom words, then the table's numeric
 words), ``task_ids`` int32 [N] (None over a table of one instance), ``schema`` int32 [N], ``prefix`` int32

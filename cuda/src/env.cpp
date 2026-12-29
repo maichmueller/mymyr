@@ -671,6 +671,8 @@ struct DeviceEnv::Impl
         pk.views = lifted::Views{b.views, V};
         pk.schema = sel.pick_schema;
         pk.rank = sel.pick_rank;
+        pk.counts = b.counts;
+        pk.count_stride = C;
         pk.witness = cfg.witness_pruning;
         pk.canonical = cfg.canonical_order;
         pk.states = b.states;

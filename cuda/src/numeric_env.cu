@@ -9,8 +9,12 @@ namespace mymyr::cuda::numeric
 namespace
 {
 constexpr u32 pick_block = 128;
-/// The keys a pass over the bindings keeps when the successors are numbered in the sorted order.
-constexpr u32 k_pick_keys = 32;
+/// When the successors are numbered in the sorted order: the keys a pass over the bindings keeps; the windows of as
+/// many keys that a schema's successors may take for the passes to go through them in order (with more, passes count the
+/// bindings by their keys first); and the key bits by whose value such a pass counts (as many u32 counts as the keys'
+/// memory holds).
+constexpr u32 k_pick_keys = 32, k_pick_windows = 6, k_pick_digit = 6;
+static_assert((u32{1} << k_pick_digit) * sizeof(u32) == k_pick_keys * sizeof(u64));
 
 /// The cost of the move by `schema` and `binding` from the device row `before` to the writer's values, of instance k:
 /// of a schema whose cost depends on the state (dynamic), as heuristics::ActionCosts::step_cost over the step's writes:
@@ -94,33 +98,70 @@ __global__ void pick_multi(Pick a)
         };
         if (arity > 1 && a.canonical && device_sorts(mx[k_mc_flags], fc))
         {
-            // the number-th smallest binding that applies, k_pick_keys of them per pass (the keys order as the
-            // bindings do; arity * bits <= 64: pick_keys_fit)
+            // the rank-th smallest key of a binding that applies (the keys order as the bindings do; arity * bits <= 64:
+            // pick_keys_fit). A pass keeps the k_pick_keys smallest keys above the previous pass's, so a schema with
+            // few successors is gone through window by window. With many, the passes grow with the rank; instead, while
+            // the rank is beyond a window, a pass counts the bindings by their next k_pick_digit key bits and fixes
+            // those bits to the value that holds the rank: as many passes as the key has bits for, whatever the rank.
             u32 bits = 1;
             while (bits < 32 && (u64{1} << bits) < t.num_objects)
                 ++bits;
-            u64 window[k_pick_keys];
+            union
+            {
+                u64 window[k_pick_keys];
+                u32 counts[u32{1} << k_pick_digit];
+            } kept{};
+            u64 fixed = 0;
+            u32 open = arity * bits;  // the key bits below the fixed ones
+            u32 left = rank, digit = 0, m = 0;  // digit: the bits the pass counts by (0: the last pass)
             u64 above = 0;
             bool bounded = false;
-            for (u32 left = rank;; left -= k_pick_keys)
+            auto emit = [&](const u32* b)
             {
-                u32 m = 0;
-                auto emit = [&](const u32* b)
+                u64 key = 0;
+                for (u32 i = 0; i < arity; ++i)
+                    key = (key << bits) | b[i];
+                if (open < 64 && ((key ^ fixed) >> open) != 0)
+                    return;
+                if (digit)
                 {
-                    u64 key = 0;
-                    for (u32 i = 0; i < arity; ++i)
-                        key = (key << bits) | b[i];
-                    if ((bounded && key <= above) || (m == k_pick_keys && key >= window[m - 1]) || !writer.collect(b))
-                        return;
-                    u32 j = m < k_pick_keys ? m++ : m - 1;
-                    for (; j > 0 && window[j - 1] > key; --j)
-                        window[j] = window[j - 1];
-                    window[j] = key;
-                };
+                    if (writer.collect(b))
+                        ++kept.counts[(key >> (open - digit)) & ((u32{1} << digit) - 1)];
+                    return;
+                }
+                if ((bounded && key <= above) || (m == k_pick_keys && key >= kept.window[m - 1]) || !writer.collect(b))
+                    return;
+                u32 j = m < k_pick_keys ? m++ : m - 1;
+                for (; j > 0 && kept.window[j - 1] > key; --j)
+                    kept.window[j] = kept.window[j - 1];
+                kept.window[j] = key;
+            };
+            const bool count_first = a.counts[u64{li} * a.count_stride + schema] > k_pick_windows * k_pick_keys;
+            while (count_first && left >= k_pick_keys && open)
+            {
+                digit = open < k_pick_digit ? open : k_pick_digit;
+                for (u32 d = 0; d < (u32{1} << digit); ++d)
+                    kept.counts[d] = 0;
+                run(emit);
+                u32 d = 0;
+                while (d < (u32{1} << digit) && left >= kept.counts[d])
+                    left -= kept.counts[d++];
+                if (d == (u32{1} << digit))
+                {
+                    left = k_none;  // fewer bindings than the rank
+                    break;
+                }
+                open -= digit;
+                fixed |= u64{d} << open;
+            }
+            digit = 0;
+            for (;;)
+            {
+                m = 0;
                 run(emit);
                 if (left < m)
                 {
-                    u64 key = window[left];
+                    u64 key = kept.window[left];
                     for (u32 i = arity; i-- > 0; key >>= bits)
                         chosen[i] = static_cast<u32>(key & ((u64{1} << bits) - 1));
                     found = true;
@@ -128,7 +169,8 @@ __global__ void pick_multi(Pick a)
                 }
                 if (m < k_pick_keys)
                     break;
-                above = window[m - 1];
+                left -= k_pick_keys;
+                above = kept.window[m - 1];
                 bounded = true;
             }
         }
@@ -245,7 +287,7 @@ cudaError_t launch_pick_multi(const Pick& p, cudaStream_t stream)
 {
     if (!p.parents.rows)
         return cudaSuccess;
-    if (!p.m.views || !p.m.inst || !p.m.fc_of || !p.parents.data || !p.schema || !p.rank || !p.states ||
+    if (!p.m.views || !p.m.inst || !p.m.fc_of || !p.parents.data || !p.schema || !p.rank || !p.counts || !p.states ||
         (p.cost && (!p.dynamic || !p.metrics || !p.programs)))
         return cudaErrorInvalidValue;
     const unsigned grid = static_cast<unsigned>((u64{p.parents.rows} + pick_block - 1) / pick_block);

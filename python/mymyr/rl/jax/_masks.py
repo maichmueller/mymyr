@@ -136,9 +136,9 @@ def applicable_schemas(table: Any, states: Any, task_ids: Optional[Any] = None) 
     ``depth`` not below a selected schema's arity; 16: a binding narrower than a selected schema's arity; 128: an
     applicable action's successor has a numeric value that is not an int32, i32 storage), and the mask rows they concern
     are unspecified. The kernels run tables without axioms whose schemas have at most 16 parameters and, over numeric
-    tables, states of at most 64 words, at most 512 objects and no schema on the CPU fallback; over other tables the
-    rows are copied to the host and computed there, which waits and raises. On the CPU these are the host functions
-    (status 0)."""
+    tables, states of at most 64 words, numeric instances of at most 512 objects and no schema on the CPU fallback; over
+    other tables the rows are copied to the host and computed there, which waits and raises. On the CPU these are the
+    host functions (status 0)."""
     masks = _masks_of(table)
     states, ids = _rows_of("applicable_schemas", masks, states, task_ids)
     rows, columns = states.shape[0], masks.native.num_schemas

@@ -61,11 +61,11 @@ class BatchSearch(base.BatchSearch):
     :meth:`run` raise the ValueError. ``reset`` waits (it checks its inputs on the host), ``running`` reads the device,
     ``run`` reads it every ``check_every`` steps, and ``result()`` and its ``paths`` do not wait; ``plans()`` and
     ``check()`` do. A table whose expansion needs the host (CPU-fallback schemas, axioms with numeric comparisons,
-    numeric rows of more than 64 words or 512 objects) is stepped with a wait for the number of successors in each
-    step. The default
-    ``parents`` is cut to what one pass of the expansion takes; with a larger ``parents`` every step waits as well, and
-    :meth:`capture` is refused. ``pool`` applies to ``device="cpu"`` only. :meth:`capture` captures steps into a CUDA
-    graph."""
+    numeric rows of more than 64 words, numeric instances of more than 512 objects) is stepped with a wait for the
+    number of successors in each step. The default
+    ``parents`` is cut to what one pass of the expansion takes; with a larger ``parents`` every step waits as well,
+    and :meth:`capture` is refused. ``pool`` applies to ``device="cpu"`` only. :meth:`capture` captures steps into a
+    CUDA graph."""
 
     _name = "BatchSearch"  # the class in the messages of waits
 

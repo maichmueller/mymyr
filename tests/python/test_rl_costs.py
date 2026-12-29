@@ -135,7 +135,7 @@ def test_steps_cost_what_the_searches_count(name, backend, autoreset):
     instance it was made in, to the bit, and 0 without a move; an episode's cost is the sum of its steps' costs, and
     does not grow after its end."""
     if backend == "label-cuda" and name in HOST_ONLY:
-        pytest.skip("label mode on a device takes no conditional or numeric effects")
+        pytest.skip("label mode on a device takes no conditional effects of classical tables")
     table, n = TABLES[name](), 32
     env = open_env(backend, table, n, max_steps=12, costs=True, autoreset=autoreset)
     if backend.startswith("torch-cuda-auto"):

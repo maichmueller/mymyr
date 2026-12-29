@@ -1,4 +1,5 @@
-"""Expansions of numeric tables: on CUDA, waiting and not, captured and jitted, byte-equal to rl.expand on the host."""
+"""Expansions of numeric tables: on CUDA, waiting and not, captured and jitted, byte-equal to rl.expand on the host;
+and the environment steps that pick one successor among many."""
 
 import functools
 
@@ -447,3 +448,55 @@ def test_more_objects_than_the_numeric_kernels_take_run_on_the_host():
         for name in ("states", "reward", "terminated", "truncated", "goal", "count"):
             assert torch.equal(getattr(b, name).cpu(), getattr(a, name)), name
     env.check_errors()
+
+
+ORDERED = """(define (domain ordered) (:requirements :strips :numeric-fluents :action-costs)
+  (:predicates (p ?o) (q ?o) (done ?o)) (:functions (n) (f ?o) (total-cost))
+  (:action a :parameters %s :precondition (and %s (<= (f ?x1) (n)))
+    :effect (and (done ?x0) (increase (n) 1) (increase (f ?x2) 1) (increase (total-cost) (+ (f ?x0) 0.5)))))"""
+
+
+def ordered_task(objects, parameters):
+    """One schema whose numeric and unary preconditions are on later parameters, so that the matcher binds them out of
+    parameter order; some values are above the bound and one is missing."""
+    names = [f"o{i:03}" for i in range(objects)]
+    atoms = [f"(p {o})" for o in names[1::objects // 3]] + [f"(q {o})" for o in names[::objects - 1]]
+    values = [f"(= (f {o}) {3 * (i % 4 == 1)})" for i, o in enumerate(names) if i != objects - 2]
+    variables = " ".join(f"?x{i}" for i in range(parameters))
+    preconditions = "(p ?x2)" + (" (q ?x3)" if parameters > 3 else "")
+    problem = (f"(define (problem x) (:domain ordered) (:objects {' '.join(names)})"
+               f" (:init (= (n) 1) (= (total-cost) 0) {' '.join(atoms)} {' '.join(values)})"
+               " (:goal (>= (n) 1000)) (:metric minimize (total-cost)))")
+    domain = mymyr.Domain.from_string(ORDERED % (f"({variables})", preconditions))
+    return mymyr.Task(domain.instantiate_string(problem))
+
+
+@pytest.mark.parametrize("objects, parameters", [(8, 3), (10, 3), (50, 3), (40, 4)])
+def test_the_device_step_picks_every_one_of_many_successors(objects, parameters):
+    """Indices of the canonical order, every one of a few hundred successors of one schema and 500 spread over thousands,
+    with keys that take up to four passes of the device's search."""
+    gpu()
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    task = ordered_task(objects, parameters)
+    count = int(rt.BatchedEnv(task, 1).count[0])
+    assert count > 64
+    n = min(count, 500)
+    host_env = rt.BatchedEnv(task, n, autoreset=False, costs=True)
+    dev_env = rt.BatchedEnv(task, n, device="cuda", autoreset=False, costs=True)
+    assert dev_env.core.fast
+    matcher = rt.BatchedEnv(task, n, autoreset=False, costs=True, canonical_order=False)
+    action = torch.linspace(0, count - 1, n, dtype=torch.float64).round().long()
+    for step in range(3):
+        a = host_env.step(action)
+        on_device = action.cuda()
+        with no_host_waits():
+            b = dev_env.step(on_device)
+        for f in ("schema", "binding", "cost", "count", "invalid", "goal"):
+            assert torch.equal(getattr(a, f), getattr(b, f).cpu()), (step, f)
+        assert torch.equal(host_env.states, dev_env.states.cpu()), step
+        if step == 0:  # the matcher's order is another one
+            assert not torch.equal(matcher.step(action).binding, a.binding)
+        action = (torch.arange(n) * 7919 + step) % host_env.count.clamp(min=1)
+    dev_env.check_errors()

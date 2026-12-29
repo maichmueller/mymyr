@@ -1199,7 +1199,8 @@ void bind_rl_torch(nb::module_& parent)
         .def("check_errors", &PyEnv::check_errors,
              "Device Env: waits for its work and raises RuntimeError if a fast-path step met a state its cache did not "
              "describe (states written without refresh()), ValueError for task ids outside the table, for "
-             "invalid instance weights and for restored rows outside their source. A no-op on the CPU.")
+             "invalid instance weights and for restored rows outside their source, and OverflowError if a step of a "
+             "numeric table met a successor value that is not an int32 (i32 storage). A no-op on the CPU.")
         .def("__repr__", [](const PyEnv& e) {
             return std::string("Env(") + (e.on_device() ? "cuda:" + std::to_string(*e.device()) : std::string("cpu")) +
                    (e.fast() ? ", fast" : "") + ", instances=" + std::to_string(e.num_instances()) +

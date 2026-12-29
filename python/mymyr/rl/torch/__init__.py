@@ -85,10 +85,11 @@ The fast device path (no host synchronization at all) needs device-complete sche
 device evaluates (bodies of at most 16 parameters without numeric constraints: derived atoms are closed on the device in
 every step), and for numeric tables a numeric value in every instance and states of at most 64 words
 (``fast_unsupported(table)`` says why not); other tables, and suites of several domains with a numeric domain, take the
-general path (a device expansion per step, which synchronizes on the successor count). Over a suite the device groups each step's rows by domain and runs every domain
-on its table's path, on a stream of its own (captured graphs included). Label mode (``actions="label"``) runs on
-the fast path only, without host synchronization: ``fast_unsupported(table, actions="label")`` says why a table cannot
-(axioms, conditional effects of classical tables, schemas of more than 16 parameters).
+general path (a device expansion per step, which synchronizes on the successor count). Over a suite the device groups
+each step's rows by domain and runs every domain on its table's path, on a stream of its own (captured graphs included).
+Label mode (``actions="label"``) runs on the fast path only, without host synchronization: ``fast_unsupported(table,
+actions="label")`` says why a table cannot (axioms, conditional effects of classical tables, schemas of more than 16
+parameters).
 """
 
 from mymyr._core._rl_torch import Env, fast_unsupported

@@ -27,8 +27,10 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
     (``actions="label"``) the labels, with or without extras (ignored); ``None`` is the random policy. It runs under
     ``torch.no_grad()``. ``observation``, ``obs_capacities``, ``obs_actions`` and the other ``options`` are those of
     :class:`BatchedEnv`. The loop takes ``chunk`` steps at a time without a host wait and then reads the device once, to
-    see whether all pairs have ended; up to ``chunk - 1`` steps run past the last end. With encoded observations on a
-    device, ``obs_capacities`` keeps the steps free of waits, and an observation that exceeds them raises ValueError.
+    see whether all pairs have ended; up to ``chunk - 1`` steps run past the last end. At the end it reads the
+    environments' errors (:meth:`BatchedEnv.check_errors`), so that it raises OverflowError for a numeric value that is
+    not an int32 on a device as on the CPU. With encoded observations on a device, ``obs_capacities`` keeps the steps
+    free of waits, and an observation that exceeds them raises ValueError.
     """
     chunk = int(chunk)
     if chunk < 1:
@@ -77,6 +79,7 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
                     env.reset(fresh, task_ids=instance_of[pair.clamp(min=0)])
                     obs = env.observation()
                 pairs.add(to_numpy("rl.torch.evaluate", "whether every episode has ended", records))
+            env.check_errors()  # what the steps on a device only mark, a numeric value that is not an int32 among it
             return pairs.result(env.label_width)
     finally:
         env.close()

@@ -187,7 +187,8 @@ class BatchedEnv:
     applicable actions. Padding past a schema's arity is ignored. Labels use each row's domain's schemas and instance's
     objects. On a device, label steps make no host round trip and can be captured (``rollout`` and ``capture`` with a
     policy returning the labels); they need tables without axioms (classical ones without
-    conditional effects) whose schemas have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why not).
+    conditional effects) whose schemas have at most 16 parameters (``fast_unsupported(table, actions="label")`` says why
+    not).
 
     ``track_visited=H`` keeps hash tables ``visited`` int64 [N, H], ``visited_count`` int32 [N], and
     ``visited_status`` int32 [N] (sticky bit 0: overflow) on ``device``. H is a power of two in [2, 2^20]; True selects
@@ -877,8 +878,9 @@ class BatchedEnv:
         """Waits for the device work and raises if a fast-path step met states written without :meth:`refresh`, or
         met task ids outside the table (device ``task_ids`` / ``next_task_ids``; host values are checked when given;
         the general path's step and refresh raise such ids themselves), goal masks outside the instance's fluent slots,
-        invalid weights (:meth:`set_instance_weights`) or an index outside a snapshot (:meth:`restore`). A no-op on the
-        CPU."""
+        invalid weights (:meth:`set_instance_weights`) or an index outside a snapshot (:meth:`restore`). Raises
+        OverflowError if a step of a numeric table met a successor value that is not an int32 (i32 storage). A no-op on
+        the CPU."""
         self.core.check_errors()
 
     def close(self) -> None:
