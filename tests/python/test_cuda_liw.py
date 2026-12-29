@@ -1,6 +1,7 @@
 """Device landmark novelty equals CPU LIW(1) and LIW(2), including launch grouping, budgets, seeded layer orders,
 task tables and suites and numeric tasks."""
 
+import collections
 import os
 import random
 import re
@@ -476,8 +477,19 @@ def test_liw_task_suite(ctx, width):
             assert batch.goal_state(i) == expected.goal_state
             assert [(p.width, p.expanded, p.generated) for p in batch.passes(i)] == [
                 (p.width, p.expanded, p.generated) for p in expected.passes]
-    with pytest.raises(ValueError, match="one graph or one per search"):
-        mc.liw(suite, starts, ctx=ctx, task_ids=ids, landmarks=graphs[:2])
+    # any sequence of graphs, as over a table
+    objects = np.empty(len(graphs), dtype=object)
+    objects[:] = graphs
+    cpu = [search.liw(task, landmarks=graphs[i], max_width=width, max_states=states) for i, task in enumerate(tasks)]
+    for sequence in (tuple(graphs), collections.deque(graphs), objects):
+        batch = mc.liw(suite, starts, ctx=ctx, task_ids=ids, landmarks=sequence, max_width=width, max_states=states)
+        for i, expected in enumerate(cpu):
+            assert batch.status[i] == expected.status and batch.plan(i) == expected.plan
+            assert [(p.width, p.expanded, p.generated) for p in batch.passes(i)] == [
+                (p.width, p.expanded, p.generated) for p in expected.passes]
+    for short in (graphs[:2], collections.deque(graphs[:2])):
+        with pytest.raises(ValueError, match="one graph or one per search"):
+            mc.liw(suite, starts, ctx=ctx, task_ids=ids, landmarks=short)
     with pytest.raises(ValueError, match="needs task_ids"):
         mc.liw(suite, starts, ctx=ctx, landmarks=graphs)
 

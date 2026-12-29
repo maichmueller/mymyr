@@ -251,7 +251,7 @@ def _unfit_domains(suite: TaskSuite, split: _Split, width: int, kwargs: dict[str
 def _own_landmarks(landmarks: dict[str, Any], idx: np.ndarray) -> dict[str, Any]:
     """LIW's arguments for the searches idx: one graph per search is cut to them, a shared graph passes."""
     graphs = landmarks["landmarks"]
-    if isinstance(graphs, (list, tuple)):
+    if isinstance(graphs, list):
         graphs = [graphs[i] for i in idx]
     return {**landmarks, "landmarks": graphs}
 
@@ -273,8 +273,12 @@ def _suite_searches(run: Callable[..., Any], task: TaskSuite, starts: Any, task_
         raise ValueError(f"mymyr: {len(goals)} goals for {len(split.ids)} searches (pass None, or one per search)")
     if landmarks is not None:
         graphs = landmarks["landmarks"]
-        if isinstance(graphs, (list, tuple)) and len(graphs) != len(split.ids):
-            raise ValueError("mymyr: landmarks must be one graph or one per search")
+        # one graph per search is any sequence, as over a table (a tuple, a deque, a NumPy array): as a list here, which
+        # the domains cut (None, a shared graph and what the domains' calls refuse pass as they are)
+        if hasattr(graphs, "__len__") and hasattr(graphs, "__getitem__") and not isinstance(graphs, dict):
+            if len(graphs) != len(split.ids):
+                raise ValueError("mymyr: landmarks must be one graph or one per search")
+            landmarks = {**landmarks, "landmarks": [graphs[i] for i in range(len(graphs))]}
     # a domain whose width-1 table does not fit fails its searches, unless no domain fits: then the first domain's
     # call raises, before any domain runs
     raising = kwargs.get("unfit_tables", "raise") == "raise"
