@@ -2483,7 +2483,9 @@ step limit `max_steps`, one or one per instance, end an episode as in the [episo
 [host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
 pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, which every call
 of `evaluate` compiles and an [`Evaluator`](#evaluating-during-training-in-jax) compiles once. Encodings without
-`obs_capacities` (torch) and tables whose steps wait anyway still wait in every step.
+`obs_capacities` (torch) and tables whose steps wait anyway still wait in every step. At the end both read the
+environments' errors (`check_errors()`), one more wait: a step on a device only marks a numeric value that is not an
+int32 (i32 storage), and the evaluation raises `OverflowError` for it.
 
 ```python needs-torch
 from pathlib import Path

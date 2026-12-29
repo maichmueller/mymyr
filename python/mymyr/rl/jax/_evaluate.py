@@ -113,10 +113,15 @@ class Evaluator:
             carry = (state, obs, jax.device_put(pairs.first.astype("int32"), env.device),
                      jax.device_put(jnp.int32(min(pairs.num_envs, pairs.count)), env.device))
             start = 0
-            while not pairs.done:
-                carry, records = self._steps(params, key, carry, jnp.int32(start), inputs)
-                pairs.add(to_numpy("rl.jax.evaluate", "whether every episode has ended", records))
-                start += self._chunk
+            try:
+                while not pairs.done:
+                    carry, records = self._steps(params, key, carry, jnp.int32(start), inputs)
+                    pairs.add(to_numpy("rl.jax.evaluate", "whether every episode has ended", records))
+                    start += self._chunk
+            finally:
+                # what the steps on a device only mark, a numeric value that is not an int32 among it; read by the call
+                # that met it, also one that raises, as the environments keep it until it is read
+                env.check_errors()
         return pairs.result(env.label_width)
 
 
@@ -133,7 +138,9 @@ def evaluate(table: Any, policy: Optional[Callable[[Observation, Any], Any]], *,
     :meth:`Env.reset`. ``inputs`` holds the arrays of external inputs, those of :meth:`Env.rollout`: the same in every
     step, row ``i`` for environment ``i`` whatever pair it runs. ``chunk`` steps are one compiled function, and the loop
     reads the device once after it, to see whether all pairs have ended; up to ``chunk - 1`` steps run past the last
-    end. An observation that exceeds ``obs_capacities`` raises ValueError.
+    end. At the end it reads the environments' errors (:meth:`Env.check_errors`), so that it raises OverflowError for a
+    numeric value that is not an int32 on a CUDA device (JAX's own error type on the CPU). An observation that exceeds
+    ``obs_capacities`` raises ValueError.
 
     Every call compiles its steps: :class:`Evaluator` compiles them once, for a policy that takes its parameters as an
     argument.

@@ -277,6 +277,60 @@ def test_numeric_goals_dead_ends_and_limits(backend, actions):
         check(run(backend, levels, max_steps=20, num_envs=2), levels, 20, 1)
 
 
+def counting_task(armed=True):
+    """An i32 task whose action ``add``, applicable once ``armed``, leaves int32; ``arm`` and ``stay`` set an atom."""
+    domain = mymyr.Domain.from_string("""(define (domain counting) (:requirements :strips :numeric-fluents)
+      (:predicates (armed) (idle)) (:functions (f))
+      (:action add :parameters () :precondition (armed) :effect (increase (f) 1000))
+      (:action arm :parameters () :precondition () :effect (armed))
+      (:action stay :parameters () :precondition () :effect (idle)))""")
+    return mymyr.Task(domain.instantiate_string(
+        f"(define (problem p) (:domain counting) (:init {'(armed)' if armed else ''} (= (f) 2147483000))"
+        " (:goal (>= (f) 2147483647)))"), numeric_storage="i32")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("actions", ["index", "label"])
+def test_a_value_past_int32_is_raised(backend, actions):
+    """A successor value that is not an int32 raises on every backend, also where a device's step only marks it: the
+    policy arms (index 0; in label mode schema 1), and then `add` is among the successors."""
+    evaluate, _, own = backend_of(backend)
+    table = rl.TaskTable([counting_task(armed=False)])
+    L = table.label_width
+    if backend.startswith("jax"):
+        import jax.numpy as xp
+    else:
+        xp = np
+    if backend.startswith("torch"):
+        def policy(env, obs):
+            zero = obs.count.new_zeros(obs.count.shape).int()
+            return zero.long() if actions == "index" else (zero + 1, zero[:, None].repeat(1, L))
+    else:
+        def policy(*args):
+            obs = args[1] if backend == "numpy" else args[0]
+            zero = xp.zeros(obs.count.shape, xp.int32)
+            return zero if actions == "index" else (zero + 1, xp.zeros((obs.count.shape[0], L), xp.int32))
+    # XLA has its own error type for one of its CPU calls
+    error = (OverflowError, RuntimeError) if backend == "jax-cpu" else OverflowError
+    with pytest.raises(error, match="not an int32"):
+        evaluate(table, policy, max_steps=4, actions=actions, **own)
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda"])
+def test_an_evaluator_runs_on_after_a_value_past_int32(platform):
+    _, _, own = backend_of(f"jax-{platform}")
+    import jax.numpy as jnp
+    from mymyr.rl.jax import Evaluator
+
+    evaluator = Evaluator(rl.TaskTable([counting_task(armed=False)]),
+                          lambda action, obs, key: jnp.full(obs.count.shape, action), max_steps=4, **own)
+    error = (OverflowError, RuntimeError) if platform == "cpu" else OverflowError
+    for _ in range(2):
+        with pytest.raises(error, match="not an int32"):
+            evaluator(jnp.int32(0))  # arms, and then `add` is among the successors
+        assert evaluator(jnp.int32(1)).steps.tolist() == [[4]]
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_action_costs_with_a_start_value(backend):
     table = priced()

@@ -2543,7 +2543,8 @@ void bind_rl_jax(nb::module_& parent)
              "Waits for this environment's device work and raises RuntimeError if a fast-path step met a state whose "
              "cache did not describe it (states written without refresh), ValueError for task ids outside the table, "
              "goal masks outside their instance's fluent slots, invalid instance weights or restored rows outside "
-             "their source. A no-op on the CPU.")
+             "their source, and OverflowError if a step of a numeric table met a successor value that is not an int32 "
+             "(i32 storage). A no-op on the CPU.")
         .def("__repr__", [](const PyJaxEnv& e) {
             return std::string("Env(") + (e.device() ? "cuda:" + std::to_string(*e.device()) : std::string("cpu")) +
                    (e.fast() ? ", fast" : "") + ", instances=" + std::to_string(e.entry().suite->size()) +

@@ -1117,7 +1117,8 @@ class Env:
         """Waits for this environment's device work and raises if a fast-path step met a stale cache (states written
         without :meth:`refresh`), task ids outside the table, goal masks outside their instance's fluent slots,
         instance weights that are negative, not finite or all zero, or an index outside the source of
-        :meth:`restore`."""
+        :meth:`restore`. Raises OverflowError if a step of a numeric table met a successor value that is not an int32
+        (i32 storage)."""
         self.native.check_errors()
 
 

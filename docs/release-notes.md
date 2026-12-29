@@ -53,7 +53,8 @@ the library as it is.
 - CUDA environments over numeric tables step without a wait (the torch `BatchedEnv`, the JAX `Env` and
   `cuda::DeviceEnv`, of one or several instances): costs that depend on the state, goals with numeric conditions,
   truncation, autoresets, visited tables, `step_path`, snapshots and observations included, and `capture` runs their
-  steps as one CUDA graph. A successor value that is not an int32 (i32 storage) is then reported by `check_errors()`.
+  steps as one CUDA graph. A successor value that is not an int32 (i32 storage) is then reported by `check_errors()`,
+  which `evaluate` and the JAX `Evaluator` call before they return.
   The JAX `Env` of a numeric table takes JAX's default device, as that of a classical one, where it took the CPU.
 - The action masks `applicable_schemas`, `applicable_objects` and `is_applicable` run on CUDA over numeric tables, with
   the numeric preconditions and the applicability rules of numeric effects of the host, without a wait in torch and JAX.
@@ -70,10 +71,10 @@ the library as it is.
   instances run on the host.
 - After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
   same task could raise it as well, return wrong values or lose successors.
-
 - On CUDA, numeric tasks lost an action whose effects on one function pass through an undefined value (infinity divided
   by or subtracted from infinity, or times zero): a modification needs a value in the state before the action only, as on
   the CPU.
+
 ## 0.5.0
 
 ### What is new
