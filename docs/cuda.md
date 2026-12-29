@@ -12,16 +12,26 @@ The [GitHub Releases](https://github.com/maichmueller/mymyr/releases) after 0.1.
 wheels (v0.1.0 has CPU wheels only), with the local version `<version>+cu13`, e.g.
 `mymyr-<version>+cu13-cp314-cp314t-manylinux_2_34_x86_64.whl`:
 
-- Linux x86_64 with glibc 2.34 or newer, free-threaded CPython 3.14 and 3.15 (`cp314t`, `cp315t`);
-- SASS for compute capabilities 8.6 (Ampere: A10, A40, RTX 30 series), 8.9 (Ada: L4, L40S, RTX 40 series) and 9.0
-  (Hopper: H100, H200) and no PTX, so other GPUs, among them the A100 (8.0) and Blackwell GPUs, need a wheel built for
-  them ([Building a CUDA wheel](#building-a-cuda-wheel));
-- an NVIDIA driver 580 or newer ([Driver](#driver)); the CUDA runtime is linked into the extension, so no CUDA
-  toolkit is needed;
+- Linux x86_64 with glibc 2.34 or newer, CPython 3.14 and 3.15, standard and free-threaded (`cp314`, `cp314t`,
+  `cp315`, `cp315t`);
+- GPUs of compute capability 8.x, 9.x, 10.x and 12.x ([Which GPUs a build runs on](#which-gpus-a-build-runs-on)):
+
+  | Compute capability | GPUs, for example |
+  |---|---|
+  | 8.0, 8.6, 8.9 | A30, A100; A10, A40, RTX 30 series; L4, L40S, RTX 40 series |
+  | 9.0 | H100, H200 |
+  | 10.0, 10.3 | B100, B200, B300 |
+  | 12.0 | RTX 50 series, RTX PRO Blackwell |
+
+  Other GPUs, such as the T4 (7.5), need a wheel built for them ([Building a CUDA wheel](#building-a-cuda-wheel));
+- an NVIDIA driver 580 or newer ([Driver](#driver)); the CUDA runtime is linked into the wheel, so no CUDA toolkit is
+  needed;
 - the XLA FFI targets of `mymyr.rl.jax` and `mymyr.encoding.jax`; JAX and torch are installed separately. The wheels
-  are tested with torch 2.14 for CUDA 13.0 loaded first in the same process;
-- about 1.3 GB per wheel: the device code of the three architectures is in the extension and again in the C++ SDK's
-  static library.
+  are tested with torch 2.14 for CUDA 13.0 loaded first in the same process.
+
+The device code is in `mymyr/lib/libmymyr_cuda_kernels.so`, once, which the Python extension and C++ programs built
+against the package load ([C++ package](cpp-package.md)). The library belongs to the extension it was built with: an
+import with another one says that the installation is mixed up and to reinstall.
 
 PyPI has no `+cu13` files: ask for the version and add the release's assets as a source of packages, with
 `<version>` the release's version,
@@ -40,7 +50,14 @@ uv pip install --python .venv/bin/python \
 ```
 
 `pip install` takes the same arguments. `mymyr.build_info()` names the toolkit and the GPU code of the build, e.g.
-`mymyr <version>+cu13 (Release, gcc 16.1.0, CUDA 13.4.92, sm_86 sm_89 sm_90)`.
+`mymyr <version>+cu13 (Release, gcc 16.1.0, CUDA 13.4.92, sm_80 sm_90 sm_100 sm_120)`.
+
+## Which GPUs a build runs on
+
+A GPU runs the machine code (SASS, `sm_<n>`) of its own major compute capability that is not newer than it: code for
+8.0 runs on every 8.x GPU, code for 8.9 not on an 8.6 one, and no 8.x code runs on a 9.0 GPU. PTX (`compute_<n>`) runs
+on every GPU from its compute capability on; the driver compiles it for the GPU at the first use. A build with neither
+for a GPU refuses to make a context on it, with an error that names the device and the build's GPU code.
 
 ## Building
 
@@ -55,7 +72,14 @@ nvcc's host compiler is the C++ compiler when that is GCC; `CMAKE_CUDA_HOST_COMP
 variable choose another. Its standard library must be the one the C++ side uses, because both link into one binary.
 `CMAKE_CUDA_ARCHITECTURES` defaults to `native` (SASS for the visible GPU). For a build that runs on several GPU
 generations, list real architectures, and a virtual one only for the newest, e.g.
-`-DCMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real;120"`: `120` adds SASS and PTX for sm_120.
+`-DCMAKE_CUDA_ARCHITECTURES="80-real;90-real;100-real;120"`: `120` adds SASS and PTX for sm_120.
+
+The device code builds into the shared library `libmymyr_cuda_kernels.so` (the target `mymyr_cuda_kernels`), the host
+code into the static `libmymyr_cuda.a` that links it. The library depends on neither Python nor the rest of mymyr, so
+one build of it serves several others of the same sources: `-DMYMYR_CUDA_KERNELS_DIR=<dir>` links the library in
+`<dir>` with its `mymyr_cuda_kernels.id` (both written by `ci/cuda_wheel.sh --stage kernels`) instead of compiling the
+device code, and refuses one of other sources. The device code has line information for profilers;
+`-DMYMYR_CUDA_LINEINFO=OFF` leaves it out, for smaller binaries.
 
 The test that checks the device Philox generator against cuRAND's is built when the toolkit provides cuRAND's headers
 (`libcurand-dev-13-4` on Debian and Ubuntu); without them it is not built, and the library does not need them.
@@ -65,20 +89,26 @@ The test that checks the device Philox generator against cuRAND's is built when 
 `ci/cuda_wheel.sh` builds the release's CUDA wheels, and builds a wheel for other GPUs or Python ABIs the same way. It
 runs in the manylinux image of the release wheels (`manylinux-x86_64-image` under `[tool.cibuildwheel.linux]` in
 `pyproject.toml`): it installs GCC 16, the dependencies and the CUDA 13.4 compiler (checksums in `ci/cuda_redist.json`)
-into a toolchain directory that later builds reuse, builds the wheel with the version `<version>+cu13` and pinned build
-requirements, repairs it with auditwheel, checks that it needs only glibc and holds exactly the requested GPU code, and
-runs the CPU test suite on it with torch loaded first. It needs network access; its work directory takes about 1.2 GB
-per architecture for the build tree, which it removes before the test environment (about 4.5 GB) is installed, and the
-toolchain directory about 1.7 GB. Nearly all of the compile time is per architecture (cicc and ptxas; the front end
-that the architectures share is a few percent). On 15 cores, with five build jobs, the three architectures of each
-nvcc compile at once and one compile of the largest kernels at a time, a release wheel compiled in 112 minutes, and its
-packaging and tests took another 19. The script compresses the device code with nvcc's `--compress-mode=size`, which
-takes about ten of these minutes and makes the wheel a third smaller than nvcc's default; the driver loads it as fast.
-`--nvcc-threads` builds the architectures of a compile at once and `--heavy-jobs` runs several compiles of the
-largest kernels side by side. `--stage compile --minutes N` stops the build cleanly N minutes after the script started
-(`--deadline T` at the Unix time T instead), `--stage resume` on the same work directory and toolchain resumes it and
-stops it the same way, and `--stage finish` resumes it to its end and then packages and tests the wheel;
-the CUDA wheel workflow splits each wheel across up to three jobs this way.
+into a toolchain directory that later builds reuse, compiles the device code into `libmymyr_cuda_kernels.so` with the
+version `<version>+cu13`, builds the wheel with that library and pinned build requirements, repairs it with auditwheel,
+checks that it needs only glibc and holds exactly the requested GPU code, and runs the CPU test suite on it with torch
+loaded first. It needs network access; its work directory takes about 1.2 GB per architecture for the build tree of
+the device code, which it removes before the test environment (about 4.5 GB) is installed, and the toolchain directory
+about 1.7 GB.
+
+Nearly all of the compile time is the device code's, and per architecture (cicc and ptxas; the front end that the
+architectures share is a few percent): `--archs` with the GPUs you run on alone is the fastest way to a wheel.
+`--nvcc-threads` builds the architectures of a compile at once and `--heavy-jobs` runs several compiles of the largest
+kernels side by side. The script compresses the device code with nvcc's `--compress-mode=size`, which makes the
+library a third smaller than nvcc's default; the driver loads it as fast. The stages split the work:
+
+- `--stage kernels` compiles the device code into `--kernels` (default `<work>/kernels`); `--stage wheel` builds the
+  wheel of one ABI with the library there, in minutes. The default, `--stage all`, does both, and compiles nothing if
+  `--kernels` holds a library already;
+- `--stage compile --minutes N` compiles the device code and stops cleanly N minutes after the script started
+  (`--deadline T` at the Unix time T instead), `--stage resume` on the same work directory and toolchain resumes it and
+  stops it the same way, and `--stage finish` resumes it to its end. The CUDA wheel workflow splits the device code
+  across up to three jobs this way.
 
 From the repository root, with podman (`docker run` takes the same arguments):
 
@@ -100,11 +130,11 @@ apptainer exec --containall --bind "$PWD":/src --bind ~/.cache/mymyr-cuda-toolch
     bash /src/ci/cuda_wheel.sh --python cp314t --archs "80-real" --work /work --out /work/wheelhouse
 ```
 
-`--archs` takes `CMAKE_CUDA_ARCHITECTURES` (SASS for the GPUs you run on: `80-real` for A100, `90-real` for H100,
-`100-real` for B200), `--python` a CPython ABI of the image (`cp314t`, `cp315t`, `cp314`, `cp315`), and
-`--jobs`, `--cuda-jobs` and `--heavy-jobs` bound the parallel compiles (nvcc needs about 1.3 GB per architecture
-of a compile on average, up to 3.5 GB, and up to 4.8 GB for the eight units of the largest kernels), and
-`--nvcc-threads` builds that many architectures of a compile at once; `ci/cuda_wheel.sh --help` lists the options. The wheel lands in `--out`. To test it on the GPU, run
+`--archs` takes `CMAKE_CUDA_ARCHITECTURES` (SASS for the GPUs you run on: `80-real` for every 8.x GPU, `90-real` for
+H100 and H200, `100-real` for B200; `75-real` for a T4), `--python` a CPython ABI of the image (`cp314`, `cp314t`,
+`cp315`, `cp315t`), and `--jobs`, `--cuda-jobs` and `--heavy-jobs` bound the parallel compiles (nvcc needs about
+1.3 GB per architecture of a compile on average, up to 3.5 GB, and up to 4.8 GB for the eight units of the largest
+kernels); `ci/cuda_wheel.sh --help` lists the options. The wheel lands in `--out`. To test it on the GPU, run
 `ci/attach_cuda_wheels.sh --dry-run --dir /scratch/mymyr-cuda-wheel/wheelhouse --python <python3.14t> --abis cp314t --archs 80 v<version>`
 from a checkout of the same version on a GPU node: it installs the pinned test requirements (torch 2.14 for CUDA 13.0
 among them) and the wheel into a fresh environment that also sees the interpreter's JAX, checks that the
@@ -113,8 +143,10 @@ environment's mymyr is the wheel's and exchanges arrays with torch on GPU 0, and
 ### The CUDA wheels of a release
 
 A release gets its CUDA wheels from one large Linux host. From a checkout of the tag, `ci/local_cuda_wheels.sh`
-builds the wheels of every ABI (`--python`, default `cp314t cp315t`) for the release's architectures (`--archs`,
-default `86-real;89-real;90-real`) with `ci/cuda_wheel.sh` in the same image, each ABI in a container of its own:
+compiles the device code once for the release's architectures (`--archs`, default
+`80-real;90-real;100-real;120-real`) and builds the wheels of every ABI (`--python`, default
+`cp314 cp314t cp315 cp315t`) with it, with `ci/cuda_wheel.sh` in the same image, the device code and each ABI in a
+container of its own:
 
 ```bash
 ci/local_cuda_wheels.sh --toolchain ~/.cache/mymyr-cuda-toolchain --work /scratch/mymyr-cuda-wheels \
@@ -123,31 +155,31 @@ ci/local_cuda_wheels.sh --toolchain ~/.cache/mymyr-cuda-toolchain --work /scratc
 
 It runs podman, docker or apptainer (`--engine`; the first installed by default). `--cpus` and `--memory-gb` are what
 all builds may use together (default: the online cores and the available memory). Every nvcc compile builds all
-architectures at once, so a build of J jobs uses up to 3 J cores, and each build gets as many jobs as its share of
-the cores allows, with up to three compiles of the largest kernels at a time where its share of the memory has room
-for them (1.25 GB per architecture of a compile, 5 GB for the largest kernels); podman and docker limit each
-container to that share. The ABIs build side by side when each still gets 4 jobs or more. `--parallel`, `--jobs`,
-`--cuda-jobs`, `--heavy-jobs` and `--nvcc-threads` set these numbers instead, and `--dry-run` prints them with the
-container commands. The toolchain directory is filled by the first run and reused;
-the work directory holds a work directory and a log per ABI. Then, from the same checkout on a machine with a GPU,
+architectures at once, so the device code's J jobs use up to 4 J cores, and it gets as many jobs as the cores and the
+memory allow (1.25 GB per architecture of a compile, 5 GB for the largest kernels, of which up to three compile at a
+time); then the wheels, host code and tests only, build side by side. podman and docker limit each container's memory.
+`--parallel`, `--jobs`, `--cuda-jobs`, `--heavy-jobs` and `--nvcc-threads` set these numbers instead, and `--dry-run`
+prints them with the container commands. `--kernels <dir>` takes the device code of an earlier run
+(`<work>/device-code/kernels`) instead of compiling it. The toolchain directory is filled by the first run and reused;
+the work directory holds a work directory and a log per build. Then, from the same checkout on a machine with a GPU,
 
 ```bash
 ci/attach_cuda_wheels.sh --dry-run --dir /scratch/mymyr-cuda-wheels/wheelhouse \
-    --python <python3.14t> --python <python3.15t> v<version>
+    --python <python3.14> --python <python3.14t> --python <python3.15> --python <python3.15t> v<version>
 ```
 
 tests every wheel on GPU 0, and the same command without `--dry-run` attaches them to the GitHub Release of the tag.
 Without such a host, a manual run of the CUDA wheel workflow (`cuda-wheels.yml`, with the tag as its input) builds
-the same wheels on GitHub's runners in a chain of jobs of about 12 hours per wheel, and
-`ci/attach_cuda_wheels.sh --run <run id>` takes them from the run's artifacts.
+the same wheels on GitHub's runners in a chain of jobs, the device code once in about 13 hours, and
+`ci/attach_cuda_wheels.sh --run <run id>` takes the wheels from the run's artifacts.
 
 ## Driver
 
 Device code built with a CUDA 13.x toolkit runs on NVIDIA drivers 580 or newer through CUDA minor-version
 compatibility, as SASS for the GPU's own architecture. PTX is compiled by the driver at load time and needs a driver
 that knows the toolkit's PTX version (newer than the minimum for SASS), so build SASS for every GPU generation you
-run on and keep PTX only as the forward-compatible fallback for GPUs newer than the build. A GPU that has neither
-matching SASS nor loadable PTX fails at the first device call.
+run on and keep PTX only as the forward-compatible fallback for GPUs newer than the build
+([Which GPUs a build runs on](#which-gpus-a-build-runs-on)).
 
 Device operations include task upload and smoke kernels, BrFS, multi-IW, LIW(1) and rollouts; batched grounded
 h-max, h-add, h-FF, h² and set-additive; A* and GBFS; state-space generation; and the device path for

@@ -7,6 +7,13 @@ the library as it is.
 
 ### What is new
 
+- The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run
+  on GPUs of compute capability 8.x, 9.x, 10.x and 12.x, the A100 and Blackwell GPUs included. A wheel holds the device
+  code once and is smaller than those of 0.5.0. A context on a GPU without matching code is refused with an error that
+  names the device and the build's GPU code.
+- The device code of a CUDA build is the shared library [`libmymyr_cuda_kernels.so`](cpp-package.md), which the Python
+  extension and `mymyr::cuda` link. A C++ program that uses `mymyr::cuda` needs it at run time. A build takes a prebuilt
+  one with [`MYMYR_CUDA_KERNELS_DIR`](cuda.md#building), and `MYMYR_CUDA_LINEINFO=OFF` leaves out its line information.
 - [`rl.BatchSearch`](search.md#searches-in-a-batch): many beam, greedy best-first and weighted A* searches at once,
   with one call of your function per step for the values of all of them (heuristic values of states, action values or a
   policy), over the instances of a table or suite, with NumPy arrays on the host.

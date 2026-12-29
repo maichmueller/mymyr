@@ -16,9 +16,9 @@ uv pip install --python .venv/bin/python mymyr
 
 Change the Python version passed to `uv venv` to `3.15t`, or to `3.14` or `3.15` for a GIL interpreter.
 
-For the CUDA backend, install a release's CUDA wheel (version `<version>+cu13`, free-threaded CPython 3.14 and 3.15
-on Linux x86_64, an NVIDIA driver 580 or newer) from the release's assets instead, with `<version>` the release's
-version; releases after 0.1.0 have them:
+For the CUDA backend, install a release's CUDA wheel (version `<version>+cu13`, CPython 3.14 and 3.15 on Linux x86_64,
+an NVIDIA driver 580 or newer) from the release's assets instead, with `<version>` the release's version; releases after
+0.1.0 have them:
 
 ```bash
 uv pip install --python .venv/bin/python "mymyr==<version>+cu13" \
