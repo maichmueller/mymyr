@@ -1511,4 +1511,102 @@ TEST(DeviceHeuristicsPddl, UndefinedMetricIsAnError)
         EXPECT_NE(std::string(e.what()).find("is undefined in a reached state"), std::string::npos) << e.what();
     }
 }
+
+namespace
+{
+/// An unsolvable task with 3 * 2^21 reachable states that h_FF takes for solvable: p and q each use up the key. The
+/// preferred operators lead straight into the two dead ends; the switches span the rest of the space.
+TaskPtr trap_task()
+{
+    std::string objects, init = "(key)";
+    for (int i = 0; i < 21; ++i)
+    {
+        const std::string x = "o" + std::to_string(i);
+        objects += ' ' + x;
+        init += " (off " + x + ')';
+    }
+    const auto d = frontend::Domain::from_string(R"((define (domain trap) (:requirements :strips)
+ (:predicates (key) (p) (q) (on ?x) (off ?x))
+ (:action p :parameters () :precondition (key) :effect (and (p) (not (key))))
+ (:action q :parameters () :precondition (key) :effect (and (q) (not (key))))
+ (:action set :parameters (?x) :precondition (off ?x) :effect (and (on ?x) (not (off ?x))))
+ (:action unset :parameters (?x) :precondition (on ?x) :effect (and (off ?x) (not (on ?x))))))",
+                                                 "d.pddl");
+    return Task::create(*d->instantiate_string("(define (problem p) (:domain trap) (:objects" + objects +
+                                                   ") (:init " + init + ") (:goal (and (p) (q))))",
+                                               "p.pddl"));
+}
+
+/// Requests `token` after a moment, from another thread, until the returned thread is joined.
+std::jthread cancel_soon(const search::CancelToken& token)
+{
+    return std::jthread(
+        [token]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            token.request();
+        });
+}
+}  // namespace
+
+TEST(DeviceHeuristicsPddl, AnytimeSearchIsCancelled)
+{
+    SKIP_WITHOUT_GPU();
+    const cuda::ContextPtr ctx = context();
+    const TaskPtr task = trap_task();
+    for (const bool before : {true, false})
+    {
+        SCOPED_TRACE(before ? "requested before the call" : "requested during the search");
+        cuda::DeviceAnytimeOptions o;
+        o.search.heuristic.kind = heuristics::Kind::Blind;
+        o.batch = 1000;
+        std::jthread canceller;
+        if (before)
+            o.search.control.cancel.request();
+        else
+            canceller = cancel_soon(o.search.control.cancel);
+        const cuda::DeviceAnytimeResult r = cuda::anytime_astar(ctx, task, o);
+        EXPECT_EQ(r.result.status, search::SearchStatus::Cancelled) << status_name(r.result.status);
+        ASSERT_EQ(r.result.iterations.size(), 1u);
+        EXPECT_EQ(r.result.iterations[0].status, search::SearchStatus::Cancelled);
+        EXPECT_EQ(r.result.stats.expanded > 0, !before);
+    }
+}
+
+TEST(DeviceHeuristicsPddl, EnforcedHillClimbingIsCancelled)
+{
+    SKIP_WITHOUT_GPU();
+    const cuda::ContextPtr ctx = context();
+    const TaskPtr task = trap_task();
+    struct Case
+    {
+        const char* what;
+        heuristics::Kind kind;
+        search::EhcOptions::Helpful helpful;
+        bool before, fallback;
+    };
+    using Helpful = search::EhcOptions::Helpful;
+    const Case cases[] = {
+        {"requested before the call", heuristics::Kind::FF, Helpful::Only, true, false},
+        {"requested during a lookahead", heuristics::Kind::Blind, Helpful::Auto, false, false},
+        // (the helpful lookahead fails within a few states)
+        {"requested during the fallback", heuristics::Kind::FF, Helpful::Only, false, true},
+    };
+    for (const Case& c : cases)
+    {
+        SCOPED_TRACE(c.what);
+        cuda::DeviceEhcOptions o;
+        o.search.heuristic.kind = c.kind;
+        o.search.helpful_actions = c.helpful;
+        std::jthread canceller;
+        if (c.before)
+            o.search.control.cancel.request();
+        else
+            canceller = cancel_soon(o.search.control.cancel);
+        const cuda::DeviceEhcResult r = cuda::ehc(ctx, task, o);
+        EXPECT_EQ(r.result.status, search::SearchStatus::Cancelled) << status_name(r.result.status);
+        EXPECT_EQ(r.result.ehc.fallback, c.fallback);
+        EXPECT_EQ(r.result.stats.expanded > 0, !c.before);
+    }
+}
 #endif
