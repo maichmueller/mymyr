@@ -127,6 +127,14 @@ public:
     /// Sizes the scratch for evaluate_async of up to n rows on `stream` and refreshes the lazy slots' tables.
     void prepare(u64 n, cudaStream_t stream);
 
+    /// 32-bit words of a state's relaxed plan as a bitset of the ground actions of relaxed() (h_FF and set-additive:
+    /// the heuristics whose plans give preferred operators); 0 for the other kinds.
+    [[nodiscard]] u32 plan_words() const noexcept;
+    /// evaluate() with each state's relaxed plan in plans [n * plan_words() u32 of device memory]: bit a of state i's
+    /// words is set when ground action a is in the plan, the preferred operators of the CPU heuristic. All clear for a
+    /// dead end and for a state outside the grounding (which the CPU fallback evaluates, without preferred operators).
+    void evaluate(const u64* rows, u64 stride, u32 words, u64 n, f64* out, u32* plans, cudaStream_t stream);
+
     [[nodiscard]] heuristics::Kind kind() const noexcept;
     /// The integer values' unit is 1 / cost_scale(): 1 for unit costs, a power of ten for real costs
     /// (heuristics::ActionCosts::relaxed_scale).

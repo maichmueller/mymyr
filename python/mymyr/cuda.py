@@ -21,8 +21,9 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   the context's), ``ctx=`` the context (None: the task's default context on the input's device). Host inputs take the
   CPU path unchanged. ``expand_into(..., status=, stream=)`` leaves the total, the overflow and the validation on the
   device and does not wait for it; it runs on ``stream`` (required with ``status``), the stream that reads its outputs.
-- :func:`liw`: landmark-restricted IW(1) from each start, with a shared graph or one per search and the CPU's
-  grouping options. ``rollouts(..., landmarks=...)`` uses randomized LIW(1).
+- :func:`liw`: landmark-restricted IW (LIW(1), and LIW(2) with ``max_width=2``) from each start, with a shared graph
+  or one per search and the CPU's grouping options; search i equals ``mymyr.search.liw``. ``rollouts(...,
+  landmarks=...)`` runs randomized LIW.
 - :func:`multi_iw`, :func:`rollouts`, :func:`batched_iw1`: many IW searches at once on the device. Search i of
   ``multi_iw`` equals ``mymyr.search.iw`` from ``starts[i]`` (status, plan, goal state, per-pass counts) whatever the
   group and chunk sizes (exact batch novelty); ``rollouts`` are the CPU's randomized rollouts of the same seeds,
@@ -30,12 +31,17 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   place. All return an :class:`IwBatch`. A search that reaches a pass whose novelty table exceeds ``table_bytes``
   (or what the context can still allocate) reports ``FAILED`` with the reason in ``IwBatch.message``; when no search
   can run its width-1 pass within ``table_bytes``, the call raises ValueError (``unfit_tables="fail"``: the searches
-  fail there instead). Over a TaskSuite a domain whose width-1 table does not fit fails its searches, and the call
-  raises only when no domain fits.
+  fail there instead). Over a TaskSuite (``multi_iw``, ``batched_iw1``, ``liw``) a domain whose width-1 table does
+  not fit fails its searches, and the call raises only when no domain fits.
   Goals may be ground conjunctions of fluent/derived literals and numeric constraints, one per start; rollouts share
   one conjunction across their seeds. Callable goals and any-of alternatives within one search require CPU search.
 - :func:`astar`, :func:`gbfs`: A* and GBFS with batched expansion and batched grounded heuristics on the device (a
-  :class:`DeviceSearchResult`: with 'max', 'h2', 'lmcut' or 'blind' the plan cost of ``mymyr.search.astar``).
+  :class:`DeviceSearchResult`: with 'max', 'h2', 'lmcut' or 'blind' the plan cost of ``mymyr.search.astar``), also
+  weighted (``weight=``) and under a cost bound (``cost_bound=``).
+- :func:`anytime_astar`: ``mymyr.search.anytime_astar``'s schedule of weighted A* on the device (a
+  :class:`DeviceAnytimeResult`).
+- :func:`ehc`: ``mymyr.search.ehc`` with its lookaheads expanded and evaluated in batches on the device, with the same
+  plan and counts (a :class:`DeviceEhcResult`).
   Heuristic values of state rows on the device are :class:`mymyr.rl.RowHeuristic`'s.
 - :func:`state_space`, :func:`state_spaces`, :func:`generate_state_space`, :func:`generate_state_spaces`:
   ``mymyr.datasets``' state spaces generated on the device, for one task or for every instance of a
@@ -43,8 +49,9 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   arrays of ``mymyr.datasets.StateSpace`` (the same ids, transitions, reverse CSR, goal distances, flags) in device
   memory: ``arrays(framework)`` exports them zero-copy, ``to_host()`` is the ``StateSpace``, and
   ``mymyr.datasets.StateSpaceSampler`` samples it. ``mymyr.datasets.state_space(task, device=0)`` dispatches here.
-  ``multi_iw`` and ``batched_iw1`` take a TaskTable with ``task_ids`` (search i on instance ``task_ids[i]``).
-- Over a ``mymyr.rl.TaskSuite`` (several domains, global task ids) ``multi_iw`` and ``batched_iw1`` run each
+  ``multi_iw``, ``liw`` and ``batched_iw1`` take a TaskTable with ``task_ids`` (search i on instance
+  ``task_ids[i]``).
+- Over a ``mymyr.rl.TaskSuite`` (several domains, global task ids) ``multi_iw``, ``liw`` and ``batched_iw1`` run each
   domain's searches on its table and return a :class:`SuiteIwBatch` (an IwBatch per domain, indexed in search order),
   and ``state_spaces`` / ``generate_state_spaces`` each domain's instances in one pipeline, in global order.
 - :func:`sync_debug_mode`: warns of the host waits of mymyr's calls in this thread, or refuses them (the calls that the
@@ -92,9 +99,12 @@ device_count = _impl.device_count
 IwBatch = _impl.IwBatch
 SuiteIwBatch = _suite.SuiteIwBatch
 rollouts = _impl.rollouts
-liw = _impl.liw
 DeviceSearchResult = _impl.DeviceSearchResult
+DeviceAnytimeResult = _impl.DeviceAnytimeResult
+DeviceEhcResult = _impl.DeviceEhcResult
 astar = _impl.astar
+anytime_astar = _impl.anytime_astar
+ehc = _impl.ehc
 gbfs = _impl.gbfs
 DeviceStateSpace = _impl.DeviceStateSpace
 DeviceGenerationResult = _impl.DeviceGenerationResult
@@ -105,11 +115,16 @@ sync_count = _impl.sync_count
 Tasks = TaskSuite | TaskTable | Task | TaskHandle
 
 
-# Over a TaskSuite the four below split by domain (mymyr._suite); a table or a task goes straight to the binding,
+# Over a TaskSuite the five below split by domain (mymyr._suite); a table or a task goes straight to the binding,
 # whose signature and docstring they carry.
 @functools.wraps(_impl.multi_iw)
 def multi_iw(task: Tasks, starts: Any, **kwargs: Any) -> IwBatch | SuiteIwBatch:
     return _suite.multi_iw(_impl.multi_iw, task, starts, **kwargs)
+
+
+@functools.wraps(_impl.liw)
+def liw(task: Tasks, starts: Any, **kwargs: Any) -> IwBatch | SuiteIwBatch:
+    return _suite.liw(_impl.liw, task, starts, **kwargs)
 
 
 @functools.wraps(_impl.batched_iw1)
@@ -185,6 +200,8 @@ def _set_torch_mode(mode: int) -> int:
 __all__ = [
     "BrfsResult",
     "Context",
+    "DeviceAnytimeResult",
+    "DeviceEhcResult",
     "DeviceExpansion",
     "DeviceGenerationResult",
     "DevicePaddedExpansion",
@@ -194,11 +211,13 @@ __all__ = [
     "IwBatch",
     "StateArena",
     "SuiteIwBatch",
+    "anytime_astar",
     "astar",
     "available",
     "batched_iw1",
     "brfs",
     "device_count",
+    "ehc",
     "gbfs",
     "generate_state_space",
     "generate_state_spaces",

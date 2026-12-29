@@ -96,6 +96,13 @@ __global__ void costs(TaskView t, Metric metric, Parents p, Views v, Labels labe
                 numeric_eval(t.numeric, metric.begin, metric.end, writer.values, nullptr, t.num_objects);
 }
 
+__global__ void metrics(TaskView t, Metric metric, const u64* rows, u64 stride, u32 words, u64 n, f64* out)
+{
+    const u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = numeric_eval(t.numeric, metric.begin, metric.end, rows + i * stride + words, nullptr, t.num_objects);
+}
+
 __global__ void goals(TaskView t, Parents p, u32* count, const u32* order, u64 n, u8* flags)
 {
     const u64 index = u64{blockIdx.x} * blockDim.x + threadIdx.x;
@@ -197,6 +204,12 @@ cudaError_t launch_costs(TaskView t, Metric metric, Parents p, Views v, Labels l
 #undef RUN
         default: return cudaErrorInvalidValue;
     }
+    return cudaGetLastError();
+}
+cudaError_t launch_metric(TaskView t, Metric metric, const u64* rows, u64 stride, u32 words, u64 n, f64* out,
+                          cudaStream_t stream)
+{
+    if (n) metrics<<<grid(n), block, 0, stream>>>(t, metric, rows, stride, words, n, out);
     return cudaGetLastError();
 }
 cudaError_t launch_goals(TaskView t, Parents p, u32* count, const u32* order, u64 n, u8* flags, cudaStream_t stream)

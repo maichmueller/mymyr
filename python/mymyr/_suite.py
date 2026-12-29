@@ -1,5 +1,5 @@
 """Task suites through the one-domain entry points of the CUDA backend: device IW
-(``mymyr.cuda.multi_iw`` / ``batched_iw1``) and device state spaces (``mymyr.cuda.state_spaces`` /
+(``mymyr.cuda.multi_iw`` / ``liw`` / ``batched_iw1``) and device state spaces (``mymyr.cuda.state_spaces`` /
 ``generate_state_spaces``) run each domain's searches or instances on its table, the domains one after the other, and
 return the results in the suite's order (global task ids). A one-domain suite is its table (no split).
 """
@@ -16,7 +16,7 @@ from mymyr._core._rl import TaskSuite
 from mymyr._waits import to_device, wait_scope
 from mymyr.rl._ops import host_array, require_memory
 
-__all__ = ["SuiteIwBatch", "batched_iw1", "generate_state_spaces", "multi_iw", "state_spaces"]
+__all__ = ["SuiteIwBatch", "batched_iw1", "generate_state_spaces", "liw", "multi_iw", "state_spaces"]
 
 
 def _host_ints(ids: Any) -> np.ndarray:
@@ -83,9 +83,9 @@ def _rows(starts: Any) -> int:
 
 
 class SuiteIwBatch:
-    """The results of device IW searches over a TaskSuite (mymyr.cuda.multi_iw / batched_iw1): search i ran on global
-    instance ``task_ids[i]`` (of domain ``domains[i]``), with what an IwBatch reports per search. Each domain's searches
-    ran as one IwBatch over its table (``parts``), the domains one after the other. A domain whose width-1 table
+    """The results of device IW searches over a TaskSuite (mymyr.cuda.multi_iw / liw / batched_iw1): search i ran on
+    global instance ``task_ids[i]`` (of domain ``domains[i]``), with what an IwBatch reports per search. Each domain's
+    searches ran as one IwBatch over its table (``parts``), the domains one after the other. A domain whose width-1 table
     exceeds table_bytes fails on its own: its searches that width 0 does not solve end with status FAILED, and its
     part's message carries the refusal. The call raises ValueError, before it runs any domain, only when no domain's
     width-1 table fits table_bytes (with unfit_tables='fail', never)."""
@@ -224,8 +224,10 @@ def _one_domain(table: Any) -> Any:
 _DEFAULT_TABLE_BYTES = 1 << 30
 
 
-def _unfit_domains(suite: TaskSuite, split: _Split, width: int, kwargs: dict[str, Any]) -> set[int]:
-    """The domains of the split whose width-1 table exceeds table_bytes (none when the searches stop at width 0)."""
+def _unfit_domains(suite: TaskSuite, split: _Split, width: int, kwargs: dict[str, Any],
+                   landmarks: dict[str, Any] | None) -> set[int]:
+    """The domains of the split whose width-1 table exceeds table_bytes (none when the searches stop at width 0).
+    `landmarks`: LIW's arguments, whose tables grow with the landmark ranks (a domain fits when one search does)."""
     if width < 1:
         return set()
     from mymyr._core import _cuda  # type: ignore[attr-defined, unused-ignore]
@@ -234,26 +236,53 @@ def _unfit_domains(suite: TaskSuite, split: _Split, width: int, kwargs: dict[str
     budget = _DEFAULT_TABLE_BYTES if budget is None else int(budget)
     if budget <= 0:
         return set()  # (the binding rejects it)
-    return {d for d, _, _ in split.parts if _cuda._novelty_table_bytes(1, max(suite.tables[d].words, 1)) > budget}
+    out = set()
+    for d, idx, local in split.parts:
+        table = suite.tables[d]
+        ranks = 0
+        if landmarks is not None:
+            options = _own_landmarks(landmarks, idx)
+            ranks = min(_cuda._liw_ranks(table, [int(i) for i in local], options.pop("landmarks"), **options))
+        if _cuda._novelty_table_bytes(1, max(table.words, 1), ranks) > budget:
+            out.add(d)
+    return out
+
+
+def _own_landmarks(landmarks: dict[str, Any], idx: np.ndarray) -> dict[str, Any]:
+    """LIW's arguments for the searches idx: one graph per search is cut to them, a shared graph passes."""
+    graphs = landmarks["landmarks"]
+    if isinstance(graphs, list):
+        graphs = [graphs[i] for i in idx]
+    return {**landmarks, "landmarks": graphs}
 
 
 def _searches(name: str, run: Callable[..., Any], task: Any, starts: Any, task_ids: Any, goals: Any,
-              device_rows: bool, width: int, kwargs: dict[str, Any]) -> Any:
+              device_rows: bool, width: int, kwargs: dict[str, Any], landmarks: dict[str, Any] | None = None) -> Any:
     task = _one_domain(task)
     if not isinstance(task, TaskSuite):
-        return run(task, starts, task_ids=task_ids, goals=goals, **kwargs)
+        return run(task, starts, task_ids=task_ids, goals=goals, **(landmarks or {}), **kwargs)
     with wait_scope(name, "the searches' progress"):  # one wait of one call, whatever its domains need
-        return _suite_searches(run, task, starts, task_ids, goals, device_rows, width, kwargs)
+        return _suite_searches(run, task, starts, task_ids, goals, device_rows, width, kwargs, landmarks)
 
 
 def _suite_searches(run: Callable[..., Any], task: TaskSuite, starts: Any, task_ids: Any, goals: Any,
-                    device_rows: bool, width: int, kwargs: dict[str, Any]) -> SuiteIwBatch:
+                    device_rows: bool, width: int, kwargs: dict[str, Any],
+                    landmarks: dict[str, Any] | None) -> SuiteIwBatch:
     split = _Split(task, task_ids, _rows(starts))
     if goals is not None and len(goals) != len(split.ids):
         raise ValueError(f"mymyr: {len(goals)} goals for {len(split.ids)} searches (pass None, or one per search)")
+    if landmarks is not None:
+        graphs = landmarks["landmarks"]
+        # one graph per search is any sequence, as over a table (a tuple, a deque, a NumPy array): as a list here, which
+        # the domains cut (None, a shared graph and what the domains' calls refuse pass as they are)
+        if hasattr(graphs, "__len__") and hasattr(graphs, "__getitem__") and not isinstance(graphs, dict):
+            if len(graphs) != len(split.ids):
+                raise ValueError("mymyr: landmarks must be one graph or one per search")
+            landmarks = {**landmarks, "landmarks": [graphs[i] for i in range(len(graphs))]}
     # a domain whose width-1 table does not fit fails its searches, unless no domain fits: then the first domain's
     # call raises, before any domain runs
-    unfit = _unfit_domains(task, split, width, kwargs) if kwargs.get("unfit_tables", "raise") == "raise" else set()
+    raising = kwargs.get("unfit_tables", "raise") == "raise"
+    unfit = _unfit_domains(task, split, width, kwargs, landmarks) if raising else set()
     all_unfit = len(unfit) == len(split.parts)
     parts = []
     for d, idx, local in split.parts:
@@ -261,7 +290,8 @@ def _suite_searches(run: Callable[..., Any], task: TaskSuite, starts: Any, task_
         sub_goals = None if goals is None else [goals[i] for i in idx]
         sub = _starts_of(starts, idx, table.words if device_rows else None)
         own = kwargs if d not in unfit or all_unfit else {**kwargs, "unfit_tables": "fail"}
-        parts.append(run(table, sub, task_ids=local, goals=sub_goals, **own))
+        extra = {} if landmarks is None else _own_landmarks(landmarks, idx)
+        parts.append(run(table, sub, task_ids=local, goals=sub_goals, **extra, **own))
     return SuiteIwBatch(task, split, parts)
 
 
@@ -269,6 +299,17 @@ def multi_iw(run: Callable[..., Any], task: Any, starts: Any, *, task_ids: Any =
              **kwargs: Any) -> Any:
     """mymyr.cuda.multi_iw over a TaskSuite: search i on global instance task_ids[i] (a SuiteIwBatch)."""
     return _searches("multi_iw", run, task, starts, task_ids, goals, False, int(kwargs.get("max_width", 1)), kwargs)
+
+
+def liw(run: Callable[..., Any], task: Any, starts: Any, *, landmarks: Any, disjunctive: bool = False,
+        all_private: bool = False, unshared_atoms: Any = None, task_ids: Any = None, goals: Any = None,
+        **kwargs: Any) -> Any:
+    """mymyr.cuda.liw over a TaskSuite: search i on global instance task_ids[i] (a SuiteIwBatch)."""
+    grouping = {"landmarks": landmarks, "disjunctive": disjunctive, "all_private": all_private,
+                # (each domain reads the atoms)
+                "unshared_atoms": None if unshared_atoms is None else list(unshared_atoms)}
+    max_width = int(kwargs.get("max_width", 1))
+    return _searches("liw", run, task, starts, task_ids, goals, False, max_width, kwargs, grouping)
 
 
 def batched_iw1(run: Callable[..., Any], task: Any, starts: Any, *, task_ids: Any = None, goals: Any = None,

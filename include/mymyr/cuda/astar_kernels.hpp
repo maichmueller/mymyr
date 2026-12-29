@@ -13,6 +13,15 @@
 // valid while its node is open with that g (older entries of a node whose g decreased, and entries of closed nodes, are
 // skipped).
 //
+// A*'s keys order by f = (g - g0) + weight * h, then goal states first, then lower h. They have two forms. Narrow: one
+// u64, (f << 32) | sub with sub = 0 for a goal state and h + 1 otherwise, for an integral weight while f fits 32 bits.
+// Wide (Ctl::wide, Runs::sub): the run key is the bit pattern of the double f (>= 0, so unsigned order is its order),
+// computed with the CPU's operations in the CPU's order, and sub is a second u32 per run; its entry is valid while its
+// node is open with that f. GBFS keys are narrow: (h << 32) | g.
+//
+// With a cost bound (Ctl::bounded) a state at or past it is stored and not opened (status k_new): a later, cheaper
+// generation is checked again. k_evaluated marks the states the CPU search would have evaluated.
+//
 // Determinism: the relaxation picks, per successor state, the candidate with the smallest (g, candidate index)
 // (A*) or the smallest candidate index (GBFS: the first generation) by atomicMin over a key that includes the
 // candidate index, so the winner never depends on timing; batches and pushed entries are compacted by scans in
@@ -33,14 +42,15 @@ inline constexpr u32 k_none = 0xFFFFFFFFu;
 inline constexpr u64 k_no_key = ~u64{0};
 inline constexpr u32 k_inf = 0xFFFFFFFFu;  // h of a dead end (heuristics_kernels.hpp)
 
-/// Node status (flags & 3) and the goal bit.
+/// Node status (flags & 3) and the flag bits.
 enum : u8
 {
-    k_new = 0,     // generated in the current chunk, not evaluated yet
+    k_new = 0,  // generated in the current chunk and not settled yet; stored: pruned by the cost bound
     k_open = 1,
     k_closed = 2,
-    k_dead = 3,    // h = +inf
-    k_goal = 4,    // flag bit: the state is a goal state
+    k_dead = 3,       // h = +inf
+    k_goal = 4,       // flag bit: the state is a goal state
+    k_evaluated = 8,  // flag bit, with a cost bound only: the state counts as evaluated
 };
 
 /// Search modes.
@@ -57,6 +67,7 @@ enum : u32
     k_err_overflow = 2,  // g or f does not fit 32 bits
     k_err_scratch = 4,   // a sorted segment found no scratch (lifted::Labels::error; internal)
     k_err_negative = 8,  // an action whose cost is negative
+    k_err_key = 16,      // a narrow key's f does not fit 32 bits: the search runs again with wide keys
 };
 
 /// Ctl::status: why the search stopped (k_running: it did not).
@@ -83,6 +94,15 @@ enum : u32
 /// kernel below reads its counts here, so a step's launches do not depend on host values that change between steps.
 struct Ctl
 {
+    // the search's parameters (written by the host before the first step)
+    f64 weight = 1;    // A*: f = (g - g0) + weight * h
+    f64 g0 = 0;        // the start state's cost
+    f64 bound = 0;     // bounded: a state with g >= bound is not opened, and with bound_h one with g + h >= bound
+    u64 iweight = 1;   // the weight of narrow keys
+    u32 wide = 0;      // wide keys
+    u32 bounded = 0;
+    u32 bound_h = 0;   // the heuristic is admissible for the search's costs
+    u32 exact_goal = 0;  // A*: a goal ends its chunk only when it is the next entry the queue would pop
     // the queue and the states (persistent)
     u64 open_size = 0;  // entries in the arena
     u32 runs = 0;       // the run list holds [head, runs)
@@ -102,7 +122,8 @@ struct Ctl
     u32 more = 0;        // eligible entries past the window
     u32 cut = 0;         // entries the round consumes (k_none: all of its window)
     u32 pruned_round = 0;
-    u64 key0 = 0;        // the step's first key (A*: its f layer is key0 >> 32)
+    u64 key0 = 0;        // the step's first key (A*: its f layer is key0 >> 32, wide keys key0)
+    u32 sub0 = 0;        // and its sub-key (wide keys)
     // the chunk
     u32 rows = 0;     // live parents
     u32 M = 0;        // candidates
@@ -114,6 +135,9 @@ struct Ctl
     u32 goal_c = k_none;
     u32 dead = 0;     // dead ends among the new states
     u32 reopened_c = 0;
+    u32 bound_evals = 0;   // with a cost bound: the chunk's evaluations as the CPU counts them
+    u32 bound_dead = 0;    // dead ends among stored states first evaluated in the chunk
+    u32 bound_pruned = 0;  // states the bound kept out of the open list
     u32 merge = 0;    // the chunk merges its runs into the list (it ran and the search runs)
     u32 error = 0;    // k_err_* bits
     u32 label_error = 0;         // lifted::Labels::error
@@ -163,6 +187,8 @@ struct Runs
     u64* key2 = nullptr;  // the merge's output, copied back
     u64* begin2 = nullptr;
     u32* count2 = nullptr;
+    u32* sub = nullptr;  // wide keys: the sub-keys (null: narrow keys)
+    u32* sub2 = nullptr;
     u32 capacity = 0;
 };
 
@@ -269,8 +295,15 @@ cudaError_t launch_reset(Relax r, Nodes n, const Ctl* ctl, u64 cands, cudaStream
 /// Goal bits of the new states from the goal test's u8 flags (goal[i] for state base + i, i < fresh).
 cudaError_t launch_set_goals(Nodes n, const Ctl* ctl, const u8* goal, u64 capacity, cudaStream_t s);
 /// Ctl::goal_c = the smallest winning candidate whose state is a goal state: GBFS a new one (before its evaluation),
-/// A* one of f at most the step's layer (after the evaluation).
-cudaError_t launch_first_goal(Relax r, Nodes n, Ctl* ctl, u64 cands, cudaStream_t s);
+/// A* one of f at most the step's layer (after the evaluation and the chunk's sort). With Ctl::exact_goal also no
+/// greater than the chunk's and the run list's first key, and ahead of a goal already queued at that f: the entry
+/// the queue would pop next.
+struct FirstGoal
+{
+    Runs runs;                       // the run list without the chunk's entries
+    const u64* runs_key = nullptr;   // the chunk's sorted runs (A*)
+};
+cudaError_t launch_first_goal(Relax r, Nodes n, Ctl* ctl, FirstGoal q, u64 cands, cudaStream_t s);
 /// After launch_first_goal (one thread): a goal ends the search at chunk k (k_goal_found); with set_heur, heur_n = the
 /// new states to evaluate (none after a goal: GBFS's test comes before the evaluation).
 cudaError_t launch_goal_gate(Ctl* ctl, u32 k, bool set_heur, cudaStream_t s);
@@ -279,19 +312,22 @@ cudaError_t launch_goal_gate(Ctl* ctl, u32 k, bool set_heur, cudaStream_t s);
 cudaError_t launch_goal_info(Relax r, const u32* rank, Ctl* ctl, u32 k, cudaStream_t s);
 /// The new states after their evaluation (h_fresh[i], i < heur_n; null: blind, 0): h, open or dead (Ctl::dead).
 cudaError_t launch_settle(Nodes n, Ctl* ctl, const u32* h_fresh, u64 capacity, cudaStream_t s);
-/// *out = the dead ends among the states [base + from, base + fresh) (the host's stop at a goal).
-cudaError_t launch_count_dead(Nodes n, u64 first, u64 count, u32* out, cudaStream_t s);
+/// Adds to out[0..2] the evaluated (k_evaluated), dead and bound-pruned states among [first, first + count) (the
+/// host's stop at a goal).
+cudaError_t launch_count_states(Nodes n, u64 first, u64 count, u32* out, cudaStream_t s);
 
-/// The entries the chunk pushes: winners whose state is not a dead end, while the search runs. Keys: A* (f << 32) |
-/// (goal ? 0 : h + 1) (goals first among equal f, then lower h); GBFS (h << 32) | g; k_no_key for the candidates that
-/// push nothing, and past the live ones up to `cands` (they sort last and form the last run).
+/// The entries the chunk pushes: winners whose state is open, while the search runs. Keys: A* narrow (f << 32) |
+/// (goal ? 0 : h + 1) (goals first among equal f, then lower h), wide (bits of f) << 32 | the same sub-key as 128-bit
+/// integers; GBFS (h << 32) | g. All bits set for the candidates that push nothing, and past the live ones up to
+/// `cands` (they sort last and form the last run).
 struct Push
 {
     const u32* id = nullptr;
     const u32* gc = nullptr;
     const u8* push = nullptr;
     u32 mode = k_astar;
-    u64* keys = nullptr;     // [cands] out
+    u64* keys = nullptr;     // [cands] out (narrow)
+    void* wide_keys = nullptr;  // [cands] out (wide: 128-bit keys)
     u64* entries = nullptr;  // [cands] out: g << 32 | id
 };
 cudaError_t launch_push_keys(Push p, Nodes n, Ctl* ctl, u64 cands, cudaStream_t s);
@@ -301,6 +337,12 @@ cudaError_t launch_push_keys(Push p, Nodes n, Ctl* ctl, u64 cands, cudaStream_t 
 [[nodiscard]] u64 sort_temp_bytes(u64 n);
 cudaError_t launch_sort_runs(const u64* keys, const u64* entries, u64 n, u64* keys_out, u64* entries_out, u64* runs_key,
                              u32* runs_count, u32* runs, void* temp, u64 temp_bytes, cudaStream_t s);
+/// The same over wide keys (128-bit integers; keys_out and runs_wide of n of them): the runs' keys are split into
+/// runs_key and runs_sub.
+[[nodiscard]] u64 wide_sort_temp_bytes(u64 n);
+cudaError_t launch_sort_wide_runs(const void* keys, const u64* entries, u64 n, void* keys_out, u64* entries_out,
+                                  void* runs_wide, u64* runs_key, u32* runs_sub, u32* runs_count, u32* runs, void* temp,
+                                  u64 temp_bytes, cudaStream_t s);
 
 /// The chunk's push (when the search still runs): its runs (runs_key / runs_count, *Ctl::new_runs of them, the
 /// k_no_key run excluded) get their arena begins (new_begin, one block) and are merged into the run list after the
@@ -310,6 +352,7 @@ struct Append
 {
     Runs runs;
     const u64* runs_key = nullptr;
+    const u32* runs_sub = nullptr;  // wide keys
     const u32* runs_count = nullptr;
     u64* new_begin = nullptr;           // [max_new_runs]
     const u64* sorted_entries = nullptr;

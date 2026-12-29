@@ -14,6 +14,12 @@ the library as it is.
 - The device code of a CUDA build is the shared library [`libmymyr_cuda_kernels.so`](cpp-package.md), which the Python
   extension and `mymyr::cuda` link. A C++ program that uses `mymyr::cuda` needs it at run time. A build takes a prebuilt
   one with [`MYMYR_CUDA_KERNELS_DIR`](cuda.md#building), and `MYMYR_CUDA_LINEINFO=OFF` leaves out its line information.
+- [`cuda.liw`](cuda.md) runs LIW(2) (`max_width=2`) and tasks with numeric fluents, also over a `TaskSuite`, with the
+  results of `search.liw`, and `cuda.rollouts(..., landmarks=...)` takes `max_width=2`.
+- [`search.liw`](search.md) runs tasks with numeric fluents, as IW does: novelty counts atoms only.
+- [`cuda.astar`](cuda.md#device-searches) takes `weight=` (weighted A*) and `cost_bound=`, and the CUDA backend has
+  the [anytime search](cuda.md#device-searches) (`cuda.anytime_astar`) and
+  [enforced hill-climbing](cuda.md#device-searches) (`cuda.ehc`) of `mymyr.search`.
 - [`rl.BatchSearch`](search.md#searches-in-a-batch): many beam, greedy best-first and weighted A* searches at once,
   with one call of your function per step for the values of all of them (heuristic values of states, action values or a
   policy), over the instances of a table or suite, with NumPy arrays on the host.
@@ -86,6 +92,8 @@ the library as it is.
   instances run on the host.
 - After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
   same task could raise it as well, return wrong values or lose successors.
+- On CUDA, `max_seconds` of `cuda.astar` and `cuda.gbfs` on numeric tasks holds from the call, the preparation of the
+  search included, as on the other tasks and on the CPU.
 - On CUDA, numeric tasks lost an action whose effects on one function pass through an undefined value (infinity divided
   by or subtracted from infinity, or times zero): a modification needs a value in the state before the action only, as on
   the CPU.

@@ -474,6 +474,108 @@ def blocksworld_wide():
     return mymyr.Task.from_pddl(directory / "domain.pddl", directory / "p10-medium.pddl", atoms="dense")
 
 
+def random_task(tmp_path, seed, numeric=False, objects=4, **options):
+    """A seeded random task: unary, binary and nullary fluents, add and delete effects. numeric: with a counter that
+    actions change and that preconditions and the goal compare."""
+    import random
+
+    import mymyr
+
+    rng = random.Random(seed)
+    arities = [1, 1, 2, 0]
+    text = f"O {objects}\nP {len(arities)}\n" + "".join(f"F {a} p{i}\n" for i, a in enumerate(arities))
+    if numeric:
+        text += "N 1\nF 0 total\n"
+
+    def ground(i):
+        return " ".join([str(i), *(str(rng.randrange(objects)) for _ in range(arities[i]))])
+
+    def literal(params, positive):
+        i = rng.randrange(len(arities))
+        # a parameter, or (rarely, and always without parameters) a constant object
+        terms = [str(rng.randrange(params)) if params and rng.random() < 0.9 else str(-rng.randrange(objects) - 1)
+                 for _ in range(arities[i])]
+        return " ".join([str(i), str(int(positive)), *terms]) + "\n"
+
+    initial = sorted({ground(rng.randrange(len(arities))) for _ in range(6)})
+    text += f"SI 0\nFI {len(initial)}\n" + "".join(f"{a}\n" for a in initial)
+    if numeric:
+        text += "NI 1\n0 0\n"
+    goal = sorted({ground(rng.randrange(len(arities))) for _ in range(rng.randint(2, 5))})
+    text += f"G {len(goal)}\n" + "".join(f"{a.split()[0]} 1 {' '.join(a.split()[1:])}\n" for a in goal)
+    if numeric:
+        text += f"NG 1\n>= 1 f 0 1 c {rng.randint(0, 2)}\nM none\n"
+    schemas = 5
+    text += f"A {schemas}\n"
+    for s in range(schemas):
+        params = rng.randint(1, 2)
+        pre = [literal(params, rng.random() < 0.8) for _ in range(rng.randint(0, 2))]
+        eff = [literal(params, rng.random() < 0.65) for _ in range(rng.randint(1, 3))]
+        text += f"a{s} {params}\nL {len(pre)}\n" + "".join(pre)
+        if numeric:
+            change = rng.choice(["increase", "increase", "decrease", None])
+            text += "NC 1\n<= 1 f 0 1 c 2\n" if change == "increase" else (
+                "NC 1\n>= 1 f 0 1 c 1\n" if change == "decrease" else "NC 0\n")
+        text += "E 1\n0\nL 0\n" + ("NC 0\n" if numeric else "") + f"F {len(eff)}\n" + "".join(eff)
+        if numeric:
+            text += (f"NE 1\n{change} 0 1 c 1\n" if change else "NE 0\n") + "NA -\n"
+    path = tmp_path / f"random-{seed}-{int(numeric)}.txt"
+    path.write_text(text)
+    return mymyr.Task.from_text(path, **options)
+
+
+def reference_liw_pass(task, k, landmarks, start=None):
+    """LIW(k) from the definition, on the public successor function: one rank per landmark atom and BOT; a successor
+    is kept when it has a tuple of atoms of size <= k that is new for one of the ranks it holds, among the tuples with
+    an added atom for a rank its parent holds too. Returns (solved, expanded, generated, plan length)."""
+    from itertools import combinations
+
+    start = task.initial_state if start is None else start
+
+    def ranks(state):
+        return {i for i, atom in enumerate(landmarks) if state.holds(atom)} or {len(landmarks)}
+
+    def tuples(atoms):
+        if len(atoms) < k - 1:
+            return []
+        return [c for size in range(k + 1) for c in combinations(sorted(atoms), size)]
+
+    marked = {(r, t) for r in ranks(start) for t in tuples(set(start.atom_slots()))}
+    queue = [(start, 0)]
+    expanded = generated = head = 0
+    while head < len(queue):
+        state, depth = queue[head]
+        head += 1
+        if task.is_goal(state):
+            return True, expanded, generated, depth
+        expanded += 1
+        atoms, held = set(state.atom_slots()), ranks(state)
+        for child in task.successor_states(state):
+            generated += 1
+            child_atoms = set(child.atom_slots())
+            added = child_atoms - atoms
+            if not added and child == state:
+                continue
+            all_tuples = tuples(child_atoms)
+            new = {(r, t) for r in ranks(child) for t in all_tuples
+                   if (r not in held or added.intersection(t)) and (r, t) not in marked}
+            if new:
+                marked |= new
+                queue.append((child, depth + 1))
+    return False, expanded, generated, -1
+
+
+def random_landmarks(task, seed, count=3):
+    """Atoms of states near the start, as landmarks."""
+    import random
+
+    rng = random.Random(seed)
+    atoms = list(task.initial_state.atoms())
+    for state in task.successor_states(task.initial_state):
+        atoms += [a for a in state.atoms() if a not in atoms]
+    return rng.sample(atoms, min(count, len(atoms)))
+
+
 def successor_refusal(search, successors, max_bytes):
     """The pattern of a device search's refusal of a state whose successors exceed the context's memory."""
     room = rf"\d+ bytes \(max_bytes={max_bytes}\)"

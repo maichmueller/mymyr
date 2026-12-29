@@ -17,6 +17,9 @@
 // disjunctive landmarks share a rank each (all_private: one rank per member; unshared_atoms: members taken out of
 // the shared ranks). A null graph means no landmarks: every state has the coordinate BOT.
 //
+// Numeric tasks run as in iw(): landmarks and atom tuples are about the atoms only (a successor that changes numeric
+// values alone is not novel), and states with different numeric values are different states.
+//
 // Pass semantics, statistics, budgets, blocked states, goal specs, observer events (plus on_transition with Opened,
 // Duplicate, Blocked, SelfLoop or Pruned) and SearchControl::coordination are those of the IW family engine (search/iw.hpp and
 // src/mymyr/search/novelty_brfs.hpp). LiwOptions::layers selects an ordered or randomized layer order.

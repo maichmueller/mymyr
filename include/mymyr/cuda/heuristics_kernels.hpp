@@ -89,6 +89,7 @@ struct Relaxed
     u32 O = 0;   // operators
     u32 G = 0;   // goal propositions
     u32 GA = 0;  // ground actions
+    u32 plan_actions = 0;  // set-additive: mark the relaxed plan's ground actions (Out::plans; h_FF always marks them)
     const u32* pre_begin = nullptr;  // [O + 1]
     const u32* pre = nullptr;        // preconditions, with multiplicity (h_add counts a repeated one twice)
     const u32* eff_begin = nullptr;  // [O + 1]
@@ -197,6 +198,10 @@ struct Out
     u32* h = nullptr;
     u8* status = nullptr;
     u32* counters = nullptr;
+    // h_FF and set-additive: the ground actions of each state's relaxed plan, a bitset of plan_words words per state
+    // (all clear for a dead end and a state outside the grounding); null: not wanted
+    u32* plans = nullptr;
+    u32 plan_words = 0;
 };
 
 /// Scratch bytes of one group (the layout the kernels carve out of it; a multiple of 16). uniform: Relaxed::uniform_cost

@@ -91,7 +91,7 @@ print(relaxed.status, len(relaxed.plan))
 
 `astar` and `gbfs` accept `lazy=True` for lazy successor scoring, a heuristic, and its costs: `costs="auto"` (the
 default: the task's objective), `"unit"` or `"real"` (see the heuristics guide). The
-best-first `beam` also takes a heuristic and `beam_width=`. IW and SIW support numeric tasks, but their novelty
+best-first `beam` also takes a heuristic and `beam_width=`. IW, SIW and LIW support numeric tasks, but their novelty
 counts atoms only: a successor that changes numeric fluents alone is not novel, so a goal that needs numeric progress
 without new atoms is out of their reach (they end `EXHAUSTED` where BrFS and the best-first searches find a plan). The
 other best-first algorithms also handle numeric conditions, effects and metric costs. AStarIW does not accept numeric tasks.
@@ -162,6 +162,9 @@ A path-dependent heuristic (`lmcount`) gets, for every state of a lookahead, the
 lookahead took from the current state, without merging other paths: the committed state's status is the status of
 the plan up to it.
 
+On a GPU, [`cuda.ehc`](cuda.md#device-searches) runs the same hill-climbing with the lookaheads expanded and evaluated
+in batches.
+
 ### Anytime search
 
 `anytime_astar(task)` is restarting weighted A* (Richter, Thayer and Ruml 2010; the iterated searches of LAMA).
@@ -195,6 +198,9 @@ besides the events of the iterations themselves (with each iteration's own state
 A cost bound prunes by g, and with an admissible heuristic also by g + h, so an iteration that cannot improve ends
 when its open list runs dry; with an inadmissible heuristic such as h_FF the last iteration expands every state
 cheaper than the best plan before it proves the plan optimal, and a time budget usually ends the search first.
+
+On a GPU, [`cuda.astar`](cuda.md#device-searches) takes `weight=` and `cost_bound=` with the same meaning, and
+`cuda.anytime_astar` runs the same schedule (without `lazy=True`).
 
 ### Differences from Fast Downward and FF
 
@@ -501,8 +507,9 @@ costs: with a negative one, reopening a state can lower its g value without end 
 on every lap). They check every transition and stop with `FAILED` at the first one that lowers the metric value,
 naming both values in `message`. Greedy best-first search, the heuristic beam, enforced hill-climbing and the
 layer-based searches close each state once, so they terminate on such tasks; the plan they return is valid, and its
-`cost` is the metric value it reaches, which may be negative. The device A* and GBFS need non-negative costs: both
-stop with `FAILED` and a `message` at the first action of negative cost they generate.
+`cost` is the metric value it reaches, which may be negative. The device A*, GBFS and anytime search (and the GBFS
+fallback of device enforced hill-climbing) need non-negative costs: they stop with `FAILED` and a `message` at the first
+action of negative cost they generate.
 
 ```python
 domain = """(define (domain d) (:requirements :strips :negative-preconditions :action-costs)

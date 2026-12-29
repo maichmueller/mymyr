@@ -11,6 +11,7 @@
 
 #include "mymyr/cuda/astar.hpp"
 
+#include "best_first_run.hpp"
 #include "cost_program_build.hpp"
 
 #include "mymyr/cuda/astar_kernels.hpp"
@@ -19,6 +20,7 @@
 #include "mymyr/cuda/state_set.hpp"
 #include "mymyr/cuda/waits.hpp"
 #include "mymyr/heuristics/action_costs.hpp"
+#include "mymyr/heuristics/heuristic.hpp"
 #include "mymyr/successor/successors.hpp"
 #include "mymyr/task/workspace.hpp"
 
@@ -28,6 +30,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -44,6 +47,14 @@ struct NegativeCost : std::runtime_error
 {
     using std::runtime_error::runtime_error;
 };
+
+/// An f that does not fit a narrow key (bfk::k_err_key): the search runs again with wide keys.
+struct NarrowKeyOverflow
+{
+};
+
+/// The integral weights whose keys are narrow (larger ones take wide keys at once).
+constexpr f64 k_max_narrow_weight = 65536;
 
 /// A search that fails before it starts or on a negative cost: status Failed with `message`.
 DeviceBestFirstResult failed(bool greedy, std::string message)
@@ -117,10 +128,6 @@ std::string best_first_unsupported(const Task& task, const DeviceBestFirstOption
         return "a memory budget (max_bytes)";
     if (so.evaluator)
         return "a caller-owned evaluator (the device builds its heuristic from search.heuristic)";
-    if (so.weight != 1)
-        return "weighted A* (a weight other than 1)";
-    if (so.cost_bound != std::numeric_limits<double>::infinity())
-        return "a cost bound";
     if (o.batch == 0)
         return "a batch of 0 states";
     const heuristics::Kind k = so.heuristic.kind;
@@ -148,6 +155,10 @@ std::string best_first_unsupported(const Task& task, const DeviceBestFirstOption
 
 namespace
 {
+using detail::RunParams;
+
+/// The device best-first search: prepare() builds what a task needs (the heuristic, the generator, the cost programs),
+/// search() runs one search; a later search reuses the state set, the nodes, the open list and the captured steps.
 struct Driver
 {
     ContextPtr ctx;
@@ -160,11 +171,17 @@ struct Driver
     std::unique_ptr<ChunkGenerator> gen;
     std::unique_ptr<DeviceHeuristic> heur;  // null: blind
     std::unique_ptr<heuristics::ActionCosts> costs;
+    std::optional<State> s0;
     f64 g0 = 0;
     bool witness = false, canonical = true, host = false, host_goal = false, reopen = true;
     bool async_h = true;  // the heuristic without a synchronization (no CPU fallback can be needed)
+    bool admissible = false;  // the heuristic is admissible for the search's costs
     bool graphs = false, loops = false;
     u32 S = 0, L = 1;
+    RunParams run_params;
+    bool wide = false;  // the run's keys are wide (bfk::Ctl)
+    f64 overflow_weight = std::numeric_limits<f64>::infinity();  // from this weight on, narrow keys overflowed
+    double setup_seconds = 0;
 
     // stored states and the state set
     DevArray<u64> rows;
@@ -178,7 +195,7 @@ struct Driver
     u64 node_cap = 0;
     // the open list: the arena and the run list
     DevArray<u64> open, run_key, run_begin, run_key2, run_begin2;
-    DevArray<u32> run_count, run_count2;
+    DevArray<u32> run_count, run_count2, run_sub, run_sub2;
     u64 runs_cap = 0;
     // action costs
     cuda::costs::Programs cost_programs;
@@ -194,6 +211,7 @@ struct Driver
     // (start_rows), gathered one chunk at a time (chunk_gather()). A lazy task
     // that grows wide mid-step finishes the step at its C; next_C applies at the next step.
     u32 B = 0, C = 0, K = 1, window_cap = 0, next_C = 0;
+    u64 chunk_limit = 0;  // the most rows of a chunk
     static constexpr u32 k_max_graph_chunks = 16;  // a step of more chunks runs from the host
     u64 cap = 0;
     DevArray<u32> wprefix, pos, batch_id, batch_g, batch_depth;
@@ -203,7 +221,7 @@ struct Driver
     std::vector<u64> host_batch;
     // chunk scratch for `cap` candidates (grown only)
     Scratch l_parent, l_schema, l_binding, l_sort, cand, result, rank, rank_temp, c_id, c_gc, c_part, c_push, p_keys, p_entries,
-        s_keys, s_entries, r_keys, r_counts, sort_temp, new_begin, fresh_rows, h_fresh, goal_u8, misc;
+        s_keys, s_entries, r_keys, r_counts, r_wide, r_subs, sort_temp, new_begin, fresh_rows, h_fresh, goal_u8, misc;
     std::vector<u64> host_rows;
     // captured steps
     GraphExec step_graph;
@@ -215,6 +233,7 @@ struct Driver
     Clock::time_point t0, deadline;
     bool timed = false;
     u64 states_at_goal = 0;  // the states stored when the goal's parent was expanded (0: count)
+    u64 fallbacks0 = 0;      // the heuristic's CPU evaluations before this search
     /// What the search was allocating (refusals of an allocation that failed).
     const char* phase = "the task's device tables, the heuristic and the successor generator";
 
@@ -229,7 +248,7 @@ struct Driver
     [[nodiscard]] bfk::Runs runs_of() const
     {
         return {run_key.data(), run_begin.data(), run_count.data(), run_key2.data(), run_begin2.data(), run_count2.data(),
-                static_cast<u32>(runs_cap)};
+                wide ? run_sub.data() : nullptr, wide ? run_sub2.data() : nullptr, static_cast<u32>(runs_cap)};
     }
     void sync() { wait(s, "the search's progress"); }
 
@@ -248,7 +267,9 @@ struct Driver
         if (hc->error & bfk::k_err_cost)
             throw std::domain_error("mymyr: device best-first search: an applicable action's cost is 2^31 or more");
         if (hc->error & bfk::k_err_overflow)
-            throw std::overflow_error("mymyr: device best-first search: a g or f value does not fit 32 bits");
+            throw std::overflow_error("mymyr: device best-first search: a g value does not fit 32 bits");
+        if (hc->error & bfk::k_err_key)
+            throw NarrowKeyOverflow{};
         if (hc->eval_flags[1])
             throw std::invalid_argument("mymyr: DeviceHeuristic: a state sets an atom slot the task has not assigned");
         if (hc->eval_flags[0])
@@ -332,6 +353,16 @@ struct Driver
             runs_cap = std::min({run_key.capacity(), run_begin.capacity(), run_count.capacity(), run_key2.capacity(),
                                  run_begin2.capacity(), run_count2.capacity()});
         }
+        ensure_subs(live);
+    }
+    /// The run list's sub-keys (wide keys), as long as the list.
+    void ensure_subs(u64 live)
+    {
+        // (each of the two: an allocation of the second may have failed after the first grew)
+        if (!wide || (run_sub.capacity() >= runs_cap && run_sub2.capacity() >= runs_cap))
+            return;
+        run_sub.ensure(ctx, runs_cap, s, live);
+        run_sub2.ensure(ctx, runs_cap, s);
     }
     [[nodiscard]] bfk::ChunkLimits limits(u64 cp) const
     {
@@ -358,13 +389,19 @@ struct Driver
         c_gc.ensure(ctx, n * sizeof(u32), s);
         c_part.ensure(ctx, n, s);
         c_push.ensure(ctx, n, s);
-        p_keys.ensure(ctx, n * sizeof(u64), s);
+        const u64 key_bytes = wide ? 2 * sizeof(u64) : sizeof(u64);
+        p_keys.ensure(ctx, n * key_bytes, s);
         p_entries.ensure(ctx, n * sizeof(u64), s);
-        s_keys.ensure(ctx, n * sizeof(u64), s);
+        s_keys.ensure(ctx, n * key_bytes, s);
         s_entries.ensure(ctx, n * sizeof(u64), s);
         r_keys.ensure(ctx, n * sizeof(u64), s);
         r_counts.ensure(ctx, n * sizeof(u32), s);
-        sort_temp.ensure(ctx, bfk::sort_temp_bytes(n), s);
+        if (wide)
+        {
+            r_wide.ensure(ctx, n * key_bytes, s);
+            r_subs.ensure(ctx, n * sizeof(u32), s);
+        }
+        sort_temp.ensure(ctx, sort_bytes(n), s);
         new_begin.ensure(ctx, n * sizeof(u64), s);
         fresh_rows.ensure(ctx, n * W * sizeof(u64), s);
         h_fresh.ensure(ctx, n * sizeof(u32), s);
@@ -373,16 +410,22 @@ struct Driver
             heur->prepare(n, s);
     }
     [[nodiscard]] bool sorts() const { return canonical && gen->sorts(witness) && dcosts.unit; }
+    [[nodiscard]] u64 sort_bytes(u64 n) const { return wide ? bfk::wide_sort_temp_bytes(n) : bfk::sort_temp_bytes(n); }
     /// Device bytes per candidate of a chunk: its scratch (size_chunk: two rows, labels, keys) and its room
     /// (ensure_room: a node with its row, table slots at load 1/4, open entries and runs).
-    [[nodiscard]] u64 candidate_bytes() const { return u64{W} * 24 + u64{L} * 8 + 192; }
+    [[nodiscard]] u64 candidate_bytes() const { return u64{W} * 24 + u64{L} * 8 + (wide ? 240 : 192); }
+    /// The buffers size_chunk() sizes.
+    [[nodiscard]] std::array<const Scratch*, 25> chunk_scratch() const
+    {
+        return {&l_parent, &l_schema, &l_binding, &l_sort,  &cand,     &result,    &rank,      &rank_temp, &c_id,
+                &c_gc,     &c_part,   &c_push,    &p_keys,  &p_entries, &s_keys,   &s_entries, &r_keys,    &r_counts,
+                &r_wide,   &r_subs,   &sort_temp, &new_begin, &fresh_rows, &h_fresh, &goal_u8};
+    }
     /// The chunk scratch a larger chunk reuses.
     [[nodiscard]] u64 chunk_scratch_bytes() const
     {
         u64 n = 0;
-        for (const Scratch* x : {&l_parent, &l_schema, &l_binding, &l_sort, &cand, &result, &rank, &rank_temp, &c_id, &c_gc, &c_part,
-                                 &c_push, &p_keys, &p_entries, &s_keys, &s_entries, &r_keys, &r_counts, &sort_temp, &new_begin,
-                                 &fresh_rows, &h_fresh, &goal_u8})
+        for (const Scratch* x : chunk_scratch())
             n += x->size();
         return n;
     }
@@ -429,7 +472,7 @@ struct Driver
     {
         const u64 node_bytes = g.bytes() + h.bytes() + parent.bytes() + sidx.bytes() + depth.bytes() + flags.bytes() + best.bytes();
         const u64 open_bytes = open.bytes() + run_key.bytes() + run_begin.bytes() + run_key2.bytes() + run_begin2.bytes() +
-                               run_count.bytes() + run_count2.bytes();
+                               run_count.bytes() + run_count2.bytes() + run_sub.bytes() + run_sub2.bytes();
         const u64 step_bytes = wprefix.bytes() + pos.bytes() + batch_id.bytes() + batch_g.bytes() + batch_depth.bytes() +
                                wbegin.bytes() + batch_rows.bytes() + pop_flags.bytes() + pop_temp.size() + chunk_scratch_bytes();
         return held_text(*ctx, {{"state rows", rows.bytes()},
@@ -531,7 +574,7 @@ struct Driver
         p.wbegin = wbegin.data();
         p.window_cap = window_cap;
         p.batch = B;
-        p.max_expanded = o.search.control.budget.max_expanded;
+        p.max_expanded = run_params.max_expanded;
         p.max_depth = o.search.control.budget.max_depth;
         p.mode = greedy ? bfk::k_gbfs : bfk::k_astar;
         p.single_bucket = o.single_bucket ? 1 : 0;
@@ -709,7 +752,7 @@ struct Driver
         const bfk::Relax rx = relax_args(k);
         const auto* d_rank = static_cast<const u32*>(rank.data());
         if (greedy)
-            check(bfk::launch_first_goal(rx, nodes(), dctl, cp, s), "launch_first_goal");
+            check(bfk::launch_first_goal(rx, nodes(), dctl, {runs_of(), nullptr}, cp, s), "launch_first_goal");
         check(bfk::launch_goal_gate(dctl, k, true, s), "launch_goal_gate");
         if (greedy)
             check(bfk::launch_goal_info(rx, d_rank, dctl, k, s), "launch_goal_info");
@@ -734,28 +777,41 @@ struct Driver
         p.gc = rx.gc;
         p.push = rx.push;
         p.mode = rx.mode;
-        p.keys = static_cast<u64*>(p_keys.data());
+        if (wide)
+            p.wide_keys = p_keys.data();
+        else
+            p.keys = static_cast<u64*>(p_keys.data());
         p.entries = static_cast<u64*>(p_entries.data());
         check(bfk::launch_push_keys(p, nodes(), dctl, cp, s), "launch_push_keys");
-        check(bfk::launch_sort_runs(p.keys, p.entries, cp, static_cast<u64*>(s_keys.data()), static_cast<u64*>(s_entries.data()),
-                                    static_cast<u64*>(r_keys.data()), static_cast<u32*>(r_counts.data()), &dctl->new_runs,
-                                    sort_temp.data(), bfk::sort_temp_bytes(cp), s),
-              "launch_sort_runs");
+        auto* d_keys = static_cast<u64*>(r_keys.data());
+        if (wide)
+            check(bfk::launch_sort_wide_runs(p_keys.data(), p.entries, cp, s_keys.data(),
+                                             static_cast<u64*>(s_entries.data()), r_wide.data(), d_keys,
+                                             static_cast<u32*>(r_subs.data()), static_cast<u32*>(r_counts.data()),
+                                             &dctl->new_runs, sort_temp.data(), sort_bytes(cp), s),
+                  "launch_sort_wide_runs");
+        else
+            check(bfk::launch_sort_runs(p.keys, p.entries, cp, static_cast<u64*>(s_keys.data()),
+                                        static_cast<u64*>(s_entries.data()), d_keys,
+                                        static_cast<u32*>(r_counts.data()), &dctl->new_runs, sort_temp.data(),
+                                        sort_bytes(cp), s),
+                  "launch_sort_runs");
         if (!greedy)
         {
-            check(bfk::launch_first_goal(rx, nodes(), dctl, cp, s), "launch_first_goal");
+            check(bfk::launch_first_goal(rx, nodes(), dctl, {runs_of(), d_keys}, cp, s), "launch_first_goal");
             check(bfk::launch_goal_gate(dctl, k, false, s), "launch_goal_gate");
             check(bfk::launch_goal_info(rx, d_rank, dctl, k, s), "launch_goal_info");
         }
         bfk::Append a;
         a.runs = runs_of();
         a.runs_key = static_cast<const u64*>(r_keys.data());
+        a.runs_sub = wide ? static_cast<const u32*>(r_subs.data()) : nullptr;
         a.runs_count = static_cast<const u32*>(r_counts.data());
         a.new_begin = static_cast<u64*>(new_begin.data());
         a.sorted_entries = static_cast<const u64*>(s_entries.data());
         a.arena = open.data();
         a.cands = cp;
-        a.max_states = o.search.control.budget.max_states;
+        a.max_states = run_params.max_states;
         a.mode = rx.mode;
         check(bfk::launch_append(a, dctl, s), "launch_append");
         check(bfk::launch_chunk_end(a, dctl, k, s), "launch_chunk_end");
@@ -927,10 +983,17 @@ struct Driver
                                 reinterpret_cast<u64>(batch_id.data()),
                                 reinterpret_cast<u64>(batch_g.data()),
                                 reinterpret_cast<u64>(batch_depth.data()),
-                                gen->capture_key()};
-        for (const Scratch* x : {&l_parent, &l_schema, &l_binding, &l_sort, &cand, &result, &rank, &rank_temp, &c_id, &c_gc, &c_part,
-                                 &c_push, &p_keys, &p_entries, &s_keys, &s_entries, &r_keys, &r_counts, &sort_temp, &new_begin,
-                                 &fresh_rows, &h_fresh, &goal_u8})
+                                gen->capture_key(),
+                                // (a later search of the driver may differ in these)
+                                u64{wide},
+                                reinterpret_cast<u64>(run_sub.data()),
+                                reinterpret_cast<u64>(run_sub2.data()),
+                                run_params.max_expanded,
+                                run_params.max_states,
+                                u64{C},
+                                u64{K},
+                                u64{loops}};
+        for (const Scratch* x : chunk_scratch())
             key.push_back(reinterpret_cast<u64>(x->data()));
         if (!step_graph || key != graph_key)
         {
@@ -977,32 +1040,38 @@ struct Driver
         return true;
     }
 
-    bool start(const State& s0);
-    std::vector<Action> plan_to(u64 id, const State& s0);
-    void solved(u64 id, const State& s0);
+    void prepare(Clock::time_point t_setup);
+    void reset(const RunParams& p);
+    DeviceBestFirstResult search(const RunParams& p);
+    bool start();
+    std::vector<Action> plan_to(u64 id);
+    void solved(u64 id);
     /// The search ends at the goal candidate of Ctl::stop_chunk (after its parent's expansion, as the CPU's: GBFS its
     /// goal test on generation; A* a goal of the current f layer is the minimum and popped next): the chunk's later
     /// parents count as not expanded, their successors as not generated, their new states as not stored.
-    void stop_at_goal(const State& s0);
-
-    DeviceBestFirstResult run();
+    void stop_at_goal();
 };
 
-bool Driver::start(const State& s0)
+bool Driver::start()
 {
-    W = bucket(std::max(task->words(), s0.size_words()));
     // (node arrays, the table's slots and open entries of a node beside its row)
     const u64 first_rows = start_rows(*ctx, W, 1024, u64{W} * 8 + 64);
     ensure_nodes(0, first_rows);
     std::vector<u64> row(W, 0);
-    std::copy_n(s0.data(), s0.size_words(), row.begin());
+    std::copy_n(s0->data(), s0->size_words(), row.begin());
     to_device(rows.data(), row.data(), W, s);
     hc->count = 1;
-    // the table starts within a quarter of what the context can still allocate (it grows as the states need)
-    u64 slots0 = o.expected_states ? std::bit_ceil(std::max<u64>(u64{1} << 16, 2 * o.expected_states + 2)) : u64{1} << 20;
-    while (slots0 > 1024 && slots0 * sizeof(u64) > device_room(*ctx) / 4)
-        slots0 /= 2;
-    alloc_table(slots0);
+    if (slots == 0)
+    {
+        // the table starts within a quarter of what the context can still allocate (it grows as the states need)
+        u64 slots0 = o.expected_states ? std::bit_ceil(std::max<u64>(u64{1} << 16, 2 * o.expected_states + 2))
+                                       : u64{1} << 20;
+        while (slots0 > 1024 && slots0 * sizeof(u64) > device_room(*ctx) / 4)
+            slots0 /= 2;
+        alloc_table(slots0);
+    }
+    else
+        check(cudaMemsetAsync(table.data(), 0, slots * sizeof(u64), s), "cudaMemsetAsync (state table)");
     check(state_set::launch_rehash(tab(), arena(), 1, s), "launch_rehash");
     const u32 root[5] = {0, 0, bfk::k_none, 0, 0};  // g, h, parent, sidx, depth
     to_device(g.data(), root + 0, 1, s);
@@ -1027,16 +1096,49 @@ bool Driver::start(const State& s0)
         r.status = search::SearchStatus::Unsolvable;
         return false;
     }
-    const u8 f0 = bfk::k_open;
+    const f64 bound = run_params.cost_bound;
+    const bool bounded = bound != std::numeric_limits<f64>::infinity();
+    const bool bound_h = bounded && admissible;
+    if (bound_h && g0 + static_cast<f64>(h0) >= bound)
+    {
+        r.status = search::SearchStatus::Exhausted;
+        return false;
+    }
+    const u8 f0 = static_cast<u8>(bfk::k_open | (bounded ? bfk::k_evaluated : 0));
     to_device(flags.data(), &f0, 1, s);
-    const u64 key = greedy ? u64{h0} << 32 : (u64{h0} << 32) | (u64{h0} + 1);
-    const u64 entry = 0;  // g 0, id 0
     *hc = bfk::Ctl{};
+    hc->weight = run_params.weight;
+    hc->g0 = g0;
+    hc->bound = bound;
+    hc->iweight = wide ? 1 : static_cast<u64>(run_params.weight);
+    hc->wide = wide ? 1 : 0;
+    hc->bounded = bounded ? 1 : 0;
+    hc->bound_h = bound_h ? 1 : 0;
+    hc->exact_goal = !greedy && (run_params.weight != 1 || bounded) ? 1 : 0;
+    // the root's key: f = weight * h0
+    u64 key = u64{h0} << 32;
+    const u32 sub = h0 + 1;
+    if (!greedy)
+    {
+        if (wide)
+            key = std::bit_cast<u64>(run_params.weight * static_cast<f64>(h0));
+        else
+        {
+            const u64 f = hc->iweight * h0;
+            if (f >= bfk::k_inf)
+                throw NarrowKeyOverflow{};
+            key = (f << 32) | sub;
+        }
+    }
+    const u64 entry = 0;  // g 0, id 0
     hc->open_size = 1;
     hc->runs = 1;
     hc->count = 1;
     hc->open_entries = 1;
     ensure_room(first_rows);
+    ensure_subs(0);
+    if (wide)
+        to_device(run_sub.data(), &sub, 1, s);
     to_device(open.data(), &entry, 1, s);
     to_device(run_key.data(), &key, 1, s);
     const u64 zero = 0;
@@ -1048,7 +1150,7 @@ bool Driver::start(const State& s0)
     return true;
 }
 
-std::vector<Action> Driver::plan_to(u64 id, const State& s0)
+std::vector<Action> Driver::plan_to(u64 id)
 {
     std::vector<std::pair<u64, u32>> chain;  // (state, successor index within its parent)
     for (u64 v = id;;)
@@ -1067,7 +1169,7 @@ std::vector<Action> Driver::plan_to(u64 id, const State& s0)
     const WorkspaceLease lease = task->workspace();
     Successors& succ = lease->successors();
     std::vector<u64> prow(W, 0), crow(W), tmp;
-    std::copy_n(s0.data(), std::min(s0.size_words(), W), prow.begin());
+    std::copy_n(s0->data(), std::min(s0->size_words(), W), prow.begin());
     for (const auto& [v, k] : chain)
     {
         to_host(crow.data(), rows.data() + v * W, W, s);
@@ -1097,10 +1199,10 @@ std::vector<Action> Driver::plan_to(u64 id, const State& s0)
     return plan;
 }
 
-void Driver::solved(u64 id, const State& s0)
+void Driver::solved(u64 id)
 {
     r.status = search::SearchStatus::Solved;
-    r.plan = plan_to(id, s0);
+    r.plan = plan_to(id);
     u32 gid = 0;
     to_host(&gid, g.data() + id, 1, s);
     std::vector<u64> row(W);
@@ -1111,11 +1213,11 @@ void Driver::solved(u64 id, const State& s0)
     if (greedy && !costs->unit())
     {
         const WorkspaceLease lease = task->workspace();
-        r.cost = heuristics::plan_metric(lease->successors(), *costs, s0, g0, r.plan);
+        r.cost = heuristics::plan_metric(lease->successors(), *costs, *s0, g0, r.plan);
     }
 }
 
-void Driver::stop_at_goal(const State& s0)
+void Driver::stop_at_goal()
 {
     const u64 b0 = u64{hc->stop_chunk} * C;
     r.stats.expanded += hc->goal_parent - b0 + 1;
@@ -1124,39 +1226,30 @@ void Driver::stop_at_goal(const State& s0)
     {
         const u64 first = u64{hc->goal_base} + hc->goal_fresh_before;
         const u64 n = hc->goal_fresh - hc->goal_fresh_before;
-        r.evaluations -= n;
-        auto* d = static_cast<u32*>(misc.ensure(ctx, sizeof(u32), s));
-        check(cudaMemsetAsync(d, 0, sizeof(u32), s), "cudaMemsetAsync");
-        check(bfk::launch_count_dead(nodes(), first, n, d, s), "launch_count_dead");
-        u32 dead_after = 0;
-        to_host(&dead_after, d, 1, s);
+        auto* d = static_cast<u32*>(misc.ensure(ctx, 3 * sizeof(u32), s));
+        check(cudaMemsetAsync(d, 0, 3 * sizeof(u32), s), "cudaMemsetAsync");
+        check(bfk::launch_count_states(nodes(), first, n, d, s), "launch_count_states");
+        u32 after[3] = {0, 0, 0};  // evaluated (with a bound), dead, kept out by the bound
+        to_host(after, d, 3, s);
         sync();
-        r.dead_ends -= dead_after;
-        r.stats.pruned -= dead_after;
+        r.evaluations -= hc->bounded ? after[0] : n;
+        r.dead_ends -= after[1];
+        r.stats.pruned -= after[1] + after[2];
     }
     states_at_goal = u64{hc->goal_base} + hc->goal_fresh_before;
-    solved(hc->goal_id, s0);
+    solved(hc->goal_id);
 }
 
-DeviceBestFirstResult Driver::run()
+void Driver::prepare(Clock::time_point t_setup)
 {
-    DeviceGuard guard(ctx->device());
-    const auto t_setup = Clock::now();
-    r.algorithm = greedy ? "gbfs_eager (device)" : "astar_eager (device)";
-    r.store = "device";
-    r.queue = "device buckets";
     s = ctx->stream();
     const search::BestFirstOptions& so = o.search;
-    const search::Budget& b = so.control.budget;
-    timed = std::isfinite(b.max_seconds);
-    if (timed)
-        deadline = t_setup + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::max(0.0, b.max_seconds)));
     witness = so.witness_pruning;
     canonical = so.canonical_order;
     reopen = so.reopen;
     costs = std::make_unique<heuristics::ActionCosts>(*task);
     g0 = costs->initial();
-    const State s0 = so.start ? *so.start : task->initial_state();
+    s0 = so.start ? *so.start : task->initial_state();
     pin = ctx->lease_pinned(2, sizeof(bfk::Ctl));
     hc = static_cast<bfk::Ctl*>(pin.data(0));
     *hc = bfk::Ctl{};
@@ -1176,16 +1269,18 @@ DeviceBestFirstResult Driver::run()
     }
     // the heuristic: without a synchronization when the search starts at the initial state of the task whose
     // reachable states its grounding covers
-    if (so.heuristic.kind != heuristics::Kind::Blind)
+    const heuristics::Kind kind = so.heuristic.kind;
+    if (kind != heuristics::Kind::Blind)
     {
         DeviceHeuristicOptions ho = o.heuristic;
-        ho.kind = so.heuristic.kind;
+        ho.kind = kind;
         ho.costs = so.heuristic.costs;
         ho.budget = so.heuristic.budget;
         if (so.heuristic.relaxed)
             ho.relaxed = so.heuristic.relaxed;
         heur = std::make_unique<DeviceHeuristic>(ctx, task, ho);
     }
+    admissible = detail::admissible_heuristic(*task, so);
     async_h = !so.start || so.start->view() == task->initial_state().view();
     gen = std::make_unique<ChunkGenerator>(ctx, task, s);
     S = gen->num_schemas();
@@ -1196,20 +1291,54 @@ DeviceBestFirstResult Driver::run()
         int l2 = 0;
         check(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, ctx->device()), "cudaDeviceGetAttribute");
         const u64 per = std::max<u64>(8, (gen->view_words() + (lifted::wide_row(task->words()) ? task->words() : 0)) * 8);
-        const u64 chunk_cap = o.chunk_states ? o.chunk_states : std::max<u64>(lifted::wide_row(task->words()) ? 1u : 8192u, std::max<u64>(static_cast<u64>(l2) / 2, 1) / per);
+        chunk_limit = o.chunk_states ? o.chunk_states : std::max<u64>(lifted::wide_row(task->words()) ? 1u : 8192u,
+                                                                      std::max<u64>(static_cast<u64>(l2) / 2, 1) / per);
         B = o.batch;
-        const u32 w0 = bucket(std::max(task->words(), s0.size_words()));
-        C = static_cast<u32>(std::min<u64>(chunk_cap, start_rows(*ctx, w0, B, u64{w0} * 8)));
-        K = (B + C - 1) / C;
         window_cap = static_cast<u32>(std::max<u64>(2 * u64{B}, 1024));
     }
+    setup_seconds = s_since(t_setup);
+}
+
+/// Everything a search counts or grows from nothing; the device arrays keep their size.
+void Driver::reset(const RunParams& p)
+{
+    run_params = p;
+    r = search::BestFirstResult{};
+    st = DeviceBestFirstStats{};
+    states_at_goal = 0;
+    recent = {};
+    recent_at = 0;
+    batch_last = batch_prev = 0;
+    next_C = 0;
+    fallbacks0 = heur ? heur->stats().fallbacks : 0;
+    *hc = bfk::Ctl{};
+    // narrow keys for an integral weight and an integral start cost; wide ones otherwise, and for a weight at which
+    // narrow keys overflowed
+    wide = !greedy && (p.weight != std::floor(p.weight) || p.weight > k_max_narrow_weight || g0 != std::floor(g0) ||
+                       p.weight >= overflow_weight);
+    st.wide_searches = wide ? 1 : 0;
+    W = std::max(W, bucket(std::max(task->words(), s0->size_words())));
+    C = static_cast<u32>(std::min<u64>(chunk_limit, start_rows(*ctx, W, B, u64{W} * 8)));
+    K = (B + C - 1) / C;
+}
+
+DeviceBestFirstResult Driver::search(const RunParams& p)
+{
+    reset(p);
+    t0 = Clock::now();
+    timed = std::isfinite(p.max_seconds);
+    if (timed)
+        deadline = t0 + std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::duration<double>(std::max(0.0, p.max_seconds)));
+    r.algorithm = greedy ? "gbfs_eager (device)" : "astar_eager (device)";
+    r.store = "device";
+    r.queue = "device buckets";
+    r.setup_seconds = setup_seconds;
     // steps without host work run as captured graphs, looped on the device without a time budget (a step of more than
     // k_max_graph_chunks chunks runs from the host)
     graphs = o.graphs && GraphExec::enabled() && async_h && !host_goal && gen->capturable(witness) && K <= k_max_graph_chunks;
     loops = graphs && GraphExec::loops_enabled() && !timed;
-    r.setup_seconds = s_since(t_setup);
     phase = "the search's nodes, open list and step buffers";
-    t0 = Clock::now();
 
     auto finish = [&]
     {
@@ -1226,6 +1355,7 @@ DeviceBestFirstResult Driver::run()
         {
             st.heuristic = heur->stats();
             st.heuristic.evaluations = r.evaluations;  // (the device loops' evaluations are counted here)
+            st.heuristic.fallbacks -= fallbacks0;
             r.heuristic.evaluations = st.heuristic.evaluations;
             r.heuristic.grounded = st.heuristic.evaluations - st.heuristic.fallbacks;
             r.heuristic.lifted = st.heuristic.fallbacks;
@@ -1245,16 +1375,22 @@ DeviceBestFirstResult Driver::run()
         r.status = search::SearchStatus::Unsolvable;
         return finish();
     }
-    if (task->is_goal(s0.view()))
+    // a start at the cost bound
+    if (g0 >= p.cost_bound)
     {
-        W = bucket(std::max(task->words(), s0.size_words()));
+        hc->count = 1;
+        r.status = search::SearchStatus::Exhausted;
+        return finish();
+    }
+    if (task->is_goal(s0->view()))
+    {
         hc->count = 1;
         r.status = search::SearchStatus::Solved;
         r.cost = g0;
-        r.goal_state = s0;
+        r.goal_state = *s0;
         return finish();
     }
-    if (!start(s0))
+    if (!start())
         return finish();
     size_step();
     for (;;)
@@ -1293,10 +1429,10 @@ DeviceBestFirstResult Driver::run()
             u32 id = 0;
             to_host(&id, batch_id.data(), 1, s);
             sync();
-            solved(id, s0);
+            solved(id);
             break;
         }
-        case bfk::k_goal_found: stop_at_goal(s0); break;
+        case bfk::k_goal_found: stop_at_goal(); break;
         case bfk::k_exhausted: r.status = search::SearchStatus::Exhausted; break;
         case bfk::k_out_of_states:
         case bfk::k_out_of_expanded: r.status = search::SearchStatus::OutOfStates; break;
@@ -1304,16 +1440,125 @@ DeviceBestFirstResult Driver::run()
     }
     return finish();
 }
+
+/// One search of the driver's options, again with wide keys when an f does not fit a narrow one.
+DeviceBestFirstResult search_once(Driver& d, RunParams p)
+{
+    const auto t = Clock::now();
+    try
+    {
+        return d.search(p);
+    }
+    catch (const NarrowKeyOverflow&)
+    {
+        d.overflow_weight = p.weight;
+        if (std::isfinite(p.max_seconds))
+            p.max_seconds -= s_since(t);
+        return d.search(p);
+    }
+}
+}  // namespace
+
+namespace
+{
+/// The CPU searches' refusals of a weight or a bound, with their messages.
+void check_parameters(const search::BestFirstOptions& o, bool greedy)
+{
+    const std::string who = greedy ? "mymyr gbfs_eager: " : "mymyr astar_eager: ";
+    if (!(std::isfinite(o.weight) && o.weight >= 1))
+        throw std::invalid_argument(who + "the weight must be finite and at least 1 (got " + std::to_string(o.weight) +
+                                    ")");
+    if (std::isnan(o.cost_bound))
+        throw std::invalid_argument(who + "the cost bound is NaN");
+    if (greedy && o.weight != 1)
+        throw std::invalid_argument(who + "a weight applies to A* only");
+    if (greedy && o.cost_bound != std::numeric_limits<double>::infinity())
+        throw std::invalid_argument(who + "a cost bound applies to A* only");
+}
+
+/// A task whose costs fail the search: every run reports it.
+class FailedRunner final : public detail::BestFirstRunner
+{
+public:
+    FailedRunner(bool greedy, std::string message) : m_greedy(greedy), m_message(std::move(message)) {}
+    DeviceBestFirstResult run(const RunParams&) override { return failed(m_greedy, m_message); }
+    bool admissible() const override { return false; }
+
+private:
+    bool m_greedy;
+    std::string m_message;
+};
+
+/// The batched search of a task without numeric values.
+class DriverRunner final : public detail::BestFirstRunner
+{
+public:
+    DriverRunner(ContextPtr ctx, TaskPtr task, const DeviceBestFirstOptions& options, bool greedy)
+        : m_greedy(greedy), m_driver(std::move(ctx), std::move(task), options, greedy)
+    {
+        const DeviceGuard guard(m_driver.ctx->device());
+        const auto t = Clock::now();
+        guarded([&] {
+            m_driver.prepare(t);
+            return DeviceBestFirstResult{};
+        });
+    }
+
+    bool admissible() const override { return m_driver.admissible; }
+
+    DeviceBestFirstResult run(const RunParams& params) override
+    {
+        const DeviceGuard guard(m_driver.ctx->device());
+        try
+        {
+            return guarded([&] { return search_once(m_driver, params); });
+        }
+        catch (const NegativeCost& e)
+        {
+            return failed(m_greedy, e.what());
+        }
+    }
+
+private:
+    /// f(), with an allocation the search did not size against the context's room refused (its phase and what it
+    /// holds).
+    template<class F>
+    DeviceBestFirstResult guarded(F&& f)
+    {
+        try
+        {
+            return f();
+        }
+        catch (const CudaError& e)
+        {
+            if (!out_of_memory(e))
+                throw;
+            m_driver.refuse_memory_failure(e.bytes());
+        }
+    }
+
+    bool m_greedy;
+    Driver m_driver;
+};
 }  // namespace
 
 namespace detail
 {
-DeviceBestFirstResult numeric_best_first(ContextPtr ctx, TaskPtr task, const DeviceBestFirstOptions& options, bool greedy);
+bool admissible_heuristic(const Task& task, const search::BestFirstOptions& o)
+{
+    const heuristics::Kind k = o.heuristic.kind;
+    return k == heuristics::Kind::Blind ||
+           ((k == heuristics::Kind::Max || k == heuristics::Kind::H2 || k == heuristics::Kind::LmCut) &&
+            heuristics::objective_costs(task, o.heuristic.costs));
+}
 
-DeviceBestFirstResult best_first(ContextPtr ctx, TaskPtr task, const DeviceBestFirstOptions& options, bool greedy)
+std::unique_ptr<BestFirstRunner> make_best_first_runner(ContextPtr ctx, TaskPtr task,
+                                                        const DeviceBestFirstOptions& options,
+                                                        bool greedy)
 {
     if (!ctx || !task)
         throw std::invalid_argument("mymyr: device best-first search: null context or task");
+    check_parameters(options.search, greedy);
     if (const std::string why = best_first_unsupported(*task, options); !why.empty())
         throw std::invalid_argument("mymyr: the CUDA backend cannot run this search: " + why);
     if (options.expected_states > state_set::k_max_states)
@@ -1325,29 +1570,23 @@ DeviceBestFirstResult best_first(ContextPtr ctx, TaskPtr task, const DeviceBestF
     }
     catch (const std::invalid_argument& e)
     {
-        return failed(greedy, e.what());  // a constant cost that is negative or undefined, as on the CPU
+        // a constant cost that is negative or undefined, as on the CPU
+        return std::make_unique<FailedRunner>(greedy, e.what());
     }
     if (task->numeric_slots())
-        return numeric_best_first(std::move(ctx), std::move(task), options, greedy);
-    try
-    {
-        Driver d(std::move(ctx), std::move(task), options, greedy);
-        try
-        {
-            return d.run();
-        }
-        catch (const CudaError& e)
-        {
-            // (an allocation the search did not size against the context's room: its phase and what it holds)
-            if (!out_of_memory(e))
-                throw;
-            d.refuse_memory_failure(e.bytes());
-        }
-    }
-    catch (const NegativeCost& e)
-    {
-        return failed(greedy, e.what());
-    }
+        return make_numeric_runner(std::move(ctx), std::move(task), options, greedy);
+    return std::make_unique<DriverRunner>(std::move(ctx), std::move(task), options, greedy);
+}
+
+DeviceBestFirstResult best_first(ContextPtr ctx, TaskPtr task, const DeviceBestFirstOptions& options, bool greedy)
+{
+    const auto t = Clock::now();
+    const std::unique_ptr<BestFirstRunner> runner =
+        make_best_first_runner(std::move(ctx), std::move(task), options, greedy);
+    RunParams p = run_params(options.search);
+    if (std::isfinite(p.max_seconds))
+        p.max_seconds -= s_since(t);  // the budget holds from the call: the preparation counts
+    return runner->run(p);
 }
 }  // namespace detail
 

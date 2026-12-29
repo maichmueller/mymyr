@@ -1305,6 +1305,106 @@ TEST(DeviceLiw, TablesBeyondTableBytesFailTheirSearchesOrRefuseTheCall)
     }
 }
 
+TEST(DeviceLiw, LaunchConfigurationsDoNotChangeTheResultsAtWidthTwo)
+{
+    // LIW(2) counts, estimates and caps its emission apart from LIW(1): chunks split by the emit budget, the chunk
+    // budget or the chunk size, redone at grown capacities, replayed as graphs or enqueued are search.liw's searches.
+    SKIP_WITHOUT_GPU();
+    const auto ctx = context();
+    std::vector<std::pair<std::string, TaskPtr>> tasks;
+    for (const char* name : detail_tasks())
+        tasks.emplace_back(name, load(name, true));
+    tasks.emplace_back("blocks__probBLOCKS-8-0 lazy", load("blocks__probBLOCKS-8-0", false));
+    for (const char* name : {"cs-delivery", "m-zenotravel-numeric"})
+        tasks.emplace_back(name,
+                           Task::from_text_file(std::string(MYMYR_TEST_DATA_DIR) + "/numeric_tasks/" + name + ".txt"));
+    u64 redone = 0;
+    for (const auto& [name, task] : tasks)
+    {
+        SCOPED_TRACE(name);
+        // the initial state and states of a walk from it (with numeric values, which the walks of device_ref drop)
+        std::vector<State> starts{task->initial_state()};
+        {
+            const WorkspaceLease lease = task->workspace();
+            Successors& successors = lease->successors();
+            for (u32 i = 1; i < (sanitizer_size() ? 4u : 8u); ++i)
+            {
+                const State& last = starts.back();
+                const auto actions = successors.applicable_actions(last.view());
+                State next = actions.empty() ? task->initial_state()
+                                             : successors.apply(last.view(), actions[(i * 7) % actions.size()].label());
+                starts.push_back(std::move(next));
+            }
+        }
+        std::vector<CanonicalAtom> facts;
+        const State root = task->initial_state();
+        bits::for_each(root.data(), root.size_words(), [&](u64 slot)
+                       { facts.push_back(task->atoms().canonical(AtomKind::Fluent, static_cast<u32>(slot))); });
+        facts.resize(std::min<usize>(facts.size(), 3));
+        cuda::MultiIwOptions o;
+        o.max_width = 2;
+        o.budget.max_states = sanitizer_size() ? 100 : 400;
+        o.landmarks.emplace(1);
+        o.landmarks->front().graph =
+            std::make_shared<const landmarks::FactLandmarkGraph>(landmarks::FactLandmarkGraph::create(facts));
+        std::vector<search::IwResult> cpu;
+        const auto check = [&](const cuda::MultiIwOptions& v, const std::string& what)
+        {
+            cuda::DeviceMultiIw device(ctx, task, v);
+            for (u32 repeat = 0; repeat < 3; ++repeat)  // (chunk shapes recur: captured and replayed)
+            {
+                const cuda::MultiIwBatch batch = device.run(starts);
+                redone += batch.stats.redone;
+                if (cpu.empty())  // (after a device run: a lazy task's slots are then as the device met them)
+                    for (const State& start : starts)
+                    {
+                        search::LiwOptions c;
+                        c.max_width = 2;
+                        c.start = start;
+                        c.control.budget = v.budget;
+                        c.landmarks = v.landmarks->front();
+                        cpu.push_back(search::liw(*task, c));
+                    }
+                for (u32 i = 0; i < starts.size(); ++i)
+                {
+                    expect_same(batch.result(i, *task, starts[i], true), cpu[i],
+                                what + ", run " + std::to_string(repeat) + ", start " + std::to_string(i));
+                    if (::testing::Test::HasFailure())
+                        return;
+                }
+            }
+        };
+        check(o, "defaults");
+        for (u64 emit : {u64{1}, u64{64}, u64{4096}})
+        {
+            cuda::MultiIwOptions v = o;
+            v.emit_budget = emit;
+            v.chunk_states = emit == 1 ? 4 : v.chunk_states;
+            check(v, "emit_budget " + std::to_string(emit));
+        }
+        struct Config
+        {
+            bool dedup, graphs;
+            u32 per_row;
+            u64 chunk_bytes;
+        };
+        for (const Config& c : {Config{false, true, 1, u64{1} << 28}, Config{true, false, 1, u64{1} << 28},
+                                Config{true, true, 8, u64{1} << 16}})
+        {
+            cuda::MultiIwOptions v = o;
+            v.dedup_parents = c.dedup;
+            v.graphs = c.graphs;
+            v.capacity_per_row = c.per_row;
+            v.chunk_bytes = c.chunk_bytes;
+            check(v, std::string("dedup ") + (c.dedup ? "1" : "0") + " graphs " + (c.graphs ? "1" : "0") + " per row " +
+                         std::to_string(c.per_row) + " chunk bytes " + std::to_string(c.chunk_bytes));
+        }
+        if (::testing::Test::HasFailure())
+            return;
+    }
+    EXPECT_GT(redone, 0u);
+}
+
 TEST(DeviceLiw, RankMaskViewsFollowNodeReservations)
 {
     SKIP_WITHOUT_GPU();

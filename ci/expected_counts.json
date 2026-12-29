@@ -1,11 +1,11 @@
 {
-  "ctest_min_total": 2342,
+  "ctest_min_total": 2343,
   "ctest_linux_only_tests": 3,
   "ctest_max_skipped": 214,
-  "ctest_sanitized_min_total": 2320,
+  "ctest_sanitized_min_total": 2321,
   "ctest_sanitized_max_skipped": 223,
-  "pytest_min_passed_plain": 8034,
-  "pytest_min_passed_rl": 11608,
+  "pytest_min_passed_plain": 8037,
+  "pytest_min_passed_rl": 11611,
   "pytest_linux_only_tests": 29,
   "pytest_free_threaded_only_tests": 1
 }

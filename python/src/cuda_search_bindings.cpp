@@ -681,16 +681,17 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
         "task"_a, "starts"_a, nb::kw_only(), "ctx"_a = nb::none(), "goals"_a = nb::none(), "max_width"_a = 1,
         "width_zero"_a = "expand_depth_one", MYMYR_IW_SEARCH_ARGS, "task_ids"_a = nb::none(), "landmarks"_a.none(),
         "disjunctive"_a = false, "all_private"_a = false, "unshared_atoms"_a = nb::none(),
-        "Landmark-restricted IW(1) from every start: search i equals mymyr.search.liw(max_width=1) for every group "
-        "and chunk size in exact mode (status, plan, goal state and per-pass counts). Runs width zero then LIW(1) "
-        "(LIW has no optimized IW(1)). landmarks: one FactLandmarkGraph shared by all searches, or one per search; "
-        "None gives every state the BOT coordinate. disjunctive, all_private and unshared_atoms select the landmark "
-        "grouping as in search.liw. max_width above 1 raises ValueError (LIW(2) runs on the host: search.liw); so do "
-        "tasks with numeric fluents. table_bytes bounds the novelty tables of a group; when every search's table "
-        "exceeds it, the call raises ValueError (unfit_tables='raise'; 'fail': every search fails there), and "
-        "otherwise a search whose own table exceeds it, or what the "
-        "context can still allocate, ends with status FAILED (the refusal in IwBatch.message). Over a TaskTable, "
-        "search i runs on instance task_ids[i].");
+        "Landmark-restricted IW from every start: search i equals mymyr.search.liw(max_width=max_width) for every "
+        "group and chunk size in exact mode (status, plan, goal state and per-pass counts). Runs width zero, then "
+        "LIW(1) and with max_width=2 LIW(2) (LIW has no optimized IW(1)); a larger max_width raises ValueError. "
+        "landmarks: one FactLandmarkGraph shared by all searches, or one per search; None gives every state the BOT "
+        "coordinate. disjunctive, all_private and unshared_atoms select the landmark grouping as in search.liw. "
+        "Numeric tasks run as in multi_iw: novelty counts the atoms only. A search's novelty table holds, per "
+        "landmark rank (BOT included), one bit per atom (LIW(1)) or the pair table of IW(2) (LIW(2)). table_bytes "
+        "bounds the novelty tables of a group; when every search's width-1 table exceeds it, the call raises "
+        "ValueError (unfit_tables='raise'; 'fail': every search fails there), and otherwise a search whose own table "
+        "exceeds it, or what the context can still allocate, ends with status FAILED (the refusal in "
+        "IwBatch.message). Over a TaskTable or TaskSuite, search i runs on instance task_ids[i].");
 
     m.def(
         "rollouts",
@@ -752,9 +753,9 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
         "width-1 table exceeds it, the call raises ValueError (unfit_tables='raise'), or every search that width 0 "
         "does not solve ends there with status FAILED (unfit_tables='fail'); a wider pass whose one table exceeds it "
         "ends the searches that reach it with status FAILED (the refusal in IwBatch.message). "
-        "landmarks: randomized LIW(1) rollouts "
-        "(search.liw(max_width=1, layer_order='randomized', seed=k)) with one FactLandmarkGraph shared by every "
-        "rollout or one per seed, grouped by disjunctive, all_private and unshared_atoms as in search.liw; "
+        "landmarks: randomized LIW rollouts "
+        "(search.liw(max_width=max_width, layer_order='randomized', seed=k)) with one FactLandmarkGraph shared by "
+        "every rollout or one per seed, grouped by disjunctive, all_private and unshared_atoms as in search.liw; "
         "optimize_iw1 does not apply to them.");
 
     m.def(
@@ -881,9 +882,33 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
         "ends the searches that reach it with status FAILED (the refusal in IwBatch.message).");
     m.def(
         "_novelty_table_bytes",
-        [](u32 arity, u32 words) { return cuda::novelty_table_bytes(arity, words); }, "arity"_a, "words"_a,
-        "Bytes of one IW search's novelty table of that arity over rows of `words` atom words (what table_bytes "
-        "bounds per search; TaskSuite searches size their domains with it).");
+        [](u32 arity, u32 words, u32 ranks) { return cuda::novelty_table_bytes(arity, words, ranks); }, "arity"_a,
+        "words"_a, "ranks"_a = 0,
+        "Bytes of one search's novelty table of that arity over rows of `words` atom words, of LIW with `ranks` > 0 "
+        "landmark ranks (what table_bytes bounds per search; TaskSuite searches size their domains with it).");
+    m.def(
+        "_liw_ranks",
+        [](TableArg table, TaskIdsArg task_ids, LandmarksArg landmarks, bool disjunctive, bool all_private,
+           UnsharedArg unshared_atoms)
+        {
+            const TableRef ref = table_of(table);
+            PyIwBatch x;
+            for (u32 i = 0; i < ref.table->size(); ++i)
+                x.owners.push_back(ref.owner(i));
+            for (nb::handle id : task_ids)
+                x.ids.push_back(int_arg<u32>(id, "task_ids"));
+            for (u32 id : x.ids)
+                if (id >= ref.table->size())
+                    throw nb::value_error("mymyr: task id outside the table");
+            const auto options = landmark_options(x, landmarks, disjunctive, all_private, unshared_atoms,
+                                                  static_cast<u32>(x.ids.size()));
+            std::vector<u32> out;
+            for (u32 i = 0; i < x.ids.size(); ++i)
+                out.push_back(cuda::liw_ranks(*ref.table->task(x.ids[i]), options[options.size() == 1 ? 0 : i]));
+            return out;
+        },
+        "table"_a, "task_ids"_a, "landmarks"_a.none(), "disjunctive"_a, "all_private"_a, "unshared_atoms"_a.none(),
+        "The landmark ranks (BOT included) of each LIW search over a TaskTable.");
 #undef MYMYR_MULTI_IW_COMMON_ARGS
 }
 }  // namespace mymyr::python

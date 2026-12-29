@@ -70,8 +70,9 @@ inline constexpr u64 k_empty_key = ~0ull;
 inline constexpr u32 k_key_atom_bits = 12;
 
 /// Wide exact-novelty keys, ordered by (search, atoms): two full 32-bit slots packed as (min, max), and the search
-/// id in the low 32 bits of search; LIW packs (rank, atom), with k_none as the atom of the empty tuple. Stable radix
-/// sorting makes the first equal key's candidate its exact owner.
+/// id in the low 32 bits of search; LIW(1) packs (rank, atom), with k_none as the atom of the empty tuple; LIW(2)
+/// packs (min, max) as IW(2), with the pair table of its search and rank (search * Table::ranks + rank) as the search
+/// id. Stable radix sorting makes the first equal key's candidate its exact owner.
 /// Search ids are local to a group; atom slots use the task's row layout, including slots beyond the first chunk.
 struct TupleKey
 {
@@ -122,6 +123,9 @@ enum : u32
     k_ctl_missing = 10,  // lazy slots: atoms without a slot were met
     k_ctl_done = 11,     // search_update's finished blocks (its last block advances a device loop's step)
     k_ctl_gen_rows = 12, // the rows the generator expands (dedup: the distinct rows, 0 past Dedup::capacity)
+    // LIW(2): the unseen tuples as a u64 (two words), which a chunk can raise past the 32 bits of the emission's
+    // offsets; k_ctl_emit is then this count, saturated
+    k_ctl_emit_wide = 14,
     k_ctl_words = 16,
 };
 /// Abort bits (ctl[k_ctl_abort]).
@@ -306,12 +310,16 @@ struct Candidates
 
 /// The novelty table of the pass: arity 1: [searches, row_words] bits; arity 2: [searches, 64 * row_words, row_words]
 /// for narrow rows, or a packed lower triangle for wide rows (table_words). The diagonal is the singletons.
+/// LIW (ranks > 0) has one bit per landmark rank and atom tuple. LIW(1) (arity 1): [searches, ranks, row_words + 1],
+/// the atoms of a rank followed by the word of its empty tuple. LIW(2) (arity 2): [searches * ranks] pair tables of
+/// the arity-2 layout, the one of search s and rank r at s * ranks + r. (It has no empty tuple: only states with atoms
+/// enter a LIW(2) pass, so a rank's empty tuple is new only when all of its pairs are.)
 struct Table
 {
     u64* bits = nullptr;
     u32 arity = 1;
     u32 row_words = 0;  // atoms < 64 * row_words
-    // LIW: rank-major atom words plus an empty-tuple word per rank. The last rank of each search is BOT.
+    // LIW: the last rank of each search is BOT.
     u32 ranks = 0;  // 0: ordinary IW; otherwise the largest rank count in the group (BOT included)
     const u32* rank_counts = nullptr;  // [searches]
     const u64* rank_offsets = nullptr;  // CSR [searches * ranks + 1]
@@ -373,7 +381,9 @@ struct Roots
 };
 cudaError_t launch_init_pass(Nodes nodes, Searches s, Roots r, u32* order, cudaStream_t st);
 
-/// The table rows of the searches of the roots (nodes [0, roots)): arity 1, the root's atoms; arity 2, every pair of them.
+/// The table rows of the searches of the roots (nodes [0, roots)): arity 1, the root's atoms; arity 2, every pair of
+/// them; LIW: in the tables of the ranks the root holds (its rank mask goes into node_masks), LIW(1) with their empty
+/// tuples.
 cudaError_t launch_table_init(Table t, Nodes nodes, u32 roots, cudaStream_t st);
 
 /// Every running search stops with `status` (a time budget).

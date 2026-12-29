@@ -107,7 +107,11 @@ struct DeviceHeuristic::Impl
     void configure_lm_cut();
     /// The launch of the kind's kernels over `rows`.
     [[nodiscard]] cudaError_t evaluate_rows(hk::Rows rows, hk::Out out, cudaStream_t s) const;
-    void run(const u64* rows, u64 stride, u32 words, u64 n, u32* out, cudaStream_t s);
+    void run(const u64* rows, u64 stride, u32 words, u64 n, u32* out, cudaStream_t s, u32* plans = nullptr);
+    [[nodiscard]] u32 plan_words() const noexcept
+    {
+        return o.kind == heuristics::Kind::FF || o.kind == heuristics::Kind::SetAdditive ? (view.GA + 31) / 32 : 0;
+    }
 };
 
 DeviceHeuristic::DeviceHeuristic(ContextPtr ctx, TaskPtr task, const DeviceHeuristicOptions& options) : m(std::make_unique<Impl>())
@@ -279,8 +283,11 @@ void DeviceHeuristic::Impl::configure_lm_cut()
 
 cudaError_t DeviceHeuristic::Impl::evaluate_rows(hk::Rows rows, hk::Out out, cudaStream_t s) const
 {
-    return launch.kind == hk::k_lm_cut ? hk::launch_lm_cut(lm_cut, rows, launch, out, s)
-                                       : hk::launch_evaluate(view, rows, launch, out, s);
+    if (launch.kind == hk::k_lm_cut)
+        return hk::launch_lm_cut(lm_cut, rows, launch, out, s);
+    hk::Relaxed r = view;
+    r.plan_actions = out.plans ? 1 : 0;
+    return hk::launch_evaluate(r, rows, launch, out, s);
 }
 
 void DeviceHeuristic::Impl::configure()
@@ -339,7 +346,7 @@ void DeviceHeuristic::Impl::configure()
     st.supporter_levels = (launch.kind == hk::k_ff || launch.kind == hk::k_set_additive) && !view.uniform_cost;
 }
 
-void DeviceHeuristic::Impl::run(const u64* rows, u64 stride, u32 words, u64 n, u32* out, cudaStream_t s)
+void DeviceHeuristic::Impl::run(const u64* rows, u64 stride, u32 words, u64 n, u32* out, cudaStream_t s, u32* plans)
 {
     if (n == 0)
         return;
@@ -356,6 +363,8 @@ void DeviceHeuristic::Impl::run(const u64* rows, u64 stride, u32 words, u64 n, u
         counters = DeviceBuffer(ctx, 16, s);
     check(cudaMemsetAsync(counters.data(), 0, 8, s), "cudaMemsetAsync");
     hk::Out ho{out, static_cast<u8*>(status.data()), static_cast<u32*>(counters.data())};
+    ho.plans = plans;
+    ho.plan_words = plan_words();
     check(evaluate_rows(hk::Rows{rows, stride, words, n}, ho, s), "hk::launch_evaluate");
     ++st.launches;
     st.evaluations += n;
@@ -422,7 +431,14 @@ void DeviceHeuristic::evaluate(const u64* rows, u64 stride, u32 words, u64 n, u3
     m->run(rows, stride, words, n, out, stream ? stream : m->ctx->stream());
 }
 
+u32 DeviceHeuristic::plan_words() const noexcept { return m->plan_words(); }
+
 void DeviceHeuristic::evaluate(const u64* rows, u64 stride, u32 words, u64 n, f64* out, cudaStream_t stream)
+{
+    evaluate(rows, stride, words, n, out, nullptr, stream);
+}
+
+void DeviceHeuristic::evaluate(const u64* rows, u64 stride, u32 words, u64 n, f64* out, u32* plans, cudaStream_t stream)
 {
     DeviceGuard guard(m->ctx->device());
     if (n && (!rows || !out || stride < words))
@@ -433,7 +449,7 @@ void DeviceHeuristic::evaluate(const u64* rows, u64 stride, u32 words, u64 n, f6
         m->out_u32 = DeviceBuffer(m->ctx, std::max<u64>(n, 1) * sizeof(u32), s);
         m->out_cap = std::max<u64>(n, 1);
     }
-    m->run(rows, stride, words, n, static_cast<u32*>(m->out_u32.data()), s);
+    m->run(rows, stride, words, n, static_cast<u32*>(m->out_u32.data()), s, plans);
     check(hk::launch_to_f64(static_cast<const u32*>(m->out_u32.data()), n, m->scale, out, s), "hk::launch_to_f64");
 }
 

@@ -662,7 +662,11 @@ __device__ u32 evaluate_one(const Relaxed& r, const u64* row, u32 words, const A
                     continue;
                 const u32 ga = r.op_ga[o];
                 if (tid % L == 0 && (KIND == k_ff ? test_and_set(a.gbits, ga) : !r.axiom[o]))
+                {
                     atomicAdd(&gs.hsum, static_cast<unsigned long long>(r.ga_cost[ga]));
+                    if (KIND == k_set_additive && r.plan_actions)
+                        test_and_set(a.gbits, ga);
+                }
                 for (u32 j = r.pre_begin[o] + tid % L; j < r.pre_begin[o + 1]; j += L)
                 {
                     const u32 q = r.pre[j];

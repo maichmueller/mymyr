@@ -39,7 +39,7 @@ target_sources(mymyr_cuda PRIVATE src/env.cpp)
 target_sources(mymyr_cuda PRIVATE src/masks.cpp)
 # batched grounded heuristics, device A* and GBFS (cuda/heuristics.hpp, cuda/astar.hpp, cuda/gbfs.hpp)
 target_sources(mymyr_cuda PRIVATE src/heuristics.cpp src/heuristic_tables.cpp src/row_heuristics.cpp src/astar.cpp
-                                  src/gbfs.cpp src/numeric_best_first.cpp)
+                                  src/anytime.cpp src/ehc.cpp src/gbfs.cpp src/numeric_best_first.cpp)
 # task tables on the device
 target_sources(mymyr_cuda PRIVATE src/device_table.cpp src/table_launch.cpp)
 # device state spaces, one task or the instances of a table in waves (cuda/state_space.hpp)

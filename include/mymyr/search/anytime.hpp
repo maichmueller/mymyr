@@ -45,6 +45,8 @@
 
 #include "mymyr/search/best_first.hpp"
 
+#include <chrono>
+#include <functional>
 #include <vector>
 
 namespace mymyr::search
@@ -85,4 +87,19 @@ struct AnytimeResult : BestFirstResult
 };
 
 [[nodiscard]] AnytimeResult anytime_astar(const Task& task, const AnytimeOptions& options = {});
+
+namespace detail
+{
+/// Throws std::invalid_argument for the options anytime_astar refuses.
+void check_anytime(const AnytimeOptions& options);
+
+/// The schedule of anytime_astar over a weighted A* (the CPU's searches, or cuda::astar): `iterate` runs one iteration
+/// with the options it is given (its weight, cost bound and what is left of the budgets). Fills r's iterations,
+/// solutions, plan, summed statistics, status and optimal; setup_seconds, stats.seconds and the heuristic's statistics
+/// are the caller's. `start` is the time the budget max_seconds runs from, `search_start` the one the solutions'
+/// seconds do; `admissible`: the heuristic is admissible for the search's goal.
+void run_anytime(const AnytimeOptions& options, bool admissible, std::chrono::steady_clock::time_point start,
+                 std::chrono::steady_clock::time_point search_start, AnytimeResult& r,
+                 const std::function<BestFirstResult(BestFirstOptions&)>& iterate);
+}  // namespace detail
 }  // namespace mymyr::search

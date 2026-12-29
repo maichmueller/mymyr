@@ -50,10 +50,45 @@ struct Regroup
     u32 searches;
 };
 
-/// Bytes of one search's novelty table of `arity` over rows of `words` atom words.
+/// The landmark coordinates of one search (a null graph: BOT only).
+novelty::LandmarkCoordinates landmark_coordinates(const Task& task, const search::LandmarkNovelty& lm)
+{
+    if (!lm.graph)
+        return {};
+    auto slots_of = [&](std::span<const CanonicalAtom> atoms)
+    {
+        std::vector<u32> slots;
+        for (CanonicalAtom a : atoms)
+            if (a < task.atoms().layout().fluent_count)
+                if (const u32 slot = task.atoms().slot_if_any(a); slot != AtomIndex::k_empty)
+                    slots.push_back(slot);
+        return slots;
+    };
+    std::vector<std::vector<u32>> disjunctive;
+    for (const auto& set : lm.graph->disjunctive())
+        disjunctive.push_back(slots_of(set));
+    return novelty::LandmarkCoordinates::make(slots_of(lm.graph->landmarks()), disjunctive, lm.disjunctive,
+                                              lm.all_private, slots_of(lm.unshared_atoms));
+}
+
+/// The size of a table that no budget holds (its bytes do not fit 64 bits).
+constexpr u64 k_table_too_large = ~u64{0};
+
+/// Bytes of one search's novelty table of `arity` over rows of `words` atom words (`ranks` > 0: LIW's, per landmark
+/// rank the atoms and the empty tuple at arity 1, an IW(2) pair table at arity 2).
 u64 table_bytes_per_search(u32 arity, u32 words, u32 ranks = 0)
 {
-    return arity ? 8 * (ranks ? u64{ranks} * (std::max(words, 1u) + 1) : miw::table_words(arity, std::max(words, 1u))) : 8;
+    if (!arity)
+        return 8;
+    const u32 w = std::max(words, 1u);
+    if (!ranks)
+        return 8 * miw::table_words(arity, w);
+    if (arity == 1)
+        return 8 * (u64{ranks} * (u64{w} + 1));
+    const u64 pairs = miw::table_words(2, w);
+    if (pairs >= (k_table_too_large / 16) / ranks)
+        return k_table_too_large;
+    return 8 * (u64{ranks} * pairs);
 }
 
 /// The refusal of a pass whose single novelty table exceeds table_bytes: the searches that reach the pass end there
@@ -78,15 +113,17 @@ std::string table_budget_refusal(u32 arity, u32 words, u64 per, u64 budget, u32 
            std::to_string(u64{64} * std::max(words, 1u)) + " atom slots" +
            (ranks ? " and " + std::to_string(ranks) + " landmark ranks" : std::string()) + ", and table_bytes is " +
            std::to_string(budget) +
-           (ranks || arity == 1 ? " (raise table_bytes=)" : " (raise table_bytes=, or lower max_width)");
+           (arity == 1 ? " (raise table_bytes=)" : " (raise table_bytes=, or lower max_width)");
 }
 
 u32 table_group(u32 arity, u32 words, u64 budget, u32 ranks = 0)
 {
     const u64 per = table_bytes_per_search(arity, words, ranks);
-    if (arity && per > budget)
+    if (arity && (per > budget || per == k_table_too_large))
         throw TableRefusal(table_budget_refusal(arity, words, per, budget, ranks));
-    return static_cast<u32>(std::clamp<u64>(budget / per, 1, u64{1} << 24));
+    // LIW(2) numbers the pair tables of a group (searches x ranks) in 32 bits
+    const u64 most = ranks && arity == 2 ? std::min<u64>(u64{1} << 24, (u64{k_none} - 1) / ranks) : u64{1} << 24;
+    return static_cast<u32>(std::clamp<u64>(budget / per, 1, std::max<u64>(most, 1)));
 }
 
 /// Searches per group: the tables of the widest pass up to max_width whose single table fits `budget`. Wider passes
@@ -94,7 +131,8 @@ u32 table_group(u32 arity, u32 words, u64 budget, u32 ranks = 0)
 u32 group_size(u32 max_width, u32 words, u64 budget, u32 ranks = 0)
 {
     u32 arity = max_width;
-    while (arity > 0 && table_bytes_per_search(arity, words, ranks) > budget)
+    auto unfit = [&](u64 per) { return per > budget || per == k_table_too_large; };
+    while (arity > 0 && unfit(table_bytes_per_search(arity, words, ranks)))
         --arity;
     return table_group(arity, words, budget, ranks);
 }
@@ -263,6 +301,11 @@ std::vector<Action> MultiIwBatch::plan(u32 i, const Task& task) const
 
 u64 novelty_table_bytes(u32 arity, u32 words, u32 ranks) { return table_bytes_per_search(arity, words, ranks); }
 
+u32 liw_ranks(const Task& task, const search::LandmarkNovelty& landmarks)
+{
+    return landmark_coordinates(task, landmarks).num_ranks();
+}
+
 search::IwResult MultiIwBatch::result(u32 i, const Task& task, const State& start, bool costs) const
 {
     search::IwResult r;
@@ -305,10 +348,8 @@ std::string multi_iw_unsupported(const Task& task, const MultiIwOptions& o)
         return why;
     if (o.budget.max_bytes != std::numeric_limits<u64>::max())
         return "a memory budget (max_bytes)";
-    if (o.landmarks && task.numeric_slots())
-        return "LIW does not support tasks with numeric fluents";
-    if (o.landmarks && o.max_width > 1)
-        return "LIW arity " + std::to_string(o.max_width) + " (the device runs LIW(1); use CPU search.liw for LIW(2))";
+    if (o.landmarks && o.max_width > 2)
+        return "LIW arity " + std::to_string(o.max_width) + " (the device runs LIW(1) and LIW(2); use CPU search.liw)";
     if (o.max_width > 2)
         return "IW arity " + std::to_string(o.max_width) + " (the device runs arities 0, 1 and 2)";
     return {};
@@ -333,6 +374,11 @@ struct DeviceMultiIw::Impl
     u64 row_cap = 0;
     // capacity estimates per chunk row: the largest ratio seen, with a margin; a chunk over them is redone
     double est_cand = 0, est_ucand = 0, est_emit = 0;
+    // LIW(2)'s unseen tuples per row are orders above LIW(1)'s: its passes keep their own estimate and row cap, which
+    // run_group swaps in for them
+    double pair_est_emit = 0;
+    u64 pair_row_cap = 0;
+    bool pair_landmarks = false;  // the pass is LIW(2)
     // distinct rows per chunk row over the chunks of k_ratio_rows rows or more, and the most distinct rows of a
     // chunk (dedup; none before the first chunk: the generator is sized for every gathered row)
     double est_distinct = 0;
@@ -430,6 +476,33 @@ struct DeviceMultiIw::Impl
         }
         return t;
     }
+
+    /// The scope of a LIW(2) pass (`on`): pair_landmarks is set and LIW(2)'s estimates are swapped in. Both end with
+    /// the pass, so what follows it (the reached atoms of a rollout) leaves LIW(1)'s estimates alone.
+    struct PairPass
+    {
+        PairPass(Impl& i, bool o) : impl(i), on(o)
+        {
+            impl.pair_landmarks = on;
+            swap();
+        }
+        ~PairPass()
+        {
+            impl.pair_landmarks = false;
+            swap();
+        }
+        PairPass(const PairPass&) = delete;
+        PairPass& operator=(const PairPass&) = delete;
+        void swap() const
+        {
+            if (!on)
+                return;
+            std::swap(impl.est_emit, impl.pair_est_emit);
+            std::swap(impl.row_cap, impl.pair_row_cap);
+        }
+        Impl& impl;
+        bool on;
+    };
 
     void setup();
     void alloc_searches(u32 count);
@@ -594,11 +667,16 @@ struct DeviceMultiIw::Impl
     {
         const double cand = static_cast<double>(W) * 8 + 4.0 * L + 40, ucand = static_cast<double>(W) * 8 + 4.0 * L + 8;
         const double per = (lifted::wide_row(W) ? static_cast<double>(W) * 8 : 0) + est_cand * cand +
-                           (o.dedup_parents ? est_ucand * ucand : 0) + (emits ? est_emit * (lifted::wide_row(RW) ? 96 : 4 + 4 * 12) : 0);
+                           (o.dedup_parents ? est_ucand * ucand : 0) +
+                           (emits ? est_emit * (lifted::wide_row(RW) || pair_landmarks ? 96 : 4 + 4 * 12) : 0);
         return std::max<u64>(1, static_cast<u64>(static_cast<double>(o.chunk_bytes) / std::max(per, 1.0)));
     }
     /// After a chunk (aborted or not): the estimates from its counts (those of the stages before an abort are exact).
     void learn(const u32* ctl_h, u64 rows);
+    /// The unseen tuples per row of a chunk: the estimate is the most seen. LIW(2)'s falls back: a rank new to a path
+    /// brings all pairs of its states at once, orders above what follows, and every chunk allocates and sorts for the
+    /// estimate (a chunk past it runs again).
+    void learn_emission(double per_row) { est_emit = std::max(pair_landmarks ? est_emit / 2 : est_emit, per_row); }
     /// After an aborted chunk: lazy interning when atoms without a slot were met; true when the rows were widened.
     bool recover(const u32* ctl_h, u32 arity);
     /// Plans and goal rows of the searches solved in the last pass; returns their total steps.
@@ -666,7 +744,8 @@ void DeviceMultiIw::Impl::setup()
     const u64 per = std::max<u64>(8, (gen->view_words() + dw) * 8);
     chunk_cap = o.view_bytes ? std::max<u64>(1, o.view_bytes / per) : std::max<u64>(lifted::wide_row(task->words()) ? 1u : 8192u, std::max<u64>(static_cast<u64>(l2) / 2, 1) / per);
     row_cap = chunk_cap;
-    est_cand = est_ucand = est_emit = std::max(o.capacity_per_row, 0.0);
+    est_cand = est_ucand = est_emit = pair_est_emit = std::max(o.capacity_per_row, 0.0);
+    pair_row_cap = chunk_cap;
     blk_dev.ensure(ctx, k_blk_device / sizeof(u64) + 1, s);
 }
 
@@ -815,7 +894,13 @@ void DeviceMultiIw::Impl::grow_table(u32 arity)
     fit_table_room(arity, per * sizeof(u64));
     DevArray<u64> t;
     t.ensure(ctx, u64{B} * per, s, 0, o.landmarks.has_value() || lifted::wide_row(tw));
-    if (o.landmarks)
+    if (o.landmarks && arity == 2)
+    {
+        // the pair tables of every search and rank
+        const u32 tables = B * landmark_ranks;
+        check(miw::launch_table_relayout(table.data(), t.data(), 2, tables, RW, tw, s), "launch_table_relayout");
+    }
+    else if (o.landmarks)
     {
         check(cudaMemsetAsync(t.data(), 0, u64{B} * per * sizeof(u64), s), "cudaMemsetAsync");
         const u64 rows = u64{B} * landmark_ranks;
@@ -911,24 +996,9 @@ MultiIwBatch DeviceMultiIw::Impl::run(DeviceStarts starts, std::span<const searc
         const auto& graphs = *o.landmarks;
         if (graphs.size() != 1 && graphs.size() != n)
             throw std::invalid_argument("mymyr: device LIW: landmarks must contain one graph or one per search");
-        auto slots_of = [&](std::span<const CanonicalAtom> atoms)
-        {
-            std::vector<u32> slots;
-            for (CanonicalAtom a : atoms)
-                if (a < task->atoms().layout().fluent_count)
-                    if (const u32 slot = task->atoms().slot_if_any(a); slot != AtomIndex::k_empty)
-                        slots.push_back(slot);
-            return slots;
-        };
         for (const auto& lm : graphs)
         {
-            std::vector<std::vector<u32>> disjunctive;
-            if (lm.graph)
-                for (const auto& set : lm.graph->disjunctive())
-                    disjunctive.push_back(slots_of(set));
-            coordinates.push_back(lm.graph ? novelty::LandmarkCoordinates::make(slots_of(lm.graph->landmarks()), disjunctive,
-                                        lm.disjunctive, lm.all_private, slots_of(lm.unshared_atoms))
-                                          : novelty::LandmarkCoordinates());
+            coordinates.push_back(landmark_coordinates(*task, lm));
             landmark_ranks = std::max(landmark_ranks, coordinates.back().num_ranks());
         }
         mask_words = bits::words_for(landmark_ranks);
@@ -1206,25 +1276,8 @@ void DeviceMultiIw::Impl::run_group(DeviceStarts starts, u32 g0, u32 count, std:
             sv.reached = reached.ensure(ctx, u64{count} * W, s);
             sv.reached_words = W - task->numeric_slots();
         }
-        if (o.landmarks && k >= 1)
-        {
-            // the group's tables take its largest rank count: a search whose own table exceeds table_bytes is
-            // refused alone, before the others size their tables
-            const u32 words = std::max<u32>(1, task->words());
-            std::vector<u32> fits;
-            for (u32 id : pending)
-            {
-                const u32 ranks = coordinates[coordinates.size() == 1 ? 0 : g0 + id].num_ranks();
-                const u64 per = table_bytes_per_search(k, words, ranks);
-                if (per <= o.table_bytes)
-                    fits.push_back(id);
-                else
-                    refuse(std::span<const u32>(&id, 1), k, table_budget_refusal(k, words, per, o.table_bytes, ranks));
-            }
-            pending.swap(fits);
-            if (pending.empty())
-                break;
-        }
+        // the budgets first, as search.liw: a search whose earlier passes used them up does not reach this pass,
+        // whether or not it would mark pairs or its table would fit
         {
             std::vector<u32> running;
             for (u32 id : pending)
@@ -1247,11 +1300,51 @@ void DeviceMultiIw::Impl::run_group(DeviceStarts starts, u32 g0, u32 count, std:
             pending.swap(running);
             if (pending.empty())
                 break;
+            // (indexed by search: the filters below only drop entries of pending)
             to_device(sv.max_expanded, pass_expanded.data(), count, s);
             to_device(sv.max_states, pass_states.data(), count, s);
         }
+        if (o.landmarks && k == 2)
+        {
+            // as search.liw: LIW(2)'s root marks pairs of atoms, so a start without atoms does not enter the pass
+            const u32 atom_words = starts.words - task->numeric_slots();
+            std::vector<u64> rows(u64{starts.rows - 1} * starts.stride + starts.words);
+            to_host(rows.data(), starts.data, rows.size(), s);
+            std::vector<u32> with_atoms;
+            for (u32 id : pending)
+                if (bits::any(rows.data() + u64{id} * starts.stride, atom_words))
+                    with_atoms.push_back(id);
+                else
+                {
+                    search::IwPassStatistics p;
+                    p.width = k;
+                    p.status = search::SearchStatus::Exhausted;
+                    push(g0 + id, p);
+                }
+            pending.swap(with_atoms);
+        }
+        if (o.landmarks && k >= 1)
+        {
+            // the group's tables take its largest rank count: a search whose own table exceeds table_bytes is
+            // refused alone, before the others size their tables
+            const u32 words = std::max<u32>(1, task->words());
+            std::vector<u32> fits;
+            for (u32 id : pending)
+            {
+                const u32 ranks = coordinates[coordinates.size() == 1 ? 0 : g0 + id].num_ranks();
+                const u64 per = table_bytes_per_search(k, words, ranks);
+                if (per <= o.table_bytes)
+                    fits.push_back(id);
+                else
+                    refuse(std::span<const u32>(&id, 1), k, table_budget_refusal(k, words, per, o.table_bytes, ranks));
+            }
+            pending.swap(fits);
+            if (pending.empty())
+                break;
+        }
         try
         {
+            const PairPass pair_pass(*this, o.landmarks && k == 2);
             run_pass(starts, k, rule, pending, k == first);
         }
         catch (const TableRefusal& e)
@@ -1405,7 +1498,7 @@ void DeviceMultiIw::Impl::learn(const u32* hc, u64 rows)
     if (rows >= miw::k_ratio_rows)
         est_distinct = std::max(est_distinct, 1.25 * hc[miw::k_ctl_distinct] / r);
     if ((ab & ~u32{miw::k_abort_emit | miw::k_abort_space}) == 0)  // the emission ran
-        est_emit = std::max(est_emit, 1.25 * hc[miw::k_ctl_emit] / r);
+        learn_emission(1.25 * hc[miw::k_ctl_emit] / r);
 }
 
 u64 DeviceMultiIw::Impl::row_candidate_bytes() const
@@ -2159,7 +2252,7 @@ bool DeviceMultiIw::Impl::device_loop(u32 arity, Pos& p, bool& done)
     est_cand = std::max(est_cand, 1.25 * l.cand_rows);
     est_distinct = std::max(est_distinct, 1.25 * l.distinct_rows);
     most_distinct = std::max<u64>(most_distinct, l.max_distinct);
-    est_emit = std::max(est_emit, 1.25 * l.emit);
+    learn_emission(1.25 * l.emit);
     if (l.layers)
         layer_running = l.running;
     // where it stopped: the step it would run next (an aborted chunk's own)
@@ -2211,7 +2304,17 @@ bool DeviceMultiIw::Impl::chunk(u32 arity, u32 rule, u32 layer, u32 pb, u32& row
             throw;
         discard_last_error();
         if (P == 1)
+        {
+            // LIW(2): a state's successors can hold far more tuples than the candidates take bytes
+            const u64 tuples = arity >= 1 && o.exact ? quantize(cap_for(est_emit, 1)) * 96 : 0;
+            if (pair_landmarks && tuples > row_candidate_bytes())
+            {
+                const std::string bytes = std::to_string(tuples) + " bytes";
+                const std::string what = "the novelty tuples of a chunk of one state (" + bytes + ")";
+                refuse_memory(*ctx, "device LIW(2)", what, held(), "Raise the Context's max_bytes, or use the CPU search.");
+            }
             refuse_room(0);
+        }
         rows = P / 2;
         row_cap = rows;
         ++st.splits;

@@ -8,7 +8,8 @@
 //     plan); device A* (h_max, blind) finds the CPU's optimal cost with a valid plan on every suite task the CPU A*
 //     solves within the budget ("ASTAR" lines: expansions of both), device GBFS (h_FF, h_add) valid plans
 //     ("GBFS"); results do not depend on the chunking, the heuristic's launch configuration or the run; budgets,
-//     start states and refusals;
+//     start states and refusals; on Linux, a failed pool allocation; cancellation of the anytime search and of
+//     enforced hill-climbing;
 //   - with the PDDL front end: heuristics and device A* on PDDL tasks with real action costs.
 // MYMYR_TEST_SANITIZER=1 shrinks the tests for compute-sanitizer.
 // MYMYR_TEST_FULL_SUITE=1 runs the larger samples and search budgets.
@@ -17,7 +18,9 @@
 #include "../cpp/support/suite.hpp"
 #include "../cpp/support/heuristic_task.hpp"
 #include "../cpp/support/wide_costs.hpp"
+#include "mymyr/cuda/anytime.hpp"
 #include "mymyr/cuda/astar.hpp"
+#include "mymyr/cuda/ehc.hpp"
 #include "mymyr/cuda/gbfs.hpp"
 #include "mymyr/cuda/heuristics.hpp"
 #include "mymyr/cuda/runtime.hpp"
@@ -35,17 +38,62 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 using namespace mymyr;
 using namespace mymyr::test;
+
+#if defined(__linux__)
+namespace
+{
+/// Fails the last allocation of one growth of a wide-key open list's run list, and its retry. A growth is eight
+/// allocations in a row: keys, begins and counts, those of the merge, and the two sub-key arrays.
+struct RunListFault
+{
+    int growth = -1;  // the growths still to let through (-1: none fails)
+    bool fired = false;
+    size_t retry = 0;  // the size of the allocation that failed and is tried again
+    size_t last[8] = {};
+
+    bool fails(size_t bytes)
+    {
+        if (retry != 0 && bytes == retry)
+        {
+            retry = 0;
+            return true;
+        }
+        std::copy(last + 1, last + 8, last);
+        last[7] = bytes;
+        const size_t n = bytes / 4;
+        const size_t pattern[8] = {8 * n, 8 * n, 4 * n, 8 * n, 8 * n, 4 * n, 4 * n, 4 * n};
+        if (growth < 0 || n == 0 || !std::equal(last, last + 8, pattern) || growth-- != 0)
+            return false;
+        fired = true;
+        retry = bytes;
+        return true;
+    }
+} run_list_fault;
+}  // namespace
+
+extern "C" cudaError_t __real_cudaMallocFromPoolAsync(void** p, size_t bytes, cudaMemPool_t pool, cudaStream_t s);
+extern "C" cudaError_t __wrap_cudaMallocFromPoolAsync(void** p, size_t bytes, cudaMemPool_t pool, cudaStream_t s);
+extern "C" cudaError_t __wrap_cudaMallocFromPoolAsync(void** p, size_t bytes, cudaMemPool_t pool, cudaStream_t s)
+{
+    return run_list_fault.fails(bytes) ? cudaErrorMemoryAllocation
+                                       : __real_cudaMallocFromPoolAsync(p, bytes, pool, s);
+}
+#endif
 
 namespace
 {
@@ -702,6 +750,40 @@ TEST(CudaBestFirst, DoesNotDependOnTheChunkingOrTheRun)
     }
 }
 
+#if defined(__linux__)
+// After one allocation of the run list failed, the search runs on as before (or refuses with the bytes it needs).
+TEST(CudaBestFirst, ARunListThatCannotGrowLeavesTheSearchAsItWas)
+{
+    SKIP_WITHOUT_GPU();
+    const TaskPtr task = Task::from_text_file(task_path("freecell__p02"));
+    cuda::DeviceBestFirstOptions o = device_search(heuristics::Kind::Blind, 2, 60000);
+    o.search.weight = 1.37;  // wide keys: the run list has sub-keys
+    const search::BestFirstResult want = cuda::astar(context(), task, o).result;
+    u32 ran_on_the_host = 0;
+    for (int growth = 0; growth < 32; ++growth)
+    {
+        const cuda::ContextPtr ctx = context();
+        run_list_fault = RunListFault{};
+        run_list_fault.growth = growth;
+        try
+        {
+            const cuda::DeviceBestFirstResult d = cuda::astar(ctx, task, o);
+            expect_same_search(d.result, want, true, "after growth " + std::to_string(growth) + " failed");
+            ran_on_the_host += run_list_fault.fired && d.device.host_rounds > 0;
+        }
+        catch (const std::length_error& e)
+        {
+            EXPECT_TRUE(run_list_fault.fired) << e.what();
+            EXPECT_NE(std::string(e.what()).find("max_bytes"), std::string::npos) << e.what();
+        }
+        if (!run_list_fault.fired)
+            break;
+    }
+    run_list_fault = RunListFault{};
+    EXPECT_GT(ran_on_the_host, 0u) << "no failed growth left a step to the host";
+}
+#endif
+
 TEST(CudaBestFirst, BudgetsStartsAndRefusals)
 {
     SKIP_WITHOUT_GPU();
@@ -781,19 +863,21 @@ TEST(CudaBestFirst, BudgetsStartsAndRefusals)
     o = device_search(heuristics::Kind::Max, 10);
     o.search.heuristic.budget.max_operators = 10;
     EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
-    // weighted A* and a cost bound are CPU searches
-    for (const bool greedy : {false, true})
-    {
-        auto run = [&](const cuda::DeviceBestFirstOptions& x) { return greedy ? cuda::gbfs(ctx, task, x) : cuda::astar(ctx, task, x); };
-        o = device_search(heuristics::Kind::Max, 10);
-        o.search.weight = 2;
-        EXPECT_NE(cuda::best_first_unsupported(*task, o).find("weighted A*"), std::string::npos);
-        EXPECT_THROW((void)run(o), std::invalid_argument);
-        o = device_search(heuristics::Kind::Max, 10);
-        o.search.cost_bound = 100;
-        EXPECT_NE(cuda::best_first_unsupported(*task, o).find("cost bound"), std::string::npos);
-        EXPECT_THROW((void)run(o), std::invalid_argument);
-    }
+    // a weight and a cost bound are A*'s, as on the CPU
+    o = device_search(heuristics::Kind::Max, 10);
+    o.search.weight = 2;
+    EXPECT_TRUE(cuda::best_first_unsupported(*task, o).empty());
+    EXPECT_NO_THROW((void)cuda::astar(ctx, task, o));
+    EXPECT_THROW((void)cuda::gbfs(ctx, task, o), std::invalid_argument);
+    o.search.weight = 0.5;
+    EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
+    o = device_search(heuristics::Kind::Max, 10);
+    o.search.cost_bound = 100;
+    EXPECT_TRUE(cuda::best_first_unsupported(*task, o).empty());
+    EXPECT_NO_THROW((void)cuda::astar(ctx, task, o));
+    EXPECT_THROW((void)cuda::gbfs(ctx, task, o), std::invalid_argument);
+    o.search.cost_bound = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
 }
 #if defined(MYMYR_DEVICE_HEURISTICS_FRONTEND)
 // ------------------------------------------------------------------------------------------------ PDDL tasks
@@ -1425,6 +1509,104 @@ TEST(DeviceHeuristicsPddl, UndefinedMetricIsAnError)
     catch (const std::domain_error& e)
     {
         EXPECT_NE(std::string(e.what()).find("is undefined in a reached state"), std::string::npos) << e.what();
+    }
+}
+
+namespace
+{
+/// An unsolvable task with 3 * 2^21 reachable states that h_FF takes for solvable: p and q each use up the key. The
+/// preferred operators lead straight into the two dead ends; the switches span the rest of the space.
+TaskPtr trap_task()
+{
+    std::string objects, init = "(key)";
+    for (int i = 0; i < 21; ++i)
+    {
+        const std::string x = "o" + std::to_string(i);
+        objects += ' ' + x;
+        init += " (off " + x + ')';
+    }
+    const auto d = frontend::Domain::from_string(R"((define (domain trap) (:requirements :strips)
+ (:predicates (key) (p) (q) (on ?x) (off ?x))
+ (:action p :parameters () :precondition (key) :effect (and (p) (not (key))))
+ (:action q :parameters () :precondition (key) :effect (and (q) (not (key))))
+ (:action set :parameters (?x) :precondition (off ?x) :effect (and (on ?x) (not (off ?x))))
+ (:action unset :parameters (?x) :precondition (on ?x) :effect (and (off ?x) (not (on ?x))))))",
+                                                 "d.pddl");
+    return Task::create(*d->instantiate_string("(define (problem p) (:domain trap) (:objects" + objects +
+                                                   ") (:init " + init + ") (:goal (and (p) (q))))",
+                                               "p.pddl"));
+}
+
+/// Requests `token` after a moment, from another thread, until the returned thread is joined.
+std::jthread cancel_soon(const search::CancelToken& token)
+{
+    return std::jthread(
+        [token]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            token.request();
+        });
+}
+}  // namespace
+
+TEST(DeviceHeuristicsPddl, AnytimeSearchIsCancelled)
+{
+    SKIP_WITHOUT_GPU();
+    const cuda::ContextPtr ctx = context();
+    const TaskPtr task = trap_task();
+    for (const bool before : {true, false})
+    {
+        SCOPED_TRACE(before ? "requested before the call" : "requested during the search");
+        cuda::DeviceAnytimeOptions o;
+        o.search.heuristic.kind = heuristics::Kind::Blind;
+        o.batch = 1000;
+        std::jthread canceller;
+        if (before)
+            o.search.control.cancel.request();
+        else
+            canceller = cancel_soon(o.search.control.cancel);
+        const cuda::DeviceAnytimeResult r = cuda::anytime_astar(ctx, task, o);
+        EXPECT_EQ(r.result.status, search::SearchStatus::Cancelled) << status_name(r.result.status);
+        ASSERT_EQ(r.result.iterations.size(), 1u);
+        EXPECT_EQ(r.result.iterations[0].status, search::SearchStatus::Cancelled);
+        EXPECT_EQ(r.result.stats.expanded > 0, !before);
+    }
+}
+
+TEST(DeviceHeuristicsPddl, EnforcedHillClimbingIsCancelled)
+{
+    SKIP_WITHOUT_GPU();
+    const cuda::ContextPtr ctx = context();
+    const TaskPtr task = trap_task();
+    struct Case
+    {
+        const char* what;
+        heuristics::Kind kind;
+        search::EhcOptions::Helpful helpful;
+        bool before, fallback;
+    };
+    using Helpful = search::EhcOptions::Helpful;
+    const Case cases[] = {
+        {"requested before the call", heuristics::Kind::FF, Helpful::Only, true, false},
+        {"requested during a lookahead", heuristics::Kind::Blind, Helpful::Auto, false, false},
+        // (the helpful lookahead fails within a few states)
+        {"requested during the fallback", heuristics::Kind::FF, Helpful::Only, false, true},
+    };
+    for (const Case& c : cases)
+    {
+        SCOPED_TRACE(c.what);
+        cuda::DeviceEhcOptions o;
+        o.search.heuristic.kind = c.kind;
+        o.search.helpful_actions = c.helpful;
+        std::jthread canceller;
+        if (c.before)
+            o.search.control.cancel.request();
+        else
+            canceller = cancel_soon(o.search.control.cancel);
+        const cuda::DeviceEhcResult r = cuda::ehc(ctx, task, o);
+        EXPECT_EQ(r.result.status, search::SearchStatus::Cancelled) << status_name(r.result.status);
+        EXPECT_EQ(r.result.ehc.fallback, c.fallback);
+        EXPECT_EQ(r.result.stats.expanded > 0, !c.before);
     }
 }
 #endif

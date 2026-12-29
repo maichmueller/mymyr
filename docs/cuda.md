@@ -184,8 +184,9 @@ that knows the toolkit's PTX version (newer than the minimum for SASS), so build
 run on and keep PTX only as the forward-compatible fallback for GPUs newer than the build
 ([Which GPUs a build runs on](#which-gpus-a-build-runs-on)).
 
-Device operations include task upload and smoke kernels, BrFS, multi-IW, LIW(1) and rollouts; batched grounded
-h-max, h-add, h-FF, h² and set-additive; A* and GBFS; state-space generation; and the device path for
+Device operations include task upload and smoke kernels, BrFS, multi-IW, LIW and rollouts; batched grounded
+h-max, h-add, h-FF, h² and set-additive; A*, weighted A*, GBFS, the anytime search and enforced hill-climbing;
+state-space generation; and the device path for
 `mymyr.rl.expand`. Device arrays can exchange data with JAX and torch through DLPack. `mymyr.cuda.Context` owns a stream-ordered memory pool; set `max_bytes=` to
 cap it. Arrays and device tasks keep their context alive.
 
@@ -220,7 +221,7 @@ Warm on the capture stream before capture. `cuda::launch_her_relabel_lifted` use
 outputs without allocation or synchronization; the torch op has fixed output shapes for compilation. See
 [the lifted hindsight examples](rl.md#lifted-hindsight-relabelling).
 
-CUDA upload, expansion, BrFS, multi-IW, rollouts, state spaces, RL environments and A*/GBFS support numeric fluent
+CUDA upload, expansion, BrFS, multi-IW, LIW, rollouts, state spaces, RL environments and A*/GBFS support numeric fluent
 values, preconditions, effects, goals and metric costs. Public state rows preserve CPU I32/F64 encoding; internal
 numeric rows hold one canonical double per fluent slot. An expansion (`rl.expand` of device rows, and the searches,
 lookaheads and observations built on it) takes a table of several numeric instances in one batch, mixed widths
@@ -235,9 +236,7 @@ searches support fractional and state-dependent action costs. Cost-only classica
 state-independent costs. Numeric A*/GBFS use
 a host double-priority heap for CPU eager ordering, with device successor, cost and heuristic evaluation: a step expands
 up to `batch` (at most 64) of the next open nodes together, and the plan, states and counts are the CPU search's whatever
-the batch. Weighted A*
-(`BestFirstOptions::weight` other than 1), a cost bound, enforced hill-climbing and the anytime search run on the CPU
-only: the device searches refuse a weight or a bound with `std::invalid_argument`.
+the batch. The [device searches](#device-searches) below take weights and cost bounds.
 
 Multi-IW, batched IW(1) and rollouts accept `(positive_slots, negative_slots)` tuples or `GroundCondition` goals with
 fluent and derived literals and numeric constraints. Multi-IW/batched IW lists select one conjunction per start;
@@ -258,17 +257,27 @@ CPU queue is therefore a different search from a device search with a finite nex
 `max_seconds` limits depend on elapsed wall time and do not guarantee equal trees or counts between backends or launch
 configurations.
 
-`cuda.liw(task_or_table, starts, landmarks=graph, ...)` runs the width-0 pass and then LIW(1) from every start:
-search i has the status, plan, goal state and per-pass counts of `search.liw(task, start=starts[i], max_width=1, ...)`
-whatever the group and chunk sizes. `landmarks` is one `search.FactLandmarkGraph` shared by every search or a sequence
-with one graph per start (`None`: every state has the BOT coordinate); `disjunctive`, `all_private` and
-`unshared_atoms` group the landmarks into ranks as in `search.liw`. Over a TaskTable, `task_ids` selects each search's
-instance. `cuda.rollouts(..., landmarks=...)` runs randomized LIW(1) with one graph for every seed or one per seed;
-rollout k equals `search.liw(..., max_width=1, layer_order="randomized", seed=k)`. LIW(2) and tasks with numeric
-fluents run on the host (`search.liw`). A search's novelty table holds, per landmark rank (BOT included), one bit per
-atom slot and one word for the empty tuple. Groups shrink to `table_bytes` as for IW; a search whose table cannot
-fit ends with status `FAILED` at the LIW(1) pass, and the batch's `message` names the option to raise. When no
-search's table fits `table_bytes`, the call raises `ValueError` (with `unfit_tables="fail"`, every search fails there).
+`cuda.liw(task_or_table, starts, landmarks=graph, ...)` runs the width-0 pass, then LIW(1) and, with `max_width=2`,
+LIW(2) from every start (the default is `max_width=1`): search i has the status, plan, goal state and per-pass counts
+of `search.liw(task, start=starts[i], max_width=max_width, ...)` whatever the group and chunk sizes. `landmarks` is one
+`search.FactLandmarkGraph` shared by every search or a sequence with one graph per start (`None`: every state has the
+BOT coordinate); `disjunctive`, `all_private` and `unshared_atoms` group the landmarks into ranks as in `search.liw`.
+Over a TaskTable or TaskSuite, `task_ids` selects each search's instance (a shared graph belongs to one instance, so
+several instances take one graph per start, or `None`). `cuda.rollouts(..., landmarks=...)` runs randomized LIW with
+one graph for every seed or one per seed; rollout k equals
+`search.liw(..., max_width=max_width, layer_order="randomized", seed=k)`. Numeric tasks run as in `multi_iw`: novelty
+counts the atoms only.
+
+A search's novelty table holds, per landmark rank (BOT included), one bit per atom slot and one word for the empty
+tuple at width 1, and at width 2 one bit per pair of atom slots, laid out as `multi_iw`'s IW(2) table: about
+`ranks * slots * slots / 8` bytes for tasks of up to 4096 atom slots and half of that for wider ones. Groups shrink to
+`table_bytes` as for IW; a search whose table cannot fit ends with status `FAILED` at that pass, and the batch's
+`message` names the option to raise. When no search's width-1 table fits `table_bytes`, the call raises `ValueError`
+(with `unfit_tables="fail"`, every search fails there).
+
+At width 2 a successor that reaches a landmark new to its path marks every pair of its atoms, on one device
+thread. Where states hold thousands of atoms and paths often gain landmarks, the host's `search.liw` is much
+faster.
 
 ```python skip-if-no-cuda
 from pathlib import Path
@@ -284,6 +293,8 @@ reference = search.liw(liw_task, landmarks=graph, max_width=1, max_states=100)
 assert batch.status[0] == reference.status
 assert batch.plan(0) == reference.plan
 assert batch.expanded[0] == sum(p.expanded for p in reference.passes)
+wider = cuda.liw(liw_task, starts, landmarks=graph, max_width=2, max_states=2000)
+assert wider.plan(1) == search.liw(liw_task, landmarks=graph, max_width=2, max_states=2000).plan
 ```
 
 Environments over numeric tables take the fast path as classical ones do: a step counts the applicable actions,
@@ -299,7 +310,7 @@ Environments with `costs=True` stay on the path of their tables. Costs that depe
 fluents and conditional effects: the step over a numeric table computes them on the device, and the general path copies
 the rows to the host, which evaluates them.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
-up to 32 words), numeric ones of up to 512. Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows
+up to 32 words), numeric ones of up to 512. Classical BrFS, IW, LIW, rollouts, A*/GBFS and state spaces accept rows
 of any width that fits memory. Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks;
 successors are built one chunk at a time. Numeric kernels hold whole rows and take states of at most 64 words; a numeric
 search raises `ValueError` when its states reach more (also when a lazy task's rows grow there during the search).
@@ -424,6 +435,61 @@ for action in result.plan:
     state = task.apply(state, action)
 assert task.is_goal(state)
 ctx.synchronize()
+```
+
+## Device searches
+
+`cuda.astar`, `cuda.gbfs`, `cuda.anytime_astar` and `cuda.ehc` take the task's goal, a start state, budgets
+(`max_states`, `max_expanded`, `max_depth`, `max_seconds`; in C++ also cancellation), unit and integral
+state-independent action costs, numeric tasks, conditional effects and axioms. Other goals, blocked states, observers,
+a heuristic written by the caller and a memory budget (`max_bytes`) are searches of `mymyr.search`; the device searches
+refuse them with a `ValueError` that names what they do not support.
+
+**Weighted A* and cost bounds.** `cuda.astar(task, weight=w)` orders the open nodes as `mymyr.search.astar` does: by
+f = g + w·h, then lower h, goal states first, then first in, first out. With `reopen=True` (the default) and an
+admissible heuristic the plan costs at most w times the optimum with every batch, and at `batch=1` the search is the
+CPU's, node for node. Integer weights up to 65536 keep the integer buckets of A*; other weights sort by the double
+value of f, which costs a little more per step. `cost_bound=c` has the CPU's meaning: plans cost less than `c`, and
+`EXHAUSTED` means that the search space holds none. One statistic can be lower than the CPU's: when one expansion
+reaches a state several times, each time more cheaply and still beyond the bound, `stats.pruned` of the CPU counts
+each time and the device counts the state once (numeric tasks count as the CPU).
+
+**Anytime search.** `cuda.anytime_astar` runs the schedule of
+[`search.anytime_astar`](search.md#anytime-search): weighted A* from the start state with the weights of `weights`,
+each iteration bounded by the best plan so far. The budgets cover the whole search, `solutions`, `iterations` and
+`optimal` are reported as on the CPU, and `counters` sums the iterations' device counters. The heuristic is grounded
+once, and the iterations reuse the device memory of the ones before. `lazy=True` is refused: the device evaluates the
+new states of a batch at once.
+
+A state metric that is undefined in a reached state ends `cuda.anytime_astar` and `cuda.ehc` with status `FAILED` and a
+`message`, as on the CPU; `cuda.astar` and `cuda.gbfs` raise a `ValueError`.
+
+**Enforced hill-climbing.** `cuda.ehc` is [`search.ehc`](search.md#enforced-hill-climbing) with its lookaheads expanded
+and evaluated in batches of up to `batch` states (fewer at the start of a lookahead, doubling). It takes the states of
+the lookahead in the CPU's order, commits to the first better one and expands only those before it, so the committed
+states, the plan, `ehc`, `stats`, `evaluations` and `dead_ends` of hill-climbing are the CPU search's whatever the
+batch: they count what the search did, while `counters` says what the device evaluated and expanded ahead.
+`helpful_actions` and `fallback` are the CPU's. With `"ff"` and `"set_additive"` the preferred operators are the actions
+of the device heuristic's relaxed plan, with the CPU's tie-breaking, so they are the CPU heuristic's; a state outside
+the grounding (possible only for a `start` that the initial state does not reach) is evaluated on the CPU and has none.
+The fallback is `cuda.gbfs` with the same batch and what is left of the budgets; it needs non-negative action costs, and
+its counts are those of the device search.
+
+```python skip-if-no-cuda
+from pathlib import Path
+
+import mymyr
+from mymyr import cuda, search
+
+data = Path("tests/data/pddl/gripper")
+task = mymyr.Task.from_pddl(data / "domain.pddl", data / "p01.pddl")
+weighted = cuda.astar(task, heuristic="ff", weight=2.5, batch=64)
+anytime = cuda.anytime_astar(task, heuristic="ff", max_seconds=10, batch=64)
+climbed = cuda.ehc(task, batch=64)
+assert weighted.solved and anytime.solved and anytime.cost <= weighted.cost
+reference = search.ehc(task)
+assert [str(a) for a in climbed.plan] == [str(a) for a in reference.plan]
+assert climbed.ehc.lookaheads == reference.ehc.lookaheads and climbed.evaluations == reference.evaluations
 ```
 
 ## Host waits

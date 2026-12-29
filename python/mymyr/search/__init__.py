@@ -108,7 +108,8 @@ The IW family variants:
 LIW, abstracted IW and projective IW return an :class:`IwResult`; ``landmarks`` is a :class:`FactLandmarkGraph`,
 ``"approximate"`` or ``"lifted"`` (computed with default options), or None. Randomized orders use a portable
 SplitMix64: the same seed gives the same run on every platform, and a rollout's result does not depend on the thread
-count. Numeric tasks raise ValueError in the IW family variants (IW and SIW support them).
+count. IW, SIW and LIW run numeric tasks: their novelty counts atoms only, and states that differ in their numeric
+values are different states. Numeric tasks raise ValueError in the other IW family variants.
 
 Landmarks and relaxed reachability:
 

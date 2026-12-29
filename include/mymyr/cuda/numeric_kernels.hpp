@@ -29,6 +29,9 @@ struct Metric
 cudaError_t launch_costs(rl::dev::TaskView task, Metric metric, lifted::Parents parents, lifted::Views views,
                          lifted::Labels labels, const f64* parent_g, u64 rows, f64* next_g,
                          u32* error, cudaStream_t stream);
+/// out[i] = the state metric (metric.kind 2) of device row i [atom words | doubles]; NaN where it is undefined.
+cudaError_t launch_metric(rl::dev::TaskView task, Metric metric, const u64* rows, u64 stride, u32 words, u64 n,
+                          f64* out, cudaStream_t stream);
 /// Converts rows between the CPU encoding and the device's doubles. Atom widths may differ; missing atom words are zero.
 cudaError_t launch_convert(rl::dev::TaskView task, const u64* src, u64 src_stride, u32 src_words,
                            u64* dst, u64 dst_stride, u32 dst_words, u64 rows, bool to_device, cudaStream_t stream);
