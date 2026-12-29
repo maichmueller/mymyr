@@ -848,3 +848,217 @@ def test_cuda_build_state_artifacts_are_not_downloaded_as_wheels() -> None:
     assert "--pattern 'cuda-wheel-*'" in ATTACH.read_text()
     assert {n for n in names if fnmatch.fnmatch(n, "cuda-wheel-*")} == {"cuda-wheel-${{ matrix.python }}"}
     assert {"cuda-build-state", "cuda-build-state-manifest", "cuda-device-code"} <= names
+
+
+# ------------------------------------------------------------------------------------------------ the wheel script
+
+# Stand-ins for what ci/cuda_wheel.sh runs, each a shell script: the CPython of the manylinux image, the build
+# environment's CMake and pip, and the toolchain's binary tools. A shared object is a text file that readelf prints.
+STUB_PYTHON = """
+case "$1 $2" in
+    "-m venv") mkdir -p "$3/bin" && cp "$STUBS/python" "$STUBS/cmake" "$3/bin/"; exit ;;
+    "-m pip") shift 2; exec sh "$STUBS/pip" "$@" ;;
+    "-c import mymyr"*) echo /nowhere; exit ;;
+esac
+exec "$REAL_PYTHON" "$@"
+"""
+STUB_CMAKE = """
+if [ "$1" != --build ]; then
+    mkdir -p "$4" && : > "$4/CMakeCache.txt"
+    exit
+fi
+# run_until.py's status of a build that it stopped at the deadline
+[ "${FAKE_BUILD:-finishes}" != stops ] || exit 75
+mkdir -p "$2/cuda"
+echo "device code" > "$2/cuda/libmymyr_cuda_kernels.so"
+echo 0123456789abcdef > "$2/cuda/mymyr_cuda_kernels.id"
+"""
+STUB_PIP = """
+[ "${FAKE_PIP:-works}" != fails ] || exit 1
+command=$1
+shift
+out= target=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -w) out=$2; shift ;;
+        --target) target=$2; shift ;;
+        cmake.define.*) echo "$1" >> "$STUBS/defines" ;;
+    esac
+    shift
+done
+if [ -n "$target" ]; then
+    mkdir -p "$target/jaxlib/include/xla/ffi/api" && : > "$target/jaxlib/include/xla/ffi/api/ffi.h"
+fi
+if [ "$command" = wheel ]; then
+    "$REAL_PYTHON" -c 'import shutil, sys; shutil.make_archive(sys.argv[1], "zip", sys.argv[2])' "$out/w" \\
+        "$STUBS/wheel"
+    mv "$out/w.zip" "$out/mymyr-1.2.3+cu13-cp314-cp314t-manylinux_2_34_x86_64.whl"
+fi
+"""
+STUB_TOOLS = {
+    "gcc/bin/x86_64-conda-linux-gnu-readelf": 'cat "$2"',
+    "gcc/bin/x86_64-conda-linux-gnu-strip": 'cp "$4" "$3"',
+    "cuda/bin/nvcc": "echo nvcc",
+    "cuda/bin/auditwheel": '[ "$1" = show ] || { while [ "$1" != -w ]; do shift; done; mkdir -p "$2"; cp "$3" "$2/"; }',
+    "cuda/bin/cuobjdump": 'case "$1 $2" in --list-elf\\ *kernels*) printf "x.sm_%s.cubin\\n" 80 90 100 120 ;; esac',
+}
+
+
+def wheel_script(tmp_path: Path, *args: str, **env: str) -> subprocess.CompletedProcess:
+    """ci/cuda_wheel.sh of a stand-in source tree, with the stand-ins for its tools, on the work directory
+    tmp_path / "work"."""
+    repo, stubs, toolchain = tmp_path / "repo", tmp_path / "stubs", tmp_path / "toolchain"
+    python = tmp_path / "python" / "cp314-cp314t" / "bin" / "python"
+
+    def script(path: Path, body: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    if not repo.exists():
+        (repo / "ci").mkdir(parents=True)
+        (repo / "pyproject.toml").write_text('[project]\nname = "mymyr"\nversion = "1.2.3"\n')
+        source = (ROOT / "ci" / "cuda_wheel.sh").read_text()
+        assert "python=/opt/python/" in source
+        (repo / "ci" / "cuda_wheel.sh").write_text(source.replace("/opt/python/", f"{tmp_path / 'python'}/"))
+        for name in ["run_until.py", "set_rehearsal_version.py"]:
+            shutil.copy2(ROOT / "ci" / name, repo / "ci")
+        for name in ["install_cuda_redist.py", "check_cuda_install.py", "run_pytest.py"]:
+            (repo / "ci" / name).write_text("")
+        for name in ["ci/wheel_toolchain.sh", "ci/check_cmake_consumer.sh", "tests/parity/fetch_data.sh"]:
+            script(repo / name, "exit 0")
+        script(python, STUB_PYTHON)
+        script(stubs / "python", STUB_PYTHON)
+        script(stubs / "cmake", STUB_CMAKE)
+        script(stubs / "pip", STUB_PIP)
+        for name, body in STUB_TOOLS.items():
+            script(toolchain / name, body)
+    return subprocess.run(
+        ["bash", str(repo / "ci" / "cuda_wheel.sh"), "--toolchain", str(toolchain), "--work", str(tmp_path / "work"),
+         "--out", str(tmp_path / "out"), *args],
+        capture_output=True, text=True, check=False, timeout=120,
+        env={**os.environ, "STUBS": str(stubs), "REAL_PYTHON": sys.executable, **env},
+    )
+
+
+gnu_linux = pytest.mark.skipif(sys.platform != "linux", reason="ci/cuda_wheel.sh runs in the manylinux image")
+
+
+@gnu_linux
+@pytest.mark.parametrize("stages", [
+    # the workflow's jobs: compile, resume (skipped once the build has finished) and the device-code job's finish
+    ["compile", "finish"],
+    ["compile", "resume", "finish"],
+    ["compile stops", "resume", "finish"],
+    ["compile stops", "resume stops", "resume", "finish", "finish"],
+    ["compile stops", "finish"],
+], ids=" -> ".join)
+def test_cuda_wheel_stages_after_a_finished_build_have_nothing_left_to_do(tmp_path: Path, stages: list[str]) -> None:
+    kernels = tmp_path / "work" / "kernels"
+    for stage in stages:
+        name, _, stops = stage.partition(" ")
+        result = wheel_script(tmp_path, "--stage", name, FAKE_BUILD=stops or "finishes")
+
+        assert result.returncode == 0, f"{stage}: {result.stdout}{result.stderr}"
+        assert (kernels / "libmymyr_cuda_kernels.so").exists() == (not stops), stage
+    assert (kernels / "libmymyr_cuda_kernels.so").read_text() == "device code\n"
+    assert (kernels / "mymyr_cuda_kernels.id").read_text() == "0123456789abcdef\n"
+
+
+@gnu_linux
+def test_cuda_wheel_finish_fails_without_a_finished_build(tmp_path: Path) -> None:
+    assert wheel_script(tmp_path, "--stage", "compile", FAKE_BUILD="stops").returncode == 0
+
+    late = wheel_script(tmp_path, "--stage", "finish", FAKE_BUILD="stops")
+
+    assert late.returncode == 1 and "did not finish within the time limit" in late.stderr, late.stderr
+
+    # a compile that fails leaves nothing of an earlier one for finish to take as its own
+    assert wheel_script(tmp_path, "--stage", "compile").returncode == 0
+    assert wheel_script(tmp_path, "--stage", "compile", FAKE_PIP="fails").returncode != 0
+    after = wheel_script(tmp_path, "--stage", "finish")
+
+    assert after.returncode == 1 and "run the compile stage" in after.stderr, after.stdout + after.stderr
+
+
+def wheel_stage(tmp_path: Path, extension_run_path: str) -> subprocess.CompletedProcess:
+    """The wheel stage on a wheel whose extension has the given run path."""
+    def shared_object(path: str, *dynamic: str) -> None:
+        file = tmp_path / "stubs" / "wheel" / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("".join(f" 0x1 {line}\n" for line in dynamic))
+
+    needed = "(NEEDED) Shared library: [libc.so.6]"
+    shared_object("mymyr/_core.so", needed, f"(RPATH) Library rpath: [{extension_run_path}]")
+    shared_object("mymyr/lib/libmymyr_cuda_kernels.so", needed)
+    (tmp_path / "work" / "kernels").mkdir(parents=True)
+    (tmp_path / "work" / "kernels" / "libmymyr_cuda_kernels.so").write_text("device code")
+    return wheel_script(tmp_path, "--stage", "wheel")
+
+
+@gnu_linux
+def test_cuda_wheel_takes_a_wheel_whose_run_paths_stay_inside_it(tmp_path: Path) -> None:
+    result = wheel_stage(tmp_path, "$ORIGIN/lib")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(list((tmp_path / "out").glob("*.whl"))) == 1
+    assert "cmake.define.MYMYR_ORIGIN_RUNPATHS_ONLY=ON" in (tmp_path / "stubs" / "defines").read_text().split()
+
+
+@gnu_linux
+@pytest.mark.parametrize(("run_path", "entry"), [
+    ("$ORIGIN/lib:/opt/mymyr-toolchain/gcc/lib", "/opt/mymyr-toolchain/gcc/lib"),
+    # an empty entry is the current directory
+    (":$ORIGIN/lib", ""),
+    ("$ORIGIN/lib:", ""),
+    ("$ORIGINAL/lib:$ORIGIN/lib", "$ORIGINAL/lib"),
+])
+def test_cuda_wheel_refuses_a_run_path_out_of_the_wheel(tmp_path: Path, run_path: str, entry: str) -> None:
+    result = wheel_stage(tmp_path, run_path)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"error: mymyr/_core.so has the run path entry '{entry}', outside the wheel" in result.stderr
+    assert not list((tmp_path / "out").glob("*.whl"))
+
+
+def installed_run_path(binary: Path) -> str | None:
+    listed = subprocess.run(["readelf", "-d", str(binary)], capture_output=True, text=True, check=True).stdout
+    found = re.search(r"\((?:RPATH|RUNPATH)\).*\[(.*)\]", listed)
+    return found[1] if found else None
+
+
+@gnu_linux
+def test_installed_wheel_libraries_keep_only_the_run_paths_below_origin(tmp_path: Path) -> None:
+    compiler, cmake = shutil.which("cc"), shutil.which("cmake")
+    if compiler is None or cmake is None or shutil.which("readelf") is None:
+        pytest.skip("needs cc, cmake and readelf")
+    package = tmp_path / "mymyr"
+    cases = {
+        "_core.so": ("$ORIGIN/lib:/nowhere/gcc/lib", "$ORIGIN/lib"),
+        # what CMake's rewriting of the run paths leaves of a toolchain's entry
+        "_testing/module.so": (":/nowhere/gcc/lib", None),
+        "lib/libkernels.so": ("/nowhere/gcc/lib", None),
+        "lib/libkept.so": ("$ORIGIN:$ORIGIN/../lib", "$ORIGIN:$ORIGIN/../lib"),
+        "lib/libplain.so": (None, None),
+        "lib/libfirst.so": (":$ORIGIN/lib", "$ORIGIN/lib"),
+        "lib/liblast.so": ("$ORIGIN/lib:", "$ORIGIN/lib"),
+    }
+    for name, (before, _) in cases.items():
+        (package / name).parent.mkdir(parents=True, exist_ok=True)
+        flags = [] if before is None else [f"-Wl,--disable-new-dtags,-rpath,{before}"]
+        subprocess.run([compiler, "-shared", "-fPIC", "-nostdlib", "-x", "c", "-", "-o", str(package / name), *flags],
+                       input="int f(void) { return 0; }\n", text=True, check=True, env={"PATH": os.environ["PATH"]})
+        # a system toolchain may add entries of its own: the case is about the ones given
+        if before is not None:
+            assert before in (installed_run_path(package / name) or ""), name
+    script = tmp_path / "run.cmake"
+    script.write_text(f'include("{ROOT / "cmake" / "MymyrWheelRunPaths.cmake"}")\n'
+                      f'mymyr_keep_origin_run_paths("{package}")\n')
+
+    subprocess.run([cmake, "-P", str(script)], check=True, capture_output=True, text=True)
+
+    assert {name: installed_run_path(package / name) for name in cases} == {
+        name: after for name, (_, after) in cases.items()
+    }
+    # the extension's build installs through it
+    assert "mymyr_keep_origin_run_paths" in (ROOT / "python" / "CMakeLists.txt").read_text()

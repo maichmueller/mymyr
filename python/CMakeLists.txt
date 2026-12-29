@@ -133,3 +133,11 @@ if(MYMYR_PY_TEST_EXT)
     target_include_directories(_ext_consumer PRIVATE ${PROJECT_SOURCE_DIR}/include)
     install(TARGETS _ext_consumer LIBRARY DESTINATION mymyr/_testing)
 endif()
+
+# Some toolchains add their own library directory to the run path of every link, which a package that runs on other
+# machines must not keep. This rule comes after the install rules of all that the package holds.
+option(MYMYR_ORIGIN_RUNPATHS_ONLY "Keep only the $ORIGIN entries in the run paths of the installed package (wheels)" OFF)
+if(MYMYR_ORIGIN_RUNPATHS_ONLY)
+    install(CODE "include(\"${PROJECT_SOURCE_DIR}/cmake/MymyrWheelRunPaths.cmake\")
+mymyr_keep_origin_run_paths(\"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/mymyr\")")
+endif()

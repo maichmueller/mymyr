@@ -107,8 +107,8 @@ library a third smaller than nvcc's default; the driver loads it as fast. The st
   `--kernels` holds a library already;
 - `--stage compile --minutes N` compiles the device code and stops cleanly N minutes after the script started
   (`--deadline T` at the Unix time T instead), `--stage resume` on the same work directory and toolchain resumes it and
-  stops it the same way, and `--stage finish` resumes it to its end. The CUDA wheel workflow splits the device code
-  across up to three jobs this way.
+  stops it the same way, and `--stage finish` resumes it to its end. Once the build has finished, `resume` and `finish`
+  have nothing left to do. The CUDA wheel workflow splits the device code across up to four jobs this way.
 
 From the repository root, with podman (`docker run` takes the same arguments):
 

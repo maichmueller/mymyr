@@ -100,7 +100,8 @@ endforeach()
 # The exported interface and its version (kernels.map.in), and the id that a build against this library checks.
 configure_file(kernels.map.in ${CMAKE_CURRENT_BINARY_DIR}/kernels.map @ONLY)
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/mymyr_cuda_kernels.id CONTENT "@MYMYR_CUDA_KERNELS_ID@\n" @ONLY)
-# Linked by the C++ compiler. No RPATH: the library needs glibc only.
+# Linked by the C++ compiler. CMake adds no RPATH: the library needs glibc only. (Wheels also drop what a toolchain
+# adds to every link: MYMYR_ORIGIN_RUNPATHS_ONLY.)
 set_target_properties(mymyr_cuda_kernels PROPERTIES
     LINKER_LANGUAGE CXX
     SKIP_BUILD_RPATH ON

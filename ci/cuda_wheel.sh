@@ -11,8 +11,9 @@
 #      mymyr.encoding.jax, and with the pinned build requirements (ci/cuda_wheel_build_requirements.txt) without build
 #      isolation; the benchmark drivers, which the wheel does not ship, are left out;
 #   4. auditwheel repairs the wheel; the checks: the manylinux_2_34_x86_64 tag, the device code once, in
-#      mymyr/lib/libmymyr_cuda_kernels.so, for exactly the requested architectures, and binaries that need only glibc
-#      (the CUDA runtime is linked statically and opens the driver, libcuda.so.1, at run time);
+#      mymyr/lib/libmymyr_cuda_kernels.so, for exactly the requested architectures, binaries that need only glibc
+#      (the CUDA runtime is linked statically and opens the driver, libcuda.so.1, at run time), and run paths that
+#      stay inside the wheel ($ORIGIN);
 #   5. the build tree is removed, and the wheel is installed into a fresh environment with the pinned test
 #      requirements (ci/cuda_wheel_test_requirements.txt, torch 2.14 for CUDA 13.0 among them) and passes the CPU test
 #      suite with no GPU visible, in a process that imports torch before mymyr.
@@ -50,7 +51,8 @@
 #                compiled is not compiled again;
 #                finish: the build that a compile or resume stage left, to its end, into --kernels; it fails if the
 #                build has not finished at the time limit.
-#                compile and resume write "finished" or "stopped" to --work/build-status
+#                compile and resume write "finished" or "stopped" to --work/build-status; after "finished", resume
+#                and finish have nothing left to do
 #   --minutes    the time limit of the device code's build in minutes after the start of the script (default 270 for
 #                compile and resume, none otherwise)
 #   --deadline   the same limit as a Unix time in seconds, instead of --minutes (a CI job passes its own start plus its
@@ -168,6 +170,12 @@ kernel_build=$work/build-kernels
 xla_include=$work/jaxlib/jaxlib/include
 resuming=no
 case "$stage" in resume | finish) resuming=yes ;; esac
+# a compile or resume stage that finished has put the library into --kernels and removed its build tree
+if [ $resuming = yes ] && [ "$(cat "$work/build-status" 2> /dev/null || true)" = finished ] &&
+    [ -e "$kernels_library" ] && [ -e "$kernels/mymyr_cuda_kernels.id" ]; then
+    step "done: the device code is built already, in $kernels"
+    exit 0
+fi
 build_kernels=yes build_wheel=no
 case "$stage" in
     all)
@@ -200,6 +208,8 @@ nvcc=$toolchain/cuda/bin/nvcc
 "$nvcc" --version | tail -2
 
 if [ $resuming = no ]; then
+    # the status of an earlier build says nothing about the one that starts here
+    [ $build_kernels = no ] || rm -f "$work/build-status"
     step "source copy with the CUDA wheel version, the build requirements"
     rm -rf "$src" "$kernel_build" "$work/build" "$work/dist" "$work/repaired" "$work/jaxlib" "$build_venv"
     mkdir -p "$src"
@@ -276,6 +286,7 @@ rm -rf "$work/dist" "$work/jaxlib" "$work/build"
     -C cmake.define.MYMYR_DEPS_PREFIX="$toolchain/deps" \
     -C cmake.define.MYMYR_CUDA=ON \
     -C cmake.define.MYMYR_CUDA_KERNELS_DIR="$kernels" \
+    -C cmake.define.MYMYR_ORIGIN_RUNPATHS_ONLY=ON \
     -C cmake.define.CMAKE_CUDA_COMPILER="$nvcc" \
     -C cmake.define.CMAKE_CUDA_ARCHITECTURES="$archs" \
     -C cmake.define.MYMYR_XLA_FFI_INCLUDE="$xla_include" \
@@ -308,6 +319,18 @@ while IFS= read -r -d '' so; do
             libc.so.6 | libm.so.6 | ld-linux-x86-64.so.2 | libpthread.so.0 | libdl.so.2 | librt.so.1) ;;
             libmymyr_cuda_kernels.so) ;;
             *) echo "error: ${so#"$check"/} needs $lib" >&2; status=1 ;;
+        esac
+    done
+    # the loader searches the run path before the system's directories: nothing of the build host, and no empty entry,
+    # which is the current directory
+    run_path=$("$readelf" -d "$so" | sed -nE 's/.*\((RPATH|RUNPATH)\).*\[(.*)\]/\2/p')
+    entries=()
+    # the ':' that is added keeps an empty entry at the end
+    [ -z "$run_path" ] || IFS=: read -r -a entries <<< "$run_path:"
+    for entry in ${entries[@]+"${entries[@]}"}; do
+        case "$entry" in
+            '$ORIGIN' | '$ORIGIN'/*) ;;
+            *) echo "error: ${so#"$check"/} has the run path entry '$entry', outside the wheel" >&2; status=1 ;;
         esac
     done
 done < <(find "$check" -name '*.so' -print0)
