@@ -147,7 +147,7 @@ if(MYMYR_BENCH)
         # the device relational encoder on the rows of a task: captured replays, nodes of the graph, scratch
         add_executable(mymyr_device_encoding_bench ${PROJECT_SOURCE_DIR}/bench/cuda/device_encoding_bench.cpp)
         target_link_libraries(mymyr_device_encoding_bench PRIVATE mymyr::cuda mymyr::encoding mymyr::frontend
-                                                                  CUDA::cuda_driver mymyr_warnings)
+                                                                  ${CMAKE_DL_LIBS} mymyr_warnings)
         # device state spaces against the host (one large space; many small instances of a table)
         add_executable(mymyr_device_state_space_bench ${PROJECT_SOURCE_DIR}/bench/cuda/device_state_space_bench.cpp)
         target_link_libraries(mymyr_device_state_space_bench PRIVATE mymyr::cuda mymyr::frontend mymyr_warnings)

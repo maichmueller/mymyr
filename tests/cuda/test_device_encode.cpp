@@ -16,6 +16,7 @@
 #include "mymyr/task/workspace.hpp"
 
 #include <cuda.h>
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -47,6 +48,19 @@ using namespace mymyr::test::encoding_matrix;
 
 namespace
 {
+// An entry point of the CUDA driver under the name that cuda.h gives it (a version of it for some), looked up where it
+// is used in the driver that the CUDA runtime has opened: the program is not linked with the driver library, so that
+// it starts, and lists its tests, on a machine without one. nullptr if there is none.
+#define MYMYR_STRINGIFY_EXPANDED(name) #name
+#define MYMYR_STRINGIFY(name) MYMYR_STRINGIFY_EXPANDED(name)
+#define MYMYR_DRIVER_ENTRY(function) driver_entry<decltype(function)>(MYMYR_STRINGIFY(function))
+template<class F>
+F* driver_entry(const char* name)
+{
+    void* const driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    return driver ? reinterpret_cast<F*>(dlsym(driver, name)) : nullptr;
+}
+
 cuda::ContextPtr device_context()
 {
     cuda::ContextOptions o;
@@ -1644,6 +1658,8 @@ TEST(DeviceEncode, MixedWidthsUseTheirFillClassesAndKeepBatchOrder)
         std::vector<cudaGraphNode_t> nodes(count);
         cuda::check(cudaGraphGetNodes(graph, nodes.data(), &count), "nodes");
         u32 kernels = 0, thread_fills = 0, group_fills = 0, warp_fills = 0;
+        const auto get_params = MYMYR_DRIVER_ENTRY(cuGraphKernelNodeGetParams);
+        ASSERT_NE(get_params, nullptr);
         for (const auto node : nodes)
         {
             cudaGraphNodeType type;
@@ -1653,7 +1669,7 @@ TEST(DeviceEncode, MixedWidthsUseTheirFillClassesAndKeepBatchOrder)
             ++kernels;
             // through the driver: the kernels belong to the CUDA runtime of the kernel library, not to this program's
             CUDA_KERNEL_NODE_PARAMS params{};
-            ASSERT_EQ(cuGraphKernelNodeGetParams(node, &params), CUDA_SUCCESS);
+            ASSERT_EQ(get_params(node, &params), CUDA_SUCCESS);
             thread_fills += params.gridDimX == (n + 127) / 128;
             group_fills += params.gridDimX == (n * 8 + 127) / 128;
             warp_fills += params.gridDimX == (n * 32 + 127) / 128;

@@ -44,6 +44,7 @@
 #include "mymyr/task/workspace.hpp"
 
 #include <cuda.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <chrono>
@@ -259,6 +260,19 @@ struct LayerRows
     }
 };
 
+// An entry point of the CUDA driver under the name that cuda.h gives it (a version of it for some), looked up where it
+// is used in the driver that the CUDA runtime has opened: the program is not linked with the driver library, so that
+// it starts on a machine without one. nullptr if there is none.
+#define MYMYR_STRINGIFY_EXPANDED(name) #name
+#define MYMYR_STRINGIFY(name) MYMYR_STRINGIFY_EXPANDED(name)
+#define MYMYR_DRIVER_ENTRY(function) driver_entry<decltype(function)>(MYMYR_STRINGIFY(function))
+template<class F>
+F* driver_entry(const char* name)
+{
+    void* const driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    return driver ? reinterpret_cast<F*>(dlsym(driver, name)) : nullptr;
+}
+
 struct NodeCounts
 {
     u32 kernels = 0, memsets = 0, others = 0, thread_fills = 0, group_fills = 0, warp_fills = 0;
@@ -271,6 +285,10 @@ NodeCounts count_nodes(cudaGraph_t graph)
     std::vector<cudaGraphNode_t> nodes(count);
     cuda::check(cudaGraphGetNodes(graph, nodes.data(), &count), "cudaGraphGetNodes");
     NodeCounts counts;
+    const auto get_params = MYMYR_DRIVER_ENTRY(cuGraphKernelNodeGetParams);
+    const auto get_name = MYMYR_DRIVER_ENTRY(cuFuncGetName);
+    if (!get_params || !get_name)
+        throw std::runtime_error("the CUDA driver (libcuda.so.1) has no cuGraphKernelNodeGetParams or cuFuncGetName");
     for (const cudaGraphNode_t node : nodes)
     {
         cudaGraphNodeType type;
@@ -280,10 +298,10 @@ NodeCounts count_nodes(cudaGraph_t graph)
             // the driver API: the kernels belong to the kernel library's instance of the CUDA runtime, not the
             // program's, which cannot name them
             CUDA_KERNEL_NODE_PARAMS params{};
-            if (cuGraphKernelNodeGetParams(node, &params) != CUDA_SUCCESS)
+            if (get_params(node, &params) != CUDA_SUCCESS)
                 throw std::runtime_error("cuGraphKernelNodeGetParams failed");
             const char* symbol = nullptr;
-            if (cuFuncGetName(&symbol, params.func) != CUDA_SUCCESS)
+            if (get_name(&symbol, params.func) != CUDA_SUCCESS)
                 throw std::runtime_error("cuFuncGetName failed");
             const std::string name(symbol);
             // the lanes per graph are the fill kernel's first unsigned template argument (1, 8 or 32)

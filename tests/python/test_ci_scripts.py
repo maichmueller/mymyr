@@ -1062,3 +1062,11 @@ def test_installed_wheel_libraries_keep_only_the_run_paths_below_origin(tmp_path
     }
     # the extension's build installs through it
     assert "mymyr_keep_origin_run_paths" in (ROOT / "python" / "CMakeLists.txt").read_text()
+
+
+def test_no_program_of_the_project_needs_the_cuda_driver_to_start() -> None:
+    # the static CUDA runtime opens the driver when it is first used: a program linked with the driver library does not
+    # start, or list its tests, on a machine that has the toolkit and no driver
+    lists = [ROOT / "CMakeLists.txt", *(ROOT / part / "CMakeLists.txt" for part in ["cuda", "python", "tests/cpp"]),
+             *(ROOT / "cmake").glob("*.cmake*"), ROOT / "tests" / "cmake_consumer" / "CMakeLists.txt"]
+    assert [str(p.relative_to(ROOT)) for p in lists if "CUDA::cuda_driver" in p.read_text()] == []
