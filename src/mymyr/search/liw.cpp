@@ -55,8 +55,6 @@ private:
 
 IwResult liw(const Task& task, const LiwOptions& o)
 {
-    if (task.numeric_slots() > 0)
-        throw std::invalid_argument("mymyr: LIW does not support tasks with numeric fluents (IW and SIW do)");
     if (o.max_width > novelty::k_max_arity)
         return detail::failed("LIW arity " + std::to_string(o.max_width) + " exceeds the maximum " + std::to_string(novelty::k_max_arity));
     const WorkspaceLease lease = task.workspace();
@@ -84,6 +82,8 @@ IwResult liw(const Task& task, const LiwOptions& o)
     {
         return detail::failed(e.what());
     }
+    if (o.start && o.start->numeric_words() != task.numeric_words())
+        throw std::invalid_argument("mymyr: LIW: the start state has no numeric values of this task");
     const State root = o.start ? *o.start : task.initial_state();
     if (env.root)
         env.root->on_start(root);

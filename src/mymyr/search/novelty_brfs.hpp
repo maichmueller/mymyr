@@ -316,6 +316,8 @@ public:
             m_binding_bytes = 0;
             m_slots.clear();
             m_ranges.clear();
+            m_nums.clear();
+            const u32 NN = env.task.numeric_words();
             const bool whole = succ.generate_polled<true>(
                 [&](u32 s, const ObjectId* b, const Delta& d) -> bool
                 {
@@ -326,6 +328,8 @@ public:
                     m_ranges.push_back({static_cast<u32>(m_slots.size()), static_cast<u32>(d.add.size()), static_cast<u32>(d.del.size())});
                     m_slots.insert(m_slots.end(), d.add.begin(), d.add.end());
                     m_slots.insert(m_slots.end(), d.del.begin(), d.del.end());
+                    if (NN)
+                        m_nums.insert(m_nums.end(), d.num, d.num + NN);
                     return true;
                 },
                 stop, env.witness, env.canonical);
@@ -351,7 +355,10 @@ public:
                     if (actions && actions->contains(m_actions[i].schema.v, m_actions[i].binding.data()))
                         continue;
                 const std::array<u32, 3>& r = m_ranges[i];
-                const Delta d{{m_slots.data() + r[0], r[1]}, {m_slots.data() + r[0] + r[1], r[2]}};
+                const Delta d{{m_slots.data() + r[0], r[1]},
+                              {m_slots.data() + r[0] + r[1], r[2]},
+                              NN ? m_nums.data() + usize{i} * NN : nullptr,
+                              NN};
                 if (!process(m_actions[i].schema.v, static_cast<const ObjectId*>(m_actions[i].binding.data()), d))
                     return;
             }
@@ -369,7 +376,7 @@ public:
     /// Bytes the successor order's buffer holds.
     [[nodiscard]] u64 bytes() const noexcept
     {
-        return m_actions.capacity() * sizeof(Action) + m_binding_bytes + m_slots.capacity() * sizeof(SlotId) +
+        return m_actions.capacity() * sizeof(Action) + m_binding_bytes + m_slots.capacity() * sizeof(SlotId) + m_nums.capacity() * sizeof(u64) +
                m_ranges.capacity() * sizeof(std::array<u32, 3>) + (m_order.capacity() + m_perm.capacity()) * sizeof(u32) +
                m_taken.capacity();
     }
@@ -378,6 +385,7 @@ private:
     std::vector<Action> m_actions;
     u64 m_binding_bytes = 0;  // the bindings of m_actions, each in an allocation of its own
     std::vector<SlotId> m_slots;
+    std::vector<u64> m_nums;  // numeric tasks: the successors' numeric words
     std::vector<std::array<u32, 3>> m_ranges;
     std::vector<u32> m_order, m_perm;
     std::vector<u8> m_taken;
@@ -399,7 +407,8 @@ concept AtomPrechecking = requires(const P& p, u32 atom) {
     { p.marked(atom) } -> std::convertible_to<bool>;
 };
 
-/// One BrFS pass from `root` with `pruner`.
+/// One BrFS pass from `root` with `pruner`. Numeric tasks: states are distinct by their numeric values too; the pruner
+/// sees the atoms only.
 template<class Pruner, bool Filtering = false>
 void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc, PassOut& out)
 {
@@ -425,9 +434,12 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     std::optional<TreeSink> sink;
     if (env.tree != TreeRecord::None)
         sink.emplace(env.tree, task, pc.arity);
-    NodeStore tree = NodeStore::for_task(task, root.nw);
+    const u32 NN = task.numeric_words();
+    NodeStore tree = NodeStore::for_task(task, root.nw, NN);
     const u32 rn = bits::trimmed_size(root.w, root.nw);
-    tree.push(root.w, rn, k_no_node, k_no_node, nullptr, 0, 0, false);
+    tree.push(root.w, rn, root.num, k_no_node, k_no_node, nullptr, 0, 0, false);
+    // the state of n atom words and, on numeric tasks, the numeric words num
+    auto state_of = [NN](const u64* w, u32 n, const u64* num) { return StateView{w, n, NN ? num : nullptr, NN}; };
     if (env.tracker)
     {
         env.tracker->record(root.w, rn);
@@ -604,9 +616,9 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         for (u32 a : covered_atoms)
             covered[a >> 6] = 0;
         covered_atoms.clear();
-        tree.copy_words(e, pw);
+        tree.copy_row(e, pw);
         const u32 n = bits::trimmed_size(pw.data(), tree.stride());
-        const StateView cv{pw.data(), n, nullptr, 0};
+        const StateView cv = state_of(pw.data(), n, pw.data() + tree.stride());
         bool prepared = false;
         if (env.goal.concurrent())
         {
@@ -665,7 +677,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                             }
                     }
                 const u32 nn = apply_delta(pw.data(), n, d, nx);
-                cs.push(seq, s, b, sc.arity(s), ad, &d, nx.data(), nn, nullptr, 0);
+                cs.push(seq, s, b, sc.arity(s), ad, &d, nx.data(), nn, d.num, NN);
                 return true;
             },
             env.witness, env.canonical);
@@ -673,7 +685,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         x.count = cs.size() - x.first;
         if (relaxed)
             for (u32 j = x.first; j < cs.size(); ++j)
-                cs.set_value(j, env.layers->key(sc, StateView{cs.words(j), cs.nwords(j), nullptr, 0}));
+                cs.set_value(j, env.layers->key(sc, state_of(cs.words(j), cs.nwords(j), cs.num(j, NN))));
     };
     // the pop of cur[i] on this thread (as the serial loop); false stops the pass; expanded: its successors follow
     auto pop_one = [&](usize i, bool& expanded) -> bool
@@ -703,9 +715,9 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         if (depth > g)
             g = depth;  // no coordination with ordered layers (apply_layers)
         const u32 W = tree.stride();
-        tree.copy_words(e, words);
+        tree.copy_row(e, words);
         const u32 n = bits::trimmed_size(words.data(), W);
-        const StateView cv{words.data(), n, nullptr, 0};
+        const StateView cv = state_of(words.data(), n, words.data() + W);
         bool is_goal;
         if (env.goal.concurrent())
             is_goal = x.goal != 0;
@@ -725,7 +737,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         {
             finish(SearchStatus::Solved);
             out.plan = tree.plan(e);
-            out.goal_state = State(words.data(), n);
+            out.goal_state = State(cv);
             out.goal_node = e;
             return false;
         }
@@ -748,7 +760,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         expanded = true;
         return true;
     };
-    auto admit_at = [&](u32 parent, u32 s, const ObjectId* b, const u64* w, u32 nn, bool skip) -> bool
+    auto admit_at = [&](u32 parent, u32 s, const ObjectId* b, StateView c, bool skip) -> bool
     {
         if (tree.size() >= budget.max_states)  // the root alone fills the tree
         {
@@ -756,7 +768,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             stop = true;
             return false;
         }
-        tree.push(w, nn, parent, s, b, succ.arity(s), tree.depth(parent) + 1, skip);
+        tree.push(c.w, c.nw, c.num, parent, s, b, succ.arity(s), tree.depth(parent) + 1, skip);
         ++st.generated_in_tree;
         target->push_back(tree.size() - 1);
         if (tree.size() >= budget.max_states)
@@ -772,28 +784,31 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     {
         const Expansion& x = exps[i];
         const u32 e = cur[i];
-        const u32 n = bits::trimmed_size(words.data(), static_cast<u32>(words.size()));
+        const u32 W = static_cast<u32>(words.size()) - NN;  // the stride at the copy (admissions may widen it)
+        const u32 n = bits::trimmed_size(words.data(), W);
+        const StateView cv = state_of(words.data(), n, words.data() + W);
         const Candidates& cs = team->candidates(x.member);
         for (u32 j = x.first; j < x.first + x.count; ++j)
         {
             const std::span<const u32> a = cs.add(j);
-            const Delta d = cs.delta(j, 0);
+            const Delta d = cs.delta(j, NN);
             if constexpr (QuickRejecting<Pruner>)
                 if (pruner.quick_reject(a, d))
                     continue;
             const u64* w = cs.words(j);
             const u32 nn = cs.nwords(j);
-            if (a.empty() && bits::equal(w, nn, words.data(), n))
+            const StateView c = state_of(w, nn, cs.num(j, NN));
+            if (a.empty() && c == cv)
                 continue;  // self loop
             if (!novelty(words.data(), n, w, nn, a, d))
                 continue;
             if (survivors)
             {
-                if (seen.find(tree, w, nn) != k_no_node)
+                if (seen.find(tree, c) != k_no_node)
                     continue;
-                seen.insert(w, nn, tree.size());
+                seen.insert(c, tree.size());
             }
-            if (!admit_at(e, cs.schema(j), cs.binding(j), w, nn, false))
+            if (!admit_at(e, cs.schema(j), cs.binding(j), c, false))
             {
                 st.generated += cs.seq(j) + 1;
                 return false;
@@ -807,19 +822,21 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
     {
         const Expansion& x = exps[i];
         const u32 e = cur[i];
-        const u32 n = bits::trimmed_size(words.data(), static_cast<u32>(words.size()));
+        const u32 W = static_cast<u32>(words.size()) - NN;
+        const u32 n = bits::trimmed_size(words.data(), W);
+        const StateView cv = state_of(words.data(), n, words.data() + W);
         const RootRule rule = e == 0 ? pc.root : RootRule::Normal;
         const Candidates& cs = team->candidates(x.member);
         for (u32 j = x.first; j < x.first + x.count; ++j)
         {
             const std::span<const u32> a = cs.add(j);
-            const Delta d = cs.delta(j, 0);
+            const Delta d = cs.delta(j, NN);
             if constexpr (QuickRejecting<Pruner>)
                 if (rule == RootRule::Normal && pruner.quick_reject(a, d))
                     continue;
             const u64* w = cs.words(j);
             const u32 nn = cs.nwords(j);
-            if (a.empty() && bits::equal(w, nn, words.data(), n))
+            if (a.empty() && state_of(w, nn, cs.num(j, NN)) == cv)
                 continue;  // self loop
             u8 flag = 0;
             if (rule == RootRule::Continuation)
@@ -849,17 +866,16 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             const bool novel = (r.entry & 0x80000000u) != 0;
             const Ref& f = refs[r.entry & 0x7fffffffu];
             const Candidates& cs = team->candidates(f.member);
-            const u64* w = cs.words(f.cand);
-            const u32 nn = cs.nwords(f.cand);
-            if (seen.find(tree, w, nn) != k_no_node)
+            const StateView c = state_of(cs.words(f.cand), cs.nwords(f.cand), cs.num(f.cand, NN));
+            if (seen.find(tree, c) != k_no_node)
                 continue;
-            seen.insert(w, nn, tree.size());
+            seen.insert(c, tree.size());
             bool skip = false;
             if (f.parent == 0 && pc.root == RootRule::Continuation)
                 skip = !novel && !pc.keep_depth_one;
             else if (f.parent == 0 && pc.root == RootRule::ArityZero)
                 skip = pc.root_only;
-            if (!admit_at(f.parent, cs.schema(f.cand), cs.binding(f.cand), w, nn, skip))
+            if (!admit_at(f.parent, cs.schema(f.cand), cs.binding(f.cand), c, skip))
             {
                 go = false;
                 break;
@@ -979,10 +995,10 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             g = depth;
         }
         const u32 W = tree.stride();
-        tree.copy_words(id, words);  // a working copy, padded to the stride
+        tree.copy_row(id, words);  // a working copy, padded to the stride
         const u32 n = bits::trimmed_size(words.data(), W);
         const u64* cw = words.data();
-        const StateView cv{cw, n, nullptr, 0};
+        const StateView cv = state_of(cw, n, cw + W);
         bool prepared = false;
         if (env.goal.needs_view())
         {
@@ -996,7 +1012,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         {
             finish(SearchStatus::Solved);
             out.plan = tree.plan(id);
-            out.goal_state = State(cw, n);
+            out.goal_state = State(cv);
             out.goal_node = id;
             break;
         }
@@ -1038,7 +1054,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
         const RootRule rule = at_root ? pc.root : (pc.root == RootRule::ArityZero ? RootRule::ArityZero : RootRule::Normal);
 
         // admits a successor (a new node, or a width-0 duplicate entry); false stops the enumeration
-        auto admit_node = [&](u32 s, const ObjectId* b, const u64* w, u32 nn, bool skip) -> bool
+        auto admit_node = [&](u32 s, const ObjectId* b, StateView c, bool skip) -> bool
         {
             if (tree.size() >= budget.max_states)  // the root alone fills the tree
             {
@@ -1047,7 +1063,7 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                 return false;
             }
             const u32 nid = tree.size();
-            tree.push(w, nn, id, s, b, succ.arity(s), cdepth, skip);
+            tree.push(c.w, c.nw, c.num, id, s, b, succ.arity(s), cdepth, skip);
             ++st.generated_in_tree;
             target->push_back(nid);
             if (tree.size() >= budget.max_states)
@@ -1063,14 +1079,13 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             }
             return true;
         };
-        auto reject = [&](u32 s, const ObjectId* b, const u64* w, u32 nn, TransitionOutcome outcome = TransitionOutcome::Pruned) -> bool
+        auto reject = [&](u32 s, const ObjectId* b, StateView c, TransitionOutcome outcome = TransitionOutcome::Pruned) -> bool
         {
             if (sink)
-                sink->transition(id, s, b, succ.arity(s), {w, nn, nullptr, 0}, k_no_node, outcome);
+                sink->transition(id, s, b, succ.arity(s), c, k_no_node, outcome);
             if (obs)
             {
                 const Action a = action_of(s, b);
-                const StateView c{w, nn, nullptr, 0};
                 obs->on_generate(id, a, ~u64{0}, c, false);
                 obs->on_prune(id, a, c);
                 obs->on_transition(id, a, ~u64{0}, c, outcome);
@@ -1078,24 +1093,23 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             return true;
         };
         // on_generate + on_transition of a successor that enters the tree (Opened) or is a width-0 duplicate entry
-        auto report = [&](u32 s, const ObjectId* b, const u64* w, u32 nn, u32 child_id, TransitionOutcome outcome)
+        auto report = [&](u32 s, const ObjectId* b, StateView c, u32 child_id, TransitionOutcome outcome)
         {
             const bool admitted = child_id < tree.size() || tree.size() < budget.max_states;
             if (!admitted)
             {
-                reject(s, b, w, nn);
+                reject(s, b, c);
                 return;
             }
             if (sink)
             {
                 if (outcome == TransitionOutcome::Duplicate)
                     sink->flag(child_id, TreeNodeFlag::DuplicateEntry);
-                sink->transition(id, s, b, succ.arity(s), {w, nn, nullptr, 0}, child_id, outcome);
+                sink->transition(id, s, b, succ.arity(s), c, child_id, outcome);
             }
             if (obs)
             {
                 const Action a = action_of(s, b);
-                const StateView c{w, nn, nullptr, 0};
                 obs->on_generate(id, a, child_id, c, true);
                 obs->on_transition(id, a, child_id, c, outcome);
             }
@@ -1119,30 +1133,31 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                 }
             const u32 nn = apply_delta(cw, n, d, child);
             const u64* w = child.data();
+            const StateView c = state_of(w, nn, d.num);
             if (env.tracker)
                 env.tracker->record_successor(w, nn, add);  // the parent (expanded) is recorded
-            if (!env.blocked.empty() && env.blocked.contains(StateView{w, nn, nullptr, 0}))
+            if (!env.blocked.empty() && env.blocked.contains(c))
             {
                 ++st.blocked;  // checked first: a blocked state marks nothing
-                return reject(s, b, w, nn, TransitionOutcome::Blocked);
+                return reject(s, b, c, TransitionOutcome::Blocked);
             }
             if constexpr (Filtering)
                 if (actions)
                     actions->tested(s, b);
-            if (add.empty() && bits::equal(w, nn, cw, n))
-                return reject(s, b, w, nn, TransitionOutcome::SelfLoop);
+            if (add.empty() && c == cv)
+                return reject(s, b, c, TransitionOutcome::SelfLoop);
             if (rule == RootRule::ArityZero && !at_root)
-                return reject(s, b, w, nn);
+                return reject(s, b, c);
             if (rule == RootRule::ArityZero)
             {
-                const u32 dup = seen.find(tree, w, nn);
+                const u32 dup = seen.find(tree, c);
                 if (dup != k_no_node && survivors)
-                    return reject(s, b, w, nn, TransitionOutcome::Duplicate);  // the arity-zero beam selection: not new
+                    return reject(s, b, c, TransitionOutcome::Duplicate);  // the arity-zero beam selection: not new
                 if (dup != k_no_node)
                 {
                     // it is admitted again (a queue entry) and skipped when popped: it is closed by then
                     ++st.generated_in_tree;
-                    report(s, b, w, nn, dup, TransitionOutcome::Duplicate);
+                    report(s, b, c, dup, TransitionOutcome::Duplicate);
                     target->push_back(dup);
                     if (limit_layer && next.size() >= env.layers->limit())
                     {
@@ -1151,29 +1166,29 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
                     }
                     return true;
                 }
-                seen.insert(w, nn, tree.size());
-                report(s, b, w, nn, tree.size(), TransitionOutcome::Opened);
-                return admit_node(s, b, w, nn, pc.root_only);
+                seen.insert(c, tree.size());
+                report(s, b, c, tree.size(), TransitionOutcome::Opened);
+                return admit_node(s, b, c, pc.root_only);
             }
             if (rule == RootRule::Continuation)
             {
-                if (seen.find(tree, w, nn) != k_no_node)
-                    return reject(s, b, w, nn, TransitionOutcome::Duplicate);  // not new
+                if (seen.find(tree, c) != k_no_node)
+                    return reject(s, b, c, TransitionOutcome::Duplicate);  // not new
                 const bool novel = novelty(cw, n, w, nn, add, d);
-                seen.insert(w, nn, tree.size());
-                report(s, b, w, nn, tree.size(), TransitionOutcome::Opened);
-                return admit_node(s, b, w, nn, !novel && !pc.keep_depth_one);
+                seen.insert(c, tree.size());
+                report(s, b, c, tree.size(), TransitionOutcome::Opened);
+                return admit_node(s, b, c, !novel && !pc.keep_depth_one);
             }
             if (!novelty(cw, n, w, nn, add, d))
-                return reject(s, b, w, nn);
+                return reject(s, b, c);
             if (survivors)
             {
-                if (seen.find(tree, w, nn) != k_no_node)
-                    return reject(s, b, w, nn, TransitionOutcome::Duplicate);  // a candidate before
-                seen.insert(w, nn, tree.size());
+                if (seen.find(tree, c) != k_no_node)
+                    return reject(s, b, c, TransitionOutcome::Duplicate);  // a candidate before
+                seen.insert(c, tree.size());
             }
-            report(s, b, w, nn, tree.size(), TransitionOutcome::Opened);
-            return admit_node(s, b, w, nn, false);
+            report(s, b, c, tree.size(), TransitionOutcome::Opened);
+            return admit_node(s, b, c, false);
         };
         // inside the expansion: the time and the token every k_check_transitions transitions (process counts each in
         // st.generated)

@@ -536,11 +536,49 @@ TEST(NumericRl, RandomWalksKeepTheValues)
     EXPECT_GT(st.successors, 2000u);  // counters: values change, so walks do not stall at the initial state
 }
 
+TEST(Numeric, LiwKeepsTheValues)
+{
+    // novelty reads the atoms only, states are distinct by their values: the plan replays to the reported goal state
+    const auto task = Task::from_text_file(numeric_task("m-zenotravel-numeric"));
+    search::LiwOptions o;
+    o.max_width = 2;
+    const search::IwResult r = search::liw(*task, o);
+    ASSERT_EQ(r.passes.back().status, r.status);
+    ASSERT_GE(r.passes.size(), 2u);
+    if (r.status == search::SearchStatus::Solved)
+    {
+        const WorkspaceLease lease = task->workspace();
+        State s = task->initial_state();
+        for (const Action& a : r.plan)
+            s = lease->successors().apply(s, a.label());
+        ASSERT_TRUE(r.goal_state.has_value());
+        EXPECT_EQ(s, *r.goal_state);
+    }
+    o.start = State(task->initial_state().words());
+    EXPECT_THROW((void)search::liw(*task, o), std::invalid_argument);
+    // the successor order's buffer carries the successors' values: the generation order gives the same search
+    o.start.reset();
+    o.successor_order = [](StateView, std::span<const Action> actions, std::vector<u32>& order)
+    {
+        for (u32 i = 0; i < actions.size(); ++i)
+            order.push_back(i);
+    };
+    const search::IwResult ordered = search::liw(*task, o);
+    EXPECT_EQ(ordered.status, r.status);
+    EXPECT_EQ(ordered.goal_state, r.goal_state);
+    ASSERT_EQ(ordered.passes.size(), r.passes.size());
+    for (usize k = 0; k < r.passes.size(); ++k)
+    {
+        EXPECT_EQ(ordered.passes[k].expanded, r.passes[k].expanded) << k;
+        EXPECT_EQ(ordered.passes[k].generated, r.passes[k].generated) << k;
+        EXPECT_EQ(ordered.passes[k].generated_in_tree, r.passes[k].generated_in_tree) << k;
+    }
+}
+
 TEST(Numeric, IwFamilyVariantsRefuseNumericTasks)
 {
     // the IW family variants rebuild states from atom deltas and read atom goals only: they must refuse, not drop the values
     const auto task = Task::from_text_file(numeric_task("cs-counters"));
-    EXPECT_THROW((void)search::liw(*task, search::LiwOptions{}), std::invalid_argument);
     EXPECT_THROW((void)search::abstracted_iw(*task, search::AbstractedIwOptions{}), std::invalid_argument);
     EXPECT_THROW((void)search::rollout_iw(*task, search::RolloutIwOptions{}), std::invalid_argument);
     EXPECT_THROW((void)search::find_rollouts_parallel(*task, search::ParallelRolloutOptions{}), std::invalid_argument);

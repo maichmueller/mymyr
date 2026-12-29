@@ -14,7 +14,8 @@ import mymyr
 from mymyr import search
 from mymyr.search import ActionOrdering, Status, TransitionOutcome
 
-from conftest import ROOT, ThreadMeeting, gil_stays_off, text_task
+from conftest import (ROOT, ThreadMeeting, gil_stays_off, random_landmarks, random_task, reference_liw_pass, text_task,
+                      walk)
 
 NUMERIC = ROOT / "tests/data/numeric_tasks"
 
@@ -429,12 +430,48 @@ def test_numeric_tasks_refused():
     if not path.is_file():
         pytest.skip("numeric tasks not found")
     task = mymyr.Task.from_text(str(path))
-    for fn in (lambda: search.liw(task), lambda: search.liw(task, landmarks="lifted"), lambda: search.abstracted_iw(task),
-               lambda: search.projective_iw(task), lambda: search.rollout_iw(task),
+    for fn in (lambda: search.abstracted_iw(task), lambda: search.projective_iw(task), lambda: search.rollout_iw(task),
                lambda: search.find_rollouts_parallel(task, [1]), lambda: search.atomic_goal_portfolio(task)):
         with pytest.raises(ValueError, match="numeric"):
             fn()
     assert search.iw(task, max_width=1).status in (Status.SOLVED, Status.EXHAUSTED)  # IW supports them
+
+
+@pytest.mark.parametrize("numeric", [False, True])
+def test_liw_equals_its_definition(tmp_path, numeric):
+    """search.liw on random tasks (numeric ones: states differ by their values too, novelty counts atoms only)."""
+    widths, solved = set(), set()
+    for seed in range(40):
+        task = random_task(tmp_path, seed, numeric=numeric)
+        landmarks = random_landmarks(task, seed, count=seed % 4)
+        start = walk(task, steps=seed % 3, seed=seed, walks=1)[-1]
+        graph = search.FactLandmarkGraph(task, landmarks)
+        for options in ({}, {"layer_order": "in_order"}):
+            r = search.liw(task, start=start, landmarks=graph, max_width=2, **options)
+            for p in r.passes[1:]:
+                found, expanded, generated, length = reference_liw_pass(task, p.width, landmarks, start)
+                assert (p.status == Status.SOLVED, p.expanded, p.generated) == (found, expanded, generated), seed
+                widths.add(p.width)
+                if found:
+                    assert len(r.plan) == length
+                    state = start
+                    for action in r.plan:
+                        state = task.apply(state, action)
+                    assert task.is_goal(state) and state == r.goal_state
+                    solved.add(p.width)
+    assert widths == {1, 2} and solved == {1, 2}
+
+
+def test_liw_numeric_layer_orders(tmp_path):
+    """The beam's layer step reads the numeric values as the plain search does."""
+    for seed in range(12):
+        task = random_task(tmp_path, seed, numeric=True)
+        graph = search.FactLandmarkGraph(task, random_landmarks(task, seed))
+        plain = search.liw(task, landmarks=graph, max_width=2)
+        for threads in (1, 4):
+            beam = search.liw(task, landmarks=graph, max_width=2, layer_order="in_order", beam_width=1000,
+                              threads=threads)
+            assert [(p.expanded, p.generated) for p in beam.passes] == [(p.expanded, p.generated) for p in plain.passes]
 
 
 def test_argument_errors(blocks, gripper):
