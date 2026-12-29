@@ -409,7 +409,7 @@ struct Driver
         {
             if (e.code() != cudaErrorMemoryAllocation)
                 throw;
-            (void)cudaGetLastError();
+            discard_last_error();
             refuse(ns, M, 0);
         }
     }
@@ -896,7 +896,7 @@ struct Driver
         {
             if (e.code() != cudaErrorMemoryAllocation)
                 throw;
-            (void)cudaGetLastError();
+            discard_last_error();
             ++st.host_rounds;
             return false;
         }

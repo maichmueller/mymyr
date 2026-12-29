@@ -2,6 +2,8 @@
 #
 #   <prefix>/<MYMYR_SDK_DIR>include/mymyr/...                  the public headers (cuda/ only with MYMYR_CUDA)
 #   <prefix>/<MYMYR_SDK_DIR>lib/libmymyr_{core,frontend,cuda}.a
+#   <prefix>/<MYMYR_SDK_DIR>lib/libmymyr_cuda_kernels.so       with MYMYR_CUDA (cuda/CMakeLists.txt installs it: the
+#                                                              Python extension needs it with or without the SDK)
 #   <prefix>/<MYMYR_SDK_DIR>lib/cmake/mymyr/mymyr{Config,ConfigVersion,Targets}.cmake
 #
 # The archives are self-contained: libmymyr_frontend.a includes the objects of its parser dependencies (loki, abseil,

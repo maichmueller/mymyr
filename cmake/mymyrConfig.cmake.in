@@ -4,7 +4,8 @@
 #
 #   mymyr::core      the planning core (tasks, search, heuristics, datasets, rl); depends on Threads only
 #   mymyr::frontend  the PDDL front end (mymyr::frontend::Domain); its parser dependencies are part of the archive
-#   mymyr::cuda      the CUDA backend; needs the CUDA toolkit
+#   mymyr::cuda      the CUDA backend; needs the CUDA toolkit. It links to the shared library of the device code
+#                    (mymyr::cuda_kernels, libmymyr_cuda_kernels.so), which the programs load at run time
 #
 # Without COMPONENTS, core and the front end (when installed) are provided. The headers need C++26 (GCC 16 or
 # clang 22 with libc++); the targets request it through compile features.
@@ -26,6 +27,14 @@ foreach(_comp IN LISTS mymyr_FIND_COMPONENTS)
 endforeach()
 if("cuda" IN_LIST mymyr_FIND_COMPONENTS)
     find_dependency(CUDAToolkit)
+endif()
+
+# The device code of mymyr::cuda, next to the static libraries (installs with the CUDA backend).
+get_filename_component(_mymyr_kernels "${CMAKE_CURRENT_LIST_DIR}/../../libmymyr_cuda_kernels.so" ABSOLUTE)
+if(EXISTS "${_mymyr_kernels}" AND NOT TARGET mymyr::cuda_kernels)
+    add_library(mymyr::cuda_kernels SHARED IMPORTED)
+    set_target_properties(mymyr::cuda_kernels PROPERTIES IMPORTED_LOCATION "${_mymyr_kernels}"
+                                                         IMPORTED_SONAME libmymyr_cuda_kernels.so)
 endif()
 
 if(NOT TARGET mymyr::core)

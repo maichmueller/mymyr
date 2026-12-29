@@ -1,3 +1,4 @@
+#include "kernel_library.hpp"
 #include "encoding_collate.hpp"
 #include "encoding_static_collate.cuh"
 
@@ -5,7 +6,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <stdexcept>
 
 namespace mymyr::cuda::detail
 {
@@ -32,7 +32,7 @@ u32 blocks(u64 n) { return static_cast<u32>(n > u64{65535} * k_block ? 65535 : (
 i64 length(u64 n)
 {
     if (n > static_cast<u64>(std::numeric_limits<i64>::max()))
-        throw std::overflow_error("mymyr: encoding: collation scan length overflow");
+        throw KernelFailure{cudaErrorInvalidValue, "encoding: collation scan length overflow"};
     return static_cast<i64>(n);
 }
 template<class I> __device__ const I* as(const void* p) { return static_cast<const I*>(p); }
@@ -444,56 +444,64 @@ template<class I> __global__ void __launch_bounds__(k_block) fill_kernel(Collati
 }
 }
 
-u64 collation_scan_bytes(u64 graphs, u64 cells)
+KernelBytes query_collation_scan_bytes(u64 graphs, u64 cells) noexcept
 {
-    size_t graph_bytes = 0, cell_bytes = 0;
-    if (cub::DeviceScan::InclusiveScan(nullptr, graph_bytes, static_cast<GraphCounts*>(nullptr), AddGraphs{},
-                                       length(graphs + 1)) != cudaSuccess ||
-        cub::DeviceScan::InclusiveScan(nullptr, cell_bytes, static_cast<CellCounts*>(nullptr), AddCells{},
-                                       length(cells + 1)) != cudaSuccess)
-        throw std::runtime_error("mymyr: encoding: cannot query collation scan scratch");
-    return graph_bytes > cell_bytes ? graph_bytes : cell_bytes;
+    return kernel_bytes(
+        [&]() -> u64
+        {
+            size_t graph_bytes = 0, cell_bytes = 0;
+            require(cub::DeviceScan::InclusiveScan(nullptr, graph_bytes, static_cast<GraphCounts*>(nullptr), AddGraphs{},
+                                                   length(graphs + 1)),
+                    "cub::DeviceScan::InclusiveScan (collation scratch)");
+            require(cub::DeviceScan::InclusiveScan(nullptr, cell_bytes, static_cast<CellCounts*>(nullptr), AddCells{},
+                                                   length(cells + 1)),
+                    "cub::DeviceScan::InclusiveScan (collation scratch)");
+            return graph_bytes > cell_bytes ? graph_bytes : cell_bytes;
+        });
 }
 cudaError_t launch_collation(const CollationParams& p, int phase, cudaStream_t stream)
 {
-    if (phase != 2)
+    return kernel_launch([&]() -> cudaError_t
     {
-        const u32 grid = std::min(p.grid, blocks((p.graphs > p.cells ? p.graphs : p.cells) + 1));
-        if (p.index64) count_kernel<i64><<<grid, k_block, 0, stream>>>(p);
-        else count_kernel<i32><<<grid, k_block, 0, stream>>>(p);
-        if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
-        size_t bytes = p.temp_bytes;
-        if (const auto e = cub::DeviceScan::InclusiveScan(p.temp, bytes, p.graph_counts, AddGraphs{},
-                                                          length(p.graphs + 1), stream);
-            e != cudaSuccess)
-            return e;
-        bytes = p.temp_bytes;
-        if (const auto e =
-                cub::DeviceScan::InclusiveScan(p.temp, bytes, p.cell_counts, AddCells{}, length(p.cells + 1), stream);
-            e != cudaSuccess)
-            return e;
-        if (p.collections)
+        if (phase != 2)
         {
-            if (p.index64) collection_base_kernel<i64><<<1, 1, 0, stream>>>(p);
-            else collection_base_kernel<i32><<<1, 1, 0, stream>>>(p);
+            const u32 grid = std::min(p.grid, blocks((p.graphs > p.cells ? p.graphs : p.cells) + 1));
+            if (p.index64) count_kernel<i64><<<grid, k_block, 0, stream>>>(p);
+            else count_kernel<i32><<<grid, k_block, 0, stream>>>(p);
+            if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
+            size_t bytes = p.temp_bytes;
+            if (const auto e = cub::DeviceScan::InclusiveScan(p.temp, bytes, p.graph_counts, AddGraphs{},
+                                                              length(p.graphs + 1), stream);
+                e != cudaSuccess)
+                return e;
+            bytes = p.temp_bytes;
+            if (const auto e =
+                    cub::DeviceScan::InclusiveScan(p.temp, bytes, p.cell_counts, AddCells{}, length(p.cells + 1), stream);
+                e != cudaSuccess)
+                return e;
+            if (p.collections)
+            {
+                if (p.index64) collection_base_kernel<i64><<<1, 1, 0, stream>>>(p);
+                else collection_base_kernel<i32><<<1, 1, 0, stream>>>(p);
+                if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
+            }
+        }
+        if (phase != 2 && p.shared_statics)
+        {
+            if (p.index64) count_static_collation<i64><<<1, 1, 0, stream>>>(p);
+            else count_static_collation<i32><<<1, 1, 0, stream>>>(p);
             if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
         }
-    }
-    if (phase != 2 && p.shared_statics)
-    {
-        if (p.index64) count_static_collation<i64><<<1, 1, 0, stream>>>(p);
-        else count_static_collation<i32><<<1, 1, 0, stream>>>(p);
+        if (phase == 1) sizes_kernel<<<1, 1, 0, stream>>>(p);
+        else if (p.index64) fill_kernel<i64><<<p.grid, k_block, 0, stream>>>(p);
+        else fill_kernel<i32><<<p.grid, k_block, 0, stream>>>(p);
         if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
-    }
-    if (phase == 1) sizes_kernel<<<1, 1, 0, stream>>>(p);
-    else if (p.index64) fill_kernel<i64><<<p.grid, k_block, 0, stream>>>(p);
-    else fill_kernel<i32><<<p.grid, k_block, 0, stream>>>(p);
-    if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
-    if (phase != 1 && p.shared_statics)
-    {
-        if (p.index64) fill_static_collation<i64><<<1, 1, 0, stream>>>(p);
-        else fill_static_collation<i32><<<1, 1, 0, stream>>>(p);
-    }
-    return cudaGetLastError();
+        if (phase != 1 && p.shared_statics)
+        {
+            if (p.index64) fill_static_collation<i64><<<1, 1, 0, stream>>>(p);
+            else fill_static_collation<i32><<<1, 1, 0, stream>>>(p);
+        }
+        return cudaGetLastError();
+    });
 }
 }

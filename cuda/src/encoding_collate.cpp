@@ -1,5 +1,6 @@
 #include "capture_scope.hpp"
 #include "encoding_collate.hpp"
+#include "kernel_library.hpp"
 #include "mymyr/cuda/encoding.hpp"
 #include "mymyr/cuda/waits.hpp"
 #include "mymyr/encoding/spec.hpp"
@@ -278,3 +279,8 @@ void DeviceCollator::count(void* scratch, u64 bytes, encoding::FlatSizes* sizes,
 }
 void DeviceCollator::fill(void* scratch, u64 bytes, const DeviceOutput& out) const { m_impl->run(2, scratch, bytes, out); }
 }
+
+namespace mymyr::cuda::detail
+{
+u64 collation_scan_bytes(u64 graphs, u64 cells) { return bytes_of(query_collation_scan_bytes(graphs, cells)); }
+}  // namespace mymyr::cuda::detail

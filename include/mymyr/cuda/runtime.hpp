@@ -60,14 +60,25 @@ private:
 
 /// Throws CudaError if e is not cudaSuccess.
 void check(cudaError_t e, const char* what);
+/// Discards the calling thread's last CUDA error (cudaGetLastError). The device kernels are in the shared library
+/// libmymyr_cuda_kernels, which has its own instance of the CUDA runtime: this clears the error of both.
+void discard_last_error() noexcept;
 
 /// Number of visible CUDA devices (0 without a driver or device; never throws).
 [[nodiscard]] int device_count() noexcept;
 
 /// The toolkit and the GPU code of this build: "CUDA <nvcc version>, <code>", the code as sm_<n> for SASS and
-/// compute_<n> for PTX, e.g. "CUDA 13.4.92, sm_89 sm_90". A GPU runs the build if the code holds SASS for its
-/// architecture or PTX the driver can compile for it.
+/// compute_<n> for PTX, e.g. "CUDA 13.4.92, sm_80 sm_90". gpu_code_runs_on says which GPUs run it.
 [[nodiscard]] std::string_view build_info() noexcept;
+
+/// Whether GPU code listed as in build_info() has code for a device of this compute capability (major * 10 + minor, 89
+/// for 8.9): SASS sm_<X.y> runs on the capabilities X.z with z >= y, PTX compute_<c> on every capability from c on (the
+/// driver compiles it); the targets of one capability ("a", e.g. sm_90a) run on it alone, those of a family ("f") on
+/// its later members. True for code that names no architecture.
+[[nodiscard]] bool gpu_code_runs_on(std::string_view code, int compute_capability) noexcept;
+/// Throws CudaError (cudaErrorNoKernelImageForDevice) when the GPU code of `build` (as build_info() gives it) does not
+/// run on device `device`, named `name`. DeviceContext calls it with its device.
+void require_gpu_code(std::string_view build, int compute_capability, int device, std::string_view name);
 
 /// Sets the calling thread's current device for a scope and restores the previous one (the runtime's current device
 /// is per-thread state; mymyr never leaves it changed).

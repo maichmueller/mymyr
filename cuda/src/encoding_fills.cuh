@@ -19,8 +19,11 @@ cudaError_t launch_fill_of(const EncodeParams& params, cudaStream_t stream)
     {
         // the relation table of fill_cell_arrays when it fits, else its per-cell form
         const u64 table = u64{k_block / k_warp} * p.context.num_relations * sizeof(u32);
-        p.relation_table = fill_shared_required(p.context.num_virtual, p.context.num_relations, 1, false,
-                                                p.index64, Family) + table <= k_shared_limit;
+        const KernelBytes required = query_fill_shared_required(p.context.num_virtual, p.context.num_relations, 1,
+                                                                false, p.index64, Family);
+        if (required.error != cudaSuccess)
+            return required.error;
+        p.relation_table = required.bytes + table <= k_shared_limit;
         if (p.relation_table)
             shared += table;
     }
@@ -33,7 +36,7 @@ cudaError_t launch_fill_of(const EncodeParams& params, cudaStream_t stream)
             p);
     else
         fill_kernel<I, Lanes, RelationMajor, Live, plain, nodes><<<blocks_for(threads), k_block, shared, stream>>>(p);
-    return cudaPeekAtLastError();
+    return cudaGetLastError();
 }
 
 template<KernelFamily Family, class I, bool Live>
@@ -86,7 +89,7 @@ template<KernelFamily Family, class I>
 cudaError_t StructuredFill<Family, I>::launch(const EncodeParams& p, u32 blocks, u64 shared, cudaStream_t stream)
 {
     structured_fill_kernel<I, Family><<<blocks, k_block, shared, stream>>>(p);
-    return cudaPeekAtLastError();
+    return cudaGetLastError();
 }
 
 template<KernelFamily Family, class I>
@@ -108,7 +111,7 @@ cudaError_t CustomFill<Family, I>::launch(const EncodeParams& p, const BlockOf<F
         custom_fill_kernel<I, k_custom_lanes, Family><<<blocks, k_block, shared, stream>>>(p, block);
     else
         custom_fill_kernel<I, k_warp, Family><<<blocks, k_block, shared, stream>>>(p, block);
-    return cudaPeekAtLastError();
+    return cudaGetLastError();
 }
 
 template<KernelFamily Family, class I>

@@ -2097,7 +2097,7 @@ bool DeviceMultiIw::Impl::device_loop(u32 arity, Pos& p, bool& done)
     {
         if (e.code() != cudaErrorMemoryAllocation)
             throw;
-        (void)cudaGetLastError();
+        discard_last_error();
         return false;  // (host chunks, sized row by row)
     }
     Cached* hit = cached(r.key);
@@ -2209,7 +2209,7 @@ bool DeviceMultiIw::Impl::chunk(u32 arity, u32 rule, u32 layer, u32 pb, u32& row
         // the chunk's buffers do not fit (nothing of it ran): half the rows, or a row alone refused
         if (e.code() != cudaErrorMemoryAllocation)
             throw;
-        (void)cudaGetLastError();
+        discard_last_error();
         if (P == 1)
             refuse_room(0);
         rows = P / 2;

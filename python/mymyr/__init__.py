@@ -17,7 +17,17 @@
 
 import os as _os
 
-from mymyr import _core, formalism
+try:
+    from mymyr import _core
+except ImportError as error:
+    # the loader's message for a CUDA kernel library of another build (its symbol version) or without one
+    if "MYMYR_CUDA_KERNELS" not in str(error) and "libmymyr_cuda_kernels" not in str(error):
+        raise
+    raise ImportError(
+        "mymyr: the CUDA kernel library libmymyr_cuda_kernels.so is missing or belongs to another build of mymyr than "
+        f"this extension; reinstall mymyr ({error})"
+    ) from error
+from mymyr import formalism
 from mymyr._errors import PddlError
 from mymyr._core import (
     Action,

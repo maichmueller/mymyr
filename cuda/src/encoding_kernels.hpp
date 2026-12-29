@@ -15,6 +15,7 @@
 // The launch order of the graphs only decides which thread or warp takes which graph: every position is a prefix sum
 // in batch order.
 
+#include "kernel_library.hpp"
 #include "mymyr/core/types.hpp"
 #include "mymyr/encoding/buffers.hpp"
 #include "mymyr/cuda/encoding_types.hpp"
@@ -341,6 +342,12 @@ struct Definition
 /// collections (`views`: custom_shared_bytes) and a warp per graph; `family` as in EncodeKernels.
 [[nodiscard]] bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
                                       KernelFamily family);
+/// The queries of the kernel library behind count_shared_required, fill_shared_required and custom_launch_fits (1: fits).
+KernelBytes query_count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family) noexcept;
+KernelBytes query_fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
+                                       KernelFamily family) noexcept;
+KernelBytes query_custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
+                                     KernelFamily family) noexcept;
 
 /// How a batch is launched.
 struct LaunchShape

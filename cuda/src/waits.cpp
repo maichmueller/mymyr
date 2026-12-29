@@ -27,7 +27,7 @@ bool page_locked(const void* p)
     cudaPointerAttributes a{};
     if (cudaPointerGetAttributes(&a, p) != cudaSuccess)
     {
-        (void)cudaGetLastError();
+        discard_last_error();
         return false;
     }
     return a.type == cudaMemoryTypeHost;
@@ -99,14 +99,14 @@ void cleanup_wait(cudaStream_t s) noexcept
 {
     ++detail::sync_state.count;
     if (cudaStreamSynchronize(s) != cudaSuccess)
-        (void)cudaGetLastError();
+        discard_last_error();
 }
 
 void cleanup_wait(const Event& e) noexcept
 {
     ++detail::sync_state.count;
     if (cudaEventSynchronize(e.get()) != cudaSuccess)
-        (void)cudaGetLastError();
+        discard_last_error();
 }
 
 void copy_pinned(void* dst, const void* src, u64 bytes, cudaMemcpyKind kind, cudaStream_t s)

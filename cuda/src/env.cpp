@@ -5,6 +5,7 @@
 
 #include "capture_scope.hpp"
 #include "cost_program_build.hpp"
+#include "kernel_library.hpp"
 #include "mymyr/cuda/env.hpp"
 #include "mymyr/core/hash.hpp"
 #include "mymyr/cuda/env_kernels.hpp"
@@ -2163,3 +2164,8 @@ void DeviceEnv::check_errors()
     I.raise_errors(false);
 }
 }  // namespace mymyr::cuda
+
+namespace mymyr::cuda::envk
+{
+u64 instance_thresholds_scratch(u32 n) { return detail::bytes_of(detail::query_instance_thresholds_scratch(n)); }
+}  // namespace mymyr::cuda::envk

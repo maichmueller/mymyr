@@ -6,6 +6,7 @@
 // fill kernels. Compiled by nvcc as C++23.
 
 #include "encoding_kernels.hpp"
+#include "kernel_library.hpp"
 #include "mymyr/encoding/detail/horizon.hpp"
 #include "mymyr/encoding/detail/relations.hpp"
 #include "lane_group.cuh"
@@ -14,15 +15,9 @@
 #include <algorithm>
 #include <cuda_runtime_api.h>
 #include <limits>
-#include <stdexcept>
 
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_scan.cuh>
-
-namespace mymyr::cuda
-{
-void check(cudaError_t error, const char* what);
-}
 
 namespace mymyr::cuda::detail
 {
@@ -63,7 +58,7 @@ constexpr u64 k_zero_blocks = 256;
 i64 scan_size(u64 n)
 {
     if (n > static_cast<u64>(std::numeric_limits<i64>::max()))
-        throw std::overflow_error("mymyr: encoding: scan length overflow");
+        throw KernelFailure{cudaErrorInvalidValue, "encoding: scan length overflow"};
     return static_cast<i64>(n);
 }
 
@@ -1022,14 +1017,14 @@ u32 blocks_for(u64 threads)
 {
     const u64 blocks = threads ? (threads + k_block - 1) / k_block : 1;
     if (blocks > static_cast<u64>(std::numeric_limits<i32>::max()))
-        throw std::overflow_error("mymyr: encoding: the batch has too many graphs to launch");
+        throw KernelFailure{cudaErrorInvalidValue, "encoding: the batch has too many graphs to launch"};
     return static_cast<u32>(blocks);
 }
 
 template<class Kernel> u64 static_shared(Kernel kernel)
 {
     cudaFuncAttributes attributes{};
-    cuda::check(cudaFuncGetAttributes(&attributes, kernel), "cudaFuncGetAttributes (encoding)");
+    require(cudaFuncGetAttributes(&attributes, kernel), "cudaFuncGetAttributes (encoding)");
     return attributes.sharedSizeBytes;
 }
 #include "encoding_structured.cuh"

@@ -20,7 +20,7 @@ cudaError_t launch_count(const EncodeParams& p, cudaStream_t stream)
         count_kernel<Lanes, false, layered, nodes><<<blocks_for(p.graphs * Lanes), k_block, shared, stream>>>(p);
     else
         count_kernel<Lanes, Live, plain, nodes><<<blocks_for(p.graphs * Lanes), k_block, shared, stream>>>(p);
-    return cudaPeekAtLastError();
+    return cudaGetLastError();
 }
 
 /// The lanes per graph of the action and horizon kernels: one, else the fewest of 4, 8 and 32 for which a block's
@@ -97,7 +97,7 @@ cudaError_t launch_structured_counts(const EncodeParams& p, const LaunchShape& s
         return cudaErrorInvalidValue;
     else
         structured_count_kernel<Family><<<blocks, k_block, shared, stream>>>(q);
-    const cudaError_t error = cudaPeekAtLastError();
+    const cudaError_t error = cudaGetLastError();
     return error != cudaSuccess ? error : scan_totals(p, shape, stream);
 }
 

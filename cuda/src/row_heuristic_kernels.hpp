@@ -58,8 +58,10 @@ struct Form
 cudaError_t launch_rows(const Form& f, const Call& c, const u32* list, const u32* count, u32* cursor, void* scratch,
                         cudaStream_t s);
 
-/// The kernel of a form (null: there is no such form). The forms of h² are one kernel.
-[[nodiscard]] const void* kernel_of(const Form& f);
+/// The most blocks of a form's kernel that are resident on a multiprocessor of the current device with `dynamic_bytes`
+/// of dynamic shared memory; a shared form is first allowed up to `shared_limit` bytes of it
+/// (cudaErrorInvalidDeviceFunction: there is no such form). The forms of h² are one kernel.
+cudaError_t occupancy(const Form& f, u64 dynamic_bytes, u64 shared_limit, int* blocks_per_multiprocessor);
 
 /// LM-cut's launch of one class (lm_cut.cu): every thread is a lane that takes rows of its own; `scratch`: blocks *
 /// max(1, threads / 32) slices of group_bytes, each of min(32, threads) interleaved lanes.

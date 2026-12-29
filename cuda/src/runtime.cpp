@@ -3,6 +3,7 @@
 #include "capture_scope.hpp"
 #include "completed_release.hpp"
 #include "deferred_release.hpp"
+#include "kernel_library.hpp"
 
 #include "mymyr/cuda/batch_search.hpp"
 #include "mymyr/cuda/runtime.hpp"
@@ -10,6 +11,7 @@
 #include "mymyr/cuda/waits.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <cstdio>
 #include <string_view>
@@ -43,7 +45,7 @@ void* malloc_pinned(u64 bytes)
     const cudaError_t e = cudaMallocHost(&p, bytes);
     if (e == cudaErrorMemoryAllocation)
     {
-        (void)cudaGetLastError();
+        discard_last_error();
         throw PinnedAllocationError(bytes);
     }
     check(e, "cudaMallocHost");
@@ -51,11 +53,23 @@ void* malloc_pinned(u64 bytes)
 }
 }  // namespace
 
+u64 detail::bytes_of(const KernelBytes& query)
+{
+    check(query.error, query.what);
+    return query.bytes;
+}
+
+void discard_last_error() noexcept
+{
+    (void)cudaGetLastError();
+    detail::kernel_library_discard_error();
+}
+
 void check(cudaError_t e, const char* what)
 {
     if (e != cudaSuccess)
     {
-        (void)cudaGetLastError();  // clear a sticky non-fatal error so the next call does not report it again
+        discard_last_error();  // clear a sticky non-fatal error so that the next call does not report it again
         throw CudaError(e, what);
     }
 }
@@ -65,19 +79,60 @@ int device_count() noexcept
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess)
     {
-        (void)cudaGetLastError();
+        discard_last_error();
         return 0;
     }
     return n;
 }
 
-std::string_view build_info() noexcept { return "CUDA " MYMYR_CUDA_TOOLKIT_VERSION ", " MYMYR_CUDA_CODE; }
+std::string_view build_info() noexcept { return detail::kernel_library_build_info(); }
+
+bool gpu_code_runs_on(std::string_view code, int compute_capability) noexcept
+{
+    bool named = false;
+    for (std::size_t at = 0; at < code.size();)
+    {
+        const std::size_t end = std::min(code.find(' ', at), code.size());
+        std::string_view entry = code.substr(at, end - at);
+        at = end + 1;
+        const bool sass = entry.starts_with("sm_"), ptx = entry.starts_with("compute_");
+        if (!sass && !ptx)
+            continue;
+        entry.remove_prefix(sass ? 3 : 8);
+        int arch = 0;
+        const auto parsed = std::from_chars(entry.data(), entry.data() + entry.size(), arch);
+        if (parsed.ec != std::errc{})
+            continue;
+        named = true;
+        // a suffix "a": the features of this capability alone
+        const bool one = parsed.ptr != entry.data() + entry.size() && *parsed.ptr == 'a';
+        // PTX compiles for every later capability; SASS and the PTX of a family ("f") stay within the major one
+        const bool family = sass || parsed.ptr != entry.data() + entry.size();
+        if (one ? arch == compute_capability
+                : arch <= compute_capability && (!family || arch / 10 == compute_capability / 10))
+            return true;
+    }
+    return !named;
+}
+
+void require_gpu_code(std::string_view build, int compute_capability, int device, std::string_view name)
+{
+    const std::size_t comma = build.find(", ");
+    const std::string_view code = comma == std::string_view::npos ? build : build.substr(comma + 2);
+    if (gpu_code_runs_on(code, compute_capability))
+        return;
+    throw CudaError(cudaErrorNoKernelImageForDevice,
+                    "device " + std::to_string(device) + " (" + std::string(name) + ", compute capability " +
+                        std::to_string(compute_capability / 10) + "." + std::to_string(compute_capability % 10) +
+                        ") has no matching GPU code in this build of mymyr (" + std::string(code) +
+                        "); build mymyr for it (CMAKE_CUDA_ARCHITECTURES)");
+}
 
 DeviceGuard::DeviceGuard(int device)
 {
     if (cudaGetDevice(&m_prev) != cudaSuccess)
     {
-        (void)cudaGetLastError();
+        discard_last_error();
         m_prev = -1;
     }
     if (m_prev != device)
@@ -262,7 +317,7 @@ public:
             std::uint64_t reserved = 1;
             (void)cudaMemPoolTrimTo(it->pool, 0);
             if (cudaMemPoolGetAttribute(it->pool, cudaMemPoolAttrReservedMemCurrent, &reserved) != cudaSuccess)
-                (void)cudaGetLastError();
+                discard_last_error();
             else if (reserved == 0)
             {
                 const cudaMemPool_t pool = it->pool;
@@ -310,6 +365,7 @@ DeviceContext::DeviceContext(Private, int device, const ContextOptions& options)
     check(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
     m_name = prop.name;
     m_cc = prop.major * 10 + prop.minor;
+    require_gpu_code(build_info(), m_cc, device, m_name);
     int pools = 0;
     check(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, device), "cudaDeviceGetAttribute");
     if (!pools)
@@ -375,13 +431,13 @@ void* DeviceContext::allocate(u64 bytes, cudaStream_t s)
     if (e == cudaErrorMemoryAllocation)
     {
         // the memory of finished calls may still be on its way back to the pool, or have arrived there just now
-        (void)cudaGetLastError();
+        discard_last_error();
         detail::drain_releases(*this, "memory of finished calls, for an allocation that does not fit");
         e = cudaMallocFromPoolAsync(&p, bytes, m_pool, s ? s : m_stream);
     }
     if (e != cudaSuccess)
     {
-        (void)cudaGetLastError();
+        discard_last_error();
         throw CudaError(e, "cudaMallocFromPoolAsync (" + std::to_string(bytes) + " bytes)", bytes);
     }
     return p;
@@ -547,7 +603,7 @@ void order_after(cudaStream_t waiter, cudaStream_t s) noexcept
             (void)cudaStreamWaitEvent(waiter, e, 0);
         (void)cudaEventDestroy(e);
     }
-    (void)cudaGetLastError();
+    discard_last_error();
 }
 }  // namespace
 
@@ -779,7 +835,7 @@ void LastUse::wait_on(cudaStream_t s) const noexcept
     std::lock_guard lock(m_mutex);
     if (m_recorded)
         (void)cudaStreamWaitEvent(s, m_event, 0);
-    (void)cudaGetLastError();
+    discard_last_error();
 }
 
 PinnedBuffer::PinnedBuffer(u64 bytes) : m_bytes(bytes)
@@ -863,7 +919,7 @@ void GraphExec::abandon_capture(cudaStream_t s) noexcept
     (void)cudaStreamEndCapture(s, &g);
     if (g)
         (void)cudaGraphDestroy(g);
-    (void)cudaGetLastError();  // (the capture's error, if any, is the caller's exception)
+    discard_last_error();  // (the capture's error, if any, is the caller's exception)
 }
 
 GraphExec GraphExec::end_capture(cudaStream_t s)
@@ -909,7 +965,7 @@ void GraphExec::abandon_while(cudaStream_t s, cudaGraph_t g) noexcept
     (void)cudaStreamEndCapture(s, &body);  // (the body belongs to g)
     if (g)
         (void)cudaGraphDestroy(g);
-    (void)cudaGetLastError();
+    discard_last_error();
 }
 
 GraphExec GraphExec::end_while(cudaStream_t s, cudaGraph_t g)

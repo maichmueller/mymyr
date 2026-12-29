@@ -138,6 +138,7 @@ if(TARGET mymyr_cuda)
     add_executable(mymyr_cuda_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_cuda.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_sync_waits.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_translate.cpp
+                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_kernel_library.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_brfs.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_iw.cpp
                                     ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_deep_matchers.cpp
@@ -254,6 +255,7 @@ if(TARGET mymyr_cuda)
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/context_probe.cu
                                                    ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_relations.cpp)
         target_link_libraries(mymyr_device_encoding_tests PRIVATE mymyr::cuda mymyr::encoding mymyr::frontend GTest::gtest_main)
+        target_link_libraries(mymyr_device_encoding_tests PRIVATE CUDA::cuda_driver)
         target_link_libraries(mymyr_device_encoding_tests PRIVATE mymyr_warnings)
         set_target_properties(mymyr_device_encoding_tests PROPERTIES CUDA_STANDARD 23 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS OFF)
         target_compile_definitions(mymyr_device_encoding_tests PRIVATE

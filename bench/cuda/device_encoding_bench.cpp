@@ -43,6 +43,8 @@
 #include "mymyr/frontend/domain.hpp"
 #include "mymyr/task/workspace.hpp"
 
+#include <cuda.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -53,6 +55,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -274,10 +277,14 @@ NodeCounts count_nodes(cudaGraph_t graph)
         cuda::check(cudaGraphNodeGetType(node, &type), "cudaGraphNodeGetType");
         if (type == cudaGraphNodeTypeKernel)
         {
-            cudaKernelNodeParams params{};
-            cuda::check(cudaGraphKernelNodeGetParams(node, &params), "cudaGraphKernelNodeGetParams");
+            // the driver API: the kernels belong to the kernel library's instance of the CUDA runtime, not the
+            // program's, which cannot name them
+            CUDA_KERNEL_NODE_PARAMS params{};
+            if (cuGraphKernelNodeGetParams(node, &params) != CUDA_SUCCESS)
+                throw std::runtime_error("cuGraphKernelNodeGetParams failed");
             const char* symbol = nullptr;
-            cuda::check(cudaFuncGetName(&symbol, params.func), "cudaFuncGetName");
+            if (cuFuncGetName(&symbol, params.func) != CUDA_SUCCESS)
+                throw std::runtime_error("cuFuncGetName failed");
             const std::string name(symbol);
             // the lanes per graph are the fill kernel's first unsigned template argument (1, 8 or 32)
             const auto fill = name.find("fill_kernel");

@@ -2,6 +2,7 @@
 // its instances from (the table of weights, rl::instance_thresholds of rl/sampling.hpp bit for bit) and the rows that
 // continue from saved ones (rl::restore_rows).
 
+#include "kernel_library.hpp"
 #include "mymyr/cuda/env_kernels.hpp"
 #include "mymyr/rl/sampling.hpp"
 
@@ -10,11 +11,6 @@
 #include <cub/device/device_scan.cuh>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
-
-namespace mymyr::cuda
-{
-void check(cudaError_t error, const char* what);
-}
 
 namespace mymyr::cuda::envk
 {
@@ -101,8 +97,8 @@ u64 scan_bytes(u32 n)
 {
     size_t bytes = 0;
     const UnitsIt in(thrust::counting_iterator<u64>(0), Units{nullptr, nullptr, false});
-    check(cub::DeviceScan::InclusiveSum(nullptr, bytes, in, static_cast<u64*>(nullptr), n),
-          "cub::DeviceScan::InclusiveSum (instance weights)");
+    detail::require(cub::DeviceScan::InclusiveSum(nullptr, bytes, in, static_cast<u64*>(nullptr), n),
+                    "cub::DeviceScan::InclusiveSum (instance weights)");
     return std::max<u64>(bytes, 1);
 }
 
@@ -202,29 +198,39 @@ cudaError_t launch_restore_wide(const rl::RestoreColumn& c, const Restore& p, cu
     return alignment % sizeof(u32) == 0 ? launch_wide<u32>(c, p, s) : launch_wide<u8>(c, p, s);
 }
 
-u64 instance_thresholds_scratch(u32 n) { return n ? sums_end(n) + scan_bytes(n) : 0; }
 
 cudaError_t launch_instance_thresholds(const void* weights, bool f64, u32 n, u32* thresholds, void* scratch,
                                        u64 scratch_bytes, u32* error, cudaStream_t s)
 {
-    if (n == 0)
-        return cudaSuccess;
-    if (!weights || !thresholds || !scratch || !error || scratch_bytes <= sums_end(n))
-        return cudaErrorInvalidValue;
-    auto* bytes = static_cast<unsigned char*>(scratch);
-    auto* scale = reinterpret_cast<WeightScale*>(bytes);
-    auto* sums = reinterpret_cast<u64*>(bytes + k_align);
-    if (const cudaError_t e = cudaMemsetAsync(scale, 0, sizeof(WeightScale), s); e != cudaSuccess)
-        return e;
-    k_weight_scale<<<grid_for(n), k_block, 0, s>>>(weights, f64, n, scale);
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        return e;
-    const UnitsIt in(thrust::counting_iterator<u64>(0), Units{weights, scale, f64});
-    size_t temp = scratch_bytes - sums_end(n);
-    const cudaError_t e = cub::DeviceScan::InclusiveSum(bytes + sums_end(n), temp, in, sums, n, s);
-    if (e != cudaSuccess)
-        return e;
-    k_thresholds<<<grid_for(n), k_block, 0, s>>>(sums, scale, n, thresholds, error);
-    return cudaGetLastError();
+    return detail::kernel_launch([&]() -> cudaError_t
+    {
+        if (n == 0)
+            return cudaSuccess;
+        if (!weights || !thresholds || !scratch || !error || scratch_bytes <= sums_end(n))
+            return cudaErrorInvalidValue;
+        auto* bytes = static_cast<unsigned char*>(scratch);
+        auto* scale = reinterpret_cast<WeightScale*>(bytes);
+        auto* sums = reinterpret_cast<u64*>(bytes + k_align);
+        if (const cudaError_t e = cudaMemsetAsync(scale, 0, sizeof(WeightScale), s); e != cudaSuccess)
+            return e;
+        k_weight_scale<<<grid_for(n), k_block, 0, s>>>(weights, f64, n, scale);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            return e;
+        const UnitsIt in(thrust::counting_iterator<u64>(0), Units{weights, scale, f64});
+        size_t temp = scratch_bytes - sums_end(n);
+        const cudaError_t e = cub::DeviceScan::InclusiveSum(bytes + sums_end(n), temp, in, sums, n, s);
+        if (e != cudaSuccess)
+            return e;
+        k_thresholds<<<grid_for(n), k_block, 0, s>>>(sums, scale, n, thresholds, error);
+        return cudaGetLastError();
+    });
 }
 }  // namespace mymyr::cuda::envk
+
+namespace mymyr::cuda::detail
+{
+KernelBytes query_instance_thresholds_scratch(u32 n) noexcept
+{
+    return kernel_bytes([&] { return n ? envk::sums_end(n) + envk::scan_bytes(n) : 0; });
+}
+}  // namespace mymyr::cuda::detail

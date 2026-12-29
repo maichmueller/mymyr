@@ -97,11 +97,11 @@ cudaError_t launch_level_one(const wl::Launch<I>& p, cudaStream_t stream)
 {
     const u32 blocks = static_cast<u32>((p.plan.workers * k_warp + k_block - 1) / k_block);
     level_one_kernel<I, Stable><<<blocks, k_block, 0, stream>>>(p);
-    const cudaError_t error = cudaPeekAtLastError();
+    const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess || p.plan.wide_workers == 0)
         return error;
     wide_level_one_kernel<I, Stable><<<static_cast<u32>(p.plan.wide_workers), p.plan.wide_lanes, 0, stream>>>(p);
-    return cudaPeekAtLastError();
+    return cudaGetLastError();
 }
 
 template<class I, bool Stable>
@@ -114,7 +114,7 @@ cudaError_t launch_tuples(const wl::Launch<I>& p, u32 index, cudaStream_t stream
         tuple_kernel<I, 2, Stable><<<blocks, c.lanes, shared, stream>>>(p, index);
     else
         tuple_kernel<I, 3, Stable><<<blocks, c.lanes, shared, stream>>>(p, index);
-    return cudaPeekAtLastError();
+    return cudaGetLastError();
 }
 }  // namespace
 
@@ -125,7 +125,7 @@ cudaError_t launch_wl(const wl::Launch<I>& p, bool skip, cudaStream_t stream)
 {
     const u64 words = wl::begin_words(p.request, p.extents);
     begin_kernel<I><<<static_cast<u32>(std::clamp<u64>(words / (k_block * 16), 1, 512)), k_block, 0, stream>>>(p);
-    cudaError_t error = cudaPeekAtLastError();
+    cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess || p.extents.graphs == 0)
         return error;
     if (skip)

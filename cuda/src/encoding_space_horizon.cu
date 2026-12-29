@@ -1,13 +1,12 @@
 // Each root traverses the space's recorded unique ids in breadth-first order. Independent graph scratch preserves
 // first-seen numbering; scans compact the slices before parallel copies write the node rows and canonical edges.
+#include "kernel_library.hpp"
 #include "encoding_kernels.hpp"
 
 #include <cub/device/device_scan.cuh>
 
 #include <algorithm>
 #include <limits>
-#include <stdexcept>
-#include <string>
 
 namespace mymyr::cuda::detail
 {
@@ -38,7 +37,7 @@ SpaceScratch space_carve(void* base, u32 states, u64 edges, u32 graphs)
     {
         if (at > std::numeric_limits<u64>::max() - 255 ||
             count > (std::numeric_limits<u64>::max() - at - 255) / sizeof(i32))
-            throw std::length_error("mymyr: encoding: state-space horizon scratch exceeds the address space");
+            throw KernelFailure{cudaErrorInvalidValue, "encoding: state-space horizon scratch exceeds the address space"};
         auto* q = p ? reinterpret_cast<i32*>(p + at) : nullptr;
         at += (count * sizeof(i32) + 255) & ~u64{255};
         return q;
@@ -56,10 +55,9 @@ SpaceScratch space_carve(void* base, u32 states, u64 edges, u32 graphs)
     s.temp_bytes = 0;
     const auto error = cub::DeviceScan::ExclusiveSum(nullptr, s.temp_bytes, static_cast<const i32*>(nullptr),
                                                     static_cast<i32*>(nullptr), i64(graphs) + 1);
-    if (error != cudaSuccess)
-        throw std::runtime_error(std::string("mymyr: encoding: state-space horizon scan: ") + cudaGetErrorString(error));
+    require(error, "encoding: state-space horizon scan");
     if (s.temp_bytes > std::numeric_limits<u64>::max() - at - 255)
-        throw std::length_error("mymyr: encoding: state-space horizon scratch exceeds the address space");
+        throw KernelFailure{cudaErrorInvalidValue, "encoding: state-space horizon scratch exceeds the address space"};
     s.temp = p ? p + at : nullptr;
     s.bytes = at + ((std::max<u64>(1, s.temp_bytes) + 255) & ~u64{255});
     return s;
@@ -213,38 +211,41 @@ __global__ void space_invalid_offsets_kernel(const DeviceSpaceHorizonBuild out, 
 }
 }  // namespace
 
-u64 space_horizon_builder_scratch_bytes(u32 states, u64 edges, u32 graphs)
+KernelBytes query_space_horizon_builder_scratch_bytes(u32 states, u64 edges, u32 graphs) noexcept
 {
-    return space_carve(nullptr, states, edges, graphs).bytes;
+    return kernel_bytes([&] { return space_carve(nullptr, states, edges, graphs).bytes; });
 }
 
 cudaError_t launch_space_horizons(const DeviceHorizonSpace& space, const DeviceSpaceHorizonBuild& out,
                                 cudaStream_t stream)
 {
-    if (!out.graphs)
+    return kernel_launch([&]() -> cudaError_t
     {
-        auto error = cudaMemsetAsync(out.node_offsets, 0, sizeof(i32), stream);
-        return error == cudaSuccess ? cudaMemsetAsync(out.edge_offsets, 0, sizeof(i32), stream) : error;
-    }
-    auto s = space_carve(out.scratch, space.states, space.edges, out.graphs);
-    auto error = cudaMemsetAsync(s.invalid, 0xff, sizeof(u32), stream);
-    if (error != cudaSuccess)
-        return error;
-    space_traverse_kernel<<<out.graphs, k_space_block, 0, stream>>>(space, out, s);
-    error = cudaPeekAtLastError();
-    if (error != cudaSuccess)
-        return error;
-    error = cub::DeviceScan::ExclusiveSum(s.temp, s.temp_bytes, s.nodes, out.node_offsets, i64(out.graphs) + 1, stream);
-    if (error != cudaSuccess)
-        return error;
-    error = cub::DeviceScan::ExclusiveSum(s.temp, s.temp_bytes, s.edges, out.edge_offsets, i64(out.graphs) + 1, stream);
-    if (error != cudaSuccess)
-        return error;
-    space_copy_kernel<<<out.graphs, k_space_block, 0, stream>>>(space, out, s);
-    error = cudaPeekAtLastError();
-    if (error != cudaSuccess)
-        return error;
-    space_invalid_offsets_kernel<<<(u64(out.graphs) + k_space_block - 1) / k_space_block, k_space_block, 0, stream>>>(out, s.invalid);
-    return cudaPeekAtLastError();
+        if (!out.graphs)
+        {
+            auto error = cudaMemsetAsync(out.node_offsets, 0, sizeof(i32), stream);
+            return error == cudaSuccess ? cudaMemsetAsync(out.edge_offsets, 0, sizeof(i32), stream) : error;
+        }
+        auto s = space_carve(out.scratch, space.states, space.edges, out.graphs);
+        auto error = cudaMemsetAsync(s.invalid, 0xff, sizeof(u32), stream);
+        if (error != cudaSuccess)
+            return error;
+        space_traverse_kernel<<<out.graphs, k_space_block, 0, stream>>>(space, out, s);
+        error = cudaGetLastError();
+        if (error != cudaSuccess)
+            return error;
+        error = cub::DeviceScan::ExclusiveSum(s.temp, s.temp_bytes, s.nodes, out.node_offsets, i64(out.graphs) + 1, stream);
+        if (error != cudaSuccess)
+            return error;
+        error = cub::DeviceScan::ExclusiveSum(s.temp, s.temp_bytes, s.edges, out.edge_offsets, i64(out.graphs) + 1, stream);
+        if (error != cudaSuccess)
+            return error;
+        space_copy_kernel<<<out.graphs, k_space_block, 0, stream>>>(space, out, s);
+        error = cudaGetLastError();
+        if (error != cudaSuccess)
+            return error;
+        space_invalid_offsets_kernel<<<(u64(out.graphs) + k_space_block - 1) / k_space_block, k_space_block, 0, stream>>>(out, s.invalid);
+        return cudaGetLastError();
+    });
 }
 }  // namespace mymyr::cuda::detail

@@ -48,6 +48,10 @@ if(TARGET mymyr_cuda)
     target_sources(_core PRIVATE src/cuda_datasets_bindings.cpp src/encoding_device_bindings.cpp
                                  src/encoding_wl_device_bindings.cpp)
     target_link_libraries(_core PRIVATE mymyr::cuda)
+    # The device code is in libmymyr_cuda_kernels, installed with the SDK's libraries: found relative to the extension,
+    # so that the package can be moved.
+    file(RELATIVE_PATH _mymyr_kernels_from_core /mymyr "/${MYMYR_SDK_DIR}lib")
+    set_target_properties(_core PROPERTIES INSTALL_RPATH "$ORIGIN/${_mymyr_kernels_from_core}")
 endif()
 # The XLA FFI targets of mymyr.rl.jax and mymyr.encoding.jax need the XLA FFI headers, which ship with jaxlib: found
 # through the build's interpreter (no import of jax), or MYMYR_XLA_FFI_INCLUDE. Without them mymyr._core._rl_jax and

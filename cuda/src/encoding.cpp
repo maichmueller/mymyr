@@ -2690,3 +2690,30 @@ u64 depth_one_horizon_scratch_bytes(u64 capacity, bool merge)
     return detail::horizon_builder_scratch_bytes(capacity, merge);
 }
 }
+
+namespace mymyr::cuda::detail
+{
+u64 totals_scan_temp_bytes(u64 length, bool wide) { return bytes_of(query_totals_scan_temp_bytes(length, wide)); }
+u64 count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family)
+{
+    return bytes_of(query_count_shared_required(virtual_nodes, lanes, family));
+}
+u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
+                         KernelFamily family)
+{
+    return bytes_of(query_fill_shared_required(virtual_nodes, relations, lanes, relation_major, index64, family));
+}
+bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
+                        KernelFamily family)
+{
+    return bytes_of(query_custom_launch_fits(virtual_nodes, relations, relation_major, index64, views, family)) != 0;
+}
+u64 horizon_builder_scratch_bytes(u64 capacity, bool merge)
+{
+    return bytes_of(query_horizon_builder_scratch_bytes(capacity, merge));
+}
+u64 space_horizon_builder_scratch_bytes(u32 states, u64 edges, u32 graphs)
+{
+    return bytes_of(query_space_horizon_builder_scratch_bytes(states, edges, graphs));
+}
+}  // namespace mymyr::cuda::detail

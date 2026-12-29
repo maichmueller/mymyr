@@ -3,7 +3,6 @@
 
 #include "mymyr/cuda/row_heuristics.hpp"
 
-#include "dynamic_shared.hpp"
 #include "heuristic_shape.hpp"
 #include "heuristic_tables.hpp"
 #include "row_heuristic_kernels.hpp"
@@ -167,15 +166,9 @@ Plan plan_of(const rl::RowHeuristic& h, bool goals, const RowHeuristics::Force& 
     {
         const u64 gpb = c.groups_per_block();
         const u64 dyn = c.form.shared ? c.form.group_bytes * gpb : 0;
-        const void* kernel = rowh::kernel_of(c.form);
-        if (!kernel)
-            throw std::logic_error("mymyr: RowHeuristics: no kernel for a launch class");
-        if (c.form.shared)
-            check(allow_dynamic_shared(kernel, hk::k_shared_bytes), "cudaFuncSetAttribute");
         int per_sm = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel,
-                                                            static_cast<int>(c.form.threads), dyn),
-              "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
+        check(rowh::occupancy(c.form, dyn, hk::k_shared_bytes, &per_sm),
+              "the occupancy of a launch class of RowHeuristics");
         if (per_sm <= 0)
             throw std::runtime_error("mymyr: RowHeuristics: no resident block for a launch class");
         u64 blocks = u64{static_cast<u32>(per_sm)} * static_cast<u32>(sms);

@@ -15,6 +15,7 @@
 #include "mymyr/frontend/domain.hpp"
 #include "mymyr/task/workspace.hpp"
 
+#include <cuda.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1650,11 +1651,12 @@ TEST(DeviceEncode, MixedWidthsUseTheirFillClassesAndKeepBatchOrder)
             if (type != cudaGraphNodeTypeKernel)
                 continue;
             ++kernels;
-            cudaKernelNodeParams params{};
-            cuda::check(cudaGraphKernelNodeGetParams(node, &params), "kernel parameters");
-            thread_fills += params.gridDim.x == (n + 127) / 128;
-            group_fills += params.gridDim.x == (n * 8 + 127) / 128;
-            warp_fills += params.gridDim.x == (n * 32 + 127) / 128;
+            // through the driver: the kernels belong to the CUDA runtime of the kernel library, not to this program's
+            CUDA_KERNEL_NODE_PARAMS params{};
+            ASSERT_EQ(cuGraphKernelNodeGetParams(node, &params), CUDA_SUCCESS);
+            thread_fills += params.gridDimX == (n + 127) / 128;
+            group_fills += params.gridDimX == (n * 8 + 127) / 128;
+            warp_fills += params.gridDimX == (n * 32 + 127) / 128;
         }
         // the narrow instance takes a thread per graph, the wide ones more lanes; at most four kernels per class
         const u32 classes = thread_fills + group_fills + warp_fills;

@@ -16,6 +16,7 @@
 //           the expansion's canonical label order within one.
 // The table's slots depend on timing, the classes and their smallest rows do not: the result is deterministic.
 
+#include "kernel_library.hpp"
 #include "encoding_kernels.hpp"
 
 #include <cub/device/device_radix_sort.cuh>
@@ -23,8 +24,6 @@
 
 #include <bit>
 #include <limits>
-#include <stdexcept>
-#include <string>
 
 namespace mymyr::cuda::detail
 {
@@ -56,12 +55,6 @@ struct BuildScratch
     u64 bytes = 0;
 };
 
-void sized(cudaError_t error, const char* what)
-{
-    if (error != cudaSuccess)
-        throw std::runtime_error(std::string("mymyr: encoding: ") + what + ": " + cudaGetErrorString(error));
-}
-
 [[nodiscard]] u64 table_size_of(u64 capacity) { return std::bit_ceil(std::max<u64>(16, 2 * capacity)); }
 
 /// The node keys of the sort: below graphs + capacity, which marks a row without an edge.
@@ -84,7 +77,7 @@ BuildScratch carve(void* base, u64 capacity, bool merge)
     s.rank = take(capacity + 1);
     s.invalid = take(1);
     u64 temp = 0;
-    sized(cub::DeviceScan::ExclusiveSum(nullptr, temp, static_cast<const u32*>(nullptr), static_cast<u32*>(nullptr),
+    require(cub::DeviceScan::ExclusiveSum(nullptr, temp, static_cast<const u32*>(nullptr), static_cast<u32*>(nullptr),
                                         static_cast<i64>(capacity + 1)),
           "cub::DeviceScan::ExclusiveSum (horizon builder)");
     if (merge)
@@ -96,7 +89,7 @@ BuildScratch carve(void* base, u64 capacity, bool merge)
         s.rows = take(capacity);
         s.rows_out = take(capacity);
         u64 sort = 0;
-        sized(cub::DeviceRadixSort::SortPairs(nullptr, sort, static_cast<const u32*>(nullptr), static_cast<u32*>(nullptr),
+        require(cub::DeviceRadixSort::SortPairs(nullptr, sort, static_cast<const u32*>(nullptr), static_cast<u32*>(nullptr),
                                               static_cast<const u32*>(nullptr), static_cast<u32*>(nullptr),
                                               static_cast<i64>(capacity)),
               "cub::DeviceRadixSort::SortPairs (horizon builder)");
@@ -113,7 +106,7 @@ u32 blocks_of(u64 threads)
 {
     const u64 blocks = std::max<u64>(1, (threads + k_build_block - 1) / k_build_block);
     if (blocks > static_cast<u64>(std::numeric_limits<i32>::max()))
-        throw std::overflow_error("mymyr: encoding: the horizon has too many rows to launch");
+        throw KernelFailure{cudaErrorInvalidValue, "encoding: the horizon has too many rows to launch"};
     return static_cast<u32>(blocks);
 }
 
@@ -345,39 +338,45 @@ __global__ void __launch_bounds__(k_build_block) build_edges_out_kernel(const Bu
 }
 }  // namespace
 
-u64 horizon_builder_scratch_bytes(u64 capacity, bool merge) { return carve(nullptr, capacity, merge).bytes; }
+KernelBytes query_horizon_builder_scratch_bytes(u64 capacity, bool merge) noexcept
+{
+    return kernel_bytes([&] { return carve(nullptr, capacity, merge).bytes; });
+}
 
 cudaError_t launch_horizon_builder(const DeviceEncodeInput& parents, const u64* children, u64 child_stride,
                                    const DeviceHorizonBuild& output, cudaStream_t stream)
 {
-    const u64 M = parents.actions.capacity, G = parents.graphs;
-    BuildArgs b{parents, children, child_stride, output, carve(output.scratch, M, output.merge)};
-    cudaError_t error = cudaMemsetAsync(b.s.invalid, 0xff, sizeof(u32), stream);
-    if (error == cudaSuccess && output.merge)
-        error = cudaMemsetAsync(b.s.table, 0xff, b.s.table_size * sizeof(u32), stream);
-    if (error != cudaSuccess)
-        return error;
-    build_check_kernel<<<blocks_of(G), k_build_block, 0, stream>>>(b);
-    build_edges_kernel<<<blocks_of(M + 1), k_build_block, 0, stream>>>(b);
-    if (output.merge)
-        build_reps_kernel<<<blocks_of(M), k_build_block, 0, stream>>>(b);
-    if ((error = cudaPeekAtLastError()) != cudaSuccess)
-        return error;
-    u64 temp = b.s.temp_bytes;
-    error = cub::DeviceScan::ExclusiveSum(b.s.temp, temp, b.s.fresh, b.s.rank, static_cast<i64>(M + 1), stream);
-    if (error != cudaSuccess)
-        return error;
-    build_nodes_kernel<<<blocks_of(G), k_build_block, 0, stream>>>(b);
-    if (M)
-        build_successors_kernel<<<blocks_of(M), k_build_block, 0, stream>>>(b);
-    if (!output.merge || !M)
-        return cudaPeekAtLastError();
-    temp = b.s.temp_bytes;
-    error = cub::DeviceRadixSort::SortPairs(b.s.temp, temp, b.s.keys, b.s.keys_out, b.s.rows, b.s.rows_out,
-                                            static_cast<i64>(M), 0, static_cast<int>(key_bits(G, M)), stream);
-    if (error != cudaSuccess)
-        return error;
-    build_edges_out_kernel<<<blocks_of(M), k_build_block, 0, stream>>>(b);
-    return cudaPeekAtLastError();
+    return kernel_launch([&]() -> cudaError_t
+    {
+        const u64 M = parents.actions.capacity, G = parents.graphs;
+        BuildArgs b{parents, children, child_stride, output, carve(output.scratch, M, output.merge)};
+        cudaError_t error = cudaMemsetAsync(b.s.invalid, 0xff, sizeof(u32), stream);
+        if (error == cudaSuccess && output.merge)
+            error = cudaMemsetAsync(b.s.table, 0xff, b.s.table_size * sizeof(u32), stream);
+        if (error != cudaSuccess)
+            return error;
+        build_check_kernel<<<blocks_of(G), k_build_block, 0, stream>>>(b);
+        build_edges_kernel<<<blocks_of(M + 1), k_build_block, 0, stream>>>(b);
+        if (output.merge)
+            build_reps_kernel<<<blocks_of(M), k_build_block, 0, stream>>>(b);
+        if ((error = cudaGetLastError()) != cudaSuccess)
+            return error;
+        u64 temp = b.s.temp_bytes;
+        error = cub::DeviceScan::ExclusiveSum(b.s.temp, temp, b.s.fresh, b.s.rank, static_cast<i64>(M + 1), stream);
+        if (error != cudaSuccess)
+            return error;
+        build_nodes_kernel<<<blocks_of(G), k_build_block, 0, stream>>>(b);
+        if (M)
+            build_successors_kernel<<<blocks_of(M), k_build_block, 0, stream>>>(b);
+        if (!output.merge || !M)
+            return cudaGetLastError();
+        temp = b.s.temp_bytes;
+        error = cub::DeviceRadixSort::SortPairs(b.s.temp, temp, b.s.keys, b.s.keys_out, b.s.rows, b.s.rows_out,
+                                                static_cast<i64>(M), 0, static_cast<int>(key_bits(G, M)), stream);
+        if (error != cudaSuccess)
+            return error;
+        build_edges_out_kernel<<<blocks_of(M), k_build_block, 0, stream>>>(b);
+        return cudaGetLastError();
+    });
 }
 }  // namespace mymyr::cuda::detail

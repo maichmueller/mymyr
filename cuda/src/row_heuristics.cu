@@ -2,6 +2,7 @@
 // DeviceHeuristic (heuristic_group.cuh, h2_group.cuh), over the grounding of the row's instance. Compiled by nvcc as
 // C++23; includes only the device-code subset.
 
+#include "dynamic_shared.hpp"
 #include "heuristic_group.cuh"
 #include "h2_group.cuh"
 #include "row_heuristic_kernels.hpp"
@@ -285,8 +286,15 @@ cudaError_t launch_rows(const Form& f, const Call& c, const u32* list, const u32
     return cudaGetLastError();
 }
 
-const void* kernel_of(const Form& f)
+cudaError_t occupancy(const Form& f, u64 dynamic_bytes, u64 shared_limit, int* blocks_per_multiprocessor)
 {
-    return f.kind == hk::k_lm_cut ? lm_cut_rows_kernel() : reinterpret_cast<const void*>(kernel(f));
+    const void* k = f.kind == hk::k_lm_cut ? lm_cut_rows_kernel() : reinterpret_cast<const void*>(kernel(f));
+    if (!k)
+        return cudaErrorInvalidDeviceFunction;
+    if (f.shared)
+        if (const cudaError_t e = allow_dynamic_shared(k, shared_limit); e != cudaSuccess)
+            return e;
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(blocks_per_multiprocessor, k, static_cast<int>(f.threads),
+                                                         dynamic_bytes);
 }
 }  // namespace mymyr::cuda::rowh

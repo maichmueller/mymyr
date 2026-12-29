@@ -4,6 +4,7 @@
 // the offsets that place the tables, and the instances of the rows whose derived words are evaluated. Compiled by nvcc
 // as C++23.
 
+#include "kernel_library.hpp"
 #include "encoding_launch.cuh"
 
 namespace mymyr::cuda::detail
@@ -78,17 +79,23 @@ __global__ void row_instances_kernel(const EncodeParams params, const RowInstanc
 
 cudaError_t launch_check_offsets(const EncodeParams& p, const LinkBlock& links, cudaStream_t stream)
 {
-    check_offsets_kernel<<<std::max<u32>(1, blocks_for(p.graphs)), k_block, 0, stream>>>(p, links);
-    return cudaPeekAtLastError();
+    return kernel_launch([&]() -> cudaError_t
+    {
+        check_offsets_kernel<<<std::max<u32>(1, blocks_for(p.graphs)), k_block, 0, stream>>>(p, links);
+        return cudaGetLastError();
+    });
 }
 
 cudaError_t launch_row_instances(const EncodeParams& p, const RowInstances& rows, u64 total, i32* ids,
                                  cudaStream_t stream)
 {
-    const cudaError_t error = cudaMemsetAsync(ids, 0xff, total * sizeof(i32), stream);
-    if (error != cudaSuccess)
-        return error;
-    row_instances_kernel<<<std::max<u32>(1, blocks_for(p.graphs)), k_block, 0, stream>>>(p, rows, ids);
-    return cudaPeekAtLastError();
+    return kernel_launch([&]() -> cudaError_t
+    {
+        const cudaError_t error = cudaMemsetAsync(ids, 0xff, total * sizeof(i32), stream);
+        if (error != cudaSuccess)
+            return error;
+        row_instances_kernel<<<std::max<u32>(1, blocks_for(p.graphs)), k_block, 0, stream>>>(p, rows, ids);
+        return cudaGetLastError();
+    });
 }
 }  // namespace mymyr::cuda::detail

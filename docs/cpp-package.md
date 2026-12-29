@@ -48,10 +48,24 @@ The `mymyr::cuda` component is built with `-DMYMYR_CUDA=ON`, which needs CUDA 13
 device code is C++23 (nvcc with the project's GCC 16 as host compiler), while the headers a consumer includes stay
 C++26. Its binaries run on NVIDIA drivers 580 or newer; see the [CUDA page](cuda.md).
 
+`mymyr::cuda` is a static library of the host code, and it links `mymyr::cuda_kernels`, the shared library
+`libmymyr_cuda_kernels.so` with the device code, which lies next to the static libraries (in a wheel install,
+`mymyr/lib`). A consumer needs the CUDA toolkit for the headers and the CUDA runtime, but no nvcc and no GPU to build;
+it needs the shared library at run time. CMake puts its directory into the run path of programs in the build tree; a
+program that is installed elsewhere needs the library on the loader's path or next to it, for example with
+`install(IMPORTED_RUNTIME_ARTIFACTS mymyr::cuda_kernels)` and an `INSTALL_RPATH` that finds it. The static libraries and
+the shared library are parts of one build of mymyr: take them from the same install.
+
+The kernels belong to the CUDA runtime of the shared library, which is not the runtime of the program that links it.
+Streams, events, graphs and memory pass between the two as between any two libraries. The runtime API does not
+resolve the kernel nodes of a CUDA graph that captured work of mymyr: read such a node with the driver API
+(`cuGraphKernelNodeGetParams`).
+
 The checked-in [C++ consumer project](../tests/cmake_consumer/) uses `find_package`, links `mymyr::core` and
 `mymyr::frontend`, parses a PDDL task, then prints “IW ... plan length ...” from its result. It also has a core-only
 mode that reads a normalized task file. The [consumer check script](../ci/check_cmake_consumer.sh) configures, builds
-and runs both modes. In a wheel install, pass `$(.venv/bin/python -c 'import mymyr; print(mymyr.get_cmake_dir())')` as
+and runs both modes, and with a CUDA install a third that runs a device BrFS
+([`cuda_main.cpp`](../tests/cmake_consumer/cuda_main.cpp)). In a wheel install, pass `$(.venv/bin/python -c 'import mymyr; print(mymyr.get_cmake_dir())')` as
 the package directory.
 
 ```python

@@ -2,6 +2,7 @@
 // kernels of the contexts without goal nodes that relations share (encoding_launch.cuh), and the kernels and launches
 // that every context has. Compiled by nvcc as C++23.
 
+#include "kernel_library.hpp"
 #include "encoding_launch.cuh"
 
 namespace mymyr::cuda::detail
@@ -189,13 +190,17 @@ u64 live_scan_bytes(u64 length) { return live_scan::buffer_words(live_scan::tile
 
 u64 live_scan_tiles(u64 length) { return live_scan::tiles_for(length ? length - 1 : 0); }
 
-u64 totals_scan_temp_bytes(u64 length, bool wide)
+KernelBytes query_totals_scan_temp_bytes(u64 length, bool wide) noexcept
 {
-    size_t bytes = 0;
-    const cudaError_t error = wide ? cub::DeviceScan::InclusiveSum(nullptr, bytes, static_cast<u64*>(nullptr), scan_size(length))
-                                   : cub::DeviceScan::InclusiveSum(nullptr, bytes, static_cast<u32*>(nullptr), scan_size(length));
-    cuda::check(error, "cub::DeviceScan::InclusiveSum (encoding scratch)");
-    return std::max<u64>(bytes, length ? live_scan_bytes(length) : 0);
+    return kernel_bytes(
+        [&]() -> u64
+        {
+            size_t bytes = 0;
+            require(wide ? cub::DeviceScan::InclusiveSum(nullptr, bytes, static_cast<u64*>(nullptr), scan_size(length))
+                         : cub::DeviceScan::InclusiveSum(nullptr, bytes, static_cast<u32*>(nullptr), scan_size(length)),
+                    "cub::DeviceScan::InclusiveSum (encoding scratch)");
+            return std::max<u64>(bytes, length ? live_scan_bytes(length) : 0);
+        });
 }
 
 u64 count_shared_bytes(u32 virtual_nodes, u32 lanes)
@@ -256,39 +261,54 @@ auto with_launch_kernels(const EncodeParams& p, const Definition& custom, Call&&
 }
 }  // namespace
 
-u64 count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family)
+KernelBytes query_count_shared_required(u32 virtual_nodes, u32 lanes, KernelFamily family) noexcept
 {
-    return count_shared_bytes(virtual_nodes, lanes) +
-           with_plain_kernels(family, [&](auto kernels) { return kernels.count_static(lanes); });
+    return kernel_bytes(
+        [&]() -> u64
+        {
+            return count_shared_bytes(virtual_nodes, lanes) +
+                   with_plain_kernels(family, [&](auto kernels) { return kernels.count_static(lanes); });
+        });
 }
 
-u64 fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
-                         KernelFamily family)
+KernelBytes query_fill_shared_required(u32 virtual_nodes, u32 relations, u32 lanes, bool relation_major, bool index64,
+                                       KernelFamily family) noexcept
 {
-    return fill_shared_bytes(virtual_nodes, relations, lanes, relation_major) +
-           with_plain_kernels(family,
-                              [&](auto kernels) { return kernels.fill_static(lanes, relation_major, index64); });
+    return kernel_bytes(
+        [&]() -> u64
+        {
+            return fill_shared_bytes(virtual_nodes, relations, lanes, relation_major) +
+                   with_plain_kernels(
+                       family, [&](auto kernels) { return kernels.fill_static(lanes, relation_major, index64); });
+        });
 }
 
-bool custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
-                        KernelFamily family)
+KernelBytes query_custom_launch_fits(u32 virtual_nodes, u32 relations, bool relation_major, bool index64, u64 views,
+                                     KernelFamily family) noexcept
 {
-    // the fewest graphs per block: a warp per graph
-    const u64 predicates = count_shared_bytes(virtual_nodes, k_warp);
-    const u64 count = views + predicates +
-                      with_kernels(family, [](auto kernels) { return kernels.custom_count_static(); });
-    const u64 fill = views + (relation_major ? align8(u64{relations} * 8) : 0) + predicates +
-                     with_kernels(family, [&](auto kernels) { return kernels.custom_fill_static(index64); });
-    return count <= k_shared_limit && fill <= k_shared_limit;
+    return kernel_bytes(
+        [&]() -> u64
+        {
+            // the fewest graphs per block: a warp per graph
+            const u64 predicates = count_shared_bytes(virtual_nodes, k_warp);
+            const u64 count = views + predicates +
+                              with_kernels(family, [](auto kernels) { return kernels.custom_count_static(); });
+            const u64 fill = views + (relation_major ? align8(u64{relations} * 8) : 0) + predicates +
+                             with_kernels(family, [&](auto kernels) { return kernels.custom_fill_static(index64); });
+            return count <= k_shared_limit && fill <= k_shared_limit;
+        });
 }
 
 cudaError_t launch_horizon_instances(const EncodeParams& p, i32* instances, cudaStream_t stream)
 {
-    cudaError_t error = cudaMemsetAsync(instances, 0xff, p.horizon.nodes * sizeof(i32), stream);
-    if (error != cudaSuccess)
-        return error;
-    horizon_instances_kernel<<<std::max<u32>(1, blocks_for(p.graphs)), k_block, 0, stream>>>(p, instances);
-    return cudaPeekAtLastError();
+    return kernel_launch([&]() -> cudaError_t
+    {
+        cudaError_t error = cudaMemsetAsync(instances, 0xff, p.horizon.nodes * sizeof(i32), stream);
+        if (error != cudaSuccess)
+            return error;
+        horizon_instances_kernel<<<std::max<u32>(1, blocks_for(p.graphs)), k_block, 0, stream>>>(p, instances);
+        return cudaGetLastError();
+    });
 }
 
 cudaError_t launch_clear(const LaunchShape& shape, cudaStream_t stream)
@@ -309,67 +329,76 @@ cudaError_t launch_counts(const EncodeParams& p, const LaunchShape& shape, cudaS
 cudaError_t launch_encode(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                           const Definition& custom)
 {
-    const cudaError_t error = launch_counts(p, shape, stream, custom);
-    if (error != cudaSuccess)
-        return error;
-    if (p.shared_statics)
+    return kernel_launch([&]() -> cudaError_t
     {
-        count_statics_kernel<<<1, 1, 0, stream>>>(p);
-        if (const auto e = cudaPeekAtLastError(); e != cudaSuccess) return e;
-    }
-    return launch_fill(p, shape, stream, custom);
+        const cudaError_t error = launch_counts(p, shape, stream, custom);
+        if (error != cudaSuccess)
+            return error;
+        if (p.shared_statics)
+        {
+            count_statics_kernel<<<1, 1, 0, stream>>>(p);
+            if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        }
+        return launch_fill(p, shape, stream, custom);
+    });
 }
 
 cudaError_t launch_count_sizes(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream,
                                const Definition& custom)
 {
-    const cudaError_t error = launch_counts(p, shape, stream, custom);
-    if (error != cudaSuccess)
-        return error;
-    if (p.shared_statics)
+    return kernel_launch([&]() -> cudaError_t
     {
-        count_statics_kernel<<<1, 1, 0, stream>>>(p);
-        if (const auto e = cudaPeekAtLastError(); e != cudaSuccess) return e;
-    }
-    const u64 shared = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
-    const auto custom_sizes = [&](const auto& block)
-    {
-        using Block = std::remove_cvref_t<decltype(block)>;
-        p.relation_major ? custom_sizes_kernel<true, Block><<<1, k_block, shared, stream>>>(p, block)
-                         : custom_sizes_kernel<false, Block><<<1, k_block, shared, stream>>>(p, block);
-    };
-    if (custom.links)
-        custom_sizes(*custom.links);
-    else if (custom)
-        custom_sizes(*custom.plain);
-    else if (shape.live)
-        p.relation_major ? sizes_kernel<true, true><<<1, k_block, shared, stream>>>(p)
-                         : sizes_kernel<false, true><<<1, k_block, shared, stream>>>(p);
-    else
-        p.relation_major ? sizes_kernel<true, false><<<1, k_block, shared, stream>>>(p)
-                         : sizes_kernel<false, false><<<1, k_block, shared, stream>>>(p);
-    return cudaPeekAtLastError();
+        const cudaError_t error = launch_counts(p, shape, stream, custom);
+        if (error != cudaSuccess)
+            return error;
+        if (p.shared_statics)
+        {
+            count_statics_kernel<<<1, 1, 0, stream>>>(p);
+            if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        }
+        const u64 shared = p.relation_major ? align8(u64{p.context.num_relations} * 8) : 0;
+        const auto custom_sizes = [&](const auto& block)
+        {
+            using Block = std::remove_cvref_t<decltype(block)>;
+            p.relation_major ? custom_sizes_kernel<true, Block><<<1, k_block, shared, stream>>>(p, block)
+                             : custom_sizes_kernel<false, Block><<<1, k_block, shared, stream>>>(p, block);
+        };
+        if (custom.links)
+            custom_sizes(*custom.links);
+        else if (custom)
+            custom_sizes(*custom.plain);
+        else if (shape.live)
+            p.relation_major ? sizes_kernel<true, true><<<1, k_block, shared, stream>>>(p)
+                             : sizes_kernel<false, true><<<1, k_block, shared, stream>>>(p);
+        else
+            p.relation_major ? sizes_kernel<true, false><<<1, k_block, shared, stream>>>(p)
+                             : sizes_kernel<false, false><<<1, k_block, shared, stream>>>(p);
+        return cudaGetLastError();
+    });
 }
 
 cudaError_t launch_fill(const EncodeParams& p, const LaunchShape& shape, cudaStream_t stream, const Definition& custom)
 {
-    const cudaError_t error = with_launch_kernels(p, custom, [&](auto kernels)
-                                                  { return kernels.fills(p, shape, stream, custom); });
-    if (error != cudaSuccess)
-        return error;
-    if (p.zero_unused && (p.out.history_offsets || p.out.history_entity || p.out.history_dt) &&
-        (!shape.live || runs_structured(p, shape.live, custom)))
+    return kernel_launch([&]() -> cudaError_t
     {
-        const u64 entries = std::max(p.capacities.history, p.capacities.graphs + 1);
-        const u32 blocks = std::min<u32>(blocks_for(entries), 4096);
-        p.index64 ? zero_history_kernel<i64><<<blocks, k_block, 0, stream>>>(p)
-                  : zero_history_kernel<i32><<<blocks, k_block, 0, stream>>>(p);
-        if (const auto e = cudaPeekAtLastError(); e != cudaSuccess) return e;
-    }
-    if (!p.shared_statics) return cudaSuccess;
-    if (p.index64) fill_statics_kernel<i64><<<1, 1, 0, stream>>>(p);
-    else fill_statics_kernel<i32><<<1, 1, 0, stream>>>(p);
-    return cudaPeekAtLastError();
+        const cudaError_t error = with_launch_kernels(p, custom, [&](auto kernels)
+                                                      { return kernels.fills(p, shape, stream, custom); });
+        if (error != cudaSuccess)
+            return error;
+        if (p.zero_unused && (p.out.history_offsets || p.out.history_entity || p.out.history_dt) &&
+            (!shape.live || runs_structured(p, shape.live, custom)))
+        {
+            const u64 entries = std::max(p.capacities.history, p.capacities.graphs + 1);
+            const u32 blocks = std::min<u32>(blocks_for(entries), 4096);
+            p.index64 ? zero_history_kernel<i64><<<blocks, k_block, 0, stream>>>(p)
+                      : zero_history_kernel<i32><<<blocks, k_block, 0, stream>>>(p);
+            if (const auto e = cudaGetLastError(); e != cudaSuccess) return e;
+        }
+        if (!p.shared_statics) return cudaSuccess;
+        if (p.index64) fill_statics_kernel<i64><<<1, 1, 0, stream>>>(p);
+        else fill_statics_kernel<i32><<<1, 1, 0, stream>>>(p);
+        return cudaGetLastError();
+    });
 }
 
 }  // namespace mymyr::cuda::detail
