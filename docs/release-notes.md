@@ -7,6 +7,9 @@ the library as it is.
 
 ### What is new
 
+- [`cuda.liw`](cuda.md) runs LIW(2) (`max_width=2`) and tasks with numeric fluents, also over a `TaskSuite`, with the
+  results of `search.liw`, and `cuda.rollouts(..., landmarks=...)` takes `max_width=2`.
+- [`search.liw`](search.md) runs tasks with numeric fluents, as IW does: novelty counts atoms only.
 - [`cuda.astar`](cuda.md#device-searches) takes `weight=` (weighted A*) and `cost_bound=`, and the CUDA backend has
   the [anytime search](cuda.md#device-searches) (`cuda.anytime_astar`) and
   [enforced hill-climbing](cuda.md#device-searches) (`cuda.ehc`) of `mymyr.search`.

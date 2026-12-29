@@ -9,7 +9,9 @@
 // ladder of search::iw() in lock step: every search expands its layer d in the same launches, the search id is part
 // of every key (novelty tuples, the root-successor set, per-search counters and budgets), and each search owns its
 // novelty table (arity 1: one bit per fluent slot; arity 2: a symmetric bit matrix of the slots, "where the table
-// fits": groups of searches are sized to MultiIwOptions::table_bytes and run one after the other).
+// fits": groups of searches are sized to MultiIwOptions::table_bytes and run one after the other). With
+// MultiIwOptions::landmarks the ladder is search::liw()'s, up to LIW(2), and the table holds those bits per landmark
+// rank of the search (BOT included). Numeric tasks run as on the CPU: novelty counts the atoms only.
 //
 // Semantics: per search, exactly search::iw(task, {start, max_width, optimize_iw1, width_zero, witness_pruning,
 // canonical_order, budgets}): the width-0 pass, optimized IW(1), goal test on
@@ -58,15 +60,19 @@
 namespace mymyr::cuda
 {
 /// Bytes of one search's novelty table of `arity` over rows of `words` atom words (`ranks` > 0: LIW's tables of that
-/// many landmark ranks): what MultiIwOptions::table_bytes bounds per search.
+/// many landmark ranks; the largest u64 when the bytes do not fit 64 bits): what MultiIwOptions::table_bytes bounds per
+/// search.
 [[nodiscard]] u64 novelty_table_bytes(u32 arity, u32 words, u32 ranks = 0);
+
+/// The landmark ranks (BOT included) of a search of `task` with those landmarks: the `ranks` of novelty_table_bytes.
+[[nodiscard]] u32 liw_ranks(const Task& task, const search::LandmarkNovelty& landmarks);
 
 struct MultiIwOptions
 {
     u32 max_width = 1;  // the ladder 0..max_width (the device runs widths 0, 1 and 2)
     bool optimize_iw1 = true;
-    /// Present: LIW(1), without optimized IW(1). One grouping shared by all searches, or one per search.
-    /// A null graph gives every state the BOT coordinate. Widths above 1 are refused.
+    /// Present: the LIW ladder 0..max_width (LIW(1) and LIW(2); wider is refused), without optimized IW(1). One
+    /// grouping shared by all searches, or one per search. A null graph gives every state the BOT coordinate.
     std::optional<std::vector<search::LandmarkNovelty>> landmarks;
     search::WidthZero width_zero = search::WidthZero::ExpandDepthOne;
     bool witness_pruning = false;  // search::iw()'s default: every applicable action is a transition
@@ -204,7 +210,8 @@ private:
                                                      const MultiIwOptions& options = {},
                                                      std::span<const search::GoalSpec::AtomGoal> goals = {});
 
-/// Landmark-restricted IW(1) from each start. A missing landmark option uses BOT for every state.
+/// Landmark-restricted IW (LIW, up to options.max_width = 2) from each start. A missing landmark option uses BOT for
+/// every state.
 [[nodiscard]] std::vector<search::IwResult> liw(ContextPtr ctx, TaskPtr task, std::span<const State> starts,
                                                MultiIwOptions options = {},
                                                std::span<const search::GoalSpec::AtomGoal> goals = {});
@@ -258,7 +265,7 @@ private:
                                                      std::span<const State> starts, const MultiIwOptions& options = {},
                                                      std::span<const search::GoalSpec::AtomGoal> goals = {});
 
-/// LIW(1) over a task table, with landmark groupings in input search order.
+/// LIW over a task table, with landmark groupings in input search order.
 [[nodiscard]] std::vector<search::IwResult> liw(ContextPtr ctx, rl::TaskTablePtr table, std::span<const u32> task_ids,
                                                std::span<const State> starts, MultiIwOptions options = {},
                                                std::span<const search::GoalSpec::AtomGoal> goals = {});

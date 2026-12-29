@@ -149,7 +149,7 @@ that knows the toolkit's PTX version (newer than the minimum for SASS), so build
 run on and keep PTX only as the forward-compatible fallback for GPUs newer than the build. A GPU that has neither
 matching SASS nor loadable PTX fails at the first device call.
 
-Device operations include task upload and smoke kernels, BrFS, multi-IW, LIW(1) and rollouts; batched grounded
+Device operations include task upload and smoke kernels, BrFS, multi-IW, LIW and rollouts; batched grounded
 h-max, h-add, h-FF, h² and set-additive; A*, weighted A*, GBFS, the anytime search and enforced hill-climbing;
 state-space generation; and the device path for
 `mymyr.rl.expand`. Device arrays can exchange data with JAX and torch through DLPack. `mymyr.cuda.Context` owns a stream-ordered memory pool; set `max_bytes=` to
@@ -186,7 +186,7 @@ Warm on the capture stream before capture. `cuda::launch_her_relabel_lifted` use
 outputs without allocation or synchronization; the torch op has fixed output shapes for compilation. See
 [the lifted hindsight examples](rl.md#lifted-hindsight-relabelling).
 
-CUDA upload, expansion, BrFS, multi-IW, rollouts, state spaces, RL environments and A*/GBFS support numeric fluent
+CUDA upload, expansion, BrFS, multi-IW, LIW, rollouts, state spaces, RL environments and A*/GBFS support numeric fluent
 values, preconditions, effects, goals and metric costs. Public state rows preserve CPU I32/F64 encoding; internal
 numeric rows hold one canonical double per fluent slot. An expansion (`rl.expand` of device rows, and the searches,
 lookaheads and observations built on it) takes a table of several numeric instances in one batch, mixed widths
@@ -222,17 +222,27 @@ CPU queue is therefore a different search from a device search with a finite nex
 `max_seconds` limits depend on elapsed wall time and do not guarantee equal trees or counts between backends or launch
 configurations.
 
-`cuda.liw(task_or_table, starts, landmarks=graph, ...)` runs the width-0 pass and then LIW(1) from every start:
-search i has the status, plan, goal state and per-pass counts of `search.liw(task, start=starts[i], max_width=1, ...)`
-whatever the group and chunk sizes. `landmarks` is one `search.FactLandmarkGraph` shared by every search or a sequence
-with one graph per start (`None`: every state has the BOT coordinate); `disjunctive`, `all_private` and
-`unshared_atoms` group the landmarks into ranks as in `search.liw`. Over a TaskTable, `task_ids` selects each search's
-instance. `cuda.rollouts(..., landmarks=...)` runs randomized LIW(1) with one graph for every seed or one per seed;
-rollout k equals `search.liw(..., max_width=1, layer_order="randomized", seed=k)`. LIW(2) and tasks with numeric
-fluents run on the host (`search.liw`). A search's novelty table holds, per landmark rank (BOT included), one bit per
-atom slot and one word for the empty tuple. Groups shrink to `table_bytes` as for IW; a search whose table cannot
-fit ends with status `FAILED` at the LIW(1) pass, and the batch's `message` names the option to raise. When no
-search's table fits `table_bytes`, the call raises `ValueError` (with `unfit_tables="fail"`, every search fails there).
+`cuda.liw(task_or_table, starts, landmarks=graph, ...)` runs the width-0 pass, then LIW(1) and, with `max_width=2`,
+LIW(2) from every start (the default is `max_width=1`): search i has the status, plan, goal state and per-pass counts
+of `search.liw(task, start=starts[i], max_width=max_width, ...)` whatever the group and chunk sizes. `landmarks` is one
+`search.FactLandmarkGraph` shared by every search or a sequence with one graph per start (`None`: every state has the
+BOT coordinate); `disjunctive`, `all_private` and `unshared_atoms` group the landmarks into ranks as in `search.liw`.
+Over a TaskTable or TaskSuite, `task_ids` selects each search's instance (a shared graph belongs to one instance, so
+several instances take one graph per start, or `None`). `cuda.rollouts(..., landmarks=...)` runs randomized LIW with
+one graph for every seed or one per seed; rollout k equals
+`search.liw(..., max_width=max_width, layer_order="randomized", seed=k)`. Numeric tasks run as in `multi_iw`: novelty
+counts the atoms only.
+
+A search's novelty table holds, per landmark rank (BOT included), one bit per atom slot and one word for the empty
+tuple at width 1, and at width 2 one bit per pair of atom slots, laid out as `multi_iw`'s IW(2) table: about
+`ranks * slots * slots / 8` bytes for tasks of up to 4096 atom slots and half of that for wider ones. Groups shrink to
+`table_bytes` as for IW; a search whose table cannot fit ends with status `FAILED` at that pass, and the batch's
+`message` names the option to raise. When no search's width-1 table fits `table_bytes`, the call raises `ValueError`
+(with `unfit_tables="fail"`, every search fails there).
+
+At width 2 a successor that reaches a landmark new to its path marks every pair of its atoms, on one device
+thread. Where states hold thousands of atoms and paths often gain landmarks, the host's `search.liw` is much
+faster.
 
 ```python skip-if-no-cuda
 from pathlib import Path
@@ -248,6 +258,8 @@ reference = search.liw(liw_task, landmarks=graph, max_width=1, max_states=100)
 assert batch.status[0] == reference.status
 assert batch.plan(0) == reference.plan
 assert batch.expanded[0] == sum(p.expanded for p in reference.passes)
+wider = cuda.liw(liw_task, starts, landmarks=graph, max_width=2, max_states=2000)
+assert wider.plan(1) == search.liw(liw_task, landmarks=graph, max_width=2, max_states=2000).plan
 ```
 
 Environments over numeric tables take the fast path as classical ones do: a step counts the applicable actions,
@@ -263,7 +275,7 @@ Environments with `costs=True` stay on the path of their tables. Costs that depe
 fluents and conditional effects: the step over a numeric table computes them on the device, and the general path copies
 the rows to the host, which evaluates them.
 Expansion and environments run states of any width on the device, and tasks of up to 2048 objects (object bitsets of
-up to 32 words), numeric ones of up to 512. Classical BrFS, IW, LIW(1), rollouts, A*/GBFS and state spaces accept rows
+up to 32 words), numeric ones of up to 512. Classical BrFS, IW, LIW, rollouts, A*/GBFS and state spaces accept rows
 of any width that fits memory. Arenas keep power-of-two widths through 64 words and round wider rows to 64-word chunks;
 successors are built one chunk at a time. Numeric kernels hold whole rows and take states of at most 64 words; a numeric
 search raises `ValueError` when its states reach more (also when a lazy task's rows grow there during the search).

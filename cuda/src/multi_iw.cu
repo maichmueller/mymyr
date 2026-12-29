@@ -82,17 +82,21 @@ __device__ __forceinline__ u64 pair_index(u32 a, u32 b)
     return hi * (hi + 1) / 2 + lo;
 }
 
+/// LIW(2): the tables are those of IW(2), one per search and rank (s below names one of them).
+__device__ __forceinline__ bool pair_ranks(const Table& t) { return t.ranks && t.arity == 2; }
+
+/// The bit of tuple (a, b) in its table_word. LIW(1): a is the rank, b the atom (k_none: the empty tuple).
 __device__ __forceinline__ u64 table_bit(const Table& t, u32 a, u32 b)
 {
-    if (t.ranks)
+    if (t.ranks && t.arity == 1)
         return b == k_none ? 1ull : 1ull << (b & 63);
     return 1ull << ((t.arity == 2 && lifted::wide_row(t.row_words) ? pair_index(a, b) : u64{b}) & 63);
 }
 
-/// Word of tuple (lo, hi) in the table of search s, and its bit.
+/// Word of tuple (lo, hi) in the table of search s (table_bit: its bit).
 __device__ __forceinline__ unsigned long long* table_word(const Table& t, u32 s, u32 a, u32 b)
 {
-    if (t.ranks)
+    if (t.ranks && t.arity == 1)
         return reinterpret_cast<unsigned long long*>(t.bits + (u64{s} * t.ranks + a) * (t.row_words + 1) +
                                                      (b == k_none ? t.row_words : (b >> 6)));
     if (t.arity == 1)
@@ -120,48 +124,129 @@ __device__ __forceinline__ bool rank_holds(const Table& t, u32 s, u32 rank, cons
     return false;
 }
 
+/// Calls f(rank) for every landmark coordinate of the state `row` of search s: the ranks with a true member, or BOT.
+template<class F>
+__device__ __forceinline__ void for_each_coordinate(const Table& t, u32 s, const u64* row, F&& f)
+{
+    const u32 bot = t.rank_counts[s] - 1;
+    bool any = false;
+    for (u32 rank = 0; rank <= bot; ++rank)
+    {
+        const bool holds = rank == bot ? !any : rank_holds(t, s, rank, row);
+        if (!holds)
+            continue;
+        any = true;
+        f(rank);
+    }
+}
+
 __device__ __forceinline__ void store_rank_mask(const Table& t, u32 s, u32 node, const u64* row)
 {
     u64* mask = t.node_masks + u64{node} * t.mask_words;
     for (u32 w = 0; w < t.mask_words; ++w)
         mask[w] = 0;
-    const u32 bot = t.rank_counts[s] - 1;
-    bool any = false;
-    for (u32 rank = 0; rank < bot; ++rank)
-        if (rank_holds(t, s, rank, row))
-        {
-            mask[rank >> 6] |= 1ull << (rank & 63);
-            any = true;
-        }
-    if (!any)
-        mask[bot >> 6] |= 1ull << (bot & 63);
+    for_each_coordinate(t, s, row, [&](u32 rank) { mask[rank >> 6] |= 1ull << (rank & 63); });
 }
 
-/// Calls f(a, b) for every tuple of the transition parent -> child that is unseen in the table: arity 1, the added
-/// atoms a (a == b); arity 2, {a, b} with a added and b in the child (b >= a when both are added: each pair once).
+/// Calls f(s, a, b) for every pair {a, b} of the child's atoms that is unseen in pair table s and holds an atom the
+/// parent does not count: `from` = ~0, an added atom (a added, b >= a when both are: each pair once); `from` = 0,
+/// every pair of the child's atoms (b >= a).
 template<class F>
-__device__ __forceinline__ void for_each_unseen(const Table& t, u32 s, const u64* pw, const u64* cw, u32 parent_node, F&& f)
+__device__ __forceinline__ void for_each_unseen_pair(const Table& t, u32 s, const u64* pw, u64 from, const u64* cw,
+                                                     F&& f)
+{
+    const u32 rw = t.row_words;
+    if (lifted::wide_row(rw) && !from)
+    {
+        // Every pair of the child's atoms (LIW(2), a rank new to the path): row a of the triangle (the pairs with
+        // b <= a) is one run of bits, so a word of the child's atoms is compared with 64 of them at once. Pair by pair,
+        // a state of thousands of atoms takes millions of reads per successor.
+        const u64* bits = t.bits + u64{s} * table_words(2, rw);
+        for (u32 aw = 0; aw < rw; ++aw)
+            for (u64 ax = cw[aw]; ax; ax &= ax - 1)
+            {
+                const u32 a = aw * 64 + lowest(ax);
+                const u64 first = pair_index(a, 0);
+                const u32 shift = static_cast<u32>(first & 63);
+                for (u32 w = 0; w <= aw; ++w)
+                {
+                    u64 x = cw[w] & (w == aw ? (2ull << (a & 63)) - 1 : ~0ull);
+                    if (!x)
+                        continue;
+                    const u64 at = (first >> 6) + w;
+                    u64 marked = bits[at] >> shift;
+                    if (shift && (x >> (64 - shift)))  // (only then are the bits past this word the row's own)
+                        marked |= bits[at + 1] << (64 - shift);
+                    for (x &= ~marked; x; x &= x - 1)
+                        f(s, a, w * 64 + lowest(x));
+                }
+            }
+        return;
+    }
+    if (lifted::wide_row(rw))
+    {
+        for (u32 aw = 0; aw < rw; ++aw)
+            for (u64 ax = cw[aw] & ~(pw[aw] & from); ax; ax &= ax - 1)
+            {
+                const u32 a = aw * 64 + lowest(ax);
+                for (u32 w = 0; w < rw; ++w)
+                    for (u64 x = cw[w]; x; x &= x - 1)
+                    {
+                        const u32 b = w * 64 + lowest(x);
+                        if (b < a && ((cw[w] & ~(pw[w] & from)) & (1ull << (b & 63))))
+                            continue;
+                        if (!(*table_word(t, s, a, b) & table_bit(t, a, b)))
+                            f(s, a, b);
+                    }
+            }
+        return;
+    }
+    for (u32 aw = 0; aw < rw; ++aw)
+        for (u64 ax = cw[aw] & ~(pw[aw] & from); ax; ax &= ax - 1)
+        {
+            const u32 a = aw * 64 + lowest(ax);
+            const u64* row = pair_row(t, s, a);
+            for (u32 w = 0; w < rw; ++w)
+            {
+                u64 x = cw[w] & ~row[w];
+                // added partners below a are enumerated from their own row
+                const u64 add = cw[w] & ~(pw[w] & from);
+                const u64 below = w < aw ? ~0ull : (w == aw ? ((1ull << (a & 63)) - 1) : 0ull);
+                x &= ~(add & below);
+                for (; x; x &= x - 1)
+                    f(s, a, w * 64 + lowest(x));
+            }
+        }
+}
+
+/// Calls f(table, a, b) for every tuple of the transition parent -> child of search s that is unseen in the table:
+/// arity 1, the added atoms a (a == b); arity 2, {a, b} with a added and b in the child (b >= a when both are added:
+/// each pair once); LIW(1), (rank, atom or k_none); LIW(2), per rank of the child its pairs: all of them for a rank the
+/// parent does not hold, else those with an added atom. `table` is s, but in LIW(2) the pair table of s and the rank.
+template<class F>
+__device__ __forceinline__ void for_each_unseen(const Table& t, u32 s, const u64* pw, const u64* cw, u32 parent_node,
+                                                F&& f)
 {
     const u32 rw = t.row_words;
     if (t.ranks)
     {
         const u64* pmask = t.node_masks + u64{parent_node} * t.mask_words;
-        const u32 bot = t.rank_counts[s] - 1;
-        bool any = false;
-        for (u32 rank = 0; rank <= bot; ++rank)
-        {
-            const bool holds = rank == bot ? !any : rank_holds(t, s, rank, cw);
-            if (!holds)
-                continue;
-            any = true;
-            const bool flipped = !(pmask[rank >> 6] & (1ull << (rank & 63)));
-            if (flipped && !(*table_word(t, s, rank, k_none) & 1))
-                f(rank, k_none);
-            const u64* marked = t.bits + (u64{s} * t.ranks + rank) * (rw + 1);
-            for (u32 w = 0; w < rw; ++w)
-                for (u64 x = cw[w] & (flipped ? ~0ull : ~pw[w]) & ~marked[w]; x; x &= x - 1)
-                    f(rank, w * 64 + lowest(x));
-        }
+        for_each_coordinate(t, s, cw,
+                            [&](u32 rank)
+                            {
+                                const bool flipped = !(pmask[rank >> 6] & (1ull << (rank & 63)));
+                                if (t.arity == 1)
+                                {
+                                    if (flipped && !(*table_word(t, s, rank, k_none) & 1))
+                                        f(s, rank, k_none);
+                                    const u64* marked = t.bits + (u64{s} * t.ranks + rank) * (rw + 1);
+                                    for (u32 w = 0; w < rw; ++w)
+                                        for (u64 x = cw[w] & (flipped ? ~0ull : ~pw[w]) & ~marked[w]; x; x &= x - 1)
+                                            f(s, rank, w * 64 + lowest(x));
+                                    return;
+                                }
+                                for_each_unseen_pair(t, s * t.ranks + rank, pw, flipped ? 0ull : ~0ull, cw, f);
+                            });
         return;
     }
     if (t.arity == 1)
@@ -171,45 +256,21 @@ __device__ __forceinline__ void for_each_unseen(const Table& t, u32 s, const u64
             for (u64 x = cw[w] & ~pw[w] & ~row[w]; x; x &= x - 1)
             {
                 const u32 a = w * 64 + lowest(x);
-                f(a, a);
+                f(s, a, a);
             }
         return;
     }
-    if (lifted::wide_row(rw))
-    {
-        for (u32 aw = 0; aw < rw; ++aw)
-            for (u64 ax = cw[aw] & ~pw[aw]; ax; ax &= ax - 1)
-            {
-                const u32 a = aw * 64 + lowest(ax);
-                for (u32 w = 0; w < rw; ++w)
-                    for (u64 x = cw[w]; x; x &= x - 1)
-                    {
-                        const u32 b = w * 64 + lowest(x);
-                        if (b < a && ((cw[w] & ~pw[w]) & (1ull << (b & 63))))
-                            continue;
-                        if (!(*table_word(t, s, a, b) & table_bit(t, a, b)))
-                            f(a, b);
-                    }
-            }
-        return;
-    }
-    for (u32 aw = 0; aw < rw; ++aw)
-        for (u64 ax = cw[aw] & ~pw[aw]; ax; ax &= ax - 1)
-        {
-            const u32 a = aw * 64 + lowest(ax);
-            const u64* row = pair_row(t, s, a);
-            for (u32 w = 0; w < rw; ++w)
-            {
-                u64 x = cw[w] & ~row[w];
-                // added partners below a are enumerated from their own row
-                const u64 add = cw[w] & ~pw[w];
-                const u64 below = w < aw ? ~0ull : (w == aw ? ((1ull << (a & 63)) - 1) : 0ull);
-                x &= ~(add & below);
-                for (; x; x &= x - 1)
-                    f(a, w * 64 + lowest(x));
-            }
-        }
+    for_each_unseen_pair(t, s, pw, ~0ull, cw, f);
 }
+
+/// LIW(2): adds the block's counted tuples to the chunk's (k_ctl_emit_wide).
+__device__ __forceinline__ void add_emitted(u32* ctl, u64 n)
+{
+    if (n)
+        atomicAdd(reinterpret_cast<unsigned long long*>(ctl + k_ctl_emit_wide), static_cast<unsigned long long>(n));
+}
+
+__device__ __forceinline__ u32 saturated(u64 n) { return n < k_none ? static_cast<u32>(n) : k_none; }
 
 // ------------------------------------------------------------------------------------------------ pass setup
 
@@ -251,10 +312,16 @@ __global__ void k_init_roots(Nodes nodes, Searches s, Roots r, u32* order)
     }
 }
 
+__global__ void k_rank_masks(Table t, Nodes nodes, u32 roots)
+{
+    MIW_FOR(i, roots)
+    store_rank_mask(t, nodes.search[i], static_cast<u32>(i), nodes.rows + i * nodes.words);
+}
+
 __global__ void k_table_init(Table t, Nodes nodes, u32 roots)
 {
     const u32 rw = t.row_words;
-    if (t.ranks)
+    if (t.ranks && t.arity == 1)
     {
         MIW_FOR(i, roots)
         {
@@ -284,6 +351,43 @@ __global__ void k_table_init(Table t, Nodes nodes, u32 roots)
         return;
     }
     const u64 atoms = u64{64} * rw;
+    if (t.ranks)
+    {
+        // LIW(2): the pairs of the root's atoms in the table of every rank it holds (k_rank_masks ran)
+        MIW_FOR(k, u64{roots} * atoms)
+        {
+            const u64 i = k / atoms;
+            const u32 a = static_cast<u32>(k % atoms);
+            const u64* root = nodes.rows + i * nodes.words;
+            if (!((root[a >> 6] >> (a & 63)) & 1))
+                continue;
+            const u64* mask = t.node_masks + i * t.mask_words;
+            const u32 id = nodes.search[i];
+            for (u32 rank = 0; rank < t.rank_counts[id]; ++rank)
+            {
+                if (!(mask[rank >> 6] & (1ull << (rank & 63))))
+                    continue;
+                const u32 table = id * t.ranks + rank;
+                if (lifted::wide_row(rw))
+                {
+                    for (u32 w = 0; w <= (a >> 6); ++w)
+                        for (u64 x = root[w]; x; x &= x - 1)
+                        {
+                            const u32 b = w * 64 + lowest(x);
+                            if (b <= a)
+                                atomicOr(table_word(t, table, a, b), table_bit(t, a, b));
+                        }
+                }
+                else
+                {
+                    u64* row = t.bits + (u64{table} * atoms + a) * rw;
+                    for (u32 w = 0; w < rw; ++w)
+                        row[w] = root[w];
+                }
+            }
+        }
+        return;
+    }
     if (lifted::wide_row(rw))
     {
         MIW_FOR(k, u64{roots} * atoms)
@@ -479,14 +583,19 @@ __global__ void k_gather(Nodes nodes, Searches s, Chunk c, Gathered g)
 __global__ void k_emit_count(Gathered g, Candidates c, Table t, Emission e)
 {
     const u64 n_live = live(c);
+    u64 sum = 0;
     MIW_FOR(i, n_live)  // (the scan reads no count past the live candidates)
     {
         const u32 p = c.parent[i];
         const u32 id = g.search[p];
-        u32 n = 0;
-        for_each_unseen(t, id, g.rows + u64{p} * g.words, cand_row(c, i, g.words), g.node[p], [&](u32, u32) { ++n; });
-        e.count[i] = n;
+        u64 n = 0;
+        const u64* parent = g.rows + u64{p} * g.words;
+        for_each_unseen(t, id, parent, cand_row(c, i, g.words), g.node[p], [&](u32, u32, u32) { ++n; });
+        e.count[i] = saturated(n);
+        sum += n;
     }
+    if (pair_ranks(t))
+        add_emitted(e.ctl, sum);
 }
 
 __device__ __forceinline__ u32 map_insert(const OwnerMap& m, u64 mask, u64 key, u32 cand)
@@ -532,7 +641,8 @@ __global__ void k_emit_insert(Gathered g, Candidates c, Table t, Emission e, Own
         const u32 id = g.search[p];
         u32 at = e.offset[i];
         for_each_unseen(t, id, g.rows + u64{p} * g.words, cand_row(c, i, g.words), g.node[p],
-                        [&](u32 a, u32 b) { e.slot[at++] = map_insert(m, mask, tuple_key(id, a, b), static_cast<u32>(i)); });
+                        [&](u32 s, u32 a, u32 b)
+                        { e.slot[at++] = map_insert(m, mask, tuple_key(s, a, b), static_cast<u32>(i)); });
     }
 }
 
@@ -543,7 +653,8 @@ struct TupleDecomposer
 
 __global__ void k_wide_emit(Gathered g, Candidates c, Table t, Emission e, OwnerMap m)
 {
-    const u32 total = *e.total;
+    // (LIW(2): the scanned total may have wrapped; the count of the tuples has not)
+    const u32 total = pair_ranks(t) ? saturated(*reinterpret_cast<const u64*>(e.ctl + k_ctl_emit_wide)) : *e.total;
     if (blockIdx.x == 0 && threadIdx.x == 0 && e.ctl)
     {
         e.ctl[k_ctl_emit] = total;
@@ -567,10 +678,11 @@ __global__ void k_wide_emit(Gathered g, Candidates c, Table t, Emission e, Owner
         const u32 p = c.parent[i];
         u32 at = e.offset[i];
         for_each_unseen(t, g.search[p], g.rows + u64{p} * g.words, cand_row(c, i, g.words), g.node[p],
-                        [&](u32 a, u32 b)
+                        [&](u32 s, u32 a, u32 b)
                         {
-                            const u32 lo = t.ranks || a < b ? a : b, hi = t.ranks || a < b ? b : a;
-                            m.wide[at] = TupleKey{(u64{lo} << 32) | hi, g.search[p]};
+                            const bool ordered = (t.ranks && t.arity == 1) || a < b;
+                            const u32 lo = ordered ? a : b, hi = ordered ? b : a;
+                            m.wide[at] = TupleKey{(u64{lo} << 32) | hi, s};
                             m.candidates[at] = static_cast<u32>(i);
                             e.slot[at] = at;
                             ++at;
@@ -660,13 +772,13 @@ __global__ void k_relaxed(Gathered g, Candidates c, Table t, const Step* step, u
         const u32 id = g.search[p];
         bool novel = false;
         for_each_unseen(t, id, g.rows + u64{p} * g.words, cand_row(c, i, g.words), g.node[p],
-                        [&](u32 x, u32 y)
+                        [&](u32 s, u32 x, u32 y)
                         {
                             const u64 bit = table_bit(t, x, y);
-                            if (!(atomicOr(table_word(t, id, x, y), bit) & bit))
+                            if (!(atomicOr(table_word(t, s, x, y), bit) & bit))
                                 novel = true;
                             if (t.arity == 2 && !lifted::wide_row(t.row_words) && x != y)
-                                atomicOr(table_word(t, id, y, x), 1ull << (x & 63));
+                                atomicOr(table_word(t, s, y, x), 1ull << (x & 63));
                         });
         const u8 f = novel ? k_cand_novel : 0;
         c.flags[i] = a.admit ? admitted(f, a) : f;
@@ -833,8 +945,11 @@ __device__ __forceinline__ void commit_owned(const Compact& m, u32 i, bool commi
             if (m.map.wide)
             {
                 const TupleKey key = m.map.wide[slot];
+                const u32 s = static_cast<u32>(key.search);
                 const u32 lo = static_cast<u32>(key.atoms >> 32), hi = static_cast<u32>(key.atoms);
-                atomicOr(table_word(t, static_cast<u32>(key.search), lo, hi), table_bit(t, lo, hi));
+                atomicOr(table_word(t, s, lo, hi), table_bit(t, lo, hi));
+                if (t.arity == 2 && !lifted::wide_row(t.row_words) && lo != hi)  // (LIW(2): both rows of the pair)
+                    atomicOr(table_word(t, s, hi, lo), 1ull << (lo & 63));
             }
             else
             {
@@ -1239,6 +1354,8 @@ cudaError_t launch_table_init(Table t, Nodes nodes, u32 roots, cudaStream_t st)
 {
     if (roots && t.row_words)
     {
+        if (t.ranks && t.arity == 2)
+            k_rank_masks<<<grid_for(roots), k_block, 0, st>>>(t, nodes, roots);
         const u64 n = t.arity == 1 ? u64{roots} * t.row_words : u64{roots} * 64 * t.row_words;
         k_table_init<<<grid_for(n), k_block, 0, st>>>(t, nodes, roots);
     }
@@ -1592,6 +1709,7 @@ __global__ void k_broadcast(Gathered g, Dedup d, Broadcast b)
     const u32 W = g.words;
     const u32 lane = threadIdx.x & 31;
     const u64 warps = (u64{gridDim.x} * blockDim.x) >> 5;
+    u64 emitted = 0;
     for (u64 r0 = spread_warp() << 5; r0 < rows; r0 += warps << 5)
     {
         const u64 r = r0 + lane;
@@ -1621,12 +1739,16 @@ __global__ void k_broadcast(Gathered g, Dedup d, Broadcast b)
             b.out_src[j] = static_cast<u32>(src);
             if (b.emit_count)
             {
-                u32 n = 0;
-                for_each_unseen(b.table, row_id, g.rows + row * W, b.rows + src * W, g.node[row], [&](u32, u32) { ++n; });
-                b.emit_count[j] = n;
+                u64 n = 0;
+                for_each_unseen(b.table, row_id, g.rows + row * W, b.rows + src * W, g.node[row],
+                                [&](u32, u32, u32) { ++n; });
+                b.emit_count[j] = saturated(n);
+                emitted += n;
             }
         }
     }
+    if (b.emit_count && pair_ranks(b.table))
+        add_emitted(b.ctl, emitted);
 }
 }  // namespace
 

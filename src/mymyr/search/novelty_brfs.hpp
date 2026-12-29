@@ -376,8 +376,9 @@ public:
     /// Bytes the successor order's buffer holds.
     [[nodiscard]] u64 bytes() const noexcept
     {
-        return m_actions.capacity() * sizeof(Action) + m_binding_bytes + m_slots.capacity() * sizeof(SlotId) + m_nums.capacity() * sizeof(u64) +
-               m_ranges.capacity() * sizeof(std::array<u32, 3>) + (m_order.capacity() + m_perm.capacity()) * sizeof(u32) +
+        return m_actions.capacity() * sizeof(Action) + m_binding_bytes + m_slots.capacity() * sizeof(SlotId) +
+               m_nums.capacity() * sizeof(u64) + m_ranges.capacity() * sizeof(std::array<u32, 3>) +
+               (m_order.capacity() + m_perm.capacity()) * sizeof(u32) +
                m_taken.capacity();
     }
 
@@ -1079,7 +1080,8 @@ void novelty_pass(Env& env, StateView root, Pruner& pruner, const PassConfig& pc
             }
             return true;
         };
-        auto reject = [&](u32 s, const ObjectId* b, StateView c, TransitionOutcome outcome = TransitionOutcome::Pruned) -> bool
+        auto reject = [&](u32 s, const ObjectId* b, StateView c,
+                          TransitionOutcome outcome = TransitionOutcome::Pruned) -> bool
         {
             if (sink)
                 sink->transition(id, s, b, succ.arity(s), c, k_no_node, outcome);
