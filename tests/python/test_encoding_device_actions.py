@@ -725,6 +725,7 @@ def run_bounded(table, words, ids_t, count, cap, device, stream):
                   parent=torch.full((cap,), -7, dtype=torch.int32, device=device),
                   offsets=torch.full((n + 1,), -7, dtype=torch.int32, device=device),
                   status=torch.full((1,), -7, dtype=torch.int32, device=device))
+    stream.wait_stream(torch.cuda.current_stream(device))  # which fills the arrays
     with torch.cuda.stream(stream), no_host_waits(first=True):
         result = rl.expand_into(table, words, ids_t, **arrays, stream=stream, row_count=count)
     return arrays, result
