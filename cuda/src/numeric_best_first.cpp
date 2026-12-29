@@ -627,15 +627,29 @@ DeviceBestFirstResult NumericRunner::run(const RunParams& p)
             break;
         }
         const Expansion e = successors(parent);
-        const u32 T = static_cast<u32>(e.child.size());
+        u32 T = static_cast<u32>(e.child.size());
         if (e.error)
             throw std::domain_error("mymyr: numeric search cost program rejected a labelled successor");
-        if (costs.kind() == heuristics::ActionCosts::Kind::StateMetric &&
-            std::ranges::any_of(e.gs, [](f64 g) { return std::isnan(g); }))
-            costs.undefined_metric("a reached state");
+        std::string undefined;  // the message of an undefined metric value, in successor T
+        if (costs.kind() == heuristics::ActionCosts::Kind::StateMetric)
+            if (const auto bad = std::ranges::find_if(e.gs, [](f64 g) { return std::isnan(g); }); bad != e.gs.end())
+            {
+                try
+                {
+                    costs.undefined_metric("a reached state");
+                }
+                catch (const std::domain_error& error)
+                {
+                    if (!p.undefined_metric_fails)
+                        throw;
+                    undefined = error.what();
+                }
+                T = static_cast<u32>(bad - e.gs.begin());  // the successors before it, as the CPU search
+            }
         const f64 gp = nodes[parent].g;
         if (!greedy)
-            if (const auto low = std::ranges::find_if(e.gs, [&](f64 g) { return g < gp; }); low != e.gs.end())
+            if (const auto low = std::find_if(e.gs.begin(), e.gs.begin() + T, [&](f64 g) { return g < gp; });
+                low != e.gs.begin() + T)
             {
                 r.status = search::SearchStatus::Failed;
                 r.message = "mymyr astar_eager: A* needs non-negative action costs, and a transition lowered the metric value from " +
@@ -664,6 +678,14 @@ DeviceBestFirstResult NumericRunner::run(const RunParams& p)
         if (full)
         {
             r.status = search::SearchStatus::OutOfStates;
+            break;
+        }
+        if (!undefined.empty())  // as the CPU search, no successor of this expansion is evaluated
+        {
+            ++r.stats.generated;  // the failing successor
+            r.status = search::SearchStatus::Failed;
+            r.message = std::move(undefined);
+            states = 0;  // (a failed search reports no state count, as search::astar)
             break;
         }
         for (u32 i = 0; i < T; ++i)

@@ -17,6 +17,9 @@ struct RunParams
     u64 max_expanded = std::numeric_limits<u64>::max();
     u64 max_states = std::numeric_limits<u64>::max();
     f64 max_seconds = std::numeric_limits<f64>::infinity();  // from the call of run()
+    // an undefined metric value in a successor ends the run with status Failed and its statistics, as
+    // search::astar (anytime); else std::domain_error
+    bool undefined_metric_fails = false;
 };
 
 /// The parameters of a single search of `o`.

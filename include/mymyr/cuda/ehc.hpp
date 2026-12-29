@@ -12,7 +12,8 @@
 // committed states, the plan, the lookaheads, improvements and retries are the CPU search's whatever the batch, and so
 // are expanded, generated, stats.states, evaluations, dead_ends and pruned: they count what search::ehc would have
 // done; the device evaluates and expands ahead (DeviceEhcStats). The fallback is cuda::gbfs with the same batch and
-// heuristic grounding and what is left of the budgets: its counts are the device's.
+// heuristic grounding and what is left of the budgets: its counts are the device's. A state metric that is undefined
+// in a successor the search generates ends it with status Failed and a message, as search::ehc (in the fallback too).
 //
 // Supported and refused as cuda::astar (cuda/astar.hpp): the task's goal, budgets (max_expanded, max_states,
 // max_depth, max_seconds, cancellation), start, unit and state-independent integral action costs, numeric tasks,

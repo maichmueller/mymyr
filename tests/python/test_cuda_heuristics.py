@@ -834,6 +834,89 @@ def test_ehc_edges_and_refusals(ctx):
         mc.ehc(task, ctx=ctx)
 
 
+def test_ehc_of_a_grounding_without_actions(ctx):
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    domain = """(define (domain idle) (:requirements :strips :typing) (:types item) (:predicates (a ?x - item)
+      (b ?x - item))
+      (:action two :parameters (?x - item) :precondition (a ?x) :effect (b ?x))
+      (:action three :parameters (?x - item) :precondition (b ?x) :effect (a ?x)))"""
+    d = mymyr.Domain.from_string(domain)
+    for init in ("", "(b o0)"):  # the goal out of reach, and already true
+        problem = f"(define (problem p) (:domain idle) (:objects o0 o1 - item) (:init {init}) (:goal (b o0)))"
+        task = mymyr.Task(d.instantiate_string(problem))
+        for heuristic in ("ff", "set_additive"):
+            for mode in ("auto", "off", "only", "first"):
+                options = dict(heuristic=heuristic, helpful_actions=mode)
+                cpu = mymyr.search.ehc(task, **options)
+                dev = mc.ehc(task, ctx=ctx, **options)
+                assert ehc_record(dev, True) == ehc_record(cpu, True), (init, heuristic, mode)
+
+
+def metric_task(actions, goal, v=1):
+    """A task whose metric t / v is undefined where (v) is 0."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    domain = f"""(define (domain ratio) (:requirements :strips :numeric-fluents :negative-preconditions)
+      (:predicates (key) (s) (s2) (p) (q) (g) (h)) (:functions (v) (t)) {actions})"""
+    problem = f"""(define (problem p) (:domain ratio) (:init (key) (= (v) {v}) (= (t) 0)) (:goal {goal})
+      (:metric minimize (/ (t) (v))))"""
+    return mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem))
+
+
+def action(name, precondition, effect):
+    return f"(:action {name} :parameters () :precondition {precondition} :effect (and {effect}))"
+
+
+def test_ehc_of_an_undefined_metric_is_the_cpu_search(ctx):
+    one = "(increase (t) 1)"
+    spoil = action("spoil", "(not (h))", "(h) (assign (v) 0)")
+    plain = action("first", "(not (p))", f"(p) {one}") + action("second", "(not (q))", f"(q) {one}")
+    # the helpful actions lead into dead ends, so that only the fallback generates the undefined state
+    dead = action("first", "(key)", f"(p) (not (key)) {one}") + action("second", "(key)", f"(q) (not (key)) {one}")
+    for name, task, failing in (("lookahead", metric_task(plain + spoil, "(and (p) (q))"), "off"),
+                                ("fallback", metric_task(dead + spoil, "(and (p) (q))"), "only"),
+                                ("start", metric_task(plain, "(and (p) (q))", v=0), "auto")):
+        cpu = mymyr.search.ehc(task, heuristic="ff", costs="unit", helpful_actions=failing)
+        assert cpu.status == mymyr.search.Status.FAILED and cpu.ehc.fallback == (name == "fallback")
+        for heuristic, mode in (("ff", "only"), ("ff", "off"), ("max", "auto"), ("blind", "auto")):
+            for fallback in ("none", "gbfs"):
+                options = dict(heuristic=heuristic, costs="unit", helpful_actions=mode, fallback=fallback)
+                cpu = mymyr.search.ehc(task, **options)
+                for batch in (1, 64):
+                    dev = mc.ehc(task, ctx=ctx, batch=batch, **options)
+                    got = (str(dev.status), dev.message, [str(a) for a in dev.plan], dev.ehc.fallback)
+                    want = (str(cpu.status), cpu.message, [str(a) for a in cpu.plan], cpu.ehc.fallback)
+                    assert got == want, (name, heuristic, mode, fallback, batch)
+                    if not cpu.ehc.fallback:
+                        assert (dev.stats.expanded, dev.stats.generated, dev.evaluations) == (
+                            cpu.stats.expanded, cpu.stats.generated, cpu.evaluations), (name, heuristic, mode, batch)
+
+
+def test_anytime_keeps_its_plan_when_an_iteration_meets_an_undefined_metric(ctx):
+    one = "(increase (t) 1)"
+    # the direct goal costs 10; the first weight takes it before it expands the state where spoil applies
+    task = metric_task(
+        action("direct", "(key)", "(g) (increase (t) 10)")
+        + action("a", "(key)", f"(s) (not (key)) {one}")  # (no direct goal after this)
+        + action("b", "(s)", f"(s2) {one}")
+        + action("c", "(s2)", f"(g) {one}")
+        + action("spoil", "(s)", "(h) (assign (v) 0)"),
+        "(g)")
+    options = dict(heuristic="max", costs="unit", weights=(5, 1))  # (a state metric: h of unit costs)
+    cpu = mymyr.search.anytime_astar(task, **options)
+    assert cpu.solved and [str(i.status) for i in cpu.iterations][1] == str(mymyr.search.Status.FAILED)
+    for batch in (1, 64):
+        dev = mc.anytime_astar(task, ctx=ctx, batch=batch, **options)
+        assert (str(dev.status), dev.cost, [str(a) for a in dev.plan], dev.message, dev.optimal) == (
+            str(cpu.status), cpu.cost, [str(a) for a in cpu.plan], cpu.message, cpu.optimal), batch
+        assert [str(i.status) for i in dev.iterations] == [str(i.status) for i in cpu.iterations], batch
+        # the failed iteration counts what it did before it failed
+        counts = lambda r: [(i.stats.expanded, i.stats.generated, i.stats.states, i.stats.pruned, i.evaluations)
+                            for i in r.iterations]
+        assert counts(dev) == counts(cpu), batch
+
+
 def test_ehc_of_wide_states(ctx, blocksworld_wide):
     task = blocksworld_wide
     for heuristic in ("ff", "max"):

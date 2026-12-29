@@ -414,6 +414,9 @@ each iteration bounded by the best plan so far. The budgets cover the whole sear
 once, and the iterations reuse the device memory of the ones before. `lazy=True` is refused: the device evaluates the
 new states of a batch at once.
 
+A state metric that is undefined in a reached state ends `cuda.anytime_astar` and `cuda.ehc` with status `FAILED` and a
+`message`, as on the CPU; `cuda.astar` and `cuda.gbfs` raise a `ValueError`.
+
 **Enforced hill-climbing.** `cuda.ehc` is [`search.ehc`](search.md#enforced-hill-climbing) with its lookaheads expanded
 and evaluated in batches of up to `batch` states (fewer at the start of a lookahead, doubling). It takes the states of
 the lookahead in the CPU's order, commits to the first better one and expands only those before it, so the committed

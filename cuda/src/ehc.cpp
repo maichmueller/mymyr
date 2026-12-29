@@ -79,6 +79,7 @@ struct Successes
     std::vector<u32> row;      // kept candidates: its index among them
     std::vector<u32> id;       // by kept index: the state's id
     std::vector<u8> goal;      // by kept index
+    std::vector<f64> metric;   // by kept index, with a state metric: its value (NaN: undefined), else empty
 };
 
 class Climb
@@ -112,7 +113,8 @@ public:
     bool resolve_helpful()
     {
         mode = so.helpful_actions;
-        const bool has = plan_words > 0;
+        // by the kind: a grounding without ground actions has plans of no words, and preferred operators all the same
+        const bool has = so.heuristic.kind == heuristics::Kind::FF || so.heuristic.kind == heuristics::Kind::SetAdditive;
         if (mode == Helpful::Auto)
             mode = has ? Helpful::First : Helpful::Off;
         else if (mode != Helpful::Off && !has)
@@ -358,6 +360,7 @@ private:
     Scratch eval_ids, eval_rows, eval_h, eval_plans;
     Scratch p_ids, p_rows, candidates, labels_binding, labels_schema, labels_parent, control, k_ids, kept, flags;
     Scratch slots_of, ranks, scan, id_of;  // the state set's
+    Scratch metrics;
     // the current state, its relaxed plan and the plan to it
     u32 root = 0;
     f64 root_h = 0;
@@ -410,6 +413,7 @@ void Climb::expand(const std::vector<u32>& parents, const std::vector<u32>& plan
     out.row.assign(T, 0);
     out.id.clear();
     out.goal.clear();
+    out.metric.clear();
     out.schema.assign(T, 0);
     out.binding.assign(u64{T} * L, 0);
     if (!T)
@@ -492,6 +496,16 @@ void Climb::expand(const std::vector<u32>& parents, const std::vector<u32>& plan
     }
     else
         gen.goal_flags(rows, W, W, K, nullptr, K, d_goal);
+    f64* d_metric = nullptr;
+    if (costs.kind() == heuristics::ActionCosts::Kind::StateMetric)
+    {
+        // (the search stops at a generated successor whose metric is undefined, as search::ehc: the replay raises it)
+        const numeric::Metric metric{static_cast<u32>(costs.kind()), task->compiled().num.metric.begin,
+                                     task->compiled().num.metric.end};
+        d_metric = allocate<f64>(metrics, ctx, K, s);
+        check(numeric::launch_metric(gen.view(), metric, rows, W, W - slots, K, d_metric, s), "numeric::launch_metric");
+        out.metric.resize(K);
+    }
     const state_set::Table table_view = tab();
     const state_set::Rows old = rows_of_states(), added{rows, W};
     auto* d_result = allocate<u32>(slots_of, ctx, K, s);
@@ -515,6 +529,8 @@ void Climb::expand(const std::vector<u32>& parents, const std::vector<u32>& plan
     download(&fresh, d_rank + K, 1, s);
     if (!host_goals)
         download(out.goal.data(), d_goal, K, s);
+    if (d_metric)
+        download(out.metric.data(), d_metric, K, s);
     wait(s, "the search's progress");
     stored += fresh;
 }
@@ -642,6 +658,8 @@ Climb::Step Climb::lookahead(bool helpful, const State& start)
                 if (!next.kept[c])
                     continue;
                 ++r.stats.generated;
+                if (!next.metric.empty() && std::isnan(next.metric[next.row[c]]))
+                    costs.undefined_metric("a reached state");
                 const u32 id = next.id[next.row[c]];
                 const bool stored_now = id >= states;
                 if (stored_now)
@@ -774,8 +792,20 @@ void climb_and_fall_back(ContextPtr ctx, TaskPtr task, const DeviceEhcOptions& o
         r.message = e.what();
         return;
     }
+    // a task with numeric values fails on an undefined metric value with status Failed, as search::ehc
+    const auto failed = [&](const std::domain_error& error)
+    {
+        if (!task->numeric_slots())
+            throw;
+        r.status = SearchStatus::Failed;
+        r.message = error.what();
+        r.plan.clear();
+        r.cost = 0;
+        r.goal_state.reset();
+    };
     Climb climb(ctx, task, o, r, out.device);
     bool done = false;
+    const auto search_t0 = Clock::now();
     try
     {
         climb.prepare();
@@ -784,9 +814,14 @@ void climb_and_fall_back(ContextPtr ctx, TaskPtr task, const DeviceEhcOptions& o
             return;
         r.store = "device";
         r.queue = "fifo";
-        const auto search_t0 = Clock::now();
         done = climb.run(t0);
         r.stats.seconds = s_since(search_t0);
+    }
+    catch (const std::domain_error& e)
+    {
+        failed(e);
+        done = true;  // no fallback
+        r.stats.seconds = s_since(t0) - r.setup_seconds;
     }
     catch (const CudaError& e)
     {
@@ -815,7 +850,17 @@ void climb_and_fall_back(ContextPtr ctx, TaskPtr task, const DeviceEhcOptions& o
             b.max_expanded -= std::min(b.max_expanded, r.stats.expanded);
         if (b.max_states != std::numeric_limits<u64>::max())
             b.max_states -= std::min<u64>(b.max_states, climb.state_count());
-        DeviceBestFirstResult f = detail::best_first(ctx, task, g, true);
+        DeviceBestFirstResult f;
+        try
+        {
+            f = detail::best_first(ctx, task, g, true);
+        }
+        catch (const std::domain_error& e)
+        {
+            failed(e);
+            r.stats.seconds = s_since(t0) - r.setup_seconds;
+            return;
+        }
         search::BestFirstResult& x = f.result;
         out.device.fallback = f.device;
         r.status = x.status;

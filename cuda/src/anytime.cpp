@@ -76,8 +76,22 @@ DeviceAnytimeResult anytime_astar(ContextPtr ctx, TaskPtr task, const DeviceAnyt
     const auto search_t0 = Clock::now();
     heuristics::HeuristicStats heuristic;
     search::detail::run_anytime(schedule, runner->admissible(), t0, search_t0, r, [&](search::BestFirstOptions& it) {
-        DeviceBestFirstResult x = runner->run(detail::run_params(it));
-        add(out.device, x.device);
+        DeviceBestFirstResult x;
+        // an undefined metric value fails the iteration, as search::anytime_astar: the plans found before it stand
+        detail::RunParams p = detail::run_params(it);
+        p.undefined_metric_fails = true;
+        try
+        {
+            x = runner->run(p);
+            add(out.device, x.device);
+        }
+        catch (const std::domain_error& e)  // (the start state's metric)
+        {
+            if (!task->numeric_slots())
+                throw;
+            x.result.status = search::SearchStatus::Failed;
+            x.result.message = e.what();
+        }
         const heuristics::HeuristicStats& h = x.result.heuristic;
         heuristic.evaluations += h.evaluations;
         heuristic.dead_ends += h.dead_ends;
