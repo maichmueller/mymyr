@@ -69,7 +69,8 @@ CXX = "/opt/mymyr-toolchain/gcc/bin/x86_64-conda-linux-gnu-g++"
 [tool.cibuildwheel.linux.environment]
 CC = "/opt/mymyr-toolchain/gcc/bin/x86_64-conda-linux-gnu-gcc"
 CXX = "/opt/mymyr-toolchain/gcc/bin/x86_64-conda-linux-gnu-g++"
-CMAKE_ARGS = "-DMYMYR_DEPS_PREFIX=/opt/mymyr-toolchain/deps"
+# conda-forge's GCC adds its library directory to every link: it has no place in the run paths of a wheel
+CMAKE_ARGS = "-DMYMYR_DEPS_PREFIX=/opt/mymyr-toolchain/deps -DMYMYR_ORIGIN_RUNPATHS_ONLY=ON"
 
 [tool.cibuildwheel.macos]
 archs = ["arm64"]
