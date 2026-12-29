@@ -66,6 +66,10 @@ struct Pick
     lifted::Views views;        // of the rows before the move
     const u32* schema = nullptr;  // [rows]: the picked schema (k_none: the row stays)
     const u32* rank = nullptr;    // [rows]: the successor's number among that schema's
+    // the successor counts of the rows before the move, counts[li * count_stride + schema]: how a row's successors are
+    // searched in the sorted order (the results do not depend on them)
+    const u32* counts = nullptr;
+    u64 count_stride = 0;
     bool witness = false, canonical = true;
     u64* states = nullptr;        // [rows, row_words]: atom words, then numeric words
     u32 row_words = 0;
