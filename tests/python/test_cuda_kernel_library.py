@@ -52,14 +52,17 @@ def test_the_library_exports_its_versioned_interface_and_nothing_else():
     assert other == []
 
 
-def copy_of_the_package(directory):
-    """The Python modules, the extension and the device code of the imported mymyr, as a package below `directory`."""
-    package = directory / "mymyr"
+@pytest.fixture
+def package(tmp_path):
+    """A copy of the imported mymyr (its Python modules, extension and device code) as the package tmp_path / "mymyr",
+    removed after the test: the device code takes hundreds of MB, and pytest keeps the directories of its last runs."""
+    package = tmp_path / "mymyr"
     shutil.copytree(Path(mymyr.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__", "lib*", "*.so"))
     shutil.copy2(EXTENSION, package / EXTENSION.name)
     (package / "lib").mkdir(exist_ok=True)
     shutil.copy2(LIBRARY, package / "lib" / LIBRARY.name)
-    return package
+    yield package
+    shutil.rmtree(package)
 
 
 def with_copy(directory, code):
@@ -73,8 +76,7 @@ def import_from(directory):
     return with_copy(directory, "import mymyr; print(mymyr.__file__)")
 
 
-def test_a_missing_or_foreign_library_is_refused_on_import(tmp_path):
-    package = copy_of_the_package(tmp_path)
+def test_a_missing_or_foreign_library_is_refused_on_import(tmp_path, package):
     library = package / "lib" / LIBRARY.name
     intact = import_from(tmp_path)
     assert intact.returncode == 0, intact.stderr
@@ -98,10 +100,10 @@ def test_a_missing_or_foreign_library_is_refused_on_import(tmp_path):
     assert node.decode() in foreign.stderr
 
 
-def test_a_gpu_without_matching_code_is_refused(tmp_path):
+def test_a_gpu_without_matching_code_is_refused(tmp_path, request):
     if not mc.available():
         pytest.skip("no visible CUDA device (set CUDA_VISIBLE_DEVICES)")
-    package = copy_of_the_package(tmp_path)
+    package = request.getfixturevalue("package")
     make = "import mymyr.cuda; mymyr.cuda.Context(0, max_bytes=1 << 20); print(mymyr.__file__)"
     intact = with_copy(tmp_path, make)
     assert intact.returncode == 0 and intact.stdout.strip() == str(package / "__init__.py"), intact.stderr
