@@ -99,6 +99,13 @@ bool Successors::collect_numeric(SchemaExec& se)
     m_writes.clear();
     m_aux.clear();
     m_aux_fam = 0;
+    // the marks of the call before, which an exception may have left
+    for (u32 s : m_fam_touched)
+        m_fam[s] = 0;
+    m_fam_touched.clear();
+    for (u32 s : m_val_touched)
+        m_val_mark[s] = 0;
+    m_val_touched.clear();
     for (const plan::Pattern& p : ps.dels)
         if (const u32 s = m_e.find(p); s != AtomIndex::k_empty)
             m_dels.push_back(SlotId{s});
@@ -169,9 +176,6 @@ bool Successors::collect_numeric(SchemaExec& se)
         if (!ok)
             break;
     }
-    for (u32 s : m_fam_touched)
-        m_fam[s] = 0;
-    m_fam_touched.clear();
     if (!ok)
         return false;
     for (usize i = 0; i < ps.ces.size(); ++i)
@@ -209,11 +213,7 @@ bool Successors::collect_numeric(SchemaExec& se)
     for (u32 i = 0; i < m_nnum; ++i)
         out[i] = parent[i];
     for (u32 s : m_val_touched)
-    {
-        m_val_mark[s] = 0;
-        plan::store(N, out, s, m_vals[s]);
-    }
-    m_val_touched.clear();
+        plan::store(N, out, s, m_vals[s]);  // throws for a value that is not an int32
     m_dnum = out;
     return true;
 }

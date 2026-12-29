@@ -3,6 +3,13 @@
 What a release adds, and what changes for code and stored data that worked with an earlier one. The other pages describe
 the library as it is.
 
+## 0.5.1
+
+### What is fixed
+
+- After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
+  same task could raise it as well, return wrong values or lose successors.
+
 ## 0.5.0
 
 ### What is new
