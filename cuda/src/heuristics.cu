@@ -26,10 +26,18 @@ __global__ void k_evaluate(Relaxed r, Rows rows, u64 group_bytes, void* gscratch
     const Arrays a = carve<KIND, VARIANT>(base, r);
     GroupState& gs = states[local];
     const u64 nrows = rows.count && *rows.count < rows.n ? *rows.count : rows.n;
+    constexpr bool k_plans = KIND == k_ff || KIND == k_set_additive;
+    const u32 plan_words = k_plans && out.plans ? out.plan_words : 0;
     for (u64 i = group; i < nrows; i += groups)
     {
         u8 st = k_ok;
         const u32 h = evaluate_one<KIND, VARIANT>(r, rows.data + i * rows.stride, rows.words, a, gs, &st, g);
+        if constexpr (k_plans)
+        {
+            // (a state with a finite value has walked its relaxed plan; the others have none)
+            for (u32 w = g.tid; w < plan_words; w += g.size)
+                out.plans[i * plan_words + w] = h != k_inf && st == k_ok ? a.gbits[w] : 0u;
+        }
         if (g.tid == 0)
         {
             out.h[i] = h;

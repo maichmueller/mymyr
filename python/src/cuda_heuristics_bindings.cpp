@@ -1,11 +1,13 @@
-// mymyr.cuda: device A*, device GBFS and the device anytime search (cuda/astar.hpp, cuda/gbfs.hpp, cuda/anytime.hpp):
-// astar, gbfs, anytime_astar and their results, DeviceSearchResult and DeviceAnytimeResult. Registered by bind_cuda
-// (cuda_bindings.cpp), which passes the lookup of a task's device context.
+// mymyr.cuda: device A*, device GBFS, the device anytime search and device enforced hill-climbing (cuda/astar.hpp,
+// cuda/gbfs.hpp, cuda/anytime.hpp, cuda/ehc.hpp): astar, gbfs, anytime_astar, ehc and their results,
+// DeviceSearchResult, DeviceAnytimeResult and DeviceEhcResult. Registered by bind_cuda (cuda_bindings.cpp), which
+// passes the lookup of a task's device context.
 
 #include "py_task.hpp"
 
 #include "mymyr/cuda/anytime.hpp"
 #include "mymyr/cuda/astar.hpp"
+#include "mymyr/cuda/ehc.hpp"
 #include "mymyr/cuda/gbfs.hpp"
 #include "mymyr/cuda/heuristics.hpp"
 #include "mymyr/cuda/waits.hpp"
@@ -36,6 +38,12 @@ struct HeuristicCosts
 struct HeuristicVariant
 {
 };
+struct DeviceHelpfulActions
+{
+};
+struct DeviceEhcFallback
+{
+};
 }  // namespace mymyr::python::ann
 
 namespace nanobind::detail
@@ -61,6 +69,16 @@ struct type_caster<mymyr::python::ann::HeuristicVariant>
 {
     static constexpr auto Name = const_name("typing.Literal['auto', 'sweep', 'frontier']");
 };
+template<>
+struct type_caster<mymyr::python::ann::DeviceHelpfulActions>
+{
+    static constexpr auto Name = const_name("typing.Literal['auto', 'off', 'only', 'first']");
+};
+template<>
+struct type_caster<mymyr::python::ann::DeviceEhcFallback>
+{
+    static constexpr auto Name = const_name("typing.Literal['gbfs', 'none']");
+};
 }  // namespace nanobind::detail
 
 namespace mymyr::python
@@ -83,6 +101,8 @@ using CostsArg = Arg<ann::HeuristicCosts>;
 using VariantArg = Arg<ann::HeuristicVariant>;
 using StateArg = Arg<PyState>;
 using WeightsArg = Arg<nb::typed<nb::sequence, double>>;
+using HelpfulArg = Arg<ann::DeviceHelpfulActions>;
+using FallbackArg = Arg<ann::DeviceEhcFallback>;
 using ActionList = nb::typed<nb::list, PyAction>;
 using StatsDict = nb::typed<nb::dict, std::string, std::variant<double, u64, bool, std::string>>;
 
@@ -154,6 +174,12 @@ struct PyDeviceAnytimeResult : PyDeviceSearchResult
     std::vector<search::AnytimeSolution> solutions;
     std::vector<search::AnytimeIteration> iterations;
     bool optimal = false;
+};
+
+struct PyDeviceEhcResult : PyDeviceSearchResult
+{
+    search::EhcStatistics ehc;
+    cuda::DeviceEhcStats device;
 };
 
 ActionList plan_list(const Owner& o, const std::vector<Action>& plan)
@@ -265,6 +291,61 @@ PyDeviceAnytimeResult run_anytime(TaskArg task, const SearchArgs& a, nb::handle 
     return x;
 }
 
+search::EhcOptions::Helpful helpful_of(nb::handle v)
+{
+    const std::string h = str_of(v, "helpful_actions");
+    if (h == "auto")
+        return search::EhcOptions::Helpful::Auto;
+    if (h == "off")
+        return search::EhcOptions::Helpful::Off;
+    if (h == "only")
+        return search::EhcOptions::Helpful::Only;
+    if (h == "first")
+        return search::EhcOptions::Helpful::First;
+    throw nb::value_error("mymyr: helpful_actions must be 'auto', 'off', 'only' or 'first'");
+}
+
+search::EhcOptions::Fallback fallback_of(nb::handle v)
+{
+    const std::string f = str_of(v, "fallback");
+    if (f == "gbfs")
+        return search::EhcOptions::Fallback::Gbfs;
+    if (f == "none")
+        return search::EhcOptions::Fallback::None;
+    throw nb::value_error("mymyr: fallback must be 'gbfs' or 'none'");
+}
+
+PyDeviceEhcResult run_ehc(TaskArg task, const SearchArgs& a, nb::handle helpful_actions, nb::handle fallback)
+{
+    const cuda::WaitScope scope("ehc", "the search's progress");
+    const Owner o = owner_of(task);
+    const TaskPtr& t = o.core->task;
+    const cuda::ContextPtr c = g_lookup(*o.core, a.ctx, 0);
+    const cuda::DeviceBestFirstOptions base = options_of(o, a);
+    cuda::DeviceEhcOptions opts;
+    search::EhcOptions& so = opts.search;
+    so.control = base.search.control;
+    so.heuristic = base.search.heuristic;
+    so.start = base.search.start;
+    so.witness_pruning = base.search.witness_pruning;
+    so.canonical_order = base.search.canonical_order;
+    so.helpful_actions = helpful_of(helpful_actions);
+    so.fallback = fallback_of(fallback);
+    opts.batch = base.batch;
+    opts.heuristic = base.heuristic;
+    PyDeviceEhcResult x;
+    x.o = o;
+    {
+        nb::gil_scoped_release release;
+        cuda::DeviceEhcResult r = cuda::ehc(c, t, opts);
+        x.ehc = r.result.ehc;
+        x.r.result = std::move(static_cast<search::BestFirstResult&>(r.result));
+        x.r.device = r.device.fallback;
+        x.device = r.device;
+    }
+    return x;
+}
+
 StatsDict device_stats(const cuda::DeviceBestFirstStats& s)
 {
     StatsDict d{nb::dict()};
@@ -290,6 +371,22 @@ StatsDict device_stats(const cuda::DeviceBestFirstStats& s)
     return d;
 }
 
+StatsDict ehc_device_stats(const cuda::DeviceEhcStats& s)
+{
+    StatsDict d{nb::dict()};
+    d["batches"] = s.batches;
+    d["chunks"] = s.chunks;
+    d["evaluated"] = s.evaluated;
+    d["expanded"] = s.expanded;
+    d["candidates"] = s.candidates;
+    d["max_batch"] = s.max_batch;
+    d["widenings"] = u64{s.widenings};
+    d["rehashes"] = u64{s.rehashes};
+    d["uploads"] = u64{s.uploads};
+    d["table_slots"] = s.table_slots;
+    d["device_bytes"] = s.device_bytes;
+    return d;
+}
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------ bindings
@@ -362,6 +459,25 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
                      "Whether the plan is proven optimal: an iteration with reopening exhausted the states cheaper "
                      "than the plan, or one with weight 1 and an admissible heuristic found it.");
 
+    nb::class_<PyDeviceEhcResult, PyDeviceSearchResult>(
+        m, "DeviceEhcResult",
+        "The result of mymyr.cuda.ehc: what mymyr.search.EhcResult reports, and the device counters of hill-climbing.")
+        .def_prop_ro("ehc", [](const PyDeviceEhcResult& x) { return x.ehc; },
+                     "The hill-climbing counters (mymyr.search.EhcStatistics).")
+        .def_prop_ro("counters", [](const PyDeviceEhcResult& x) { return ehc_device_stats(x.device); },
+                     "A dict of hill-climbing's device counters: batches of evaluated states, expansions launched "
+                     "(chunks), states evaluated and expanded on the device (at least what the search counts: the "
+                     "device works ahead), successors generated, the largest batch, widenings, rehashes, uploads, "
+                     "table slots and device bytes. The fallback's work is in the result's stats and evaluations.")
+        .def("__repr__", [](const PyDeviceEhcResult& x) {
+            const search::BestFirstResult& r = x.r.result;
+            return "DeviceEhcResult(status=" + std::string(search::to_string(r.status)) +
+                   ", plan_length=" + std::to_string(r.plan.size()) + ", cost=" + std::to_string(r.cost) +
+                   ", expanded=" + std::to_string(r.stats.expanded) +
+                   ", lookaheads=" + std::to_string(x.ehc.lookaheads) +
+                   ", fallback=" + (x.ehc.fallback ? "True" : "False") + ")";
+        });
+
 #define MYMYR_DEVICE_SEARCH_ARGS                                                                                       \
     "costs"_a = "auto", "ctx"_a = nb::none(), "start"_a = nb::none(), "batch"_a = 10000, "single_bucket"_a = true,     \
         "reopen"_a = true, "witness_pruning"_a = false, "canonical_order"_a = true, "max_states"_a = nb::none(),       \
@@ -424,6 +540,29 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
         "before.\n\nmax_seconds, max_states and max_expanded bound the whole search, max_expanded_local the expansions "
         "of each iteration and max_depth the depth within each iteration. lazy=True is refused: the device evaluates "
         "eagerly. The other options are astar's.");
+
+    m.def(
+        "ehc",
+        [](TaskArg task, KindArg heuristic, HelpfulArg helpful_actions, FallbackArg fallback, CostsArg costs,
+           ContextArg ctx, StateArg start, IntArg batch, bool witness_pruning, bool canonical_order, IntArg max_states,
+           IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, VariantArg variant) {
+            const nb::object none = nb::none();
+            const SearchArgs a{
+                heuristic,  costs,           ctx,             start,      int_arg<u32>(batch, "batch", 1), true,
+                true,       witness_pruning, canonical_order, max_states, max_expanded,                    max_depth,
+                max_seconds, none,           variant};
+            return run_ehc(task, a, helpful_actions, fallback);
+        },
+        "task"_a, nb::kw_only(), "heuristic"_a = "ff", "helpful_actions"_a = "auto", "fallback"_a = "gbfs",
+        "costs"_a = "auto", "ctx"_a = nb::none(), "start"_a = nb::none(), "batch"_a = 1000, "witness_pruning"_a = false,
+        "canonical_order"_a = true, "max_states"_a = nb::none(), "max_expanded"_a = nb::none(),
+        "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "variant"_a = "auto",
+        "Enforced hill-climbing on the device: mymyr.search.ehc with its lookaheads expanded and evaluated in "
+        "batches of up to `batch` states. The committed states, the plan, the counts in ehc, stats, evaluations and "
+        "dead_ends are mymyr.search.ehc's whatever the batch (they count what the search did; counters say what the "
+        "device did ahead). helpful_actions and fallback are mymyr.search.ehc's; 'ff' and 'set_additive' give "
+        "preferred operators (the actions of the relaxed plan, ties broken as on the CPU). The fallback is "
+        "mymyr.cuda.gbfs with the same batch and what is left of the budgets. The other options are astar's.");
 #undef MYMYR_DEVICE_SEARCH_ARGS
 #undef MYMYR_DEVICE_SEARCH_PARAMS
 #undef MYMYR_DEVICE_SEARCH_VALUES

@@ -39,6 +39,8 @@ Only in CUDA builds of mymyr (``CMAKE_ARGS="-DMYMYR_CUDA=ON"``); importing this 
   weighted (``weight=``) and under a cost bound (``cost_bound=``).
 - :func:`anytime_astar`: ``mymyr.search.anytime_astar``'s schedule of weighted A* on the device (a
   :class:`DeviceAnytimeResult`).
+- :func:`ehc`: ``mymyr.search.ehc`` with its lookaheads expanded and evaluated in batches on the device, with the same
+  plan and counts (a :class:`DeviceEhcResult`).
   Heuristic values of state rows on the device are :class:`mymyr.rl.RowHeuristic`'s.
 - :func:`state_space`, :func:`state_spaces`, :func:`generate_state_space`, :func:`generate_state_spaces`:
   ``mymyr.datasets``' state spaces generated on the device, for one task or for every instance of a
@@ -98,8 +100,10 @@ rollouts = _impl.rollouts
 liw = _impl.liw
 DeviceSearchResult = _impl.DeviceSearchResult
 DeviceAnytimeResult = _impl.DeviceAnytimeResult
+DeviceEhcResult = _impl.DeviceEhcResult
 astar = _impl.astar
 anytime_astar = _impl.anytime_astar
+ehc = _impl.ehc
 gbfs = _impl.gbfs
 DeviceStateSpace = _impl.DeviceStateSpace
 DeviceGenerationResult = _impl.DeviceGenerationResult
@@ -191,6 +195,7 @@ __all__ = [
     "BrfsResult",
     "Context",
     "DeviceAnytimeResult",
+    "DeviceEhcResult",
     "DeviceExpansion",
     "DeviceGenerationResult",
     "DevicePaddedExpansion",
@@ -206,6 +211,7 @@ __all__ = [
     "batched_iw1",
     "brfs",
     "device_count",
+    "ehc",
     "gbfs",
     "generate_state_space",
     "generate_state_spaces",

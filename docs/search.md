@@ -162,6 +162,9 @@ A path-dependent heuristic (`lmcount`) gets, for every state of a lookahead, the
 lookahead took from the current state, without merging other paths: the committed state's status is the status of
 the plan up to it.
 
+On a GPU, [`cuda.ehc`](cuda.md#device-searches) runs the same hill-climbing with the lookaheads expanded and evaluated
+in batches.
+
 ### Anytime search
 
 `anytime_astar(task)` is restarting weighted A* (Richter, Thayer and Ruml 2010; the iterated searches of LAMA).
@@ -504,8 +507,9 @@ costs: with a negative one, reopening a state can lower its g value without end 
 on every lap). They check every transition and stop with `FAILED` at the first one that lowers the metric value,
 naming both values in `message`. Greedy best-first search, the heuristic beam, enforced hill-climbing and the
 layer-based searches close each state once, so they terminate on such tasks; the plan they return is valid, and its
-`cost` is the metric value it reaches, which may be negative. The device A*, GBFS and anytime search need
-non-negative costs: they stop with `FAILED` and a `message` at the first action of negative cost they generate.
+`cost` is the metric value it reaches, which may be negative. The device A*, GBFS and anytime search (and the GBFS
+fallback of device enforced hill-climbing) need non-negative costs: they stop with `FAILED` and a `message` at the first
+action of negative cost they generate.
 
 ```python
 domain = """(define (domain d) (:requirements :strips :negative-preconditions :action-costs)

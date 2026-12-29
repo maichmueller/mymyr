@@ -1,7 +1,8 @@
 """The device heuristics and searches: rl.RowHeuristic on torch CUDA rows of walk states against
 mymyr.search.Heuristic; astar / gbfs at batch 1 against mymyr.search.astar /
 gbfs (statistics and plan), larger batches against the optimal cost with replayed plans; weights, cost bounds and
-anytime_astar against mymyr.search on suite tasks and random small tasks; refusals.
+anytime_astar against mymyr.search on suite tasks and random small tasks; ehc against mymyr.search.ehc (helpful
+actions, fallbacks and budgets); refusals.
 
 Runs only when a GPU is made visible explicitly (conftest.py hides GPUs by default), e.g.
 
@@ -678,3 +679,98 @@ def test_anytime_grows_and_reuses_the_device_memory(ctx):
                          batch=2000)
         assert (alone.stats.expanded, alone.stats.states, str(alone.status)) == (
             iteration.stats.expanded, iteration.stats.states, str(iteration.status)), i
+
+
+def ehc_record(r, fallback_counts):
+    """What cuda.ehc shares with mymyr.search.ehc: everything hill-climbing does, and with `fallback_counts` (a
+    fallback that is the CPU's search node for node) the totals after a fallback too."""
+    e = r.ehc
+    out = (str(r.status), r.message, r.initial_h, e.lookaheads, e.improvements, e.retries, e.max_depth, e.expanded,
+           e.evaluations, e.failed, e.fallback)
+    if fallback_counts or not e.fallback:
+        out += (r.cost, [str(a) for a in r.plan], r.stats.expanded, r.stats.generated, r.stats.pruned, r.stats.states,
+                r.evaluations, r.dead_ends)
+    return out
+
+
+EHC_MODES = {"ff": ("auto", "off", "only", "first"), "set_additive": ("auto", "only"), "max": ("auto",),
+             "add": ("auto",), "blind": ("off",)}
+
+
+@pytest.mark.parametrize("kind", ["unit", "costs", "zero", "conditional", "derived", "numeric"])
+def test_ehc_is_the_cpu_search(ctx, kind):
+    for task, _ in solvable_random(kind, 4, first=4000):
+        for heuristic, modes in EHC_MODES.items():
+            for mode in modes:
+                for fallback in ("none", "gbfs"):
+                    options = dict(heuristic=heuristic, helpful_actions=mode, fallback=fallback, max_expanded=3000)
+                    cpu = mymyr.search.ehc(task, **options)
+                    # the device GBFS at batch 1 is the CPU's with max and add
+                    same = heuristic in ("max", "add")
+                    for batch in (1, 3, 1000):
+                        dev = mc.ehc(task, ctx=ctx, batch=batch, **options)
+                        counts = same and batch == 1
+                        assert ehc_record(dev, counts) == ehc_record(cpu, counts), (heuristic, mode, fallback, batch)
+                        if dev.solved:
+                            assert replay(task, dev.plan) == dev.goal_state and task.is_goal(dev.goal_state)
+
+
+@pytest.mark.parametrize("name", SMALL_TASKS)
+def test_ehc_of_suite_tasks(ctx, name):
+    task = text_task(name)
+    for heuristic, mode in (("ff", "auto"), ("ff", "off"), ("ff", "only"), ("set_additive", "auto"), ("add", "auto")):
+        options = dict(heuristic=heuristic, helpful_actions=mode, fallback="none", max_expanded=1500)
+        cpu = mymyr.search.ehc(task, **options)
+        for batch in (1, 1000):
+            dev = mc.ehc(task, ctx=ctx, batch=batch, **options)
+            assert ehc_record(dev, False) == ehc_record(cpu, False), (heuristic, mode, batch)
+            assert dev.algorithm == "ehc (device)" and dev.counters["expanded"] >= dev.ehc.expanded
+
+
+def test_ehc_budgets_and_start(ctx):
+    task = text_task("blocks__probBLOCKS-8-0")
+    budgets = [dict(max_expanded=n) for n in (0, 1, 2, 5, 13, 60)] + [dict(max_states=n) for n in (1, 2, 7, 30, 200)]
+    budgets += [dict(max_depth=n) for n in (0, 1, 2, 4, 30)]
+    budgets.append(dict(start=walk(task, steps=8, seed=9, walks=1)[-1]))
+    for options in budgets:
+        options.setdefault("max_expanded", 400)  # (a fallback that a depth limit cannot end would go through the space)
+        for heuristic in ("ff", "add"):
+            cpu = mymyr.search.ehc(task, heuristic=heuristic, **options)
+            for batch in (1, 64):
+                dev = mc.ehc(task, ctx=ctx, heuristic=heuristic, batch=batch, **options)
+                # a fallback: the device GBFS counts its expansions up to the budget as the CPU's with add at batch 1
+                if not cpu.ehc.fallback:
+                    assert ehc_record(dev, False) == ehc_record(cpu, False), (heuristic, batch, options)
+                elif heuristic == "add" and batch == 1:
+                    assert ehc_record(dev, True) == ehc_record(cpu, True), (heuristic, batch, options)
+    out = mc.ehc(task, ctx=ctx, max_seconds=0)
+    assert out.status == mymyr.search.Status.OUT_OF_TIME and not out.plan
+
+
+def test_ehc_edges_and_refusals(ctx):
+    task = text_task("gripper__prob05")
+    goal = mymyr.search.ehc(task).goal_state
+    at_goal = mc.ehc(task, ctx=ctx, start=goal)
+    assert at_goal.solved and at_goal.plan == [] and at_goal.cost == 0 and at_goal.ehc.lookaheads == 0
+    for mode in ("only", "first"):
+        r = mc.ehc(task, ctx=ctx, heuristic="max", helpful_actions=mode)
+        assert r.status == mymyr.search.Status.FAILED
+        assert r.message == mymyr.search.ehc(task, heuristic="max", helpful_actions=mode).message
+    for options, message in ((dict(helpful_actions="some"), "helpful_actions"), (dict(fallback="astar"), "fallback"),
+                             (dict(heuristic="lmcount"), "mymyr: "), (dict(batch=0), "batch")):
+        with pytest.raises(ValueError, match=message):
+            mc.ehc(task, ctx=ctx, **options)
+    with pytest.raises(TypeError, match="start"):
+        mc.ehc(task, ctx=ctx, start=3)
+    with mc.sync_debug_mode("error"), pytest.raises(RuntimeError, match="mymyr: ehc waits for the device"):
+        mc.ehc(task, ctx=ctx)
+
+
+def test_ehc_of_wide_states(ctx, blocksworld_wide):
+    task = blocksworld_wide
+    for heuristic in ("ff", "max"):
+        options = dict(heuristic=heuristic, fallback="none", max_expanded=60)
+        cpu = mymyr.search.ehc(task, **options)
+        for batch in (1, 64):
+            dev = mc.ehc(task, ctx=ctx, batch=batch, **options)
+            assert ehc_record(dev, False) == ehc_record(cpu, False), (heuristic, batch)

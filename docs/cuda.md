@@ -150,8 +150,8 @@ run on and keep PTX only as the forward-compatible fallback for GPUs newer than 
 matching SASS nor loadable PTX fails at the first device call.
 
 Device operations include task upload and smoke kernels, BrFS, multi-IW, LIW(1) and rollouts; batched grounded
-h-max, h-add, h-FF, h² and set-additive; A*, weighted A*, GBFS and the anytime search; state-space generation; and
-the device path for
+h-max, h-add, h-FF, h² and set-additive; A*, weighted A*, GBFS, the anytime search and enforced hill-climbing;
+state-space generation; and the device path for
 `mymyr.rl.expand`. Device arrays can exchange data with JAX and torch through DLPack. `mymyr.cuda.Context` owns a stream-ordered memory pool; set `max_bytes=` to
 cap it. Arrays and device tasks keep their context alive.
 
@@ -392,7 +392,7 @@ ctx.synchronize()
 
 ## Device searches
 
-`cuda.astar`, `cuda.gbfs` and `cuda.anytime_astar` take the task's goal, a start state, budgets
+`cuda.astar`, `cuda.gbfs`, `cuda.anytime_astar` and `cuda.ehc` take the task's goal, a start state, budgets
 (`max_states`, `max_expanded`, `max_depth`, `max_seconds`; in C++ also cancellation), unit and integral
 state-independent action costs, numeric tasks, conditional effects and axioms. Other goals, blocked states, observers,
 a heuristic written by the caller and a memory budget (`max_bytes`) are searches of `mymyr.search`; the device searches
@@ -412,17 +412,32 @@ each iteration bounded by the best plan so far. The budgets cover the whole sear
 once, and the iterations reuse the device memory of the ones before. `lazy=True` is refused: the device evaluates the
 new states of a batch at once.
 
+**Enforced hill-climbing.** `cuda.ehc` is [`search.ehc`](search.md#enforced-hill-climbing) with its lookaheads expanded
+and evaluated in batches of up to `batch` states (fewer at the start of a lookahead, doubling). It takes the states of
+the lookahead in the CPU's order, commits to the first better one and expands only those before it, so the committed
+states, the plan, `ehc`, `stats`, `evaluations` and `dead_ends` of hill-climbing are the CPU search's whatever the
+batch: they count what the search did, while `counters` says what the device evaluated and expanded ahead.
+`helpful_actions` and `fallback` are the CPU's. With `"ff"` and `"set_additive"` the preferred operators are the actions
+of the device heuristic's relaxed plan, with the CPU's tie-breaking, so they are the CPU heuristic's; a state outside
+the grounding (possible only for a `start` that the initial state does not reach) is evaluated on the CPU and has none.
+The fallback is `cuda.gbfs` with the same batch and what is left of the budgets; it needs non-negative action costs, and
+its counts are those of the device search.
+
 ```python skip-if-no-cuda
 from pathlib import Path
 
 import mymyr
-from mymyr import cuda
+from mymyr import cuda, search
 
 data = Path("tests/data/pddl/gripper")
 task = mymyr.Task.from_pddl(data / "domain.pddl", data / "p01.pddl")
 weighted = cuda.astar(task, heuristic="ff", weight=2.5, batch=64)
 anytime = cuda.anytime_astar(task, heuristic="ff", max_seconds=10, batch=64)
+climbed = cuda.ehc(task, batch=64)
 assert weighted.solved and anytime.solved and anytime.cost <= weighted.cost
+reference = search.ehc(task)
+assert [str(a) for a in climbed.plan] == [str(a) for a in reference.plan]
+assert climbed.ehc.lookaheads == reference.ehc.lookaheads and climbed.evaluations == reference.evaluations
 ```
 
 ## Host waits
