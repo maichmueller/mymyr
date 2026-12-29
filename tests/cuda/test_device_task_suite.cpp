@@ -83,12 +83,14 @@ std::vector<NamedSuite> suites(TaskOptions::Atoms atoms)
 
 /// Suites whose actions have costs: tolls between places (static function values that differ between the instances,
 /// some negative; a sum as one or as two increases of total-cost; a constant), alone and beside a domain of unit costs;
-/// with costs that depend on the state, by a condition or as the change of a metric over a fluent (`by_state`).
+/// with costs that depend on the state, by a condition or as the change of a metric over a fluent (`by_state`). The
+/// conditional effects of a classical table leave the general path (`general`); a numeric table stays on the fast one.
 struct CostSuite
 {
     std::string name;
     rl::TaskSuitePtr suite;
     bool by_state = false;
+    bool general = false;
 };
 
 std::vector<CostSuite> cost_suites(TaskOptions::Atoms atoms)
@@ -144,9 +146,9 @@ std::vector<CostSuite> cost_suites(TaskOptions::Atoms atoms)
     return {{"tolls", rl::TaskSuite::of(one)},
             {"two increases", rl::TaskSuite::of(two)},
             {"tolls+blocks", rl::TaskSuite::create({two, unit})},
-            {"rain", rl::TaskSuite::of(rain), true},
+            {"rain", rl::TaskSuite::of(rain), true, true},
             {"metric", rl::TaskSuite::of(metric), true},
-            {"blocks+rain+tolls", rl::TaskSuite::create({unit, rain, one}), true}};
+            {"blocks+rain+tolls", rl::TaskSuite::create({unit, rain, one}), true, true}};
 }
 
 // ------------------------------------------------------------------------------------------------ expand
@@ -1099,7 +1101,7 @@ TEST(DeviceTaskSuiteEnv, StepCostsEqualHost)
             const std::string why = cuda::DeviceEnv::fast_unsupported(*c.suite, cfg);
             cfg.costs = true;
             EXPECT_EQ(cuda::DeviceEnv::fast_unsupported(*c.suite, cfg), why) << c.name;
-            EXPECT_EQ(why.empty(), !c.by_state) << c.name << ": " << why;
+            EXPECT_EQ(why.empty(), !c.general) << c.name << ": " << why;
             EXPECT_EQ(rl::StepCosts(c.suite).needs_state(), c.by_state) << c.name;
             for (const auto path : {cuda::DeviceEnv::Path::Auto, cuda::DeviceEnv::Path::General})
                 for (const bool autoreset : {true, false})
@@ -1115,7 +1117,7 @@ TEST(DeviceTaskSuiteEnv, StepCostsEqualHost)
                     if (::testing::Test::HasFatalFailure())
                         return;
                 }
-            if (!c.by_state)
+            if (!c.general)
             {
                 cfg.autoreset = true;
                 run_graph(ctx, c.suite, cfg, false, 3, false);
