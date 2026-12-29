@@ -318,6 +318,58 @@ def test_device_numeric_effect_rules():
     assert against_expansion(suite, env.states.numpy(), env.task_ids.numpy()) > 0
 
 
+POWERS = """(define (domain powers) (:requirements :strips :numeric-fluents :conditional-effects)
+  (:predicates (p ?o) (done)) (:functions (n) (zero))
+  (:action divide :parameters () :precondition ()
+    :effect (and (done) (forall (?y) (when (p ?y) (scale-down (n) (n))))))
+  (:action subtract :parameters () :precondition () :effect (forall (?y) (when (p ?y) (decrease (n) (n)))))
+  (:action multiply :parameters () :precondition () :effect (forall (?y) (when (p ?y) (scale-up (n) (zero)))))
+  (:action square :parameters () :precondition () :effect (scale-up (n) (n))))"""
+
+
+def test_device_numeric_effects_through_an_undefined_value():
+    """Several effects on one function whose value passes through inf / inf, inf - inf or inf * 0: a modification needs
+    a value in the state before the action only, so the action applies and leaves the function without a value."""
+    dev = gpu()
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    problem = """(define (problem powers-p) (:domain powers) (:objects x y z)
+      (:init (p x) (p y) (p z) (= (n) 1e200) (= (zero) 0)) (:goal (done)))"""
+    task = mymyr.Task(mymyr.Domain.from_string(POWERS).instantiate_string(problem), numeric_storage="f64")
+    initial = np.ascontiguousarray(np.asarray(task.encode([task.initial_state])).view(np.uint64))
+    squared = np.asarray(rl.expand(task, initial).succ)[3:]  # n = inf
+    rows = np.ascontiguousarray(np.concatenate((initial, squared, np.asarray(rl.expand(task, squared).succ))))
+    n = len(rows)
+    want = rl.expand(task, rows)
+    assert np.diff(np.asarray(want.offsets))[1] == 4  # every action applies where n is infinite
+    d_rows = torch.from_numpy(rows.view(np.int64).copy()).to(dev)
+    got = rl.expand(task, d_rows)
+    for f in ("succ", "schema", "binding", "offsets"):
+        a, b = np.asarray(getattr(want, f)), getattr(got, f).cpu().numpy()
+        np.testing.assert_array_equal(b.view(a.dtype), a, err_msg=f)
+    assert compare(task, rows) > 0
+    assert against_expansion(task, rows) > 0
+    for actions in ("index", "label"):
+        host_env = rt.BatchedEnv(task, n, actions=actions, autoreset=False)
+        dev_env = rt.BatchedEnv(task, n, device=dev, actions=actions, autoreset=False)
+        for schema in range(task.num_schemas):
+            host_env.reset()
+            dev_env.reset()
+            host_env.states.copy_(torch.from_numpy(rows.view(np.int64).copy()))
+            dev_env.states.copy_(d_rows)
+            host_env.refresh()
+            dev_env.refresh()
+            if actions == "label":
+                sch = torch.full((n,), schema, dtype=torch.int32)
+                binding = torch.zeros((n, host_env.label_width), dtype=torch.int32)
+                a, b = host_env.step((sch, binding)), dev_env.step((sch.to(dev), binding.to(dev)))
+            else:
+                action = torch.full((n,), schema, dtype=torch.int64)
+                a, b = host_env.step(action), dev_env.step(action.to(dev))
+            expect_equal(host_env, dev_env, a, b, (actions, schema))
+        dev_env.check_errors()
+
+
 def test_jax_masks_of_numeric_rows():
     """The masks of numeric rows under jit on the GPU, is_applicable's scratch for conditional effects included."""
     gpu()

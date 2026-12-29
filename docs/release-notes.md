@@ -71,6 +71,9 @@ the library as it is.
 - After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
   same task could raise it as well, return wrong values or lose successors.
 
+- On CUDA, numeric tasks lost an action whose effects on one function pass through an undefined value (infinity divided
+  by or subtracted from infinity, or times zero): a modification needs a value in the state before the action only, as on
+  the CPU.
 ## 0.5.0
 
 ### What is new
