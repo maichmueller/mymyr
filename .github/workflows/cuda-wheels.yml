@@ -1,37 +1,40 @@
 name: CUDA wheels
 
 # CUDA wheels for Linux x86_64 (manylinux_2_34, version <version>+cu13), one per CPython ABI, with SASS for compute
-# capabilities 8.6, 8.9 and 9.0. ci/cuda_wheel.sh builds each in the manylinux image of the CPU wheels and tests it
-# with the CPU suite; hosted runners have no GPU, so the wheels stay workflow artifacts named cuda-wheel-<abi> (never
-# dist-*: the PyPI jobs do not see them) until ci/attach_cuda_wheels.sh tests them on a GPU and attaches them to the
-# GitHub Release. A release's CUDA wheels are built by ci/local_cuda_wheels.sh on a large Linux host, in hours instead
-# of a chain of jobs; this workflow builds the same wheels where no such host is at hand. A manual run builds a tag
-# (the tag input) or the branch it is started on.
+# capabilities 8.0, 9.0, 10.0 and 12.0, which covers the GPUs of compute capability 8.x, 9.x, 10.x and 12.x. The device
+# code is compiled once into libmymyr_cuda_kernels.so, which every wheel takes; ci/cuda_wheel.sh builds both in the
+# manylinux image of the CPU wheels and tests each wheel with the CPU suite. Hosted runners have no GPU, so the wheels
+# stay workflow artifacts named cuda-wheel-<abi> (never dist-*: the PyPI jobs do not see them) until
+# ci/attach_cuda_wheels.sh tests them on a GPU and attaches them to the GitHub Release. A release's CUDA wheels are
+# built by ci/local_cuda_wheels.sh on a large Linux host, in hours instead of a chain of jobs; this workflow builds the
+# same wheels where no such host is at hand. A manual run builds a tag (the tag input) or the branch it is started on.
 #
 # Time: every architecture compiles the device code once more. One SASS architecture compiles from scratch in 1.25 to
-# 2.25 hours on these runners (the CUDA compile-only jobs of ci.yml), nearly all of it per architecture, and the three
-# of a wheel in about 6.5 hours, more than one job's 6 hours before the toolchain build and the tests. Each ABI
-# therefore takes a chain of jobs that hand the build tree and the toolchain on as an artifact (ci/build_state.sh);
-# Ninja resumes the build where it stopped and compiles only what is missing:
-#   compile  builds until 280 minutes after the job starts (about 4.5 hours of compiling, 4 when the toolchain cache
-#            missed) and hands the build on, with 50 minutes to pack it and upload about 4 GB of parts;
-#   resume   only if the build stopped: resumes it until 280 minutes after its start and hands it on again;
-#   wheel    finishes the build by 255 minutes after its start, then repairs, checks and tests the wheel (about half an
-#            hour, the CPU suite 10 minutes of it), with 75 minutes left before the job's time limit.
-# That is about 12 hours of compiling per wheel, 8 without the resume job. A build that has not finished by the wheel
+# 2.25 hours on these runners (the CUDA compile-only jobs of ci.yml), nearly all of it per architecture, and the four
+# of a wheel in 5 to 9 hours, more than one job's 6 hours. The device code therefore takes a chain of jobs that hand the
+# build tree and the toolchain on as an artifact (ci/build_state.sh); Ninja resumes the build where it stopped and
+# compiles only what is missing:
+#   compile      builds until 280 minutes after the job starts (about 4.5 hours of compiling, 4 when the toolchain
+#                cache missed) and hands the build on, with 50 minutes to pack it and upload its parts;
+#   resume       only if the build stopped: resumes it until 280 minutes after its start and hands it on again;
+#   device-code  finishes the build by 300 minutes after its start and uploads the library as the artifact
+#                cuda-device-code;
+#   wheel        per ABI: builds, repairs, checks and tests the wheel with that library (about an hour; without the
+#                toolchain cache an hour more).
+# That is about 13 hours of compiling, 9 without the resume job. A build that has not finished by the device-code
 # job's deadline fails there with a message instead of at the time limit; fewer architectures per run (the archs
 # input) fit then.
 #
-# Disk: the build tree takes about 1.2 GB per architecture and the toolchain 1.7 GB. Packing removes each file once it
-# is archived and unpacking each part once it is extracted, the parts go to the runner's second disk (/mnt) when it
-# has the room, and the wheel job removes the build tree before it installs the test environment (about 4.5 GB). Each
-# job checks early that / has the room it needs, about 16 GB of the 40 GB a runner has once its unused SDKs are gone.
+# Disk: the build tree of the device code takes about 1.2 GB per architecture and the toolchain 1.7 GB. Packing removes
+# each file once it is archived and unpacking each part once it is extracted, the parts go to the runner's second disk
+# (/mnt) when it has the room, and the wheel job removes its build tree before it installs the test environment (about
+# 4.5 GB). Each job checks early that / has the room it needs, of the 40 GB a runner has once its unused SDKs are gone.
 #
 # The toolchain (GCC 16, the dependency superbuild and the CUDA compiler) is cached. A run can restore only the caches
 # of its own ref and of the default branch, so the cache is saved on main only: by the toolchain job, on a push to
 # main that changes the toolchain's inputs, on a manual run on main and once a week. The weekly run restores the
 # cache, which keeps GitHub from evicting it after 7 days unused before a manual run needs it. Manual runs on other
-# refs restore it by key and never save it; without it they build the toolchain in the compile job.
+# refs restore it by key and never save it; without it they build the toolchain in the jobs that need it.
 on:
   push:
     branches: [main]
@@ -52,11 +55,11 @@ on:
       python:
         description: CPython ABIs, space-separated
         type: string
-        default: cp314t cp315t
+        default: cp314 cp314t cp315 cp315t
       archs:
         description: CUDA architectures (CMAKE_CUDA_ARCHITECTURES)
         type: string
-        default: 86-real;89-real;90-real
+        default: 80-real;90-real;100-real;120-real
 
 permissions:
   contents: read
@@ -115,22 +118,18 @@ jobs:
               sys.exit(f"error: expected CPython ABIs such as cp314t, got {abis}")
           archs = [arch for arch in os.environ["CUDA_ARCHS"].split(";") if arch]
           print(f"python={json.dumps(abis)}")
-          # GB on / per job: 10 for the image, the toolchain, the source copy, the build and test environments and an
-          # archive part in flight, 2 per architecture for the build tree, the wheel and its unpacked copy
+          # GB on / per job of the device code: 10 for the image, the toolchain, the source copy, the build
+          # environment and an archive part in flight, 2 per architecture for the build tree
           print(f"disk-gb={10 + 2 * len(archs)}")
           EOF
 
   compile:
-    name: CUDA wheel, ${{ matrix.python }}, compile
+    name: CUDA device code, compile
     # after the toolchain job of a manual run on main, so that the compile restores its cache
     needs: [check-inputs, toolchain]
     if: ${{ !cancelled() && needs.check-inputs.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJSON(needs.check-inputs.outputs.python) }}
     steps:
       - name: Note the start of the job
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
@@ -157,40 +156,35 @@ jobs:
           key: cuda-wheel-toolchain-linux-${{ hashFiles('ci/wheel_toolchain.sh', 'dependencies/CMakeLists.txt', 'ci/cuda_redist.json', 'ci/install_cuda_redist.py') }}
       - name: Compile
         env:
-          PYTHON_ABI: ${{ matrix.python }}
           CUDA_ARCHS: ${{ inputs.archs }}
         run: |
-          image=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["cibuildwheel"]["linux"]["manylinux-x86_64-image"])')
           mkdir -p .ci-toolchain "$RUNNER_TEMP/cuda-wheel"
+          image=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["cibuildwheel"]["linux"]["manylinux-x86_64-image"])')
           docker run --rm \
             --volume "$GITHUB_WORKSPACE:/src" \
             --volume "$GITHUB_WORKSPACE/.ci-toolchain:/opt/mymyr-toolchain" \
             --volume "$RUNNER_TEMP/cuda-wheel:/work" \
             "$image" \
             bash /src/ci/cuda_wheel.sh --stage compile --deadline $((JOB_START + 280 * 60)) \
-              --python "$PYTHON_ABI" --archs "$CUDA_ARCHS" --out /src/wheelhouse --work /work --jobs 4 --cuda-jobs 2
+              --archs "$CUDA_ARCHS" --work /work --jobs 4 --cuda-jobs 2
           df -h /
       - uses: ./.github/actions/save-cuda-build
         with:
-          artifact: cuda-build-state-${{ matrix.python }}
+          artifact: cuda-build-state
 
   resume:
-    name: CUDA wheel, ${{ matrix.python }}, resume
+    name: CUDA device code, resume
     needs: [check-inputs, compile]
-    # per ABI; the steps after the first two run only if the compile job stopped the build at its time limit
-    if: ${{ !cancelled() && needs.check-inputs.result == 'success' && needs.compile.result != 'skipped' }}
+    # the steps after the first two run only if the compile job stopped the build at its time limit
+    if: ${{ !cancelled() && needs.check-inputs.result == 'success' && needs.compile.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJSON(needs.check-inputs.outputs.python) }}
     steps:
       - name: Note the start of the job
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: cuda-build-state-${{ matrix.python }}-manifest
+          name: cuda-build-state-manifest
           path: ${{ runner.temp }}/cuda-build-manifest
       - name: Read the build status
         id: build
@@ -212,11 +206,10 @@ jobs:
       - uses: ./.github/actions/restore-cuda-build
         if: steps.build.outputs.stopped == 'true'
         with:
-          artifact: cuda-build-state-${{ matrix.python }}
+          artifact: cuda-build-state
       - name: Resume the build
         if: steps.build.outputs.stopped == 'true'
         env:
-          PYTHON_ABI: ${{ matrix.python }}
           CUDA_ARCHS: ${{ inputs.archs }}
         run: |
           image=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["cibuildwheel"]["linux"]["manylinux-x86_64-image"])')
@@ -226,24 +219,19 @@ jobs:
             --volume "$RUNNER_TEMP/cuda-wheel:/work" \
             "$image" \
             bash /src/ci/cuda_wheel.sh --stage resume --deadline $((JOB_START + 280 * 60)) \
-              --python "$PYTHON_ABI" --archs "$CUDA_ARCHS" --out /src/wheelhouse --work /work --jobs 4 --cuda-jobs 2
+              --archs "$CUDA_ARCHS" --work /work --jobs 4 --cuda-jobs 2
           df -h /
       - uses: ./.github/actions/save-cuda-build
         if: steps.build.outputs.stopped == 'true'
         with:
-          artifact: cuda-build-state-${{ matrix.python }}
+          artifact: cuda-build-state
 
-  wheel:
-    name: CUDA wheel, ${{ matrix.python }}
+  device-code:
+    name: CUDA device code
     needs: [check-inputs, compile, resume]
-    # per ABI: a wheel whose compile failed finds no build state and fails, the others go on
-    if: ${{ !cancelled() && needs.check-inputs.result == 'success' && needs.compile.result != 'skipped' }}
+    if: ${{ !cancelled() && needs.check-inputs.result == 'success' && needs.compile.result == 'success' && needs.resume.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJSON(needs.check-inputs.outputs.python) }}
     steps:
       - name: Note the start of the job
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
@@ -258,12 +246,11 @@ jobs:
           bash ci/build_state.sh space / "$DISK_GB"
       - uses: ./.github/actions/restore-cuda-build
         with:
-          artifact: cuda-build-state-${{ matrix.python }}
-      # the build stops 255 minutes after the start of the job and fails if it has not finished by then, which leaves
-      # the repair, the checks, the tests and the upload 75 minutes before the job's time limit
-      - name: Finish, check and test the wheel
+          artifact: cuda-build-state
+      # the build stops 300 minutes after the start of the job and fails if it has not finished by then, which leaves
+      # 30 minutes before the job's time limit
+      - name: Finish the build
         env:
-          PYTHON_ABI: ${{ matrix.python }}
           CUDA_ARCHS: ${{ inputs.archs }}
         run: |
           image=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["cibuildwheel"]["linux"]["manylinux-x86_64-image"])')
@@ -272,8 +259,60 @@ jobs:
             --volume "$GITHUB_WORKSPACE/.ci-toolchain:/opt/mymyr-toolchain" \
             --volume "$RUNNER_TEMP/cuda-wheel:/work" \
             "$image" \
-            bash /src/ci/cuda_wheel.sh --stage finish --deadline $((JOB_START + 255 * 60)) \
-              --python "$PYTHON_ABI" --archs "$CUDA_ARCHS" --out /src/wheelhouse --work /work --jobs 4 --cuda-jobs 2
+            bash /src/ci/cuda_wheel.sh --stage finish --deadline $((JOB_START + 300 * 60)) \
+              --archs "$CUDA_ARCHS" --work /work --jobs 4 --cuda-jobs 2
+          sudo chmod -R a+rX "$RUNNER_TEMP/cuda-wheel/kernels"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cuda-device-code
+          path: ${{ runner.temp }}/cuda-wheel/kernels
+          if-no-files-found: error
+          retention-days: 7
+
+  wheel:
+    name: CUDA wheel, ${{ matrix.python }}
+    needs: [check-inputs, device-code]
+    if: ${{ !cancelled() && needs.device-code.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(needs.check-inputs.outputs.python) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+      # 16 GB: the image, the toolchain, the source copy, the build environment and tree, the wheel and the test
+      # environment
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          bash ci/build_state.sh space / 16
+      - name: Restore the toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ci-toolchain
+          key: cuda-wheel-toolchain-linux-${{ hashFiles('ci/wheel_toolchain.sh', 'dependencies/CMakeLists.txt', 'ci/cuda_redist.json', 'ci/install_cuda_redist.py') }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cuda-device-code
+          path: ${{ runner.temp }}/cuda-device-code
+      - name: Build, check and test the wheel
+        env:
+          PYTHON_ABI: ${{ matrix.python }}
+          CUDA_ARCHS: ${{ inputs.archs }}
+        run: |
+          mkdir -p .ci-toolchain "$RUNNER_TEMP/cuda-wheel"
+          image=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["cibuildwheel"]["linux"]["manylinux-x86_64-image"])')
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src" \
+            --volume "$GITHUB_WORKSPACE/.ci-toolchain:/opt/mymyr-toolchain" \
+            --volume "$RUNNER_TEMP/cuda-wheel:/work" \
+            --volume "$RUNNER_TEMP/cuda-device-code:/kernels" \
+            "$image" \
+            bash /src/ci/cuda_wheel.sh --stage wheel --kernels /kernels --python "$PYTHON_ABI" --archs "$CUDA_ARCHS" \
+              --out /src/wheelhouse --work /work --jobs 4
           ls -l wheelhouse
           df -h /
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

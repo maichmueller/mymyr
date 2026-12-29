@@ -15,7 +15,8 @@ mymyr.encoding.jax for the CPU and for CUDA.
          must be a CUDA 13.0 build. The task file (Task.from_text) is expanded from a torch tensor and the result
          compared with the expansion of a NumPy array: on the CPU, and with --gpu also from a torch CUDA tensor
          (DLPack into mymyr) and from a mymyr device array read by torch (DLPack into torch).
---gpu    a CUDA device must be visible, and the build must have SASS for the architecture of device 0.
+--gpu    a CUDA device must be visible, and the build must have SASS that runs on device 0: of its major compute
+         capability and not newer than it (sm_80 runs on 8.0 to 8.9).
 
 Prints the build info, where mymyr was imported from and, with --gpu, the device.
 """
@@ -27,6 +28,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import io
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -70,6 +72,12 @@ def wheel_errors(wheel: Path, version: str) -> list[str]:
         errors.append("the wheel's RECORD lists no mymyr modules")
     print(f"{checked} files of {wheel.name} installed in {prefix}")
     return errors
+
+
+def runs_sass(code: set[str], capability: int) -> bool:
+    """Whether a device of this compute capability (major * 10 + minor) runs SASS listed in `code` (sm_<n> entries)."""
+    built = [int(match[1]) for match in (re.fullmatch(r"sm_(\d+)", entry) for entry in code) if match]
+    return any(arch // 10 == capability // 10 and arch <= capability for arch in built)
 
 
 def torch_errors(torch, task_path: Path, gpu: bool) -> list[str]:
@@ -172,8 +180,8 @@ def main(argv: list[str]) -> int:
         else:
             capability = mymyr.cuda.Context(0).compute_capability
             print(f"device 0: compute capability {capability // 10}.{capability % 10}")
-            if f"sm_{capability}" not in code:
-                errors.append(f"no SASS for device 0 (sm_{capability})")
+            if not runs_sass(code, capability):
+                errors.append(f"no SASS for device 0, compute capability {capability // 10}.{capability % 10}")
             elif torch is not None and not torch.cuda.is_available():
                 errors.append("torch sees no CUDA device")
             else:

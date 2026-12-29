@@ -9,9 +9,9 @@
 #              hold the wheels; it must have completed successfully
 #   --python   an interpreter to test with; every wheel needs one of its ABI (cp314t: a free-threaded 3.14). Its
 #              site packages are visible in the test environment, so JAX installed there takes part
-#   --abis     the CPython ABIs there must be exactly one wheel for, space-separated (default "cp314t cp315t", those
-#              of ci/local_cuda_wheels.sh and the CUDA wheel workflow)
-#   --archs    the GPU architectures every wheel must have SASS for, space-separated (default "86 89 90", those of
+#   --abis     the CPython ABIs there must be exactly one wheel for, space-separated (default "cp314 cp314t cp315
+#              cp315t", those of ci/local_cuda_wheels.sh and the CUDA wheel workflow)
+#   --archs    the GPU architectures every wheel must have SASS for, space-separated (default "80 90 100 120", those of
 #              ci/local_cuda_wheels.sh and the CUDA wheel workflow)
 #   --dry-run  test the wheels and do not upload them
 #
@@ -19,8 +19,8 @@
 # installed into a fresh virtual environment, with the pinned test requirements (ci/cuda_wheel_test_requirements.txt:
 # pytest, NumPy and torch 2.14 for CUDA 13.0) first and then the wheel itself with --force-reinstall, so that a mymyr
 # of the same version in the interpreter's site packages cannot stand in for it. ci/check_cuda_install.py imports
-# torch first and checks that mymyr is the wheel's (its files and version), its GPU code (SASS for every --archs and
-# GPU 0), its JAX targets and that torch and mymyr exchange arrays on GPU 0; then the CUDA tests of this checkout run
+# torch first and checks that mymyr is the wheel's (its files and version), its GPU code (SASS for every --archs, and
+# code that runs on GPU 0), its JAX targets and that torch and mymyr exchange arrays on GPU 0; then the CUDA tests of this checkout run
 # on GPU 0 in a process that imports torch before mymyr. The upload needs every wheel to pass, the checkout to be at
 # TAG and the GitHub Release of TAG to exist; it runs gh release upload.
 set -euo pipefail
@@ -30,8 +30,8 @@ dry_run=0
 run_id=
 wheel_dir=
 pythons=()
-abis="cp314t cp315t"
-archs="86 89 90"
+abis="cp314 cp314t cp315 cp315t"
+archs="80 90 100 120"
 tag=
 
 usage() {

@@ -274,11 +274,11 @@ def attach_dry_run(wheels: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def test_attach_refuses_an_incomplete_set_of_wheels(tmp_path: Path) -> None:
-    result = attach_dry_run(fake_wheels(tmp_path / "wheels", "1.2.3+cu13", ["cp314t"]))
+    result = attach_dry_run(fake_wheels(tmp_path / "wheels", "1.2.3+cu13", ["cp314", "cp314t", "cp315"]))
 
     assert result.returncode == 1
     assert "0 wheels for cp315t" in result.stderr
-    assert "not the complete set for cp314t, cp315t; nothing tested or attached" in result.stderr
+    assert "not the complete set for cp314, cp314t, cp315, cp315t; nothing tested or attached" in result.stderr
     assert "== mymyr-" not in result.stdout
 
 
@@ -292,7 +292,7 @@ def test_attach_refuses_a_directory_without_wheels(tmp_path: Path) -> None:
 
 
 def test_attach_refuses_wheels_of_other_abis_and_versions(tmp_path: Path) -> None:
-    wheels = fake_wheels(tmp_path / "wheels", "1.2.3+cu13", ["cp314t", "cp315t", "cp313t"])
+    wheels = fake_wheels(tmp_path / "wheels", "1.2.3+cu13", ["cp314", "cp314t", "cp315", "cp315t", "cp313t"])
     fake_wheels(wheels, "1.2.2+cu13", ["cp314t"])
     result = attach_dry_run(wheels)
 
@@ -327,8 +327,8 @@ def test_cuda_wheel_defaults_agree() -> None:
     archs = re.findall(r"^ +default: ([0-9a-z;-]+-real)$", workflow, re.MULTILINE)
     abis = re.findall(r"^ +default: (cp3[0-9 cpt]+)$", workflow, re.MULTILINE)
 
-    assert archs == ["86-real;89-real;90-real"]
-    assert abis == ["cp314t cp315t"]
+    assert archs == ["80-real;90-real;100-real;120-real"]
+    assert abis == ["cp314 cp314t cp315 cp315t"]
     assert f'archs="{archs[0]}"' in build
     assert f'archs="{archs[0]}"' in local
     assert 'archs="{}"'.format(archs[0].replace("-real", "").replace(";", " ")) in attach
@@ -363,50 +363,67 @@ def local_commands(result: subprocess.CompletedProcess) -> tuple[str, list[list[
     return summary, [shlex.split(command) for command in commands]
 
 
-def podman(tmp_path: Path, work: str, gb: int) -> list[str]:
+def podman(tmp_path: Path, work: str, gb: int, library: Path | None = None) -> list[str]:
+    mounted = [] if library is None else ["--volume", f"{library}:/kernels"]
     return ["podman", "run", "--rm", "--memory", f"{gb}g", "--volume", f"{ROOT}:/src",
             "--volume", f"{tmp_path / 'toolchain'}:/opt/mymyr-toolchain",
-            "--volume", f"{tmp_path / 'work' / work}:/work", "--volume", f"{tmp_path / 'out'}:/out", IMAGE,
+            "--volume", f"{tmp_path / 'work' / work}:/work", "--volume", f"{tmp_path / 'out'}:/out", *mounted, IMAGE,
             "bash", "/src/ci/cuda_wheel.sh", "--work", "/work"]
 
 
-def test_local_wheels_derive_the_jobs_from_the_memory_and_the_cores(tmp_path: Path) -> None:
+DEFAULT_ARCHS = "80-real;90-real;100-real;120-real"
+
+
+def test_local_wheels_compile_the_device_code_once_for_every_abi(tmp_path: Path) -> None:
     summary, commands = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "120"))
 
-    # 32 cores per ABI: 10 compiles of 3 architectures at once. 60 GB per ABI: 2 GB, one heavy compile of 3 * 5 GB and
-    # 9 others of 3 * 1.25 GB is 50.75 GB; two heavy compiles would leave room for 7 others only
-    assert summary == ("== 64 cores and 120 GB: 2 of 2 ABIs at a time, each with --jobs 10 --cuda-jobs 9"
-                       " --heavy-jobs 1 --nvcc-threads 3 in 60 GB; the toolchain with --jobs 64")
+    # 16 compiles of 4 architectures at once. 2 GB, two heavy compiles of 4 * 5 GB each and 14 others of 4 * 1.25 GB are
+    # 112 GB; three heavy compiles would leave room for 11 others only
+    assert summary == ("== 64 cores and 120 GB: the device code with --jobs 16 --cuda-jobs 14 --heavy-jobs 2"
+                       " --nvcc-threads 4; 4 of 4 wheels at a time, each with --jobs 16 in 30 GB; the toolchain with"
+                       " --jobs 64")
+    library = tmp_path / "work" / "device-code" / "kernels"
     assert commands == [
         [*podman(tmp_path, "toolchain", 120), "--stage", "toolchain", "--jobs", "64"],
-        *([*podman(tmp_path, abi, 60), "--python", abi, "--archs", "86-real;89-real;90-real", "--out", "/out",
-           "--jobs", "10", "--cuda-jobs", "9", "--heavy-jobs", "1", "--nvcc-threads", "3"]
-          for abi in ["cp314t", "cp315t"]),
+        [*podman(tmp_path, "device-code", 120), "--stage", "kernels", "--archs", DEFAULT_ARCHS, "--jobs", "16",
+         "--cuda-jobs", "14", "--heavy-jobs", "2", "--nvcc-threads", "4"],
+        *([*podman(tmp_path, abi, 30, library), "--stage", "wheel", "--kernels", "/kernels", "--python", abi,
+           "--archs", DEFAULT_ARCHS, "--out", "/out", "--jobs", "16"]
+          for abi in ["cp314", "cp314t", "cp315", "cp315t"]),
     ]
 
 
 def test_local_wheels_compile_the_largest_kernels_side_by_side_where_the_memory_allows(tmp_path: Path) -> None:
-    # 85 GB per ABI: 2 + 3 * (2 * 5 + 14 * 1.25) = 84.5 GB with 16 jobs, the cores' limit; three heavy compiles would
-    # leave room for 13 jobs only
-    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "96", "--memory-gb", "170"))
-    assert ("2 of 2 ABIs at a time, each with --jobs 16 --cuda-jobs 14 --heavy-jobs 2 --nvcc-threads 3 in 85 GB"
-            in summary)
+    # 2 + 3 * 4 * 5 + 13 * 4 * 1.25 = 127 GB with 16 jobs, the cores' limit
+    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "130"))
+    assert "--jobs 16 --cuda-jobs 13 --heavy-jobs 3 --nvcc-threads 4" in summary
 
     summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "120", "--nvcc-threads", "1"))
-    assert ("2 of 2 ABIs at a time, each with --jobs 32 --cuda-jobs 29 --heavy-jobs 3 --nvcc-threads 1 in 60 GB"
-            in summary)
+    assert "--jobs 64 --cuda-jobs 61 --heavy-jobs 3 --nvcc-threads 1" in summary
+
+    # 2 + 4 * 5 + 1 * 4 * 1.25 = 27 GB: one heavy compile and one other
+    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "27"))
+    assert "--jobs 2 --cuda-jobs 1 --heavy-jobs 1 --nvcc-threads 4" in summary
 
 
-def test_local_wheels_build_one_abi_at_a_time_when_two_would_get_fewer_than_4_jobs(tmp_path: Path) -> None:
-    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "24", "--memory-gb", "500"))
-    assert "2 of 2 ABIs at a time, each with --jobs 4 --cuda-jobs 1 --heavy-jobs 3" in summary
-
-    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "16", "--memory-gb", "500"))
-    assert ("1 of 2 ABIs at a time, each with --jobs 5 --cuda-jobs 2 --heavy-jobs 3 --nvcc-threads 3 in 500 GB"
-            in summary)
+def test_local_wheels_build_fewer_wheels_at_a_time_on_a_small_host(tmp_path: Path) -> None:
+    summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "8", "--memory-gb", "64"))
+    assert "2 of 4 wheels at a time, each with --jobs 4 in 32 GB" in summary
 
     summary, _ = local_commands(local_wheels(tmp_path, "--cpus", "64", "--memory-gb", "30"))
-    assert "1 of 2 ABIs at a time, each with --jobs 4 --cuda-jobs 3 --heavy-jobs 1 --nvcc-threads 3 in 30 GB" in summary
+    assert "3 of 4 wheels at a time, each with --jobs 6 in 10 GB" in summary
+
+
+def test_local_wheels_take_the_device_code_they_are_given(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "libmymyr_cuda_kernels.so").write_bytes(b"")
+    summary, commands = local_commands(local_wheels(
+        tmp_path, "--cpus", "16", "--memory-gb", "16", "--python", "cp314t", "--kernels", str(library)))
+
+    assert f"the device code of {library}; 1 of 1 wheels at a time, each with --jobs 11 in 16 GB" in summary
+    assert commands[1:] == [[*podman(tmp_path, "cp314t", 16, library), "--stage", "wheel", "--kernels", "/kernels",
+                             "--python", "cp314t", "--archs", DEFAULT_ARCHS, "--out", "/out", "--jobs", "11"]]
 
 
 def test_local_wheels_take_the_numbers_they_are_given(tmp_path: Path) -> None:
@@ -415,13 +432,13 @@ def test_local_wheels_take_the_numbers_they_are_given(tmp_path: Path) -> None:
         "--heavy-jobs", "2", "--nvcc-threads", "4", "--python", "cp314", "--archs", "80-real",
         "--image", "example.org/image:1", "--engine", "docker"))
 
-    assert ("1 of 1 ABIs at a time, each with --jobs 5 --cuda-jobs 2 --heavy-jobs 2 --nvcc-threads 4 in 120 GB"
+    assert ("the device code with --jobs 5 --cuda-jobs 2 --heavy-jobs 2 --nvcc-threads 4; 1 of 1 wheels at a time"
             in summary)
-    expected = podman(tmp_path, "cp314", 120)
+    expected = podman(tmp_path, "device-code", 120)
     expected[0] = "docker"
     expected[expected.index(IMAGE)] = "example.org/image:1"
-    assert commands[1] == [*expected, "--python", "cp314", "--archs", "80-real", "--out", "/out", "--jobs", "5",
-                           "--cuda-jobs", "2", "--heavy-jobs", "2", "--nvcc-threads", "4"]
+    assert commands[1] == [*expected, "--stage", "kernels", "--archs", "80-real", "--jobs", "5", "--cuda-jobs", "2",
+                           "--heavy-jobs", "2", "--nvcc-threads", "4"]
 
 
 def test_local_wheels_with_apptainer_bind_the_same_directories(tmp_path: Path) -> None:
@@ -429,20 +446,20 @@ def test_local_wheels_with_apptainer_bind_the_same_directories(tmp_path: Path) -
                                               "--python", "cp315t"))
 
     binds = (f"{ROOT}:/src,{tmp_path / 'toolchain'}:/opt/mymyr-toolchain,{tmp_path / 'work' / 'cp315t'}:/work,"
-             f"{tmp_path / 'out'}:/out")
-    assert commands[1][:6] == ["apptainer", "exec", "--containall", "--bind", binds, f"docker://{IMAGE}"]
-    assert "--memory" not in commands[1]
+             f"{tmp_path / 'out'}:/out,{tmp_path / 'work' / 'device-code' / 'kernels'}:/kernels")
+    assert commands[2][:6] == ["apptainer", "exec", "--containall", "--bind", binds, f"docker://{IMAGE}"]
+    assert "--memory" not in commands[2]
 
 
 @pytest.mark.parametrize(("args", "status", "message"), [
-    (["--memory-gb", "16"], 1, "16 GB per build (16 GB for 1 at a time) is less than the 17 GB that one build needs"),
-    (["--memory-gb", "32", "--parallel", "2"], 1, "16 GB per build (32 GB for 2 at a time) is less than the 17 GB"),
+    (["--memory-gb", "16"], 1, "16 GB is less than the 22 GB that the build of the device code needs"),
     (["--heavy-jobs", "0"], 2, "must be positive integers"),
     (["--python", "cp314t py3"], 2, "expected CPython ABIs such as cp314t, got 'py3'"),
     (["--python", " "], 2, "--python names no ABI"),
     (["--jobs", "0"], 2, "must be positive integers"),
     (["--cpus", "many"], 2, "must be positive integers"),
     (["--engine", "lxc"], 2, "--engine takes podman, docker or apptainer, not 'lxc'"),
+    (["--kernels", "/nonexistent"], 2, "no libmymyr_cuda_kernels.so in --kernels /nonexistent"),
     (["--archs"], 2, "usage: ci/local_cuda_wheels.sh"),
     (["--stage", "all"], 2, "usage: ci/local_cuda_wheels.sh"),
 ])
@@ -806,7 +823,7 @@ def cuda_wheel_jobs() -> dict[str, str]:
 
 def test_cuda_wheel_jobs_stop_the_build_in_time_to_hand_it_on_or_test_it() -> None:
     jobs = cuda_wheel_jobs()
-    room = {"compile": 45, "resume": 45, "wheel": 60}
+    room = {"compile": 45, "resume": 45, "device-code": 30}
     for name, minutes in room.items():
         timeout = int(re.search(r"timeout-minutes: (\d+)", jobs[name])[1])
         deadline = re.findall(r"--deadline \$\(\(JOB_START \+ (\d+) \* 60\)\)", jobs[name])
@@ -824,5 +841,4 @@ def test_cuda_build_state_artifacts_are_not_downloaded_as_wheels() -> None:
     # attach_cuda_wheels.sh downloads the artifacts that match cuda-wheel-*
     assert "--pattern 'cuda-wheel-*'" in ATTACH.read_text()
     assert {n for n in names if fnmatch.fnmatch(n, "cuda-wheel-*")} == {"cuda-wheel-${{ matrix.python }}"}
-    assert "cuda-build-state-${{ matrix.python }}" in names
-    assert "cuda-build-state-${{ matrix.python }}-manifest" in names
+    assert {"cuda-build-state", "cuda-build-state-manifest", "cuda-device-code"} <= names
