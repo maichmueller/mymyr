@@ -311,7 +311,13 @@ def test_cuda_stubs_are_typed():
     assert "def goal_state(self, i: int) -> mymyr._core.State | None" in cuda
     # device A* and GBFS
     assert "class Heuristic" not in cuda
-    assert "heuristic: Literal['blind', 'max', 'add', 'ff', 'h2', 'set_additive', 'lmcut'] = 'max', costs: Literal['auto', 'unit', 'real'] = 'auto'" in cuda
+    kinds = "heuristic: Literal['blind', 'max', 'add', 'ff', 'h2', 'set_additive', 'lmcut']"
+    assert f"{kinds} = 'max', weight: float = 1.0, cost_bound: float | None = None, costs: Literal['auto', 'unit', 'real'] = 'auto'" in cuda
+    assert f"weights: Sequence[float] = (5, 3, 2, 1), lazy: bool = False, {kinds} = 'ff', cost_bound: float | None = None" in cuda
+    assert "-> DeviceAnytimeResult:" in cuda and "def solutions(self) -> list[mymyr._core._search.AnytimeSolution]" in cuda
+    helpful = "helpful_actions: Literal['auto', 'off', 'only', 'first'] = 'auto', fallback: Literal['gbfs', 'none'] = 'gbfs'"
+    assert f"{kinds} = 'ff', {helpful}" in cuda
+    assert "-> DeviceEhcResult:" in cuda and "def ehc(self) -> mymyr._core._search.EhcStatistics" in cuda
     assert "variant: Literal['auto', 'sweep', 'frontier'] = 'auto') -> DeviceSearchResult" in cuda
     assert "def stats(self) -> mymyr._core._search.Statistics" in cuda
     assert "def counters(self) -> dict[str, float | int | bool | str]" in cuda

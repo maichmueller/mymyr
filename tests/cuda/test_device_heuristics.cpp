@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <map>
 #include <string>
 #include <tuple>
@@ -781,19 +782,21 @@ TEST(CudaBestFirst, BudgetsStartsAndRefusals)
     o = device_search(heuristics::Kind::Max, 10);
     o.search.heuristic.budget.max_operators = 10;
     EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
-    // weighted A* and a cost bound are CPU searches
-    for (const bool greedy : {false, true})
-    {
-        auto run = [&](const cuda::DeviceBestFirstOptions& x) { return greedy ? cuda::gbfs(ctx, task, x) : cuda::astar(ctx, task, x); };
-        o = device_search(heuristics::Kind::Max, 10);
-        o.search.weight = 2;
-        EXPECT_NE(cuda::best_first_unsupported(*task, o).find("weighted A*"), std::string::npos);
-        EXPECT_THROW((void)run(o), std::invalid_argument);
-        o = device_search(heuristics::Kind::Max, 10);
-        o.search.cost_bound = 100;
-        EXPECT_NE(cuda::best_first_unsupported(*task, o).find("cost bound"), std::string::npos);
-        EXPECT_THROW((void)run(o), std::invalid_argument);
-    }
+    // a weight and a cost bound are A*'s, as on the CPU
+    o = device_search(heuristics::Kind::Max, 10);
+    o.search.weight = 2;
+    EXPECT_TRUE(cuda::best_first_unsupported(*task, o).empty());
+    EXPECT_NO_THROW((void)cuda::astar(ctx, task, o));
+    EXPECT_THROW((void)cuda::gbfs(ctx, task, o), std::invalid_argument);
+    o.search.weight = 0.5;
+    EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
+    o = device_search(heuristics::Kind::Max, 10);
+    o.search.cost_bound = 100;
+    EXPECT_TRUE(cuda::best_first_unsupported(*task, o).empty());
+    EXPECT_NO_THROW((void)cuda::astar(ctx, task, o));
+    EXPECT_THROW((void)cuda::gbfs(ctx, task, o), std::invalid_argument);
+    o.search.cost_bound = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW((void)cuda::astar(ctx, task, o), std::invalid_argument);
 }
 #if defined(MYMYR_DEVICE_HEURISTICS_FRONTEND)
 // ------------------------------------------------------------------------------------------------ PDDL tasks
