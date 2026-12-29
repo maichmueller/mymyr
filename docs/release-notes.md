@@ -82,6 +82,8 @@ the library as it is.
   instances run on the host.
 - After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
   same task could raise it as well, return wrong values or lose successors.
+- On CUDA, `max_seconds` of `cuda.astar` and `cuda.gbfs` on numeric tasks holds from the call, the preparation of the
+  search included, as on the other tasks and on the CPU.
 - On CUDA, numeric tasks lost an action whose effects on one function pass through an undefined value (infinity divided
   by or subtracted from infinity, or times zero): a modification needs a value in the state before the action only, as on
   the CPU.

@@ -364,6 +364,7 @@ StatsDict device_stats(const cuda::DeviceBestFirstStats& s)
     d["widenings"] = u64{s.widenings};
     d["rehashes"] = u64{s.rehashes};
     d["uploads"] = u64{s.uploads};
+    d["wide_searches"] = s.wide_searches;
     d["table_slots"] = s.table_slots;
     d["device_bytes"] = s.device_bytes;
     d["host_ms"] = s.host_ms;
@@ -438,7 +439,7 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
                      "Why the search stopped early or could not run (empty when it ran to its end).")
         .def_prop_ro("counters", [](const PyDeviceSearchResult& x) { return device_stats(x.r.device); },
                      "A dict of device counters: steps (graph / host-driven), device loops, captures, aborts, host rounds, chunks, popped / stale entries, the largest batch, "
-                     "device bytes, host and heuristic times")
+                     "searches with wide open-list keys, device bytes, host and heuristic times")
         .def("__repr__", [](const PyDeviceSearchResult& x) {
             const search::BestFirstResult& r = x.r.result;
             return "DeviceSearchResult(algorithm=" + r.algorithm + ", status=" + search::to_string(r.status) +

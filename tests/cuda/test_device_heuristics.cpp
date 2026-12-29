@@ -8,7 +8,8 @@
 //     plan); device A* (h_max, blind) finds the CPU's optimal cost with a valid plan on every suite task the CPU A*
 //     solves within the budget ("ASTAR" lines: expansions of both), device GBFS (h_FF, h_add) valid plans
 //     ("GBFS"); results do not depend on the chunking, the heuristic's launch configuration or the run; budgets,
-//     start states and refusals;
+//     start states and refusals; on Linux, a failed pool allocation; cancellation of the anytime search and of
+//     enforced hill-climbing;
 //   - with the PDDL front end: heuristics and device A* on PDDL tasks with real action costs.
 // MYMYR_TEST_SANITIZER=1 shrinks the tests for compute-sanitizer.
 // MYMYR_TEST_FULL_SUITE=1 runs the larger samples and search budgets.
@@ -17,7 +18,9 @@
 #include "../cpp/support/suite.hpp"
 #include "../cpp/support/heuristic_task.hpp"
 #include "../cpp/support/wide_costs.hpp"
+#include "mymyr/cuda/anytime.hpp"
 #include "mymyr/cuda/astar.hpp"
+#include "mymyr/cuda/ehc.hpp"
 #include "mymyr/cuda/gbfs.hpp"
 #include "mymyr/cuda/heuristics.hpp"
 #include "mymyr/cuda/runtime.hpp"
@@ -35,18 +38,62 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 using namespace mymyr;
 using namespace mymyr::test;
+
+#if defined(__linux__)
+namespace
+{
+/// Fails the last allocation of one growth of a wide-key open list's run list, and its retry. A growth is eight
+/// allocations in a row: keys, begins and counts, those of the merge, and the two sub-key arrays.
+struct RunListFault
+{
+    int growth = -1;  // the growths still to let through (-1: none fails)
+    bool fired = false;
+    size_t retry = 0;  // the size of the allocation that failed and is tried again
+    size_t last[8] = {};
+
+    bool fails(size_t bytes)
+    {
+        if (retry != 0 && bytes == retry)
+        {
+            retry = 0;
+            return true;
+        }
+        std::copy(last + 1, last + 8, last);
+        last[7] = bytes;
+        const size_t n = bytes / 4;
+        const size_t pattern[8] = {8 * n, 8 * n, 4 * n, 8 * n, 8 * n, 4 * n, 4 * n, 4 * n};
+        if (growth < 0 || n == 0 || !std::equal(last, last + 8, pattern) || growth-- != 0)
+            return false;
+        fired = true;
+        retry = bytes;
+        return true;
+    }
+} run_list_fault;
+}  // namespace
+
+extern "C" cudaError_t __real_cudaMallocFromPoolAsync(void** p, size_t bytes, cudaMemPool_t pool, cudaStream_t s);
+extern "C" cudaError_t __wrap_cudaMallocFromPoolAsync(void** p, size_t bytes, cudaMemPool_t pool, cudaStream_t s);
+extern "C" cudaError_t __wrap_cudaMallocFromPoolAsync(void** p, size_t bytes, cudaMemPool_t pool, cudaStream_t s)
+{
+    return run_list_fault.fails(bytes) ? cudaErrorMemoryAllocation
+                                       : __real_cudaMallocFromPoolAsync(p, bytes, pool, s);
+}
+#endif
 
 namespace
 {
@@ -702,6 +749,40 @@ TEST(CudaBestFirst, DoesNotDependOnTheChunkingOrTheRun)
         EXPECT_GT(graph_steps, 0u) << "no step ran in a device loop or graph";
     }
 }
+
+#if defined(__linux__)
+// After one allocation of the run list failed, the search runs on as before (or refuses with the bytes it needs).
+TEST(CudaBestFirst, ARunListThatCannotGrowLeavesTheSearchAsItWas)
+{
+    SKIP_WITHOUT_GPU();
+    const TaskPtr task = Task::from_text_file(task_path("freecell__p02"));
+    cuda::DeviceBestFirstOptions o = device_search(heuristics::Kind::Blind, 2, 60000);
+    o.search.weight = 1.37;  // wide keys: the run list has sub-keys
+    const search::BestFirstResult want = cuda::astar(context(), task, o).result;
+    u32 ran_on_the_host = 0;
+    for (int growth = 0; growth < 32; ++growth)
+    {
+        const cuda::ContextPtr ctx = context();
+        run_list_fault = RunListFault{};
+        run_list_fault.growth = growth;
+        try
+        {
+            const cuda::DeviceBestFirstResult d = cuda::astar(ctx, task, o);
+            expect_same_search(d.result, want, true, "after growth " + std::to_string(growth) + " failed");
+            ran_on_the_host += run_list_fault.fired && d.device.host_rounds > 0;
+        }
+        catch (const std::length_error& e)
+        {
+            EXPECT_TRUE(run_list_fault.fired) << e.what();
+            EXPECT_NE(std::string(e.what()).find("max_bytes"), std::string::npos) << e.what();
+        }
+        if (!run_list_fault.fired)
+            break;
+    }
+    run_list_fault = RunListFault{};
+    EXPECT_GT(ran_on_the_host, 0u) << "no failed growth left a step to the host";
+}
+#endif
 
 TEST(CudaBestFirst, BudgetsStartsAndRefusals)
 {

@@ -403,7 +403,9 @@ f = g + w·h, then lower h, goal states first, then first in, first out. With `r
 admissible heuristic the plan costs at most w times the optimum with every batch, and at `batch=1` the search is the
 CPU's, node for node. Integer weights up to 65536 keep the integer buckets of A*; other weights sort by the double
 value of f, which costs a little more per step. `cost_bound=c` has the CPU's meaning: plans cost less than `c`, and
-`EXHAUSTED` means that the search space holds none.
+`EXHAUSTED` means that the search space holds none. One statistic can be lower than the CPU's: when one expansion
+reaches a state several times, each time more cheaply and still beyond the bound, `stats.pruned` of the CPU counts
+each time and the device counts the state once (numeric tasks count as the CPU).
 
 **Anytime search.** `cuda.anytime_astar` runs the schedule of
 [`search.anytime_astar`](search.md#anytime-search): weighted A* from the start state with the weights of `weights`,

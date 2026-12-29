@@ -179,7 +179,8 @@ struct Driver
     bool graphs = false, loops = false;
     u32 S = 0, L = 1;
     RunParams run_params;
-    bool wide = false;  // wide keys (bfk::Ctl)
+    bool wide = false;  // the run's keys are wide (bfk::Ctl)
+    f64 overflow_weight = std::numeric_limits<f64>::infinity();  // from this weight on, narrow keys overflowed
     double setup_seconds = 0;
 
     // stored states and the state set
@@ -357,7 +358,8 @@ struct Driver
     /// The run list's sub-keys (wide keys), as long as the list.
     void ensure_subs(u64 live)
     {
-        if (!wide || run_sub.capacity() >= runs_cap)
+        // (each of the two: an allocation of the second may have failed after the first grew)
+        if (!wide || (run_sub.capacity() >= runs_cap && run_sub2.capacity() >= runs_cap))
             return;
         run_sub.ensure(ctx, runs_cap, s, live);
         run_sub2.ensure(ctx, runs_cap, s);
@@ -1310,9 +1312,11 @@ void Driver::reset(const RunParams& p)
     next_C = 0;
     fallbacks0 = heur ? heur->stats().fallbacks : 0;
     *hc = bfk::Ctl{};
-    // narrow keys for an integral weight and an integral start cost; wide ones otherwise (and after an overflow)
-    wide = wide || (!greedy && (p.weight != std::floor(p.weight) || p.weight > k_max_narrow_weight ||
-                                g0 != std::floor(g0)));
+    // narrow keys for an integral weight and an integral start cost; wide ones otherwise, and for a weight at which
+    // narrow keys overflowed
+    wide = !greedy && (p.weight != std::floor(p.weight) || p.weight > k_max_narrow_weight || g0 != std::floor(g0) ||
+                       p.weight >= overflow_weight);
+    st.wide_searches = wide ? 1 : 0;
     W = std::max(W, bucket(std::max(task->words(), s0->size_words())));
     C = static_cast<u32>(std::min<u64>(chunk_limit, start_rows(*ctx, W, B, u64{W} * 8)));
     K = (B + C - 1) / C;
@@ -1447,7 +1451,7 @@ DeviceBestFirstResult search_once(Driver& d, RunParams p)
     }
     catch (const NarrowKeyOverflow&)
     {
-        d.wide = true;
+        d.overflow_weight = p.weight;
         if (std::isfinite(p.max_seconds))
             p.max_seconds -= s_since(t);
         return d.search(p);
@@ -1498,7 +1502,6 @@ public:
             m_driver.prepare(t);
             return DeviceBestFirstResult{};
         });
-        m_prepared = s_since(t);
     }
 
     bool admissible() const override { return m_driver.admissible; }
@@ -1506,13 +1509,9 @@ public:
     DeviceBestFirstResult run(const RunParams& params) override
     {
         const DeviceGuard guard(m_driver.ctx->device());
-        RunParams p = params;
-        if (m_first && std::isfinite(p.max_seconds))
-            p.max_seconds -= m_prepared;  // (the first run's budget holds from the call)
-        m_first = false;
         try
         {
-            return guarded([&] { return search_once(m_driver, p); });
+            return guarded([&] { return search_once(m_driver, params); });
         }
         catch (const NegativeCost& e)
         {
@@ -1540,8 +1539,6 @@ private:
 
     bool m_greedy;
     Driver m_driver;
-    double m_prepared = 0;
-    bool m_first = true;
 };
 }  // namespace
 
@@ -1583,7 +1580,13 @@ std::unique_ptr<BestFirstRunner> make_best_first_runner(ContextPtr ctx, TaskPtr 
 
 DeviceBestFirstResult best_first(ContextPtr ctx, TaskPtr task, const DeviceBestFirstOptions& options, bool greedy)
 {
-    return make_best_first_runner(std::move(ctx), std::move(task), options, greedy)->run(run_params(options.search));
+    const auto t = Clock::now();
+    const std::unique_ptr<BestFirstRunner> runner =
+        make_best_first_runner(std::move(ctx), std::move(task), options, greedy);
+    RunParams p = run_params(options.search);
+    if (std::isfinite(p.max_seconds))
+        p.max_seconds -= s_since(t);  // the budget holds from the call: the preparation counts
+    return runner->run(p);
 }
 }  // namespace detail
 

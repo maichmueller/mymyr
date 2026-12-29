@@ -37,6 +37,7 @@ void add(DeviceBestFirstStats& sum, const DeviceBestFirstStats& x)
     sum.host_rounds += x.host_rounds;
     sum.widenings += x.widenings;
     sum.rehashes += x.rehashes;
+    sum.wide_searches += x.wide_searches;
     sum.uploads = std::max(sum.uploads, x.uploads);  // (the generator's count, over its life)
     sum.table_slots = std::max(sum.table_slots, x.table_slots);
     sum.device_bytes = std::max(sum.device_bytes, x.device_bytes);

@@ -16,7 +16,7 @@ struct RunParams
     f64 cost_bound = std::numeric_limits<f64>::infinity();
     u64 max_expanded = std::numeric_limits<u64>::max();
     u64 max_states = std::numeric_limits<u64>::max();
-    f64 max_seconds = std::numeric_limits<f64>::infinity();
+    f64 max_seconds = std::numeric_limits<f64>::infinity();  // from the call of run()
 };
 
 /// The parameters of a single search of `o`.
