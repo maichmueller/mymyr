@@ -303,20 +303,23 @@ problem, with the same fingerprints, and it pickles as every task does. One `Dom
 `variant` takes `add_objects`, `remove_objects`, `init`, `values`, `goal`, `metric` and `name`, and keeps what is not
 given, the task's options included:
 
-- `remove_objects` drops the initial atoms and values that name a removed object. A goal or metric that names one is
-  refused; give another one.
+- `remove_objects` drops the initial atoms and values that name a removed object, those of a `State` given as `init`
+  included. A goal or metric that names one is refused; give another one.
 - `init` is a `State` of the task, with its numeric values, or a list of atoms. It replaces the fluent atoms; the static
   atoms of the task stay, and a list may add some, such as those of added objects.
 - `values` replaces the values of the ground functions it names.
 - Without `goal`, the goal is the `:goal` section of the problem that the task was read from. A task that was not read
   from PDDL ([the text format](#the-text-format)) has no such section and needs `goal`; its domain is the one
   `to_pddl()` writes.
+- A list of literals as `goal` may also name the derived predicates that the problem of the task declares itself.
 
 PDDL reads names without regard to case, and so do both calls. A name must be a PDDL name (a letter, then letters,
 digits, `-` and `_`), so no entry can change the structure of the problem. An unknown name, a wrong number or type of
 arguments, a derived predicate or negative literal in `init` and an object given twice raise a `ValueError` that names
-the entry, e.g. `mymyr: init[3] '(on a zz)': there is no object 'zz'`. What only reading the problem shows, an error
-inside a goal formula or a metric, raises [`mymyr.PddlError`](#errors).
+the entry, e.g. `mymyr: init[3] '(on a zz)': there is no object 'zz'`; so does an entry that is not an atom
+(`mymyr: init[3]: unbalanced parentheses in '(on a b'`), and a value of a wrong Python type raises a `TypeError`. What
+only reading the problem shows, an error inside a goal formula or a metric, raises [`mymyr.PddlError`](#errors). Its
+message names `goal` or `metric` and quotes the line of the written problem; it has no path or line number.
 
 ## The text format
 

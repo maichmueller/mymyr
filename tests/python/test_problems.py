@@ -5,8 +5,11 @@ and built again, and random problems are compared with problem text written here
 make any expected value.
 """
 
+import json
 import pickle
 import random
+import re
+import sys
 import threading
 
 import pytest
@@ -314,6 +317,13 @@ ERRORS = [
     (_with("init", "(at ?t y)"), "there is no object '?t'"),
     (_with("init", ("open", "y) (at c y")), "there is no object 'y) (at c y'"),
     (_with("init", ("open y)(open", "y")), "there is no predicate 'open y)(open'"),
+    (_with("init", ""), "init[4]: empty atom string"),
+    (_with("init", "(not)"), "init[4]: empty atom string"),
+    (_with("init", ()), "init[4]: empty atom"),
+    (_with("init", "(at b y"), "init[4]: unbalanced parentheses in '(at b y'"),
+    (_with("goal", "(at b y))"), "goal[2]: unbalanced parentheses in '(at b y))'"),
+    (_with("values", ("(weight b", 1)), "values['(weight b']: unbalanced parentheses in '(weight b'"),
+    (_with("values", ((), 1)), "values[()]: empty atom"),
     (_with("goal", "(at b zz)"), "goal[2] '(at b zz)': there is no object 'zz'"),
     (_with("goal", "(at b c)"), "goal[2] '(at b c)': object 'c' is of type 'crate', argument 1 of 'at' takes 'place'"),
     (_with("goal", "(not (near b y))"), "goal[2] '(not (near b y))': there is no predicate 'near'"),
@@ -357,16 +367,28 @@ def test_a_comment_cannot_hide_what_follows_the_goal(domain):
 def test_argument_types(domain):
     for key, value, message in [
         ("objects", "y", "objects is a dict from names to types, or a list of names"),
-        ("objects", {"y": 3}, "the type of an object is a name"),
+        ("objects", {"y": 3}, "objects['y']: the type of an object is a name"),
+        ("objects", {"y": ["yard", 3]}, "objects['y']: the type of an object is a name"),
+        ("objects", ["y", 3], "objects[1]: a name is a str"),
         ("init", "(at b y)", "init is a list of atoms"),
-        ("init", [3], "expected an atom or literal"),
-        ("init", [("at", 0, 1)], "an index says nothing about a new problem"),
+        ("init", [3], "init[0]: expected an atom or literal"),
+        ("init", ["(at b y)", ("at", 0, 1)], "init[1]: the objects of an atom are names or Objects (an index"),
+        ("goal", [(3, "b")], "goal[0]: the predicate of an atom is a name or a Predicate"),
         ("values", [1, 2], "values is a dict"),
-        ("values", {"(fuel)": "much"}, "a value is a number"),
+        ("values", {"(fuel)": "much"}, "values['(fuel)']: a value is a number"),
+        ("values", {3: 1}, "values[3]: expected an atom or literal"),
         ("goal", 3, "goal is a list of atoms"),
     ]:
-        with pytest.raises(TypeError, match=message):
+        with pytest.raises(TypeError, match=re.escape(message)):
             mymyr.Task.from_problem(domain, **{**base(), key: value})
+    task = mymyr.Task.from_problem(domain, **base())
+    for arguments, message in [
+        (dict(add_objects={"d": 3}), "add_objects['d']: the type of an object is a name"),
+        (dict(add_objects=[3]), "add_objects[0]: a name is a str"),
+        (dict(remove_objects=["b", 3]), "remove_objects[1]: a name is a str or an Object"),
+    ]:
+        with pytest.raises(TypeError, match="^mymyr: " + re.escape(message)):
+            task.variant(**arguments)
     with pytest.raises(TypeError):
         mymyr.Task.from_problem(domain, objects=["a"])  # no goal
 
@@ -376,6 +398,26 @@ def test_errors_inside_a_formula_are_the_parsers(domain):
         mymyr.Task.from_problem(domain, **{**base(), "goal": "(near b y)"})
     with pytest.raises(mymyr.PddlError, match="object 'c' has a type incompatible with parameter 1 of 'at'"):
         mymyr.Task.from_problem(domain, **{**base(), "goal": "(and (at b hall) (at b c))"})
+
+
+@pytest.mark.parametrize(
+    "key, value, message, line",
+    [
+        ("goal", "(or (at b y) (at zz y))", "goal: undefined object 'zz'", "(:goal (or (at b y) (at zz y)))"),
+        ("goal", "(and (at b y)\n  (near b y))", "goal: undefined predicate 'near'", "(near b y)))"),
+        ("metric", "minimize (speed)", "metric: undefined function", "(:metric minimize (speed))"),
+    ],
+)
+def test_errors_of_reading_the_written_problem_say_where(domain, key, value, message, line):
+    with pytest.raises(mymyr.PddlError) as error:
+        mymyr.Task.from_problem(domain, **{**base(), key: value})
+    assert error.value.message.startswith(message)
+    assert error.value.message.endswith(f"(in '{line}' of the problem written from the values)")
+    # there is no file, and the lines of the written problem are not the caller's
+    assert error.value.line is None and error.value.path is None
+    assert str(error.value) == error.value.message
+    with pytest.raises(mymyr.PddlError, match=re.escape(message)):
+        mymyr.Task.from_problem(domain, **base()).variant(**{key: value})
 
 
 def test_a_wrongly_typed_goal_atom_of_a_problem_file(domain, tmp_path):
@@ -484,6 +526,32 @@ def test_variant_from_a_state(domain, tmp_path):
         task.variant(init=moved.initial_state)
 
 
+def test_variant_from_a_state_without_some_objects(domain, tmp_path):
+    task = problem_task(domain, tmp_path)
+    # the state has atoms of b and c and a value of each
+    state = task.apply(task.apply(task.initial_state, "(move b y hall)"), "(mark y)")
+    goal = "(:goal (forall (?b - box) (at ?b hall)))"
+    init = "(at b y) (at c hall) (road y hall) (road hall y)\n         (= (weight b) 1) (= (weight c) 2) (= (fuel) 9)"
+    without_c = task.variant(init=state, remove_objects=["c"])
+    expected = problem_task(
+        domain, tmp_path, objects=(" c - crate", ""),
+        init=(init, "(road y hall) (road hall y) (at b hall) (marked y) (= (weight b) 1) (= (fuel) 8)"),
+    )  # fmt: skip
+    assert_equal_tasks(without_c, expected)
+    assert without_c.initial_state.numeric_values() == expected.initial_state.numeric_values()
+    without_b = task.variant(init=state, remove_objects=["b"], goal=["(at c hall)"])
+    expected = problem_task(
+        domain, tmp_path, objects=(" b - box", ""), goal=(goal, "(:goal (and (at c hall)))"),
+        init=(init, "(road y hall) (road hall y) (at c hall) (marked y) (= (weight c) 2) (= (fuel) 8)"),
+    )  # fmt: skip
+    assert_equal_tasks(without_b, expected)
+    # a list that the caller writes is checked as it is, and so are values=
+    with pytest.raises(ValueError, match=re.escape("init[1] '(at c hall)': there is no object 'c'")):
+        task.variant(init=state.atoms(), remove_objects=["c"])
+    with pytest.raises(ValueError, match=re.escape("values['(weight c)']: there is no object 'c'")):
+        task.variant(init=state, remove_objects=["c"], values={"(weight c)": 1})
+
+
 def test_variant_errors(domain, tmp_path):
     task = problem_task(domain, tmp_path)
     for arguments, message in [
@@ -518,6 +586,18 @@ def test_variant_refuses_a_kept_goal_or_metric_that_names_a_removed_object(domai
     assert len(quantified.variant(remove_objects=["box"]).formalism.objects) == 2
 
 
+def test_variant_finds_a_removed_object_in_a_difference(domain):
+    goal = "(>= (- (weight c) (weight b)) 0)"
+    task = mymyr.Task.from_problem(domain, **{**base(), "goal": goal})
+    for arguments in (dict(), dict(add_objects={"c": "box"})):
+        with pytest.raises(ValueError, match=r"^mymyr: remove_objects\['c'\]: the goal names it"):
+            task.variant(remove_objects=["c"], **arguments)
+    task = mymyr.Task.from_problem(domain, **{**base(), "goal": [], "metric": "minimize (- (weight c) (fuel))"})
+    with pytest.raises(ValueError, match=r"^mymyr: remove_objects\['c'\]: the metric names it"):
+        task.variant(remove_objects=["c"])
+    assert len(task.variant(remove_objects=["b"]).formalism.objects) == 3
+
+
 def test_variant_keeps_the_derived_predicates_of_the_problem(domain, tmp_path):
     problem = tmp_path / "p.pddl"
     text = (
@@ -531,6 +611,18 @@ def test_variant_keeps_the_derived_predicates_of_the_problem(domain, tmp_path):
     edited = tmp_path / "q.pddl"
     edited.write_text(text.replace(" c - box", ""). replace(" (at c y)", ""))
     assert_equal_tasks(task.variant(remove_objects=["c"]), mymyr.Task.from_pddl(domain, edited))
+    # a list of literals may name them as well as the domain's predicates
+    edited.write_text(text.replace("(:goal (and (done b)))", "(:goal (and (done c) (not (done b))))"))
+    expected = mymyr.Task.from_pddl(domain, edited)
+    assert_equal_tasks(task.variant(goal=["(done c)", "(not (done b))"]), expected)
+    assert_equal_tasks(task.variant(goal=[task.literal("(done c)")]), task.variant(goal="(and (done c))"))
+    for arguments, message in [
+        (dict(goal=["(done y)"]), "goal[0] '(done y)': object 'y' is of type 'yard', argument 0 of 'done' takes 'box'"),
+        (dict(goal=["(done b c)"]), "goal[0] '(done b c)': 'done' takes 1 argument, got 2"),
+        (dict(init=["(done b)"]), "init[0] '(done b)': 'done' is a derived predicate"),
+    ]:
+        with pytest.raises(ValueError, match="^mymyr: " + re.escape(message)):
+            task.variant(**arguments)
 
 
 def test_variant_keeps_the_task_options(domain):
@@ -597,6 +689,85 @@ def test_pickling_in_a_subprocess(domain, tmp_path):
     out = run_code(code, str(path), capture_output=True).stdout.split()
     assert [int(x) for x in out] == [task.fingerprint, other.fingerprint,
                                      other.variant(goal=["(at d hall)"]).fingerprint]  # fmt: skip
+
+
+# Each way to make a task, run 50 times in a child, and the memory one of them takes.
+MEMORY = """
+import gc, json, pickle, sys
+import mymyr
+from mymyr import rl
+domain_path, problem_path, given, mode = sys.argv[1:]
+given = json.loads(given)
+domain = mymyr.Domain.from_file(domain_path)
+data = pickle.dumps(mymyr.Task.from_pddl(domain, problem_path))
+
+
+def with_variant(task):
+    return task, task.variant()
+
+
+make = {
+    "shared": lambda: mymyr.Task.from_pddl(domain, problem_path),
+    "unpickled": lambda: pickle.loads(data),
+    "path": lambda: mymyr.Task.from_pddl(domain_path, problem_path),
+    "values_shared": lambda: mymyr.Task.from_problem(domain, **given),
+    "values_path": lambda: mymyr.Task.from_problem(domain_path, **given),
+    "table_shared": lambda: rl.TaskTable.from_pddl(domain, [problem_path], threads=1),
+    "table_path": lambda: rl.TaskTable.from_pddl(domain_path, [problem_path], threads=1),
+    "shared_variants": lambda: with_variant(mymyr.Task.from_pddl(domain, problem_path)),
+    "unpickled_variants": lambda: with_variant(pickle.loads(data)),
+}[mode]
+
+
+def resident():
+    return next(int(line.split()[1]) for line in open("/proc/self/status") if line.startswith("VmRSS"))
+
+
+first = make()
+gc.collect()
+before = resident()
+tasks = [make() for _ in range(50)]
+gc.collect()
+print((resident() - before) / 50)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_tasks_hold_no_parsed_domain_of_their_own():
+    # a domain that takes more memory parsed (600 KB) than a task of it (500 KB)
+    pair = next(p for p in PDDL_PAIRS if p[1].parent.name.startswith("caldera-split"))
+    given = json.dumps(parts(pair[1])[0])
+
+    def kilobytes(mode):
+        return float(run_code(MEMORY, str(pair[0]), str(pair[1]), given, mode, capture_output=True).stdout)
+
+    for reference, modes in [
+        ("shared", ["unpickled", "path"]),
+        ("values_shared", ["values_path"]),
+        ("table_shared", ["table_path"]),
+        ("shared_variants", ["unpickled_variants"]),  # the domain that variant parses is one for all tasks
+    ]:
+        shared = kilobytes(reference)
+        for mode in modes:
+            assert kilobytes(mode) < 1.3 * shared, (mode, shared)
+
+
+def test_variants_of_a_restored_task_from_several_threads(domain):
+    task = mymyr.Task.from_problem(domain, **base())
+    expected = task.variant(goal=["(at b hall)"]).fingerprint
+    for _ in range(5):
+        restored = pickle.loads(pickle.dumps(task))  # has no parsed domain yet
+        got = [None] * 4
+
+        def work(k):
+            got[k] = restored.variant(goal=["(at b hall)"]).fingerprint
+
+        threads = [threading.Thread(target=work, args=(k,)) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert got == [expected] * 4
 
 
 def test_one_domain_from_several_threads(domain):

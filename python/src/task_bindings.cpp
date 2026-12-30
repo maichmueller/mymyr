@@ -1994,7 +1994,6 @@ nb::object restore_task(std::string_view kind, std::string a, std::string b, std
         auto dom = frontend::Domain::from_string(a, apath);
         data = dom->instantiate_string(b, bpath, {.collapse_unused_parameters = collapse_unused_parameters});
         source->kind = TaskSource::Kind::Pddl;
-        source->parsed = dom;
         source->domain = std::move(a);
         source->problem = std::move(b);
         source->domain_path = std::move(apath);
@@ -2315,7 +2314,8 @@ void bind_task(nb::module_& m)
                MYMYR_TASK_OPTION_PARAMS, bool collapse_unused_parameters) {
                 const TaskOptions o = make_options(MYMYR_TASK_OPTION_VALUES);
                 PyDomain dom;
-                if (nb::isinstance<PyDomain>(domain))
+                const bool callers = nb::isinstance<PyDomain>(domain);
+                if (callers)
                     dom = *nb::inst_ptr<PyDomain>(domain);
                 else
                 {
@@ -2330,7 +2330,8 @@ void bind_task(nb::module_& m)
                     source->kind = TaskSource::Kind::Pddl;
                     source->domain = dom.text ? *dom.text : std::string();
                     source->domain_path = dom.path;
-                    source->parsed = dom.d;
+                    if (callers)
+                        source->parsed = dom.d;  // shared with the caller; a domain read here is not kept
                     source->problem = read_problem(problem);
                     source->problem_path = problem.string();
                     data = dom.d->instantiate_file(problem, {.collapse_unused_parameters = collapse_unused_parameters});

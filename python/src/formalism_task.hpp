@@ -5,6 +5,7 @@
 #include "mymyr/formalism/task_data.hpp"
 
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace mymyr::frontend
@@ -25,7 +26,9 @@ struct TaskSource
     Kind kind = Kind::Text;
     std::string domain, problem;  // Pddl: the two texts; Text: `domain` holds the task text
     std::string domain_path, problem_path;  // for messages only
-    std::shared_ptr<const frontend::Domain> parsed;  // Pddl: `domain`, parsed (Task.variant instantiates with it)
+    // Pddl: `domain`, parsed, when a mymyr.Domain holds it anyway or once Task.variant has needed it
+    mutable std::mutex parse_mutex;
+    mutable std::shared_ptr<const frontend::Domain> parsed;
 };
 
 struct FormalismTask
