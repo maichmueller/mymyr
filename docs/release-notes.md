@@ -3,13 +3,13 @@
 What a release adds, and what changes for code and stored data that worked with an earlier one. The other pages describe
 the library as it is.
 
-## After 0.5.0
+## After 0.5.1
 
 ### What is new
 
 - The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run
   on GPUs of compute capability 8.x, 9.x, 10.x and 12.x, the A100 and Blackwell GPUs included. A wheel holds the device
-  code once and is smaller than those of 0.5.0. A context on a GPU without matching code is refused with an error that
+  code once and is smaller than those of 0.5.1. A context on a GPU without matching code is refused with an error that
   names the device and the build's GPU code.
 - The device code of a CUDA build is the shared library [`libmymyr_cuda_kernels.so`](cpp-package.md), which the Python
   extension and `mymyr::cuda` link. A C++ program that uses `mymyr::cuda` needs it at run time. A build takes a prebuilt
@@ -90,10 +90,15 @@ the library as it is.
   and the size it needs, on every backend.
 - On CUDA, expansions and environments of numeric tasks with more than 512 objects raised `cudaErrorInvalidValue`; such
   instances run on the host.
-- After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
-  same task could raise it as well, return wrong values or lose successors.
 - On CUDA, `max_seconds` of `cuda.astar` and `cuda.gbfs` on numeric tasks holds from the call, the preparation of the
   search included, as on the other tasks and on the CPU.
+
+## 0.5.1
+
+### What is fixed
+
+- After the `OverflowError` of a numeric value that is not an int32 (i32 storage), expansions of other states of the
+  same task could raise it as well, return wrong values or lose successors.
 - On CUDA, numeric tasks lost an action whose effects on one function pass through an undefined value (infinity divided
   by or subtracted from infinity, or times zero): a modification needs a value in the state before the action only, as on
   the CPU.

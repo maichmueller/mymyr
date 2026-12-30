@@ -306,3 +306,33 @@ def test_an_overflow_error_leaves_the_successors_of_other_states_alone(matching)
         with pytest.raises(OverflowError, match="not an int32"):
             rl.expand(table, top, np.zeros(1, np.int32))
         assert successors() == want
+
+
+def test_cuda_effects_through_an_undefined_value_keep_the_action():
+    """Several effects on one function whose value passes through inf / inf, inf - inf or inf * 0: a modification needs
+    a value in the state before the action only, so the action applies and leaves the function without a value."""
+    pytest.importorskip("mymyr.cuda", exc_type=ImportError)
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    domain = mymyr.Domain.from_string("""(define (domain powers)
+      (:requirements :strips :numeric-fluents :conditional-effects)
+      (:predicates (p ?o) (done)) (:functions (n) (zero))
+      (:action divide :parameters () :precondition ()
+        :effect (and (done) (forall (?y) (when (p ?y) (scale-down (n) (n))))))
+      (:action subtract :parameters () :precondition () :effect (forall (?y) (when (p ?y) (decrease (n) (n)))))
+      (:action multiply :parameters () :precondition () :effect (forall (?y) (when (p ?y) (scale-up (n) (zero)))))
+      (:action square :parameters () :precondition () :effect (scale-up (n) (n))))""")
+    task = mymyr.Task(domain.instantiate_string("""(define (problem powers-p) (:domain powers) (:objects x y z)
+      (:init (p x) (p y) (p z) (= (n) 1e200) (= (zero) 0)) (:goal (done)))"""), numeric_storage="f64")
+    initial = np.ascontiguousarray(np.asarray(task.encode([task.initial_state])).view(np.uint64))
+    squared = np.ascontiguousarray(np.asarray(rl.expand(task, initial).succ)[3:])  # n = inf
+    states = np.ascontiguousarray(np.concatenate((initial, squared, np.asarray(rl.expand(task, squared).succ))))
+    want = rl.expand(task, states)
+    assert np.diff(np.asarray(want.offsets))[1] == 4  # every action applies where n is infinite
+    got = rl.expand(task, torch.from_numpy(states.view(np.int64).copy()).cuda())
+    for field in ("offsets", "schema", "binding", "succ"):
+        a, b = np.asarray(getattr(want, field)), getattr(got, field).cpu().numpy()
+        np.testing.assert_array_equal(b.view(a.dtype), a, err_msg=field)
