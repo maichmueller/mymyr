@@ -140,10 +140,12 @@ enum class TaskIdRange : u8
 
 /// The host task ids of a batch of `rows` rows: an int32 array (read in place), an int64 array or a sequence of ints
 /// (converted into `copy`, checked against `range`), or None (null, which the entry points accept for a table of one
-/// only). `keep` holds what the pointer points into; `noun` names the instances' owner in messages.
+/// only). `keep` holds what the pointer points into; `noun` names the instances' owner in messages, `what` one id and
+/// `counted` what the ids count (the entries of a bank of starts).
 [[nodiscard]] const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<i32>& copy,
                                          std::shared_ptr<void>& keep, const char* name = "task_ids",
-                                         const char* noun = "table", TaskIdRange range = TaskIdRange::Instances);
+                                         const char* noun = "table", TaskIdRange range = TaskIdRange::Instances,
+                                         const char* what = "task id", const char* counted = "instances");
 
 /// The table of a mymyr.rl.InstanceSampler (None: empty, no sampling), for EnvConfig::instance_thresholds.
 [[nodiscard]] std::vector<u32> thresholds_of(nb::handle sampler);

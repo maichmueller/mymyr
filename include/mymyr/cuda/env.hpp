@@ -144,6 +144,16 @@ public:
     /// order: calls enqueued before draw from what it held. Weights that are negative, not finite or all zero leave the
     /// distribution as it is and are reported by check_errors(). Capturable on every path.
     void set_instance_weights(const void* weights, bool f64, u32* thresholds = nullptr);
+    /// rl::HostEnv::set_starts on device arrays: writes `starts` (device memory) into the env's bank (EnvConfig::starts)
+    /// where starts.valid[k] and mask[k] (device, null: all), in stream order: resets and steps enqueued before begin
+    /// from what the bank held, those after (and replays of graphs captured before) from the new entries. A task id
+    /// outside the suite, or a state or goal with slots its instance does not have, leaves the entry as it was and is
+    /// reported by check_errors(). Capturable on the fast path and in Label mode (reserve(), or a call before the
+    /// capture, sizes the scratch); the general path synchronizes. Throws std::invalid_argument without a bank and for
+    /// arrays that do not fit it (rl::check_starts).
+    void set_starts(const rl::StartsView& starts, const u8* mask = nullptr);
+    /// The bank's entries into device arrays `out` (rows: the bank's size; words: words()), in stream order.
+    void copy_starts(const rl::StartsOut& out);
     [[nodiscard]] bool fast() const noexcept;
     /// Empty if reset(), refresh() and step() can be captured into a CUDA graph (the fast path), else why not.
     [[nodiscard]] std::string capture_unsupported() const;
@@ -182,8 +192,9 @@ public:
     /// Successors of an instance's initial state.
     [[nodiscard]] u32 initial_count(u32 instance) const;
 
-    /// rl::HostEnv::reset on device arrays; mask [rows] (device, null: all rows). The rows' task ids (device) are the
-    /// caller's (global ids of the suite), or with `sample` the selected rows' next sampled instances (the config's
+    /// rl::HostEnv::reset on device arrays; mask [rows] (device, null: all rows). The rows' task ids (device; with a bank
+    /// of starts: their start_ids) are the caller's (global ids of the suite), or with `sample` the selected rows' next
+    /// sampled instances (the config's
     /// sampler and the batch's reset counters; drawn on the device); an id outside the suite resets the row into
     /// instance 0 and is reported by check_errors().
     void reset(rl::EnvBatch& b, const u8* mask = nullptr, i32* count = nullptr, bool keep_goals = false,

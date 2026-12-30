@@ -1278,3 +1278,91 @@ TEST(TablePool, SavedStatesContinue)
         (void)pool.recv(N);
     }
 }
+
+TEST(TablePool, ASendBeginsFromTheBankItWasSentWith)
+{
+    // a bank of starts whose entry b of version v is the own problem of instance (b + v) mod I with length v: every row
+    // of a send begins from one version, the one at the time of the send, whatever set_starts does while it runs
+    for (const Set& s : sets(TaskOptions::Atoms::Dense))
+    {
+        if (s.name != "blocks")
+            continue;
+        const rl::TaskTable& T = *s.table;
+        const u32 I = T.size(), B = 3 * I + 1, N = 257;
+        std::vector<i32> own_ids(I);
+        for (u32 i = 0; i < I; ++i)
+            own_ids[i] = static_cast<i32>(i);
+        rl::EnvConfig plain = config();
+        plain.max_steps = {1};  // every step autoresets
+        rl::HostEnv env(s.table, plain);
+        Envs own(T, own_ids, true);
+        env.reset(own.b, nullptr, own.count.data());
+        const u32 W = own.W, RW = own.RW;
+
+        std::vector<u64> states(u64{B} * RW), pos(u64{B} * W), neg(u64{B} * W);
+        std::vector<i32> ids(B), length(B);
+        rl::EnvConfig cfg = plain;
+        cfg.starts = B;
+        cfg.instance_thresholds = rl::uniform_thresholds(B);
+        rl::CpuEnvPool pool(s.table, cfg, N, {.threads = 4, .goals = true, .words = W});
+        const auto write = [&](u32 v)
+        {
+            for (u32 b = 0; b < B; ++b)
+            {
+                const u32 i = (b + v) % I;
+                std::copy_n(own.states.data() + u64{i} * RW, RW, states.data() + u64{b} * RW);
+                std::copy_n(own.gpos.data() + u64{i} * W, W, pos.data() + u64{b} * W);
+                std::copy_n(own.gneg.data() + u64{i} * W, W, neg.data() + u64{b} * W);
+                ids[b] = static_cast<i32>(i);
+                length[b] = static_cast<i32>(v);
+            }
+            pool.set_starts({states.data(), ids.data(), pos.data(), neg.data(), length.data(), nullptr, B, W});
+        };
+        // the version of the rows of `p`, all of which were just reset (-1: they disagree or are not its entries)
+        const auto version = [&](const rl::PoolBatch& p) -> i64
+        {
+            const i64 v = p.rows ? p.start_length[0] : -1;
+            for (u64 k = 0; k < p.rows; ++k)
+            {
+                const u32 i = static_cast<u32>((p.start_ids[k] + v) % I);
+                const bool same =
+                    p.start_length[k] == v && p.task_ids[k] == static_cast<i32>(i) && p.count[k] == own.count[i] &&
+                    std::equal(p.states.begin() + static_cast<std::ptrdiff_t>(k * RW),
+                               p.states.begin() + static_cast<std::ptrdiff_t>((k + 1) * RW),
+                               own.states.begin() + static_cast<std::ptrdiff_t>(u64{i} * RW)) &&
+                    std::equal(p.goal_pos.begin() + static_cast<std::ptrdiff_t>(k * W),
+                               p.goal_pos.begin() + static_cast<std::ptrdiff_t>((k + 1) * W),
+                               own.gpos.begin() + static_cast<std::ptrdiff_t>(u64{i} * W));
+                if (!same)
+                    return -1;
+            }
+            return v;
+        };
+        (void)pool.reset(nullptr, 0, nullptr, nullptr, nullptr);
+        // a bank replaced after the send does not reach its rows
+        for (u32 v = 1; v <= 8; ++v)
+        {
+            const u64 ticket = pool.send(nullptr, 0, {}, nullptr);
+            write(v);
+            const rl::PoolBatch p = pool.recv_ticket(ticket);
+            ASSERT_EQ(p.rows, N);
+            EXPECT_EQ(version(p), static_cast<i64>(v - 1));
+        }
+        // and a writer on another thread
+        std::thread writer(
+            [&]
+            {
+                for (u32 v = 9; v <= 208; ++v)
+                    write(v);
+            });
+        i64 last = 8;
+        for (u32 t = 0; t < 100; ++t)
+        {
+            const i64 v = version(pool.step(nullptr, 0, {}, nullptr));
+            EXPECT_GE(v, last);
+            last = v;
+        }
+        writer.join();
+        EXPECT_EQ(version(pool.step(nullptr, 0, {}, nullptr)), 208);
+    }
+}

@@ -38,6 +38,8 @@ class PathStep(NamedTuple):
     final_return: Any  #: float32: the sum of the episode's rewards (not discounted), before the autoreset
     final_cost: Any  #: float32: the sum of the episode's step costs, before the autoreset (None without costs=True)
     batch: Any = None  #: CpuEnvPool: the observations after the paths, a PoolBatch (None elsewhere)
+    final_start_ids: Any = None  #: int32: the entry of the bank of starts the episode began from (starts=, else None)
+    final_start_length: Any = None  #: int32: that entry's length, as it was when the episode began
 
 
 def check_gamma(call: str, gamma: Any) -> float:

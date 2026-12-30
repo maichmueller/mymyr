@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from mymyr.rl import HostInputs as HostInputs
     from mymyr.rl import InstanceSampler as InstanceSampler
     from mymyr.rl import PathStep as PathStep
+    from mymyr.rl import Starts as Starts
 
 __all__ = ["Evaluator", "SupportsCudaStream", "SupportsDLPack", "SupportsHorizonView", "DeviceActionRows",
            "TensorView"]

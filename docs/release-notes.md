@@ -7,6 +7,9 @@ the library as it is.
 
 ### What is new
 
+- [A bank of starts](rl.md#a-bank-of-starts): `CpuEnvPool` and the torch environments, on the CPU and on CUDA, made
+  with `starts=B` and `goals=True` begin their episodes from `B` problems (a state, a goal and a length) that
+  `set_starts` replaces while they run, eager, captured and compiled.
 - The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run
   on GPUs of compute capability 8.x, 9.x, 10.x and 12.x, the A100 and Blackwell GPUs included. A wheel holds the device
   code once and is smaller than those of 0.5.1. A context on a GPU without matching code is refused with an error that

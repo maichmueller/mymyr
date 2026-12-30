@@ -273,8 +273,13 @@ struct DeviceEnv::Impl
     DeviceBuffer starts;  // [I + 1] the launch order's key starts (a ranged() step's select writes them)
     // the RNG key and the control words (k_ctl_words u32, zeroed at construction; check_errors() clears them)
     DeviceBuffer seed, ctl;
-    DeviceBuffer thresholds;  // [I] rl::EnvConfig::instance_thresholds (empty without)
-    DeviceBuffer weight_scratch;  // envk::launch_instance_thresholds' (its size depends on I only)
+    DeviceBuffer thresholds;  // [choices()] rl::EnvConfig::instance_thresholds (empty without)
+    DeviceBuffer weight_scratch;  // envk::launch_instance_thresholds' (its size depends on choices() only)
+    // the bank of starts (rl::EnvConfig::starts = B; empty without): per entry the state row, instance, goal masks and
+    // length, and what a reset copies of them: the successor count, the state's hash, the cache and the view
+    u32 B = 0;
+    DeviceBuffer bank_states, bank_inst, bank_goal_pos, bank_goal_neg, bank_length;
+    DeviceBuffer bank_counts, bank_hash, bank_cache, bank_view;
     // scratch (grow())
     DeviceBuffer pick_schema, pick_rank, pick_row, status, goal_flag, order_temp, part_ids, restarts;
     std::vector<u64> goal_rows;
@@ -325,7 +330,9 @@ struct DeviceEnv::Impl
                                      &label_views, &init_hash,   &inst_numeric, &restarts, &thresholds, &weight_scratch,
                                      &max_steps, &priced_programs.views, &move_schema, &move_binding, &move_cost,
                                      &closure_of.records, &closure_of.reads, &ax_der, &ax_views, &num_rows,
-                                     &zero_ids, &num_dynamic, &num_metrics};
+                                     &zero_ids, &num_dynamic, &num_metrics, &bank_states, &bank_inst,
+                                     &bank_goal_pos, &bank_goal_neg, &bank_length, &bank_counts, &bank_hash,
+                                     &bank_cache, &bank_view};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
                 v.push_back(b);
@@ -392,10 +399,14 @@ struct DeviceEnv::Impl
         check(cudaMemsetAsync(d + k_numeric, 0, sizeof(u32), s), "cudaMemsetAsync");
         if (err & 4u)
             throw std::invalid_argument("mymyr: device env: a task id outside the " + std::string(suite->noun()) + "'s " +
-                                        std::to_string(I) + " instances (reset, a batch's task ids or next_task_ids)");
+                                        std::to_string(I) + " instances" +
+                                        (B ? " or a start id outside the bank of " + std::to_string(B) +
+                                                 " starts (reset, a batch's ids, next ids or set_starts)"
+                                           : std::string(" (reset, a batch's task ids or next_task_ids)")));
         if (err & 16u)
-            throw std::invalid_argument("mymyr: device env: goal masks set fluent slots their instance does not have; "
-                                        "supply goals for the written instance");
+            throw std::invalid_argument(std::string("mymyr: device env: goal masks set fluent slots their instance does "
+                                                    "not have; supply goals for the written instance") +
+                                        (B ? " (a start of set_starts: its state or goal)" : ""));
         if (err & 32u)
             throw std::invalid_argument("mymyr: device env: instance weights that are negative, not finite or all zero "
                                         "(the distribution before stays)");
@@ -413,6 +424,9 @@ struct DeviceEnv::Impl
 
     [[nodiscard]] const u64* dseed() const { return static_cast<const u64*>(seed.data()); }
 
+    /// What resets and autoresets name and draw: the instances, or with a bank of starts its entries.
+    [[nodiscard]] u32 choices() const noexcept { return B ? B : I; }
+
     /// The distribution that the batch's resets and autoresets draw instances from (null: no sampling).
     [[nodiscard]] const u32* thresholds_of(const rl::EnvBatch& b) const noexcept
     {
@@ -424,7 +438,7 @@ struct DeviceEnv::Impl
         envk::Sampling p;
         p.reset_counts = b.reset_counts;
         p.thresholds = thresholds_of(b);
-        p.instances = p.thresholds ? I : 0;
+        p.instances = p.thresholds ? choices() : 0;
         p.seed = cfg.seed;
         p.seed_dev = dseed();
         p.seeds = b.sampling_seeds;
@@ -435,7 +449,8 @@ struct DeviceEnv::Impl
     /// Whether a step of the batch may autoreset rows into other instances than their own.
     [[nodiscard]] bool moves_instances(const rl::EnvBatch& b, const i32* next_task_ids) const
     {
-        return next_task_ids || (b.reset_counts && thresholds_of(b));
+        // (a bank's entry may hold another instance than at the row's last reset)
+        return next_task_ids || (b.reset_counts && thresholds_of(b)) || B;
     }
     /// The order of the env's bindings: its actions are labels (under witness pruning, with the CPU's witnesses).
     [[nodiscard]] rl::dev::MatchOrder env_order() const noexcept
@@ -834,8 +849,9 @@ struct DeviceEnv::Impl
             check(lifted::launch_pick(t, p, v, fc, pk, lab, rows, s), "launch_pick (fc)");
     }
 
-    /// The instances of a batch with task ids `inst`, as the env kernels read them.
-    [[nodiscard]] envk::Instances instances(i32* inst) const
+    /// The instances of a batch with task ids `inst` (and, for resets and finishes with a bank of starts, start ids and
+    /// lengths), as the env kernels read them.
+    [[nodiscard]] envk::Instances instances(i32* inst, i32* start_ids = nullptr, i32* start_length = nullptr) const
     {
         envk::Instances in;
         in.count = I;
@@ -871,7 +887,59 @@ struct DeviceEnv::Impl
         in.init_hash = static_cast<const u64*>(init_hash.data());
         in.numeric_words = NN ? static_cast<const u32*>(inst_numeric.data()) : nullptr;
         in.max_steps = static_cast<const u32*>(max_steps.data());
+        if (B)
+        {
+            // resets copy the bank's entries instead of the instances' initial states
+            in.starts = B;
+            in.start_inst = static_cast<const i32*>(bank_inst.data());
+            in.bank_length = static_cast<const i32*>(bank_length.data());
+            in.start_ids = start_ids;
+            in.start_length = start_length;
+            in.init_row = static_cast<const u64*>(bank_states.data());
+            in.init_count = static_cast<const u32*>(bank_counts.data());
+            in.init_hash = static_cast<const u64*>(bank_hash.data());
+            in.goal_pos = static_cast<const u64*>(bank_goal_pos.data());
+            in.goal_neg = static_cast<const u64*>(bank_goal_neg.data());
+            if (fast)
+            {
+                in.init_cache = static_cast<const u32*>(bank_cache.data());
+                in.init_view = static_cast<const u64*>(bank_view.data());
+            }
+        }
         return in;
+    }
+
+    /// The bank's successor counts, caches and views from its states and instances, in stream order (fast and label
+    /// paths: capturable; the general path waits for the counts).
+    void derive_bank()
+    {
+        const auto* states = static_cast<const u64*>(bank_states.data());
+        auto* ids = static_cast<i32*>(bank_inst.data());
+        auto* counts = static_cast<i32*>(bank_counts.data());
+        if (!fast)
+        {
+            auto* off = grow<i32>(f_offsets2, u64{B} + 1);
+            (void)expand(states, ids, B, false, off);
+            check(envk::launch_row_counts(nullptr, 0, 0, off, B, counts, s), "launch_row_counts");
+            return;
+        }
+        auto* cache = static_cast<u32*>(bank_cache.data());
+        if (label)
+            label_counts(states, B, ids, nullptr, cache);
+        else
+        {
+            auto* views = static_cast<u64*>(bank_view.data());
+            const auto* of = reinterpret_cast<const u32*>(ids);
+            if (several())
+            {
+                // (a domain writes the counts of its own schemas only)
+                check(cudaMemsetAsync(cache, 0, u64{B} * C0 * sizeof(u32), s), "cudaMemsetAsync");
+                views_and_counts(states, B, views, cache, C0, of, domain_ids(ids, B), B, false, false);
+            }
+            else
+                views_and_counts(states, B, views, cache, C0, of, nullptr, 0, false, false);
+        }
+        check(envk::launch_row_counts(cache, label ? 1 : S, C0, nullptr, B, counts, s), "launch_row_counts");
     }
 
     /// The finish's scratch for the autoresets of wide visited tables (envk::Finish::restarts), or null.
@@ -924,7 +992,7 @@ struct DeviceEnv::Impl
         f.autoreset = cfg.autoreset ? 1 : 0;
         f.dead_end = cfg.dead_end == rl::DeadEnd::NoSuccessors ? 1 : 0;
         f.dead_end_terminal = cfg.dead_end_terminal ? 1 : 0;
-        f.in = instances(b.task_ids);
+        f.in = instances(b.task_ids, b.start_ids, b.start_length);
         f.next_task_ids = next_task_ids;
         f.sampling = sampling_of(b);
         f.error = dctl() + k_err;
@@ -939,6 +1007,8 @@ struct DeviceEnv::Impl
         f.final_task_ids = out.final_task_ids;
         f.final_steps = out.final_steps;
         f.final_return = out.final_return;
+        f.final_start_ids = out.final_start_ids;
+        f.final_start_length = out.final_start_length;
         f.episode_return = b.episode_return;
         f.episode_over = b.episode_over;
         if (cfg.costs)
@@ -1166,6 +1236,14 @@ struct DeviceEnv::Impl
         if (fast && b.rows && (!b.counts || (V && !b.views)))
             throw std::invalid_argument("mymyr: device env: the fast path needs the cache arrays (counts [rows, " +
                                         std::to_string(C) + "], views [rows, " + std::to_string(V) + "])");
+    }
+
+    /// check_batch of a call that begins episodes: with a bank of starts, the batch also carries its ids and lengths.
+    void check_batch_of_episodes(const rl::EnvBatch& b, const rl::StepOutputs* out) const
+    {
+        check_batch(b, out);
+        if (B)
+            rl::check_bank_batch(b);
     }
 
     /// The instances' goals as the words of their masks that are not zero (envk::Instances: goal_off, goal_word, ...),
@@ -1494,6 +1572,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
     I.home = I.ctx->stream();
     I.s = I.home;  // the setup runs on the context's stream; set_stream(stream) at the end
     I.I = I.suite->size();
+    I.B = I.cfg.starts;
     I.D = I.suite->num_domains();
     I.W = I.suite->words();
     I.NN = I.suite->numeric_words();
@@ -1519,7 +1598,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
     I.seed = upload(I.ctx, std::vector<u64>{I.cfg.seed}, I.home);
     if (!I.cfg.instance_thresholds.empty())
         I.thresholds = upload(I.ctx, I.cfg.instance_thresholds, I.home);
-    I.weight_scratch = DeviceBuffer(I.ctx, envk::instance_thresholds_scratch(I.I), I.home);
+    I.weight_scratch = DeviceBuffer(I.ctx, envk::instance_thresholds_scratch(I.choices()), I.home);
     I.ctl = DeviceBuffer(I.ctx, k_ctl_words * sizeof(u32), I.home);
     check(cudaMemsetAsync(I.ctl.data(), 0, k_ctl_words * sizeof(u32), I.home), "cudaMemsetAsync");
     // the initial rows, their successor counts (the host engine's: both paths agree with it) and the goal masks, at the
@@ -1559,6 +1638,18 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
                 limits.push_back(I.cfg.limit(i));
         if (!limits.empty())
             I.max_steps = upload(I.ctx, limits, I.s);
+        if (I.B)
+        {
+            // the bank of starts begins with the instances' own problems, as the host's
+            const rl::StartBank& bank = *host.bank();
+            I.bank_states = upload(I.ctx, bank.states, I.s);
+            I.bank_inst = upload(I.ctx, bank.task_ids, I.s);
+            I.bank_goal_pos = upload(I.ctx, bank.goal_pos, I.s);
+            I.bank_goal_neg = upload(I.ctx, bank.goal_neg, I.s);
+            I.bank_length = upload(I.ctx, bank.length, I.s);
+            I.bank_counts = upload(I.ctx, bank.counts, I.s);
+            I.bank_hash = upload(I.ctx, bank.hashes, I.s);
+        }
         wait(I.s, "the environment's upload");  // the pageable sources
     }
     if (!I.fast)
@@ -1567,6 +1658,14 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         I.setup_label();
     else
         I.setup_fast();
+    if (I.B && I.fast)
+    {
+        I.bank_cache = DeviceBuffer(I.ctx, std::max<u64>(u64{I.B} * I.C0, 1) * sizeof(u32), I.s);
+        I.bank_view = DeviceBuffer(I.ctx, std::max<u64>(u64{I.B} * I.V, 1) * sizeof(u64), I.s);
+        check(cudaMemsetAsync(I.bank_cache.data(), 0, std::max<u64>(u64{I.B} * I.C0, 1) * sizeof(u32), I.s),
+              "cudaMemsetAsync");
+        I.derive_bank();
+    }
     I.setup_costs();
     set_stream(stream);
 }
@@ -1668,9 +1767,71 @@ void DeviceEnv::set_instance_weights(const void* weights, bool f64, u32* thresho
         throw std::invalid_argument("mymyr: env: instance weights need a distribution of the instances to replace");
     DeviceGuard g(I.ctx->device());
     I.begin_call();
-    check(envk::launch_instance_thresholds(weights, f64, I.I, thresholds, I.weight_scratch.data(),
+    check(envk::launch_instance_thresholds(weights, f64, I.choices(), thresholds, I.weight_scratch.data(),
                                            I.weight_scratch.size(), I.dctl() + k_err, I.s),
           "launch_instance_thresholds");
+}
+
+void DeviceEnv::set_starts(const rl::StartsView& starts, const u8* mask)
+{
+    Impl& I = *m;
+    if (!I.B)
+        throw std::invalid_argument("mymyr: env: set_starts needs an environment with a bank of starts (starts=)");
+    rl::check_starts(*I.suite, starts, I.B);
+    DeviceGuard g(I.ctx->device());
+    I.begin_call();
+    std::optional<WaitScope> scope;
+    if (!I.fast)
+    {
+        I.no_capture("set_starts");
+        scope.emplace("DeviceEnv::set_starts", "the general path reads the successor count");
+        I.raise_errors(true);
+    }
+    envk::WriteStarts w;
+    w.entries = I.B;
+    w.words = I.W;
+    w.row_words = I.W + I.NN;
+    w.from_words = starts.words;
+    w.states = starts.states;
+    w.task_ids = starts.task_ids;
+    w.goal_pos = starts.goal_pos;
+    w.goal_neg = starts.goal_neg;
+    w.length = starts.length;
+    w.valid = starts.valid;
+    w.mask = mask;
+    w.instances = I.I;
+    w.fluent_slots = static_cast<const u32*>(I.inst_fluent_slots.data());
+    w.numeric_words = I.NN ? static_cast<const u32*>(I.inst_numeric.data()) : nullptr;
+    w.bank_states = static_cast<u64*>(I.bank_states.data());
+    w.bank_inst = static_cast<i32*>(I.bank_inst.data());
+    w.bank_goal_pos = static_cast<u64*>(I.bank_goal_pos.data());
+    w.bank_goal_neg = static_cast<u64*>(I.bank_goal_neg.data());
+    w.bank_length = static_cast<i32*>(I.bank_length.data());
+    w.bank_hash = static_cast<u64*>(I.bank_hash.data());
+    w.error = I.dctl() + k_err;
+    check(envk::launch_write_starts(w, I.s), "launch_write_starts");
+    // what a reset copies, over every entry (an entry that was not written gives what it had)
+    I.derive_bank();
+}
+
+void DeviceEnv::copy_starts(const rl::StartsOut& out)
+{
+    Impl& I = *m;
+    if (!I.B)
+        throw std::invalid_argument("mymyr: env: copy_starts needs an environment with a bank of starts (starts=)");
+    if (out.rows != I.B || out.words != I.W || !out.states || !out.task_ids || !out.goal_pos || !out.goal_neg ||
+        !out.length)
+        throw std::invalid_argument("mymyr: env: copy_starts: arrays that do not fit the bank of " + std::to_string(I.B) +
+                                    " starts");
+    DeviceGuard g(I.ctx->device());
+    I.begin_call();
+    const auto copy = [&](void* to, const DeviceBuffer& from, u64 bytes)
+    { check(cudaMemcpyAsync(to, from.data(), bytes, cudaMemcpyDeviceToDevice, I.s), "cudaMemcpyAsync"); };
+    copy(out.states, I.bank_states, u64{I.B} * (I.W + I.NN) * sizeof(u64));
+    copy(out.task_ids, I.bank_inst, u64{I.B} * sizeof(i32));
+    copy(out.goal_pos, I.bank_goal_pos, u64{I.B} * I.W * sizeof(u64));
+    copy(out.goal_neg, I.bank_goal_neg, u64{I.B} * I.W * sizeof(u64));
+    copy(out.length, I.bank_length, u64{I.B} * sizeof(i32));
 }
 
 void DeviceEnv::restore(std::span<const rl::RestoreColumn> columns, u64 rows, u64 source_rows, const i64* index,
@@ -1736,6 +1897,7 @@ void DeviceEnv::reserve(u64 rows)
     Impl& I = *m;
     DeviceGuard g(I.ctx->device());
     I.begin_call();
+    rows = std::max<u64>(rows, I.B);  // set_starts' calls run over the bank's rows
     (void)I.grow<u8>(I.status, rows);
     (void)I.grow_restarts(rows);
     if (I.cfg.costs && !I.label)
@@ -1801,7 +1963,7 @@ void DeviceEnv::random_actions(const u64* draws, const i32* count, u64 rows, u64
 void DeviceEnv::reset(rl::EnvBatch& b, const u8* mask, i32* count, bool keep_goals, bool sample)
 {
     Impl& I = *m;
-    I.check_batch(b, nullptr);
+    I.check_batch_of_episodes(b, nullptr);
     if (sample && !I.thresholds_of(b))
         throw std::invalid_argument("mymyr: env: a sampling reset needs a distribution of the instances");
     if (sample && b.rows && !b.reset_counts)
@@ -1819,7 +1981,7 @@ void DeviceEnv::reset(rl::EnvBatch& b, const u8* mask, i32* count, bool keep_goa
     r.episode_over = b.episode_over;
     r.mask = mask;
     r.count = count;
-    r.in = I.instances(b.task_ids);
+    r.in = I.instances(b.task_ids, b.start_ids, b.start_length);
     if (I.fast)
     {
         r.cache_counts = b.counts;
@@ -1886,7 +2048,7 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
     Impl& I = *m;
     if (I.label)
         throw std::invalid_argument("mymyr: env: label mode requires explicit labels; the random policy is unavailable");
-    I.check_batch(b, &out);
+    I.check_batch_of_episodes(b, &out);
     if (action.v64 && action.v32)
         throw std::invalid_argument("mymyr: env: actions given as int64 and as int32");
     if (!action.given() && b.rows && !b.draws)
@@ -2069,7 +2231,7 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
     Impl& I = *m;
     if (!I.label)
         throw std::invalid_argument("mymyr: env: explicit labels require actions=Label");
-    I.check_batch(b, &out);
+    I.check_batch_of_episodes(b, &out);
     if (b.rows && (!labels.schema || (I.suite->label_width() && !labels.binding)))
         throw std::invalid_argument("mymyr: env: label mode needs schema and binding arrays");
     if (labels.stride < I.suite->label_width())

@@ -124,7 +124,9 @@ asynchronous environments on the CPU (send / recv from any number of Python thre
 and sums up its steps (:class:`PathStep`). An observation encoder reads arrays beside the states, the inputs of a relation
 definition and the state before each row, which the environments keep (:class:`PreviousObservation`,
 :class:`TransitionRecorder`, :class:`ExternalInput`; :class:`HostInputs` for the pool); :func:`encode_inputs` gives the
-keywords with which ``encode`` takes them for stored rows.
+keywords with which ``encode`` takes them for stored rows. Made with ``starts=B`` and per-env goals, the NumPy and
+torch environments begin their episodes from the entries of a bank of B start states with goals (:class:`Starts`), which
+starts as the instances' own problems and which ``set_starts`` replaces while they run.
 
 RL helpers: :func:`prefix_masks` / :func:`schema_masks` (factored action masks from an expansion's labels),
 :func:`novelty_update` (width-1 novelty rewards over per-environment atom tables) and :func:`her_relabel` (hindsight
@@ -231,6 +233,7 @@ from mymyr.rl._rows import (
 )
 from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._search import BatchPaths, BatchSearch, BatchSearchResult, SearchBatch
+from mymyr.rl._starts import Starts
 from mymyr.rl._state import EnvSnapshot
 from mymyr.rl._lookahead import IwLookahead, IwTrees
 from mymyr.rl._segments import (
@@ -315,6 +318,7 @@ __all__ = [
     "row_status",
     "schema_masks",
     "SearchBatch",
+    "Starts",
     "segment_argmax",
     "segment_entropy",
     "segment_log_softmax",

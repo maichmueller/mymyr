@@ -177,8 +177,9 @@ def test_the_tensors_of_a_mutated_list_get_new_versions(keywords):
                 loss.backward()
 
 
+@pytest.mark.parametrize("starts", [None, 3])
 @pytest.mark.parametrize("final", [False, True])
-def test_step_into_invalidates_saved_tensors(final):
+def test_step_into_invalidates_saved_tensors(final, starts):
     """The captured rollout's step (BatchedEnv._step_into) writes through pointers, past the registered op: every
     tensor mymyr::step mutates and every output it writes into gets a new version, so a backward through one of them
     saved before the step raises instead of reading the new values."""
@@ -190,7 +191,8 @@ def test_step_into_invalidates_saved_tensors(final):
     inputs = {spec.input.state_words("previous"): rl.PreviousObservation(),
               spec.input.rows("trace", keep_last=2): rl.TransitionRecorder(3)}
     table = rl.TaskTable([text_task("gripper__prob05"), text_task("gripper__prob05")])
-    env = rt.BatchedEnv(table, 4, goals=True, track_visited=True, max_steps=3, obs_inputs=inputs, costs=True)
+    env = rt.BatchedEnv(table, 4, goals=True, track_visited=True, max_steps=3, obs_inputs=inputs, costs=True,
+                        starts=starts)
     try:
         n, W = env.num_envs, env.row_words
         b = torch.zeros(n, dtype=torch.bool)
@@ -207,11 +209,14 @@ def test_step_into_invalidates_saved_tensors(final):
             torch.zeros(n), torch.zeros(n), i32(n), i64(n, W), i32(n), i64(n, env.words), i64(n, env.words), b.clone(),
             revisited=b.clone(),
         )
+        if starts:  # with a bank of starts a step also reports the entry and length of its episode
+            out = out._replace(final_start_ids=i32(n), final_start_length=i32(n))
         schema = torch.ops.mymyr.step.default._schema
         mutated = [a.name for a in schema.arguments if a.alias_info is not None and a.alias_info.is_write]
         assert "inputs" in mutated and len(env._inputs.tensors()) > 5
+        absent = set() if starts else {"start_ids", "start_length"}  # tensors of a bank of starts
         written = {name: out.revisited if name == "revisited" else getattr(env, name)
-                   for name in mutated if name != "inputs"}
+                   for name in mutated if name != "inputs" and name not in absent}
         written |= {f"inputs[{i}]": x for i, x in enumerate(env._inputs.tensors())}
         written |= {f"out.{name}": x for name, x in out._asdict().items() if isinstance(x, torch.Tensor)}
         assert all(x is not None for x in written.values())

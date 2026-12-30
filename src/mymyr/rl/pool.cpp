@@ -34,6 +34,7 @@ struct Job
     std::vector<i32> next;     // empty: autoresets sample (sample) or keep the instance
     bool sample = false;       // autoresets restart in the envs' next sampled instances (next is empty)
     std::shared_ptr<const std::vector<u32>> thresholds;  // sample: the distribution when the send was made
+    std::shared_ptr<const StartBank> bank;               // the bank of starts when the send was made (null: none)
     bool count_resets = false;  // the step advances the reset counters of the envs that finish
     PoolBatch out;
     StepOutputs so;
@@ -60,7 +61,7 @@ struct Job
     std::exception_ptr error;      // the first step error (under the pool's lock)
 };
 
-void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool costs, bool step)
+void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool costs, bool step, bool bank)
 {
     b.rows = n;
     b.words = W;
@@ -94,6 +95,10 @@ void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool cost
     b.final_return.resize(step ? n : 0);
     b.cost.resize(costs && step ? n : 0);
     b.final_cost.resize(costs && step ? n : 0);
+    b.start_ids.resize(bank ? n : 0);
+    b.start_length.resize(bank ? n : 0);
+    b.final_start_ids.resize(bank && step ? n : 0);
+    b.final_start_length.resize(bank && step ? n : 0);
 }
 
 template<class V>
@@ -140,6 +145,7 @@ struct CpuEnvPool::Impl
     bool goals = false;
     std::vector<u64> states, draws, gpos, gneg;
     std::vector<i32> task_ids, steps;
+    std::vector<i32> start_ids, start_length;  // per env (empty without a bank of starts)
     std::vector<i32> count;   // per env: the successors of its state
     std::vector<u8> at_goal;  // per env: its state is a goal (EnvBatch::at_goal)
     // per env: the running episode's record (EnvBatch's arrays of these names; episode_cost: empty without costs)
@@ -157,6 +163,8 @@ struct CpuEnvPool::Impl
     // (replaced as a whole: the sends hold the one they were made with)
     mutable std::mutex mu;
     std::shared_ptr<const std::vector<u32>> thresholds;
+    std::shared_ptr<const StartBank> bank;  // (replaced as a whole, as the thresholds; null: no bank)
+    std::mutex starts_mu;                   // set_starts calls, one at a time
     std::vector<u8> busy;
     u64 busy_count = 0;
     std::vector<u32> mark;
@@ -209,7 +217,30 @@ struct CpuEnvPool::Impl
             spare.push_back(std::move(b));
     }
 
-    /// Env e's next sampled instance under the distribution t.
+    /// The instance that a reset's or autoreset's choice leads to: itself, or that of the entry of the bank.
+    [[nodiscard]] i32 instance_of_choice(i32 choice, const StartBank* starts) const
+    {
+        return starts ? starts->task_ids[static_cast<u32>(choice)] : choice;
+    }
+
+    /// Throws unless every choice is an instance, or an entry of the bank.
+    void check_choices(const i32* ids, u64 n) const
+    {
+        if (!ids)
+            return;
+        if (!env.config().starts)
+        {
+            env.suite()->check_task_ids(ids, n);
+            return;
+        }
+        for (u64 p = 0; p < n; ++p)
+            if (ids[p] < 0 || static_cast<u32>(ids[p]) >= env.config().starts)
+                throw std::invalid_argument("mymyr: env: start id " + std::to_string(ids[p]) + " of row " +
+                                            std::to_string(p) + " is outside the bank of " +
+                                            std::to_string(env.config().starts) + " starts");
+    }
+
+    /// Env e's next sampled instance (with a bank: entry) under the distribution t.
     [[nodiscard]] i32 sample(u32 e, const std::vector<u32>& t) const
     {
         return rng::instance_draw(env.config().seed, first_env + e, resets[e], static_cast<u32>(t.size()), t.data());
@@ -218,9 +249,9 @@ struct CpuEnvPool::Impl
     /// The atom words of instance g's rows.
     [[nodiscard]] u32 instance_words(i32 g) const { return inst_words[static_cast<u32>(g)]; }
 
-    /// The row width of a batch of envs `ids` (under the lock: none in flight) whose rows end in instances `next`
-    /// (null: their current ones; else both count, the step may autoreset into `next`).
-    [[nodiscard]] u32 batch_words(const u32* ids, u64 n, const i32* next, bool current) const
+    /// The row width of a batch of envs `ids` (under the lock: none in flight) whose rows end in the instances of the
+    /// choices `next` (null: their current ones; else both count, the step may autoreset into `next`).
+    [[nodiscard]] u32 batch_words(const u32* ids, u64 n, const i32* next, bool current, const StartBank* starts) const
     {
         if (fixed_words)
             return fixed_words;
@@ -233,7 +264,7 @@ struct CpuEnvPool::Impl
             if (current)
                 w = std::max(w, instance_words(task_ids[e]));
             if (next)
-                w = std::max(w, instance_words(next[p]));
+                w = std::max(w, instance_words(instance_of_choice(next[p], starts)));
         }
         return w;
     }
@@ -255,6 +286,11 @@ struct CpuEnvPool::Impl
             out.episode_cost[pos] = episode_cost[e];
         out.at_goal[pos] = at_goal[e];
         out.env_ids[pos] = e;
+        if (!start_ids.empty())
+        {
+            out.start_ids[pos] = start_ids[e];
+            out.start_length[pos] = start_length[e];
+        }
         if (goals)
         {
             u64* gp = out.goal_pos.data() + pos * OW;
@@ -291,7 +327,7 @@ struct CpuEnvPool::Impl
         if (!from.states || !from.task_ids || !from.steps || !from.draws || !from.reset_counts ||
             !from.episode_return || !from.episode_over || (goals && (!from.goal_pos || !from.goal_neg)) ||
             (batch.visited_capacity && (!from.visited || !from.visited_count || !from.visited_status)) ||
-            (costs && !from.episode_cost))
+            (costs && !from.episode_cost) || (!start_ids.empty() && (!from.start_ids || !from.start_length)))
             throw std::invalid_argument("mymyr: CpuEnvPool.restore: an array of the state is missing");
         const TaskSuite& suite = *env.suite();
         for (u64 p = 0; p < ids.size(); ++p)
@@ -308,6 +344,10 @@ struct CpuEnvPool::Impl
             if (g < 0 || static_cast<u32>(g) >= suite.size())
                 fail("task id " + std::to_string(g) + " is outside the " + suite.noun() + "'s " +
                      std::to_string(suite.size()) + " instances");
+            if (!start_ids.empty() &&
+                (from.start_ids[r] < 0 || static_cast<u32>(from.start_ids[r]) >= env.config().starts))
+                fail("start id " + std::to_string(from.start_ids[r]) + " is outside the bank of " +
+                     std::to_string(env.config().starts) + " starts");
             const u32 slots = suite.task(static_cast<u32>(g))->atoms().fluent_slots();
             const u64* s = from.states + r * (W + NN);
             if (!goal_masks_fit(s, s, W, slots))
@@ -349,12 +389,17 @@ struct CpuEnvPool::Impl
             if (!episode_cost.empty())
                 episode_cost[e] = from.episode_cost[r];
             episode_over[e] = from.episode_over[r];
+            if (!start_ids.empty())
+            {
+                start_ids[e] = from.start_ids[r];
+                start_length[e] = from.start_length[r];
+            }
             count[e] = from.count ? from.count[r] : static_cast<i32>(env.count_row(batch, e));
             at_goal[e] = from.at_goal ? from.at_goal[r] : static_cast<u8>(env.goal_row(batch, e));
         }
         PoolBatch out = take_spare();
-        size_batch(out, ids.size(), batch_words(ids.data(), ids.size(), nullptr, true), NN, L, goals,
-                   env.config().costs, false);
+        size_batch(out, ids.size(), batch_words(ids.data(), ids.size(), nullptr, true, nullptr), NN, L, goals,
+                   env.config().costs, false, !start_ids.empty());
         for (u64 p = 0; p < ids.size(); ++p)
             observe_start(ids[p], out, p);
         return out;
@@ -367,6 +412,7 @@ struct CpuEnvPool::Impl
         EnvBatch b = batch;  // with the send's sampling: an env that finishes draws its next instance and counts the reset
         b.reset_counts = j.count_resets ? resets.data() : nullptr;
         b.instance_thresholds = j.sample ? j.thresholds->data() : nullptr;
+        b.bank = j.bank.get();
         for (u64 p = lo; p < hi; ++p)
         {
             const u32 e = j.all ? static_cast<u32>(p) : j.env_ids[p];
@@ -491,6 +537,10 @@ struct CpuEnvPool::Impl
             append(out.final_return, o.final_return);
             append(out.cost, o.cost);
             append(out.final_cost, o.final_cost);
+            append(out.start_ids, o.start_ids);
+            append(out.start_length, o.start_length);
+            append(out.final_start_ids, o.final_start_ids);
+            append(out.final_start_length, o.final_start_length);
             put_spare(std::move(o));
         }
         return out;
@@ -590,11 +640,18 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
     I.mark.assign(I.N, 0);
     I.samples = !config.instance_thresholds.empty();
     I.resets.assign(I.N, 0);
+    I.bank = I.env.bank();
+    if (I.bank && !I.goals)
+        throw std::invalid_argument("mymyr: CpuEnvPool: a bank of starts needs per-env goals (goals=True): every start "
+                                    "has its own goal");
+    I.start_ids.assign(I.bank ? I.N : 0, 0);
+    I.start_length.assign(I.bank ? I.N : 0, 0);
     if (I.samples)
     {
         I.thresholds = std::make_shared<const std::vector<u32>>(config.instance_thresholds);
+        std::vector<i32>& drawn = I.bank ? I.start_ids : I.task_ids;
         for (u32 e = 0; e < I.N; ++e)
-            I.task_ids[e] = I.sample(e, *I.thresholds);
+            drawn[e] = I.sample(e, *I.thresholds);
         std::fill(I.resets.begin(), I.resets.end(), 1u);
     }
     if (options.visited_capacity && (options.visited_capacity < 2 || options.visited_capacity > (1u << 20) ||
@@ -622,8 +679,11 @@ CpuEnvPool::CpuEnvPool(TaskSuitePtr suite, const EnvConfig& config, u32 num_envs
     b.episode_cost = config.costs ? I.episode_cost.data() : nullptr;
     b.episode_over = I.episode_over.data();
     b.first_env = options.first_env;
+    b.start_ids = I.bank ? I.start_ids.data() : nullptr;
+    b.start_length = I.bank ? I.start_length.data() : nullptr;
     check_env(tt, b, nullptr);
-    I.env.reset(b, nullptr, I.count.data());  // every env at its instance's initial state (instance 0 without sampling)
+    // every env at its instance's initial state (instance 0 without sampling), or at its entry of the bank
+    I.env.reset(b, nullptr, I.count.data());
     I.scratch.resize(I.T);
     I.workers.reserve(I.T);
     for (u32 t = 0; t < I.T; ++t)
@@ -675,7 +735,7 @@ std::shared_ptr<const std::vector<u32>> CpuEnvPool::instance_thresholds() const
 void CpuEnvPool::set_instance_weights(const void* weights, bool f64)
 {
     Impl& I = *m_impl;
-    const u32 instances = suite()->size();
+    const u32 instances = I.env.config().starts ? I.env.config().starts : suite()->size();
     if (!weights)
         throw std::invalid_argument("mymyr: CpuEnvPool.set_instance_weights: the weights are missing");
     if (!I.samples && instances > 1)
@@ -688,6 +748,25 @@ void CpuEnvPool::set_instance_weights(const void* weights, bool f64)
     auto next = std::make_shared<const std::vector<u32>>(std::move(table));
     std::lock_guard lock(I.mu);
     I.thresholds.swap(next);
+}
+
+std::shared_ptr<const StartBank> CpuEnvPool::bank() const
+{
+    std::lock_guard lock(m_impl->mu);
+    return m_impl->bank;
+}
+
+void CpuEnvPool::set_starts(const StartsView& starts, const u8* mask)
+{
+    Impl& I = *m_impl;
+    if (!I.env.config().starts)
+        throw std::invalid_argument("mymyr: CpuEnvPool.set_starts needs a pool with a bank of starts (starts=)");
+    std::lock_guard serial(I.starts_mu);
+    auto next = std::make_shared<StartBank>(*bank());
+    I.env.write_starts(*next, starts, mask);  // without the pool's lock: steps and receives go on
+    std::shared_ptr<const StartBank> held = std::move(next);
+    std::lock_guard lock(I.mu);
+    I.bank.swap(held);
 }
 
 void CpuEnvPool::clear_visited(const u32* env_ids, u64 n)
@@ -711,40 +790,47 @@ PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, cons
     if (goal_pos && !I.goals)
         throw std::invalid_argument("mymyr: CpuEnvPool.reset: goal masks given, but the pool has no per-env goals");
     const std::vector<u32> ids = I.env_list(env_ids, n);
-    I.env.suite()->check_task_ids(task_ids, ids.size());
+    I.check_choices(task_ids, ids.size());
     std::lock_guard lock(I.mu);
     I.check_envs(ids, env_ids == nullptr, "reset");
-    std::vector<i32> sampled;
-    if (!task_ids && I.samples)
+    const StartBank* starts = I.bank.get();
+    std::vector<i32> chosen;  // without task ids: the sampled ones, or (with a bank) the envs' entries
+    if (!task_ids && (I.samples || starts))
     {
-        sampled.resize(ids.size());
+        chosen.resize(ids.size());
         for (u64 p = 0; p < ids.size(); ++p)
-            sampled[p] = I.sample(ids[p], *I.thresholds);
-        task_ids = sampled.data();
+            chosen[p] = I.samples ? I.sample(ids[p], *I.thresholds) : I.start_ids[ids[p]];
+        task_ids = chosen.data();
     }
+    // the instance env ids[p] is reset into
+    const auto instance = [&](u64 p)
+    { return task_ids ? I.instance_of_choice(task_ids[p], starts) : I.task_ids[ids[p]]; };
     const bool current = task_ids == nullptr;
-    const u32 W = I.batch_words(ids.data(), ids.size(), task_ids, current);
+    const u32 W = I.batch_words(ids.data(), ids.size(), task_ids, current, starts);
     if (goal_pos)
         for (u64 p = 0; p < ids.size(); ++p)
         {
-            const u32 w = I.instance_words(task_ids ? task_ids[p] : I.task_ids[ids[p]]);
+            const u32 w = I.instance_words(instance(p));
             if (goal_words < w)
                 throw std::invalid_argument("mymyr: CpuEnvPool.reset: goal masks of " + std::to_string(goal_words) +
                                             " words; env " + std::to_string(ids[p]) + "'s instance has " +
                                             std::to_string(w));
-            const u32 inst = static_cast<u32>(task_ids ? task_ids[p] : I.task_ids[ids[p]]);
+            const u32 inst = static_cast<u32>(instance(p));
             if (!goal_masks_fit(goal_pos + p * goal_words, goal_neg + p * goal_words, goal_words,
                                 I.env.suite()->task(inst)->atoms().fluent_slots()))
                 throw std::invalid_argument("mymyr: CpuEnvPool.reset: goal masks set fluent slots their instance does not have");
         }
     PoolBatch out = I.take_spare();
-    size_batch(out, ids.size(), W, I.NN, I.L, I.goals, I.env.config().costs, false);
+    size_batch(out, ids.size(), W, I.NN, I.L, I.goals, I.env.config().costs, false, starts != nullptr);
+    EnvBatch b = I.batch;  // (the workers read I.batch: the bank goes into a copy)
+    b.bank = starts;
     for (u64 p = 0; p < ids.size(); ++p)
     {
         const u32 e = ids[p];
-        const u32 inst = task_ids ? static_cast<u32>(task_ids[p]) : static_cast<u32>(I.task_ids[e]);
+        const u32 inst = static_cast<u32>(instance(p));
         const u32 held = I.instance_words(I.task_ids[e]);  // the env's words that may be nonzero
-        I.count[e] = static_cast<i32>(I.env.reset_row(I.batch, e, inst, goal_pos != nullptr, held));
+        const u32 next = task_ids ? static_cast<u32>(task_ids[p]) : inst;
+        I.count[e] = static_cast<i32>(I.env.reset_row(b, e, next, goal_pos != nullptr, held));
         if (goal_pos)
         {
             // the instance's words of the given masks; the rest of the env's masks is zero
@@ -758,7 +844,7 @@ PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, cons
         }
         if (I.samples)
             ++I.resets[e];
-        I.at_goal[e] = I.env.reset_goal(I.batch, e, inst) ? 1 : 0;
+        I.at_goal[e] = I.env.reset_goal(b, e, inst) ? 1 : 0;
         I.observe_start(e, out, p);
     }
     return out;
@@ -791,6 +877,8 @@ void CpuEnvPool::save(const PoolState& out) const
     copy(I.episode_return, out.episode_return);
     copy(I.episode_cost, out.episode_cost);
     copy(I.episode_over, out.episode_over);
+    copy(I.start_ids, out.start_ids);
+    copy(I.start_length, out.start_length);
     copy(I.count, out.count);
     copy(I.at_goal, out.at_goal);
 }
@@ -805,26 +893,40 @@ PoolBatch CpuEnvPool::restore(const PoolState& from, const u32* env_ids, u64 n, 
     return I.take_state(from, ids, index, rng);
 }
 
-PoolBatch CpuEnvPool::load(const PoolState& from, u64 seed, std::span<const u32> thresholds)
+PoolBatch CpuEnvPool::load(const PoolState& from, u64 seed, std::span<const u32> thresholds, const StartsView* starts)
 {
     Impl& I = *m_impl;
     const std::vector<u32> ids = I.env_list(nullptr, 0);
     if (from.rows != I.N)
         throw std::invalid_argument("mymyr: CpuEnvPool.load_state_dict: a state of " + std::to_string(from.rows) +
                                     " envs; the pool has " + std::to_string(I.N));
-    if (!thresholds.empty() && thresholds.size() != suite()->size())
+    const u32 choices = I.env.config().starts ? I.env.config().starts : suite()->size();
+    if (!thresholds.empty() && thresholds.size() != choices)
         throw std::invalid_argument("mymyr: CpuEnvPool.load_state_dict: instance thresholds for " +
                                     std::to_string(thresholds.size()) + " instances; the pool has " +
-                                    std::to_string(suite()->size()));
+                                    std::to_string(choices));
     std::shared_ptr<const std::vector<u32>> next;
     if (I.samples && !thresholds.empty())
         next = std::make_shared<const std::vector<u32>>(thresholds.begin(), thresholds.end());
+    std::unique_lock<std::mutex> serial;
+    std::shared_ptr<const StartBank> held;
+    if (starts)
+    {
+        if (!I.env.config().starts)
+            throw std::invalid_argument("mymyr: CpuEnvPool.load_state_dict: a bank of starts for a pool without one");
+        serial = std::unique_lock(I.starts_mu);
+        auto made = std::make_shared<StartBank>(*bank());
+        I.env.write_starts(*made, *starts);
+        held = std::move(made);
+    }
     std::lock_guard lock(I.mu);
     I.check_envs(ids, true, "load_state_dict");
     I.check_state(from, ids, nullptr);
     I.env.set_seed(seed);  // no worker reads it: every env is idle
     if (next)
         I.thresholds.swap(next);
+    if (held)
+        I.bank.swap(held);
     return I.take_state(from, ids, nullptr, true);
 }
 
@@ -853,7 +955,7 @@ u64 CpuEnvPool::enqueue(const u32* env_ids, u64 n, Actions actions, const Labels
     if (!job->all)
         job->env_ids.assign(env_ids, env_ids + n);
     const u64 B = job->all ? I.N : n;
-    I.env.suite()->check_task_ids(next_task_ids, B);
+    I.check_choices(next_task_ids, B);
     if (actions.given())
     {
         job->actions.resize(B);
@@ -892,6 +994,7 @@ u64 CpuEnvPool::enqueue(const u32* env_ids, u64 n, Actions actions, const Labels
         I.check_envs(job->env_ids, job->all, "send");
         if (job->sample)
             job->thresholds = I.thresholds;
+        job->bank = I.bank;
         // the batch's width: the envs' instances' and those they may autoreset into (read under the lock: no env of
         // the send is in flight); sampled ones are drawn here when they decide it, else by the workers
         if (job->sample && !I.fixed_words && !I.uniform)
@@ -901,9 +1004,17 @@ u64 CpuEnvPool::enqueue(const u32* env_ids, u64 n, Actions actions, const Labels
                 job->next[p] = I.sample(job->all ? static_cast<u32>(p) : job->env_ids[p], *I.thresholds);
             job->sample = false;
         }
-        const u32 W =
-            I.batch_words(job->all ? nullptr : job->env_ids.data(), B, job->next.empty() ? nullptr : job->next.data(), true);
-        size_batch(job->out, B, W, I.NN, I.L, I.goals, I.env.config().costs, true);
+        // an autoreset into the env's own entry of a bank that may have been written since: another instance's width
+        else if (job->bank && job->next.empty() && !job->sample && I.env.config().autoreset && !I.fixed_words &&
+                 !I.uniform)
+        {
+            job->next.resize(B);
+            for (u64 p = 0; p < B; ++p)
+                job->next[p] = I.start_ids[job->all ? static_cast<u32>(p) : job->env_ids[p]];
+        }
+        const u32 W = I.batch_words(job->all ? nullptr : job->env_ids.data(), B,
+                                    job->next.empty() ? nullptr : job->next.data(), true, job->bank.get());
+        size_batch(job->out, B, W, I.NN, I.L, I.goals, I.env.config().costs, true, job->bank != nullptr);
         PoolBatch& o = job->out;
         job->so = StepOutputs{.reward = o.reward.data(),
                               .terminated = o.terminated.data(),
@@ -922,7 +1033,9 @@ u64 CpuEnvPool::enqueue(const u32* env_ids, u64 n, Actions actions, const Labels
                               .final_steps = o.final_steps.data(),
                               .final_return = o.final_return.data(),
                               .final_cost = I.env.config().costs ? o.final_cost.data() : nullptr,
-                              .cost = I.env.config().costs ? o.cost.data() : nullptr};
+                              .cost = I.env.config().costs ? o.cost.data() : nullptr,
+                              .final_start_ids = job->bank ? o.final_start_ids.data() : nullptr,
+                              .final_start_length = job->bank ? o.final_start_length.data() : nullptr};
         job->ticket = I.next_ticket++;
         if (job->all)
             std::fill(I.busy.begin(), I.busy.end(), u8{1});
@@ -1020,7 +1133,8 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
     Impl& I = *m_impl;
     const std::vector<u32> ids = I.env_list(env_ids, n);
     const u64 B = ids.size();
-    I.env.suite()->check_task_ids(next_task_ids, B);
+    I.check_choices(next_task_ids, B);
+    const bool banked = I.env.config().starts != 0;
     const bool costs = I.env.config().costs;
     PoolPath out;
     out.steps.assign(B, 0);
@@ -1030,7 +1144,8 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
         std::lock_guard lock(I.mu);
         I.check_envs(ids, env_ids == nullptr, "step_path");
         // the rows are wide enough for the instances the steps are taken in and those of the next tasks
-        size_batch(path, B, I.batch_words(ids.data(), B, next_task_ids, true), I.NN, I.L, I.goals, costs, true);
+        size_batch(path, B, I.batch_words(ids.data(), B, next_task_ids, true, I.bank.get()), I.NN, I.L, I.goals, costs,
+                   true, banked);
         for (u64 p = 0; p < B; ++p)
             I.observe(ids[p], path, p);
     }
@@ -1043,6 +1158,8 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
     std::fill(path.invalid.begin(), path.invalid.end(), u8{0});
     std::fill(path.outcome.begin(), path.outcome.end(), u8{0});
     path.final_task_ids = path.task_ids;
+    path.final_start_ids = path.start_ids;
+    path.final_start_length = path.start_length;
     path.final_steps = path.steps;
     path.final_return = path.episode_return;
     if (costs)
@@ -1100,6 +1217,11 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
             over[p] = b.terminated[j] | b.truncated[j] | b.invalid[j];
             path.outcome[p] = b.outcome[j];
             path.final_task_ids[p] = b.final_task_ids[j];
+            if (banked)
+            {
+                path.final_start_ids[p] = b.final_start_ids[j];
+                path.final_start_length[p] = b.final_start_length[j];
+            }
             path.final_steps[p] = b.final_steps[j];
             path.final_return[p] = b.final_return[j];
             if (costs)
@@ -1129,9 +1251,9 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
     std::lock_guard lock(I.mu);
     I.check_envs(ids, env_ids == nullptr, "step_path");
     // both batches as wide as the wider one, as a step's states and final_states
-    const u32 W = std::max(path.words, I.batch_words(ids.data(), B, nullptr, true));
+    const u32 W = std::max(path.words, I.batch_words(ids.data(), B, nullptr, true, nullptr));
     widen(path, W);
-    size_batch(seen, B, W, I.NN, I.L, I.goals, costs, false);
+    size_batch(seen, B, W, I.NN, I.L, I.goals, costs, false, banked);
     for (u64 p = 0; p < B; ++p)
         I.observe_start(ids[p], seen, p);
     return out;

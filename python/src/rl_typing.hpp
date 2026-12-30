@@ -43,6 +43,10 @@ struct InstanceSampler
 struct EnvSnapshot
 {
 };
+/// A mymyr.rl.Starts.
+struct Starts
+{
+};
 /// A mymyr.rl.PathStep.
 struct PathStep
 {
@@ -115,6 +119,11 @@ template<>
 struct type_caster<mymyr::python::ann::EnvSnapshot>
 {
     static constexpr auto Name = const_name("mymyr._typing.EnvSnapshot");
+};
+template<>
+struct type_caster<mymyr::python::ann::Starts>
+{
+    static constexpr auto Name = const_name("mymyr._typing.Starts");
 };
 template<>
 struct type_caster<mymyr::python::ann::PathStep>

@@ -11,6 +11,7 @@ from torch import Tensor
 
 from mymyr._waits import as_tensor, to_device, wait_scope
 from mymyr.rl._inputs import inputs_layout
+from mymyr.rl._starts import Starts
 from mymyr.rl._state import DERIVED, check_layout, check_rows, layout_of, saved_columns
 
 from . import _ops
@@ -42,6 +43,8 @@ def columns(env: "BatchedEnv") -> dict[str, Tensor]:
     out = {name: getattr(env, name) for name in (
         "task_ids", "counts", "views", "states", "steps", "draws", "reset_counts", "episode_return", "episode_over",
         "count", "at_goal")}
+    if env.num_starts:
+        out.update(start_ids=env.start_ids, start_length=env.start_length)
     if env.costs:
         out["episode_cost"] = env.episode_cost
     if env.goals:
@@ -107,9 +110,25 @@ def restore(env: "BatchedEnv", snapshot: EnvSnapshot, index: Any, mask: Any, rng
     _ops.restore(env.handle, list(own.values()), saved, index, mask)
 
 
+def _bank(env: "BatchedEnv", fill: bool) -> dict[str, Tensor]:
+    """New tensors for the columns of the bank of starts of a state dict (none without a bank), with ``fill`` its
+    entries, copied in stream order."""
+    if not env.num_starts:
+        return {}
+    B, d = env.num_starts, env.device
+    out = {"bank_states": env.states.new_empty((B, env.row_words)), "bank_task_ids": env.task_ids.new_empty(B),
+           "bank_goal_pos": env.states.new_empty((B, env.words)), "bank_goal_neg": env.states.new_empty((B, env.words)),
+           "bank_length": env.task_ids.new_empty(B)}
+    if fill:
+        stream = torch.cuda.current_stream(d) if d.type == "cuda" else None
+        env.core.copy_starts(*out.values(), stream=stream)
+    return out
+
+
 def state_dict(env: "BatchedEnv", **more: Tensor) -> dict[str, Any]:
     """The body of :meth:`BatchedEnv.state_dict`; ``more``: further tensors by name."""
     out: dict[str, Any] = {name: t.clone() for name, t in (columns(env) | more).items() if name not in DERIVED}
+    out.update(_bank(env, fill=True))
     thresholds = env._distribution()
     out.update(seed=env.core.seed, instance_thresholds=None if thresholds is None else thresholds.clone(),
                layout={"num_envs": env.num_envs, **env._layout})
@@ -134,13 +153,20 @@ def load_state_dict(env: "BatchedEnv", state: Mapping[str, Any], call: str = "Ba
     saved = saved_columns(call, state, ["layout", "seed", "instance_thresholds"])
     check_layout(call, saved["layout"], {"num_envs": env.num_envs, **env._layout})
     values = saved_columns(call, state, list(own))
+    bank = _bank(env, fill=False)
+    saved_bank = saved_columns(call, state, list(bank))
     if env._distribution() is not None and saved["instance_thresholds"] is not None:
         own["instance_thresholds"], values["instance_thresholds"] = env._distribution(), saved["instance_thresholds"]
     values = {name: _column(call, name, value, own[name]) for name, value in values.items()}
+    saved_bank = {name: _column(call, name, value, bank[name]) for name, value in saved_bank.items()}
     waits: Any = nullcontext()
-    if env.device.type == "cuda" and (not env.capturable or any(t.device.type != "cuda" for t in values.values())):
+    if env.device.type == "cuda" and (not env.capturable or any(
+            t.device.type != "cuda" for t in (*values.values(), *saved_bank.values()))):
         waits = wait_scope(call, "the upload of the state, and on the general path its successor counts")
     with waits:
+        if saved_bank:
+            env.set_starts(Starts(*(saved_bank[name] for name in (
+                "bank_states", "bank_task_ids", "bank_goal_pos", "bank_goal_neg", "bank_length"))))
         env.set_seed(saved["seed"])  # before the counters, which it starts over
         for name, value in values.items():
             own[name].copy_(to_device(call, "a state", value, env.device))

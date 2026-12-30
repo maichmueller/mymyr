@@ -134,7 +134,7 @@ u32 packed_words(nb::handle states)
 }
 
 const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<i32>& copy, std::shared_ptr<void>& keep,
-                           const char* name, const char* noun, TaskIdRange range)
+                           const char* name, const char* noun, TaskIdRange range, const char* what, const char* counted)
 {
     if (obj.is_none())
         return nullptr;
@@ -146,8 +146,9 @@ const i32* import_task_ids(nb::handle obj, u64 rows, u32 instances, std::vector<
             return static_cast<i32>(std::clamp<i64>(v, Limits::min(), Limits::max()));
         }
         if (v < (range == TaskIdRange::Padded ? -1 : 0) || v >= static_cast<i64>(instances))
-            throw nb::value_error(("mymyr: task id " + std::to_string(v) + " of row " + std::to_string(row) +
-                                   " is outside the " + noun + "'s " + std::to_string(instances) + " instances")
+            throw nb::value_error(("mymyr: " + std::string(what) + " " + std::to_string(v) + " of row " +
+                                   std::to_string(row) + " is outside the " + noun + "'s " + std::to_string(instances) +
+                                   " " + counted)
                                       .c_str());
         return static_cast<i32>(v);
     };
@@ -1420,22 +1421,69 @@ public:
         return m_sampler;
     }
 
+    /// The entries of the bank of starts (0: none), and what resets and autoresets name and draw.
+    [[nodiscard]] u32 num_starts() const { return m_pool->config().starts; }
+    [[nodiscard]] u32 num_choices() const { return num_starts() ? num_starts() : m_ref.suite->size(); }
+
     void set_instance_weights(nb::handle weights)
     {
         const auto w = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(
             nb::module_::import_("mymyr.rl._sampling")
-                .attr("_host_weights")("CpuEnvPool.set_instance_weights", weights, m_ref.suite->size()));
+                .attr("_host_weights")("CpuEnvPool.set_instance_weights", weights, num_choices()));
         const bool f64 = w.dtype() == nb::dtype<double>();
         nb::gil_scoped_release release;
         m_pool->set_instance_weights(w.data(), f64);
     }
 
-    PyPoolBatch reset(nb::handle env_ids, nb::handle task_ids, nb::handle goal_pos, nb::handle goal_neg)
+    /// Replaces entries of the bank of starts with those of `starts` (a mymyr.rl.Starts) where mask (None: all).
+    void set_starts(nb::handle starts, nb::handle mask)
+    {
+        if (!num_starts())
+            throw nb::value_error("mymyr: CpuEnvPool.set_starts needs a pool with a bank of starts (starts=)");
+        rlimp::Imports in(-1, dl::k_stream_default, false);
+        StartCopies copies;
+        const rl::StartsView v = starts_of(in, copies, starts);
+        const u8* m = in.get<const u8>(mask, "mask", {rlimp::boolt, rlimp::u8t}, {static_cast<i64>(num_starts())}, false);
+        nb::gil_scoped_release release;
+        m_pool->set_starts(v, m);
+    }
+
+    /// The bank's entries as new NumPy arrays by column name (the state_dict()'s bank_* columns).
+    nb::dict save_starts() const
+    {
+        const std::shared_ptr<const rl::StartBank> bank = m_pool->bank();
+        nb::dict out;
+        if (!bank)
+            return out;
+        const i64 B = bank->size(), W = bank->words, RW = W + bank->numeric_words;
+        const auto column = [&]<class T>(const char* name, T*& data, rl::DType dtype, std::vector<i64> shape)
+        {
+            u64 entries = 1;
+            for (const i64 extent : shape)
+                entries *= static_cast<u64>(extent);
+            auto block = Block::make(std::max<u64>(entries, 1) * sizeof(T));
+            data = reinterpret_cast<T*>(block->data());
+            out[name] = export_array({block, data, dtype, std::move(shape), {}, false, false}, Framework::Numpy,
+                                     default_words(Framework::Numpy));
+        };
+        rl::StartsOut s;
+        s.rows = static_cast<u64>(B);
+        s.words = bank->words;
+        column("bank_states", s.states, rl::DType::U64, {B, RW});
+        column("bank_task_ids", s.task_ids, rl::DType::I32, {B});
+        column("bank_goal_pos", s.goal_pos, rl::DType::U64, {B, W});
+        column("bank_goal_neg", s.goal_neg, rl::DType::U64, {B, W});
+        column("bank_length", s.length, rl::DType::I32, {B});
+        rl::HostEnv::copy_starts(*bank, s);
+        return out;
+    }
+
+    PyPoolBatch reset(nb::handle env_ids, nb::handle task_ids, nb::handle goal_pos, nb::handle goal_neg,
+                      nb::handle start_ids)
     {
         PoolArgs a;
         const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
-        const i32* ids = import_task_ids(task_ids, a.n, m_ref.suite->size(), a.id_copy, a.id_keep, "task_ids",
-                                         m_ref.suite->noun());
+        const i32* ids = choices_of(a, a.id_copy, a.id_keep, task_ids, start_ids, "task_ids", "start_ids");
         rlimp::Imports in(-1, dl::k_stream_default, false);
         std::vector<i64> lead_p, lead_n;
         u32 wp = 0, wn = 0;
@@ -1490,6 +1538,11 @@ public:
         if (p.config().costs)
             column("episode_cost", s.episode_cost, rl::DType::F32, {N});
         column("episode_over", s.episode_over, rl::DType::Bool, {N});
+        if (num_starts())
+        {
+            column("start_ids", s.start_ids, rl::DType::I32, {N});
+            column("start_length", s.start_length, rl::DType::I32, {N});
+        }
         column("count", s.count, rl::DType::I32, {N});
         column("at_goal", s.at_goal, rl::DType::Bool, {N});
         {
@@ -1543,6 +1596,11 @@ public:
         if (p.config().costs)
             column("episode_cost", s.episode_cost, {f32t}, -1);
         column("episode_over", s.episode_over, {boolt}, -1);
+        if (num_starts())
+        {
+            column("start_ids", s.start_ids, {i32t}, -1);
+            column("start_length", s.start_length, {i32t}, -1);
+        }
         column("count", s.count, {i32t}, -1, true);
         column("at_goal", s.at_goal, {boolt}, -1, true);
         s.rows = static_cast<u64>(std::max<i64>(rows, 0));
@@ -1568,13 +1626,24 @@ public:
     {
         rlimp::Imports in(-1, dl::k_stream_default, false);
         const rl::PoolState s = state_of(in, columns);
-        const u32 instances = m_ref.suite->size();
+        std::optional<rl::StartsView> starts;
+        StartCopies copies;
+        if (num_starts())
+        {
+            for (const char* name : {"bank_states", "bank_task_ids", "bank_goal_pos", "bank_goal_neg", "bank_length"})
+                if (!columns.contains(name))
+                    throw std::invalid_argument(std::string("mymyr: the state has no array '") + name + "'");
+            starts = starts_of(in, copies, columns["bank_states"], columns["bank_task_ids"], columns["bank_goal_pos"],
+                               columns["bank_goal_neg"], columns["bank_length"], nb::none());
+        }
+        const u32 instances = num_choices();
         const u32* table = in.get<const u32>(thresholds, "instance_thresholds", {rlimp::u32t, rlimp::i32t},
                                              {i64{instances}}, false);
         rl::PoolBatch b;
         {
             nb::gil_scoped_release release;
-            b = m_pool->load(s, seed, table ? std::span<const u32>(table, instances) : std::span<const u32>());
+            b = m_pool->load(s, seed, table ? std::span<const u32>(table, instances) : std::span<const u32>(),
+                             starts ? &*starts : nullptr);
         }
         return wrap(std::move(b));
     }
@@ -1586,13 +1655,13 @@ public:
         return table ? nb::object(table_array(std::move(table))) : nb::none();
     }
 
-    u64 send(nb::handle env_ids, nb::handle actions, nb::handle next_task_ids)
+    u64 send(nb::handle env_ids, nb::handle actions, nb::handle next_task_ids, nb::handle next_start_ids)
     {
         PoolArgs a;
         const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
         const std::variant<rl::Actions, rl::Labels> act = actions_of(a, actions);
-        const i32* next = import_task_ids(next_task_ids, a.n, m_ref.suite->size(), a.next_copy, a.next_keep,
-                                          "next_task_ids", m_ref.suite->noun());
+        const i32* next = choices_of(a, a.next_copy, a.next_keep, next_task_ids, next_start_ids, "next_task_ids",
+                                     "next_start_ids");
         nb::gil_scoped_release release;
         return std::visit([&](const auto& x) { return m_pool->send(envs, a.n, x, next); }, act);
     }
@@ -1619,13 +1688,13 @@ public:
         return wrap(std::move(b));
     }
 
-    PyPoolBatch step(nb::handle env_ids, nb::handle actions, nb::handle next_task_ids)
+    PyPoolBatch step(nb::handle env_ids, nb::handle actions, nb::handle next_task_ids, nb::handle next_start_ids)
     {
         PoolArgs a;
         const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
         const std::variant<rl::Actions, rl::Labels> act = actions_of(a, actions);
-        const i32* next = import_task_ids(next_task_ids, a.n, m_ref.suite->size(), a.next_copy, a.next_keep,
-                                          "next_task_ids", m_ref.suite->noun());
+        const i32* next = choices_of(a, a.next_copy, a.next_keep, next_task_ids, next_start_ids, "next_task_ids",
+                                     "next_start_ids");
         rl::PoolBatch b;
         {
             nb::gil_scoped_release release;
@@ -1636,12 +1705,13 @@ public:
 
     /// CpuEnvPool.step_path: a mymyr.rl.PathStep in the pool's framework.
     nb::object step_path(nb::handle schema, nb::handle binding, nb::handle index, nb::handle length,
-                         nb::handle env_ids, nb::handle gamma, nb::handle next_task_ids, bool final, nb::handle inputs)
+                         nb::handle env_ids, nb::handle gamma, nb::handle next_task_ids, bool final, nb::handle inputs,
+                         nb::handle next_start_ids)
     {
         PoolArgs a;
         const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
-        const i32* next = import_task_ids(next_task_ids, a.n, m_ref.suite->size(), a.next_copy, a.next_keep,
-                                          "next_task_ids", m_ref.suite->noun());
+        const i32* next = choices_of(a, a.next_copy, a.next_keep, next_task_ids, next_start_ids, "next_task_ids",
+                                     "next_start_ids");
         const nb::module_ paths = nb::module_::import_("mymyr.rl._paths");
         const bool labelled = m_pool->config().actions == rl::ActionSpace::Label;
         const nb::object width = labelled ? nb::object(nb::int_(m_pool->label_width())) : nb::none();
@@ -1689,10 +1759,75 @@ public:
             field("reward"), export_array(std::move(steps), m_fw, default_words(m_fw)), field("terminated"),
             field("truncated"), field("goal"), field("invalid"), field("final_states", final), field("cost", costs),
             field("outcome"), field("final_task_ids"), field("final_steps"), field("final_return"),
-            field("final_cost", costs), wrap(std::move(r.observation)));
+            field("final_cost", costs), wrap(std::move(r.observation)),
+            field("final_start_ids", num_starts() != 0), field("final_start_length", num_starts() != 0));
     }
 
 private:
+    /// The instances a call's envs name (`task_ids`), or with a bank of starts the entries (`start_ids`); null for None.
+    const i32* choices_of(PoolArgs& a, std::vector<i32>& copy, std::shared_ptr<void>& keep, nb::handle task_ids,
+                          nb::handle start_ids, const char* task_name, const char* start_name) const
+    {
+        if (!num_starts())
+        {
+            if (!start_ids.is_none())
+                throw nb::value_error((std::string("mymyr: ") + start_name +
+                                       " is for pools with a bank of starts (starts=)")
+                                          .c_str());
+            return import_task_ids(task_ids, a.n, m_ref.suite->size(), copy, keep, task_name, m_ref.suite->noun());
+        }
+        if (!task_ids.is_none())
+            throw nb::value_error((std::string("mymyr: a pool with a bank of starts takes ") + start_name +
+                                   " (entries of the bank), not " + task_name)
+                                      .c_str());
+        return import_task_ids(start_ids, a.n, num_starts(), copy, keep, start_name, "bank", TaskIdRange::Instances,
+                               "start id", "entries");
+    }
+
+    /// What starts_of converts to int32: it outlives the view.
+    struct StartCopies
+    {
+        std::vector<i32> task_ids, length;
+    };
+
+    /// The arrays of a bank's worth of starts (host): [B, ...]; task_ids and length of any integers; length, valid
+    /// (None: absent).
+    rl::StartsView starts_of(rlimp::Imports& in, StartCopies& copies, nb::handle states, nb::handle task_ids,
+                             nb::handle goal_pos, nb::handle goal_neg, nb::handle length, nb::handle valid) const
+    {
+        using namespace rlimp;
+        const i64 B = num_starts();
+        const u32 numeric = m_ref.suite->numeric_words();
+        rl::StartsView v;
+        v.rows = static_cast<u64>(B);
+        std::vector<i64> lead_p, lead_n;
+        u32 wp = 0, wn = 0;
+        v.goal_pos = in.words_nd(goal_pos, "goal_pos", {B}, false, lead_p, wp);
+        v.goal_neg = in.words_nd(goal_neg, "goal_neg", {B}, false, lead_n, wn);
+        if (!v.goal_pos || !v.goal_neg)
+            throw nb::type_error("mymyr: the starts need goal_pos and goal_neg");
+        if (wp != wn)
+            throw nb::value_error("mymyr: 'goal_pos' and 'goal_neg' have different widths");
+        v.words = wp;
+        v.states = in.words(states, "states", B, wp + numeric, false);
+        v.task_ids = in.ints32(task_ids, "task_ids", {B}, copies.task_ids);
+        if (!v.states || !v.task_ids)
+            throw nb::type_error("mymyr: the starts need states and task_ids");
+        v.length = in.ints32(length, "length", {B}, copies.length);
+        v.valid = in.get<const u8>(valid, "valid", {boolt, u8t}, {B}, false);
+        return v;
+    }
+    rl::StartsView starts_of(rlimp::Imports& in, StartCopies& copies, nb::handle starts) const
+    {
+        for (const char* name : {"states", "task_ids", "goal_pos", "goal_neg", "length", "valid"})
+            if (!nb::hasattr(starts, name))
+                throw nb::type_error("mymyr: set_starts takes a mymyr.rl.Starts");
+        const nb::object states = starts.attr("states"), task_ids = starts.attr("task_ids"),
+                         goal_pos = starts.attr("goal_pos"), goal_neg = starts.attr("goal_neg"),
+                         length = starts.attr("length"), valid = starts.attr("valid");
+        return starts_of(in, copies, states, task_ids, goal_pos, goal_neg, length, valid);
+    }
+
     /// The actions of a send of the envs of `a`: successor indices or, of a pool in label mode, the pair (schema,
     /// binding), whose int32 arrays `a` keeps.
     std::variant<rl::Actions, rl::Labels> actions_of(PoolArgs& a, nb::handle obj) const
@@ -2714,6 +2849,22 @@ void bind_rl(nb::module_& parent)
             return opt(p.stepped(), [&] { return p.array(p.b->final_return, rl::DType::F32, {p.rows()}); });
         }, "[B] float32 the sums of the episodes' rewards, these steps' included, before the autoreset (None after a "
            "reset)")
+        .def_prop_ro("start_ids", [opt](const PyPoolBatch& p) {
+            return opt(!p.b->start_ids.empty(), [&] { return p.array(p.b->start_ids, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 the entries of the bank of starts that the envs' episodes began from (None without a bank)")
+        .def_prop_ro("start_length", [opt](const PyPoolBatch& p) {
+            return opt(!p.b->start_length.empty(),
+                       [&] { return p.array(p.b->start_length, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 the lengths of those entries, as they were when the episodes began (None without a bank)")
+        .def_prop_ro("final_start_ids", [opt](const PyPoolBatch& p) {
+            return opt(!p.b->final_start_ids.empty(),
+                       [&] { return p.array(p.b->final_start_ids, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 start_ids of the episodes the steps were taken in, before the autoreset (None after a reset and "
+           "without a bank of starts)")
+        .def_prop_ro("final_start_length", [opt](const PyPoolBatch& p) {
+            return opt(!p.b->final_start_length.empty(),
+                       [&] { return p.array(p.b->final_start_length, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 start_length of those episodes (None after a reset and without a bank of starts)")
         .def_prop_ro("cost", [opt](const PyPoolBatch& p) {
             return opt(p.stepped() && p.b->costs, [&] { return p.array(p.b->cost, rl::DType::F32, {p.rows()}); });
         }, "[B] float32 the costs of the actions, 0 for no move (pools with costs=True), else None (after a reset, too)")
@@ -2748,7 +2899,7 @@ void bind_rl(nb::module_& parent)
                Arg<ann::StepLimits> max_steps, f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end,
                f32 dead_end_reward, bool dead_end_terminal, bool autoreset, bool canonical, bool witness, FrameworkArg framework, SizeArg words_in,
                Arg<ann::SamplerArg> sampler, Arg<std::variant<bool, int>> track_visited, IntArg first_env_in,
-               bool costs, Arg<ann::ActionSpace> actions) {
+               bool costs, Arg<ann::ActionSpace> actions, Arg<int> starts) {
                 const std::string action_space = nb::cast<std::string>(actions);
                 if (action_space != "index" && action_space != "label")
                     throw nb::value_error("mymyr: actions must be 'index' or 'label'");
@@ -2779,7 +2930,8 @@ void bind_rl(nb::module_& parent)
                 o.words = words.value_or(0);
                 o.first_env = first_env;
                 const Framework fw = framework.is_none() ? Framework::Numpy : parse_framework(framework, nb::none());
-                auto [thresholds, sampler_obj] = pool_sampling(sampler, ref.suite->size());
+                c.starts = opt_int_arg<u32>(starts, "starts", 1, u32{0x7fffffff}).value_or(0);
+                auto [thresholds, sampler_obj] = pool_sampling(sampler, c.starts ? c.starts : ref.suite->size());
                 c.instance_thresholds = std::move(thresholds);
                 new (self) PyCpuPool(std::move(ref), c, num_envs, o, fw, std::move(sampler_obj));
             },
@@ -2787,7 +2939,11 @@ void bind_rl(nb::module_& parent)
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
             "framework"_a = nb::none(), "words"_a = nb::none(), "sampler"_a.none() = "auto", "track_visited"_a = false,
-            "first_env"_a = 0, "costs"_a = false, "actions"_a = "index",
+            "first_env"_a = 0, "costs"_a = false, "actions"_a = "index", "starts"_a = nb::none(),
+            "starts=B (goals=True only): the pool has a bank of B starts (set_starts), each a state with its instance "
+            "and goal, which begins as the instances' own problems (entry k: instance k modulo num_instances); resets "
+            "and autoresets then draw entries of the bank (sampler and set_instance_weights are over the B entries), "
+            "reset takes start_ids and the steps next_start_ids instead of task_ids and next_task_ids. "
             "actions \"label\": send and step take actions=(schema, binding), integer arrays [n] and [n, L] with L at "
             "least label_width, apply them without an expansion, and count is 0/1 (whether an applicable action "
             "exists); there is no random policy. A label that does not apply does not move the env and sets invalid. "
@@ -2874,16 +3030,25 @@ void bind_rl(nb::module_& parent)
         .def_prop_ro("pending", [](const PyCpuPool& p) { return p.pool().pending(); }, "Sends not yet received.")
         .def(
             "reset",
-            [](PyCpuPool& p, TaskIdsArg env_ids, TaskIdsArg task_ids, ArrayArg goal_pos, ArrayArg goal_neg) {
-                return p.reset(env_ids, task_ids, goal_pos, goal_neg);
-            },
+            [](PyCpuPool& p, TaskIdsArg env_ids, TaskIdsArg task_ids, ArrayArg goal_pos, ArrayArg goal_neg,
+               TaskIdsArg start_ids) { return p.reset(env_ids, task_ids, goal_pos, goal_neg, start_ids); },
             "env_ids"_a = nb::none(), "task_ids"_a = nb::none(), nb::kw_only(), "goal_pos"_a = nb::none(),
-            "goal_neg"_a = nb::none(),
+            "goal_neg"_a = nb::none(), "start_ids"_a = nb::none(),
             "Resets envs env_ids [n] (None: every env) into instances task_ids [n] (None: sampled ones, or their "
             "current ones with sampler=None), with "
             "goal masks goal_pos / goal_neg [n, W] (W at least each env's instance words; None: their instances' "
             "goals; goals=True pools only); returns their observations. Draw counters are kept. Raises if one of them "
-            "has a step in flight.")
+            "has a step in flight. With a bank of starts, start_ids [n] names the entries (None: sampled ones, or the "
+            "envs' current ones) and task_ids is refused.")
+        .def("set_starts", [](PyCpuPool& p, Arg<ann::Starts> starts, ArrayArg mask) { p.set_starts(starts, mask); },
+             "starts"_a, "mask"_a = nb::none(),
+             "Writes starts (a mymyr.rl.Starts of host arrays with num_starts rows) into the bank (starts=): entry k "
+             "takes the state, instance, goal and length of row k where valid[k] and mask[k] (None: all). Resets and "
+             "sends after the call read the new entries; a step in flight reads those it was sent with, and no env has "
+             "to be idle. Running episodes are untouched. ValueError, and nothing changes, for a task id outside the "
+             "table or a state or goal with slots its instance does not have.")
+        .def_prop_ro("num_starts", [](const PyCpuPool& p) { return p.num_starts(); },
+                     "The entries of the bank of starts (0: no bank).")
         .def(
             "snapshot",
             [](const PyCpuPool& p) { return Arg<ann::EnvSnapshot>(state_helper("pool_snapshot")(nb::find(p))); },
@@ -2926,21 +3091,25 @@ void bind_rl(nb::module_& parent)
             return p.restore(columns, env_ids, index, rng);
         }, "columns"_a, "env_ids"_a.none(), "index"_a.none(), "rng"_a,
              "restore() of checked columns; index int64 [n] or None.")
+        .def("_save_starts", [](const PyCpuPool& p) { return ResultDict(p.save_starts()); },
+             "The bank of starts of a state_dict() (empty without one).")
         .def("_load", [](PyCpuPool& p, const nb::dict& columns, IntArg seed, ArrayArg thresholds) {
             return p.load(columns, int_arg<u64>(seed, "seed"), thresholds);
         }, "columns"_a, "seed"_a, "thresholds"_a.none(), "load_state_dict() of checked columns.")
         .def("_thresholds", [](const PyCpuPool& p) { return Arg<ann::Any>(p.thresholds()); },
-             "The distribution of the instances, uint32 [num_instances]; None without sampling.")
+             "The distribution of the instances (of the bank's entries with a bank of starts), uint32; None without "
+             "sampling.")
         .def(
             "send",
-            [](PyCpuPool& p, TaskIdsArg env_ids, PoolActionsArg actions, TaskIdsArg next_task_ids) {
-                return p.send(env_ids, actions, next_task_ids);
-            },
+            [](PyCpuPool& p, TaskIdsArg env_ids, PoolActionsArg actions, TaskIdsArg next_task_ids,
+               TaskIdsArg next_start_ids) { return p.send(env_ids, actions, next_task_ids, next_start_ids); },
             "env_ids"_a = nb::none(), "actions"_a = nb::none(), nb::kw_only(), "next_task_ids"_a = nb::none(),
+            "next_start_ids"_a = nb::none(),
             "Enqueues one step of envs env_ids [n] (None: every env) and returns its ticket at once: actions [n] "
             "(int64 or int32 indices into the canonical successor order; None: the random policy; with "
             "actions=\"label\" the pair (schema [n], binding [n, L]), and None is refused), next_task_ids [n] "
-            "(the instances autoresetting envs restart in; None: sampled ones, or their own with sampler=None). Raises "
+            "(the instances autoresetting envs restart in; None: sampled ones, or their own with sampler=None; with a "
+            "bank of starts next_start_ids [n] names the entries in their place). Raises "
             "for an unknown or repeated env id or one with a step in flight.")
         .def("recv", &PyCpuPool::recv, "min_rows"_a = 0,
              "The results of the oldest pending sends, in send order: whole sends with at least min_rows rows together "
@@ -2948,27 +3117,28 @@ void bind_rl(nb::module_& parent)
         .def("recv_ticket", &PyCpuPool::recv_ticket, "ticket"_a, "The results of the send with this ticket (blocks).")
         .def(
             "step",
-            [](PyCpuPool& p, TaskIdsArg env_ids, PoolActionsArg actions, TaskIdsArg next_task_ids) {
-                return p.step(env_ids, actions, next_task_ids);
-            },
+            [](PyCpuPool& p, TaskIdsArg env_ids, PoolActionsArg actions, TaskIdsArg next_task_ids,
+               TaskIdsArg next_start_ids) { return p.step(env_ids, actions, next_task_ids, next_start_ids); },
             "env_ids"_a = nb::none(), "actions"_a = nb::none(), nb::kw_only(), "next_task_ids"_a = nb::none(),
+            "next_start_ids"_a = nb::none(),
             "send + recv_ticket: one step of envs env_ids (None: every env), its results.")
         .def(
             "step_path",
             [](PyCpuPool& p, ArrayArg schema, ArrayArg binding, ArrayArg index, ArrayArg length, TaskIdsArg env_ids,
-               Arg<double> gamma, TaskIdsArg next_task_ids, bool final, Arg<std::optional<ann::HostInputs>> inputs) {
-                return Arg<ann::PathStep>(
-                    p.step_path(schema, binding, index, length, env_ids, gamma, next_task_ids, final, inputs));
+               Arg<double> gamma, TaskIdsArg next_task_ids, bool final, Arg<std::optional<ann::HostInputs>> inputs,
+               TaskIdsArg next_start_ids) {
+                return Arg<ann::PathStep>(p.step_path(schema, binding, index, length, env_ids, gamma, next_task_ids,
+                                                      final, inputs, next_start_ids));
             },
             "schema"_a.none(), "binding"_a.none(), "index"_a.none(), "length"_a, nb::kw_only(),
             "env_ids"_a = nb::none(), "gamma"_a = 1.0, "next_task_ids"_a = nb::none(), "final"_a = false,
-            "inputs"_a = nb::none(),
+            "inputs"_a = nb::none(), "next_start_ids"_a = nb::none(),
             "Steps envs env_ids [n] (None: every env) along paths of actions and returns a mymyr.rl.PathStep: row i takes "
             "min(length[i], T) steps with the successor indices index[i, :] ([n, T], as the actions of step; length [n]), "
             "each a step as step() makes it, and stops after the step that ends its episode or got an inapplicable "
             "action; autoreset happens in that step. With actions=\"label\" step k of row i takes the label "
             "schema[i, k] [n, T], binding[i, k] [n, T, L] instead, and index is not read. reward is the sum of gamma^k "
-            "times the reward of step k, steps the steps made. next_task_ids [n]: as for step; final: with "
+            "times the reward of step k, steps the steps made. next_task_ids / next_start_ids [n]: as for step; final: with "
             "final_states. Of the actions, the arrays that the pool does not read may be None (or those of a "
             "lookahead). PathStep.batch is a PoolBatch of the observations of these envs after their paths, as reset "
             "returns them. inputs: the "

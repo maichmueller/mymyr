@@ -1465,6 +1465,85 @@ shares = env.sampler.thresholds.to(torch.int64) & 0xFFFFFFFF
 assert shares[-1] == 2**32 - 1 and bool((shares[1:] > shares[:-1]).all())
 ```
 
+## A bank of starts
+
+Episodes begin in the initial states of the table's instances. With `starts=B` and `goals=True`, `CpuEnvPool` and
+`mymyr.rl.torch.BatchedEnv` begin them from a bank of `B` starts that you write while the environments run: states of a
+data set, of a search or a walk, goals relabelled from transitions, or whatever a curriculum chooses. An entry is a
+`mymyr.rl.Starts` row:
+
+| Field | Value |
+| --- | --- |
+| `states` | `[B, row_words]` 64-bit words: the start state |
+| `task_ids` | `[B]`: its instance |
+| `goal_pos`, `goal_neg` | `[B, words]` 64-bit words: the atoms of the goal that must hold, and those that must not |
+| `length` | `[B]`: the moves of a plan that you know to exist (`None`: 0), reported with the episodes |
+| `valid` | `[B]` bool: the rows that hold a problem (`None`: all) |
+
+`set_starts(starts, mask=None)` replaces entry `b` with row `b` where `valid[b]` and `mask[b]`; the others stay. The
+bank begins as the instances' own problems (entry `b`: instance `b % num_instances`).
+
+```python
+import numpy as np
+from mymyr import rl
+
+data = "tests/data/pddl/blocks"
+blocks = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/probBLOCKS-8-0.pddl"])
+B = 64
+# problems of four moves at most: what a walk of four steps made true, from where it started
+walkers = rl.CpuEnvPool(blocks, num_envs=B, seed=1)
+before = walkers.reset()
+states = before.states.copy()
+for _ in range(4):
+    after = walkers.step()
+goal_pos = after.states[:, : blocks.words] & ~states[:, : blocks.words]
+starts = rl.Starts(states, before.task_ids.copy(), goal_pos, np.zeros_like(goal_pos),
+                   length=np.full(B, 4), valid=goal_pos.any(1))  # a walk that only returned makes no problem
+
+pool = rl.CpuEnvPool(blocks, num_envs=16, seed=0, max_steps=8, goals=True, starts=B)
+pool.set_starts(starts)
+batch = pool.reset()
+assert np.array_equal(batch.start_length, np.where(starts.valid[batch.start_ids], 4, 0))
+batch = pool.step()
+print(batch.final_start_ids, batch.final_start_length)  # of the episodes of this step
+```
+
+- **Draws.** A reset or autoreset draws an entry where it would draw an instance: `sampler` and
+  `set_instance_weights` are over the `B` entries, so a curriculum weighs entries. With `sampler=None` an environment
+  keeps its entry.
+- **Naming entries.** `reset(start_ids=)` and `step(next_start_ids=)` (of a pool also `send` and `step_path`; of a
+  `BatchedEnv` also `step_path`, `rollout` and `capture`) name them; `task_ids=` and `next_task_ids=` are refused.
+- **What an episode reports.** `start_ids` and `start_length` (of a `BatchedEnv` tensors, of a pool batch arrays) are
+  the entry that the episode began from and its length, copied at the reset, and a step reports
+  `final_start_ids` and `final_start_length` of the episode of that step. `task_ids` stay the instances of the rows.
+- **Running episodes keep their states and goals**, whatever `set_starts` writes. A pool's sends made before the call
+  read the old entries, and no environment has to be idle.
+- **Entries that are no problem.** A task id outside the table, or a state or goal with atom slots that its instance
+  does not have, is refused: the host raises `ValueError` and writes nothing; a CUDA device leaves that entry as it was
+  and `check_errors()` reports it. A goal that holds in its start, or that cannot be reached, is not an error: the reset
+  reports `at_goal`, and the search for the goal is yours. Mark such rows invalid to keep them out.
+- **On a CUDA device** `set_starts` runs in stream order and, on the fast path with arrays on the device, waits for
+  nothing. It may be captured, alone or with what makes the starts, and it changes what later replays of a captured
+  rollout begin from. A bank takes `B` rows of the size of the environments' in device memory.
+- **Saving.** `state_dict()` holds the bank; a `snapshot()` holds the entries of its rows, not the bank.
+- **TorchRL.** `PlanningEnv(..., goals=True, starts=B)` has `start_id` and `start_length` in its observation and takes
+  `next_start_id` in a reset TensorDict.
+- **Goals** are masks, so a table whose goals masks cannot express (derived atoms) is refused, as `goals=True` refuses
+  it. `mymyr.rl.jax.Env`, the [Gymnasium environments](#gymnasium) and [`evaluate`](#evaluating-a-policy) take no bank.
+
+The same bank in torch, on the CPU or a CUDA device:
+
+```python needs-torch
+import torch
+from mymyr.rl.torch import BatchedEnv
+
+env = BatchedEnv(blocks, 16, seed=0, max_steps=8, goals=True, starts=B)  # device="cuda" runs the same code
+env.set_starts(starts)  # tensors on the device, or NumPy arrays as here
+env.reset()
+rollout = env.rollout(16)
+assert int(env.start_ids.max()) < B and env.start_length.shape == (16,)
+```
+
 ## Encoding the pool's states
 
 The [relational encoder](encoding.md) reads the arrays of a `CpuEnvPool` batch where they are. A pool created with

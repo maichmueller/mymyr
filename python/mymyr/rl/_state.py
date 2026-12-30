@@ -39,10 +39,11 @@ def layout_of(env: Any, *, goals: bool, actions: str, visited: int,
     """The layout of the states of ``env`` (a native environment or a pool) with the providers' ``inputs``
     (``mymyr.rl._inputs.inputs_layout``): plain values. Rewards, step limits and dead-end options are not in it: they do
     not change what a state means."""
+    starts = getattr(env, "num_starts", 0)  # a bank of starts, where the environments have one
     return {
         "table": env.fingerprint, "words": env.row_words - env.numeric_words, "numeric_words": env.numeric_words,
         "goals": bool(goals), "track_visited": int(visited), "actions": actions, "autoreset": env.autoreset,
-        "costs": env.costs, "obs_inputs": dict(inputs or {}),
+        "costs": env.costs, "obs_inputs": dict(inputs or {}), **({"starts": int(starts)} if starts else {}),
     }
 
 
@@ -139,7 +140,7 @@ def pool_restore(pool: Any, snapshot: Any, env_ids: Any, index: Any, rng: bool) 
 def pool_state_dict(pool: Any) -> dict[str, Any]:
     """``CpuEnvPool.state_dict``."""
     columns = {name: array for name, array in pool._save().items() if name not in DERIVED}
-    return {**columns, "seed": pool.seed, "instance_thresholds": pool._thresholds(),
+    return {**columns, **pool._save_starts(), "seed": pool.seed, "instance_thresholds": pool._thresholds(),
             "layout": {"num_envs": pool.num_envs, **_pool_layout(pool)}}
 
 
