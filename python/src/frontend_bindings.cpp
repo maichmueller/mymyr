@@ -101,6 +101,7 @@ std::shared_ptr<const TaskSource> pddl_source(const PyDomain& d, std::string pro
     s->kind = TaskSource::Kind::Pddl;
     s->domain = d.text ? *d.text : std::string();
     s->domain_path = d.path;
+    s->parsed = d.d;
     s->problem = std::move(problem);
     s->problem_path = std::move(problem_path);
     return s;

@@ -7,6 +7,11 @@
 #include <memory>
 #include <string>
 
+namespace mymyr::frontend
+{
+class Domain;
+}
+
 namespace mymyr::python
 {
 /// Where a normalized task came from, so that a mymyr.Task pickles as its source.
@@ -20,6 +25,7 @@ struct TaskSource
     Kind kind = Kind::Text;
     std::string domain, problem;  // Pddl: the two texts; Text: `domain` holds the task text
     std::string domain_path, problem_path;  // for messages only
+    std::shared_ptr<const frontend::Domain> parsed;  // Pddl: `domain`, parsed (Task.variant instantiates with it)
 };
 
 struct FormalismTask

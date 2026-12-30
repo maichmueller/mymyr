@@ -38,7 +38,7 @@ nanobind_add_module(_core FREE_THREADED NB_STATIC
 target_link_libraries(_core PRIVATE mymyr::core mymyr::encoding mymyr_warnings)
 # mymyr.Domain, when the loki front end is built (MYMYR_FRONTEND, the default).
 if(TARGET mymyr_frontend)
-    target_sources(_core PRIVATE src/frontend_bindings.cpp)
+    target_sources(_core PRIVATE src/frontend_bindings.cpp src/problem_bindings.cpp)
     target_link_libraries(_core PRIVATE mymyr::frontend)
 endif()
 # mymyr.cuda, when the CUDA backend is built (MYMYR_CUDA=ON; mymyr_cuda defines MYMYR_HAS_CUDA publicly).

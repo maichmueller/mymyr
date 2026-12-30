@@ -326,6 +326,44 @@ TaskOptions make_options(std::string_view atoms, std::string_view matching, IntA
     return o;
 }
 
+CorePtr build_core(std::shared_ptr<const formalism::TaskData> data, std::shared_ptr<const TaskSource> source,
+                   const TaskOptions& options)
+{
+    TaskPtr task;
+    {
+        nb::gil_scoped_release release;  // compiling (and the reachability analysis) can take a while
+        task = Task::create(formalism::TaskData(*data), options);
+    }
+    return std::make_shared<PyTaskCore>(std::move(task), std::move(data), std::move(source));
+}
+
+/// Parses "(name a b)" into tokens; ValueError for unbalanced parentheses.
+std::vector<std::string> tokens(std::string_view s)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    int depth = 0;
+    for (char c : s)
+    {
+        depth += c == '(' ? 1 : c == ')' ? -1 : 0;
+        if (depth < 0)
+            break;
+        if (c == '(' || c == ')' || c == ' ' || c == '\t' || c == '\n' || c == ',')
+        {
+            if (!cur.empty())
+                out.push_back(std::move(cur));
+            cur.clear();
+        }
+        else
+            cur.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (depth != 0)
+        throw nb::value_error(("mymyr: unbalanced parentheses in '" + std::string(s) + "'").c_str());
+    if (!cur.empty())
+        out.push_back(std::move(cur));
+    return out;
+}
+
 namespace
 {
 // ------------------------------------------------------------------------------------------------ helpers
@@ -370,17 +408,6 @@ TaskOptions options_of_tuple(nb::handle t)
                         nb::borrow<IntArg>(o[6]));
 }
 
-CorePtr build_core(std::shared_ptr<const formalism::TaskData> data, std::shared_ptr<const TaskSource> source,
-                   const TaskOptions& options)
-{
-    TaskPtr task;
-    {
-        nb::gil_scoped_release release;  // compiling (and the reachability analysis) can take a while
-        task = Task::create(formalism::TaskData(*data), options);
-    }
-    return std::make_shared<PyTaskCore>(std::move(task), std::move(data), std::move(source));
-}
-
 constexpr const char* k_options_doc =
     "Options: atoms ('auto': one slot per relaxed-reachable atom, or the "
     "typed-dense layout where that is no wider, and dense when the analysis passes reachability_budget; 'reachable'; "
@@ -416,33 +443,6 @@ StateArg state_arg(PyTaskCore& core, nb::handle h)
     const u32 NN = a.batch.view.numeric_words;
     a.view = StateView{w, std::min(nw, core.task->words()), NN ? w + nw : nullptr, NN};
     return a;
-}
-
-/// Parses "(name a b)" into tokens; ValueError for unbalanced parentheses.
-std::vector<std::string> tokens(std::string_view s)
-{
-    std::vector<std::string> out;
-    std::string cur;
-    int depth = 0;
-    for (char c : s)
-    {
-        depth += c == '(' ? 1 : c == ')' ? -1 : 0;
-        if (depth < 0)
-            break;
-        if (c == '(' || c == ')' || c == ' ' || c == '\t' || c == '\n' || c == ',')
-        {
-            if (!cur.empty())
-                out.push_back(std::move(cur));
-            cur.clear();
-        }
-        else
-            cur.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-    if (depth != 0)
-        throw nb::value_error(("mymyr: unbalanced parentheses in '" + std::string(s) + "'").c_str());
-    if (!cur.empty())
-        out.push_back(std::move(cur));
-    return out;
 }
 
 u32 object_index(PyTaskCore& core, nb::handle h)
@@ -1994,6 +1994,7 @@ nb::object restore_task(std::string_view kind, std::string a, std::string b, std
         auto dom = frontend::Domain::from_string(a, apath);
         data = dom->instantiate_string(b, bpath, {.collapse_unused_parameters = collapse_unused_parameters});
         source->kind = TaskSource::Kind::Pddl;
+        source->parsed = dom;
         source->domain = std::move(a);
         source->problem = std::move(b);
         source->domain_path = std::move(apath);
@@ -2329,6 +2330,7 @@ void bind_task(nb::module_& m)
                     source->kind = TaskSource::Kind::Pddl;
                     source->domain = dom.text ? *dom.text : std::string();
                     source->domain_path = dom.path;
+                    source->parsed = dom.d;
                     source->problem = read_problem(problem);
                     source->problem_path = problem.string();
                     data = dom.d->instantiate_file(problem, {.collapse_unused_parameters = collapse_unused_parameters});
@@ -2551,6 +2553,9 @@ void bind_task(nb::module_& m)
                    " schemas, " + atom_mode_name(t.core->task->atoms().mode()) + " slots)";
         });
     bind_task_api(task);
+#if defined(MYMYR_HAS_FRONTEND)
+    bind_problems(task);
+#endif
 
     // --- TaskHandle
     nb::class_<PyHandle> handle(m, "TaskHandle", nb::is_weak_referenceable(),

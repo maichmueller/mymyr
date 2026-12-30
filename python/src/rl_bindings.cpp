@@ -1072,6 +1072,7 @@ nb::object table_from_pddl(nb::handle domain, const std::variant<std::filesystem
                     source->kind = TaskSource::Kind::Pddl;
                     source->domain = dom.text ? *dom.text : std::string();
                     source->domain_path = dom.path;
+                    source->parsed = dom.d;
                     source->problem = read_problem(files[i]);
                     source->problem_path = files[i].string();
                     data[i] = dom.d->instantiate_file(files[i], {.collapse_unused_parameters = collapse_unused_parameters});
