@@ -95,6 +95,12 @@ TEST(Problem, SpecOfATask)
     EXPECT_THROW(frontend::remove_objects(*d, p, named), std::invalid_argument);
     EXPECT_THROW(frontend::remove_objects(*d, p, constant), std::invalid_argument);
     EXPECT_EQ(p.objects.size(), 2u);
+
+    // the '-' of a difference is not the one that precedes a type
+    ProblemSpec q = spec();
+    q.metric = "minimize (- (weight c) (weight b))";
+    const std::vector<std::string> first{"c"};
+    EXPECT_THROW(frontend::remove_objects(*d, q, first), std::invalid_argument);
 }
 
 TEST(Problem, NumbersReadBackExactly)
@@ -137,6 +143,28 @@ TEST(Problem, RefusalsNameTheEntry)
               "mymyr: requirements[0] ':adl) (:init': expected a requirement flag such as ':adl'");
     EXPECT_EQ(refusal(*d, with([](ProblemSpec& p) { p.definitions = {"(:init (at b hall))"}; })),
               "mymyr: definitions[0] '(:init (at b hall))': expected '(:predicates ...)' or '(:derived ...)'");
+}
+
+TEST(Problem, GoalLiteralsOfTheProblemsOwnDerivedPredicates)
+{
+    const auto d = frontend::Domain::from_string(k_domain);
+    ProblemSpec p = spec();
+    p.requirements = {":derived-predicates"};
+    p.definitions = {"(:predicates (done ?x - box))", "(:derived (done ?x - box) (at ?x hall))"};
+    p.goal = {{"done", {"b"}}};
+    ProblemSpec formula = p;
+    formula.goal.clear();
+    formula.goal_text = "(and (done b))";
+    EXPECT_EQ(test::tokens(text_of(d->instantiate(p))), test::tokens(text_of(d->instantiate(formula))));
+
+    ProblemSpec wrong = p;
+    wrong.goal = {{"done", {"y"}}};
+    EXPECT_EQ(refusal(*d, wrong),
+              "mymyr: goal[0] '(done y)': object 'y' is of type 'yard', argument 0 of 'done' takes 'box'");
+    wrong = p;
+    wrong.init.push_back({"done", {"b"}});
+    EXPECT_EQ(refusal(*d, wrong),
+              "mymyr: init[3] '(done b)': 'done' is a derived predicate: its atoms follow from the axioms");
 }
 
 TEST(Problem, WronglyTypedGoalAtomOfAProblemText)

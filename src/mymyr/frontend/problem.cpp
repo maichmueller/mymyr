@@ -108,14 +108,14 @@ bool is_list(std::string_view element) { return !element.empty() && element.fron
 bool is_one_list(std::string_view s) { return is_list(s) && element_end(s, 0) == s.size(); }
 
 /// Calls `f` with every word of the list that can name an object: not the head of a list, not a variable and not a
-/// type (after '-').
+/// type (after '-'; a '-' that is the head of a list is the difference of two expressions).
 template<class F>
 void object_words(std::string_view list, const F& f, u32 depth = 0)
 {
     const std::vector<std::string_view> parts = inside(list);
     for (size_t i = 0; i < parts.size() && depth < 1000; ++i)
     {
-        if (parts[i] == "-")
+        if (parts[i] == "-" && i > 0)
             ++i;  // the type
         else if (is_list(parts[i]))
             object_words(parts[i], f, depth + 1);
@@ -143,7 +143,8 @@ std::string indexed(const char* list, size_t i, const std::string& text)
     return std::string(list) + "[" + std::to_string(i) + "] '" + text + "'";
 }
 
-/// What a spec is checked against: the domain's names, and the types of the objects the problem has.
+/// What a spec is checked against: the domain's names, the predicates that the problem declares itself, and the types
+/// of the objects the problem has.
 class Checker
 {
 public:
@@ -189,17 +190,70 @@ public:
         }
     }
 
+    /// The types of each parameter of a predicate or function (none: any object).
+    using Parameters = std::vector<std::vector<u32>>;
+
+    /// The predicates of the problem's own `(:predicates ...)` sections, which are derived predicates. What the front
+    /// end refuses in them is left to it.
+    void add_definitions(const std::vector<std::string>& definitions)
+    {
+        for (const std::string& definition : definitions)
+        {
+            const std::string section = cleaned(definition);
+            if (!is_one_list(section))
+                continue;
+            const std::vector<std::string_view> entries = inside(section);
+            if (entries.empty() || entries.front() != ":predicates")
+                continue;
+            for (size_t i = 1; i < entries.size(); ++i)
+            {
+                if (!is_list(entries[i]))
+                    continue;
+                const std::vector<std::string_view> parts = inside(entries[i]);
+                if (parts.empty())
+                    continue;
+                Parameters params;
+                size_t untyped = 0;  // the first parameter that waits for its type
+                for (size_t k = 1; k < parts.size(); ++k)
+                {
+                    if (parts[k] != "-")
+                    {
+                        params.emplace_back();
+                        continue;
+                    }
+                    if (++k >= parts.size())
+                        break;
+                    std::vector<std::string_view> names{parts[k]};
+                    if (is_list(parts[k]))  // (either t u ...)
+                    {
+                        names = inside(parts[k]);
+                        if (!names.empty())
+                            names.erase(names.begin());
+                    }
+                    std::vector<u32> types;
+                    for (const std::string_view t : names)
+                        if (const auto it = m_types.find(std::string(t)); it != m_types.end())
+                            types.push_back(it->second);
+                    for (; untyped < params.size(); ++untyped)
+                        params[untyped] = types;
+                }
+                m_own.insert_or_assign(std::string(parts.front()), std::move(params));
+            }
+        }
+    }
+
     /// The objects and their types as the arguments of an atom or function, against the parameters.
     void arguments(const std::string& entry, const std::string& head, const std::vector<std::string>& args,
-                   formalism::Range params, u32 arity) const
+                   const Parameters& params) const
     {
+        const size_t arity = params.size();
         if (args.size() != arity)
             fail(entry, "'" + lower(head) + "' takes " + std::to_string(arity) + " argument" + (arity == 1 ? "" : "s") +
                             ", got " + std::to_string(args.size()));
-        for (u32 i = 0; i < arity; ++i)
+        for (size_t i = 0; i < arity; ++i)
         {
             const std::vector<u32>& have = object(entry, args[i]);
-            const auto want = TaskData::slice(D.type_ids, D.params[params.begin + i].types);
+            const std::vector<u32>& want = params[i];
             if (!compatible(have, want))
                 fail(entry, "object '" + args[i] + "' is of type " + type_names(have) + ", argument " + std::to_string(i) +
                                 " of '" + lower(head) + "' takes " + type_names(want));
@@ -217,13 +271,24 @@ public:
     /// Whether the domain has the predicate of `=`, which it has with the requirement :equality (or :adl).
     [[nodiscard]] bool has_equality() const { return m_predicates.contains("="); }
 
-    /// The declared predicate of a literal.
-    const formalism::Predicate& predicate(const std::string& entry, const std::string& name) const
+    struct Predicate
+    {
+        bool derived;
+        Parameters params;
+    };
+
+    /// The predicate of a literal, declared by the domain or by the problem itself.
+    [[nodiscard]] Predicate predicate(const std::string& entry, const std::string& name) const
     {
         const std::string n = lower(name);
         const auto it = m_predicates.find(n);
         if (it != m_predicates.end() && m_domain.declares_predicate(n))
-            return D.predicates[it->second];
+        {
+            const formalism::Predicate& p = D.predicates[it->second];
+            return {p.kind == PredKind::Derived, parameters(p.params, p.arity)};
+        }
+        if (const auto own = m_own.find(n); own != m_own.end())
+            return {true, own->second};
         if (m_types.contains(n))
             fail(entry, "'" + name + "' is a type, not a predicate: give the types of objects with the objects");
         fail(entry, "there is no predicate '" + name + "'");
@@ -237,15 +302,20 @@ public:
         return D.functions[it->second];
     }
 
-private:
-    static bool among(u32 t, std::span<const TypeId> types)
+    /// The parameter types of a predicate or function of the domain.
+    [[nodiscard]] Parameters parameters(formalism::Range params, u32 arity) const
     {
-        return std::ranges::any_of(types, [t](TypeId x) { return x.v == t; });
+        Parameters out(arity);
+        for (u32 i = 0; i < arity; ++i)
+            for (const TypeId t : TaskData::slice(D.type_ids, D.params[params.begin + i].types))
+                out[i].push_back(t.v);
+        return out;
     }
 
-    bool compatible(const std::vector<u32>& have, std::span<const TypeId> want) const
+private:
+    bool compatible(const std::vector<u32>& have, const std::vector<u32>& want) const
     {
-        if (want.empty() || std::ranges::any_of(want, [&](TypeId t) { return D.str(D.types[t.v].name) == "object"; }))
+        if (want.empty() || std::ranges::any_of(want, [&](u32 t) { return D.str(D.types[t].name) == "object"; }))
             return true;
         std::vector<u32> todo = have;
         std::vector<bool> seen(D.types.size(), false);
@@ -253,7 +323,7 @@ private:
         {
             const u32 t = todo.back();
             todo.pop_back();
-            if (among(t, want))
+            if (std::ranges::find(want, t) != want.end())
                 return true;
             if (seen[t])
                 continue;
@@ -264,25 +334,18 @@ private:
         return false;
     }
 
-    template<class Types>
-    std::string type_names(const Types& types) const
+    std::string type_names(const std::vector<u32>& types) const
     {
         std::string s;
-        for (const auto t : types)
-        {
-            u32 id;
-            if constexpr (requires { t.v; })
-                id = t.v;
-            else
-                id = t;
-            s += (s.empty() ? "'" : " or '") + std::string(D.str(D.types[id].name)) + "'";
-        }
+        for (const u32 t : types)
+            s += (s.empty() ? "'" : " or '") + std::string(D.str(D.types[t].name)) + "'";
         return s.empty() ? "'object'" : s;
     }
 
     const Domain& m_domain;
     const TaskData& D;
     std::map<std::string, u32> m_types, m_predicates, m_functions;
+    std::map<std::string, Parameters> m_own;  // the predicates the problem declares
     std::map<std::string, std::vector<u32>> m_objects;  // constants and the problem's objects, with their types
     std::set<std::string, std::less<>> m_constants;
 };
@@ -327,6 +390,7 @@ std::string problem_text(const Domain& domain, const ProblemSpec& spec)
     if (!is_name(spec.name))
         fail("name '" + spec.name + "'", std::string(k_not_a_name));
     check.add_objects(spec.objects);
+    check.add_definitions(spec.definitions);
 
     std::vector<std::string> requirements;
     const bool typed = std::ranges::any_of(spec.objects, [](const ProblemSpec::Object& o) {
@@ -344,10 +408,10 @@ std::string problem_text(const Domain& domain, const ProblemSpec& spec)
             fail(entry, "the initial state has no negative literals: leave the atom out");
         if (l.predicate == "=")
             fail(entry, "equality is not an initial atom; the values of numeric fluents are given as values");
-        const formalism::Predicate& p = check.predicate(entry, l.predicate);
-        if (p.kind == PredKind::Derived)
+        const auto p = check.predicate(entry, l.predicate);
+        if (p.derived)
             fail(entry, "'" + l.predicate + "' is a derived predicate: its atoms follow from the axioms");
-        check.arguments(entry, l.predicate, l.objects, p.params, p.arity);
+        check.arguments(entry, l.predicate, l.objects, p.params);
         init += "\n    " + lower(literal_text(l));
     }
 
@@ -357,7 +421,7 @@ std::string problem_text(const Domain& domain, const ProblemSpec& spec)
         const std::string term = atom_text(v.function, v.objects);
         const std::string entry = "values['" + term + "']";
         const formalism::Function& f = check.function(entry, v.function);
-        check.arguments(entry, v.function, v.objects, f.params, f.arity);
+        check.arguments(entry, v.function, v.objects, check.parameters(f.params, f.arity));
         if (!std::isfinite(v.value))
             fail(entry, "the value is not finite");
         if (!valued.insert(lower(term)).second)
@@ -394,8 +458,7 @@ std::string problem_text(const Domain& domain, const ProblemSpec& spec)
             }
             else
             {
-                const formalism::Predicate& p = check.predicate(entry, l.predicate);
-                check.arguments(entry, l.predicate, l.objects, p.params, p.arity);
+                check.arguments(entry, l.predicate, l.objects, check.predicate(entry, l.predicate).params);
             }
             if (!l.positive)
                 add_flag(requirements, ":negative-preconditions");

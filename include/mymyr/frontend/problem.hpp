@@ -54,7 +54,7 @@ struct ProblemSpec
     /// Requirement flags beyond those of the domain and the ones the values above need, e.g. ":adl".
     std::vector<std::string> requirements;
     /// Sections of the problem that declare and define its own derived predicates, each as it is: `(:predicates ...)`
-    /// and `(:derived ...)`.
+    /// and `(:derived ...)`. `goal` may name these predicates as well as the domain's.
     std::vector<std::string> definitions;
 };
 
