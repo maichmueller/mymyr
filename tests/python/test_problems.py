@@ -617,7 +617,7 @@ def test_one_domain_from_several_threads(domain):
     assert got == expected
 
 
-def test_an_environment_steps_through_a_table_of_generated_tasks(domain):
+def test_an_environment_steps_through_a_table_of_generated_tasks(domain, tmp_path):
     tasks = [mymyr.Task.from_problem(domain, **base())]
     tasks.append(tasks[0].variant(goal=["(at b hall)"]))
     tasks.append(tasks[0].variant(add_objects={"d": "box", "z": "yard"},
@@ -631,3 +631,8 @@ def test_an_environment_steps_through_a_table_of_generated_tasks(domain):
         batch = pool.step()
         states = rl.decode(table, batch.states, batch.task_ids)
         assert [str(s.task.fingerprint) for s in states] == [str(tasks[i].fingerprint) for i in batch.task_ids]
+    # the tasks of a table read from files have variants too
+    (tmp_path / "domain.pddl").write_text(DOMAIN)
+    (tmp_path / "p.pddl").write_text(PROBLEM)
+    loaded = rl.TaskTable.from_pddl(tmp_path / "domain.pddl", [tmp_path / "p.pddl"]).tasks[0]
+    assert_equal_tasks(loaded.variant(), mymyr.Task.from_pddl(domain, tmp_path / "p.pddl"))
