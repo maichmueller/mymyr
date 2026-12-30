@@ -15,10 +15,7 @@
 
 namespace mymyr::formalism
 {
-namespace
-{
-/// The shortest decimal (fixed notation, no exponent) that reads back as exactly v.
-std::string number(f64 v)
+std::string pddl_number(f64 v)
 {
     if (!std::isfinite(v))
         throw std::invalid_argument("mymyr write_pddl: a number is not finite");
@@ -30,6 +27,8 @@ std::string number(f64 v)
     return std::string(buf.data(), r.ptr);
 }
 
+namespace
+{
 std::string requirement(std::string_view r)
 {
     while (!r.empty() && r.front() == ':')
@@ -171,7 +170,7 @@ public:
                 o += "\n    (= (" + std::string(T.str(T.functions[f.func.v].name));
                 for (u32 j = f.objects.begin; j < f.objects.end(); ++j)
                     o += " " + object_name(T.object_ids[j]);
-                o += ") " + number(f.value) + ")";
+                o += ") " + pddl_number(f.value) + ")";
             }
         };
         values(T.static_values);
@@ -179,7 +178,7 @@ public:
         if (T.auxiliary_initial)
             for (const Function& f : T.functions)
                 if (f.kind == FuncKind::Auxiliary)
-                    o += "\n    (= (" + std::string(T.str(f.name)) + ") " + number(*T.auxiliary_initial) + ")";
+                    o += "\n    (= (" + std::string(T.str(f.name)) + ") " + pddl_number(*T.auxiliary_initial) + ")";
         o += "\n  )\n";
         const Vars none;
         std::vector<std::string> goal;
@@ -439,7 +438,7 @@ private:
         const Expr& x = T.exprs[e];
         switch (x.op)
         {
-            case ExprOp::Number: return number(x.value);
+            case ExprOp::Number: return pddl_number(x.value);
             case ExprOp::Function:
             {
                 std::string o = "(" + std::string(T.str(T.functions[x.func.v].name));

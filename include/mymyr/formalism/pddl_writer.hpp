@@ -34,6 +34,10 @@
 
 namespace mymyr::formalism
 {
+/// The number as PDDL text: its shortest decimal form, without an exponent, that reads back as exactly `v`. Throws
+/// std::invalid_argument for a number that is not finite.
+[[nodiscard]] std::string pddl_number(f64 v);
+
 struct PddlFiles
 {
     std::string domain;

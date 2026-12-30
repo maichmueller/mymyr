@@ -54,9 +54,8 @@
 // trajectory constraints, object fluents, timed initial literals, non-deterministic or probabilistic effects, an
 // unknown requirement flag). A file that cannot be opened raises std::filesystem::filesystem_error.
 //
-// Text preprocessing. `from_file` / `instantiate_file` read files like loki does (comments stripped, lower-cased);
-// `from_string` / `instantiate_string` hand the text to loki as it is (loki's grammar has no comments and is
-// case-sensitive).
+// Text preprocessing. Files and strings alike are read with their comments stripped and lower-cased, so names are
+// compared without regard to case.
 
 #include "mymyr/core/types.hpp"
 #include "mymyr/formalism/task_data.hpp"
@@ -72,6 +71,8 @@
 namespace mymyr::frontend
 {
 using TaskPtr = std::shared_ptr<const formalism::TaskData>;
+
+struct ProblemSpec;  // mymyr/frontend/problem.hpp
 
 /// PDDL that mymyr cannot read (see "Errors" above). what() is one line: "<path>:<line>: <message> (in action
 /// <name>)", with the parts that are known.
@@ -129,6 +130,13 @@ public:
     [[nodiscard]] TaskPtr instantiate_file(const std::filesystem::path& problem_path, const InstantiateOptions& options = {}) const;
     [[nodiscard]] TaskPtr instantiate_string(std::string_view text, const std::filesystem::path& path = "",
                                              const InstantiateOptions& options = {}) const;
+    /// Instantiates a problem given by values: instantiate_string(problem_text(*this, spec)). Thread-safe. Throws
+    /// std::invalid_argument for a spec that problem_text refuses, PddlError for what only reading the text shows.
+    [[nodiscard]] TaskPtr instantiate(const ProblemSpec& spec, const InstantiateOptions& options = {}) const;
+
+    /// Whether the domain's PDDL declares a predicate of this (lower-case) name. The type predicates that
+    /// normalization adds are not declared.
+    [[nodiscard]] bool declares_predicate(std::string_view name) const;
 
     /// The normalized domain alone (problem sections empty): types, constants, predicates, functions, schemas,
     /// domain axioms.

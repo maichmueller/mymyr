@@ -13,8 +13,10 @@ namespace mymyr::frontend::detail
 {
 /// The PddlError for an exception `e` thrown while reading `text` (the PDDL of the file `path`, as loki got it).
 /// loki's messages are rewritten to name the construct, and a parse error is explained by the first construct of the
-/// text that mymyr does not support, if there is one.
-[[nodiscard]] PddlError diagnose(const std::exception& e, std::string_view text, const std::string& path);
+/// text that mymyr does not support, if there is one. For a problem, `domain` is its domain's PDDL: loki fails
+/// without a usable message on a goal atom with an argument of a wrong type, and the atom is found in the two texts.
+[[nodiscard]] PddlError diagnose(const std::exception& e, std::string_view text, const std::string& path,
+                                 std::string_view domain = {});
 
 /// Throws PddlError if `text` has a construct that loki parses but drops, so that mymyr would silently ignore it:
 /// a `(:constraints ...)` section. Linear in the text (a substring search).
