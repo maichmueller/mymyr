@@ -1443,7 +1443,8 @@ public:
         rlimp::Imports in(-1, dl::k_stream_default, false);
         StartCopies copies;
         const rl::StartsView v = starts_of(in, copies, starts);
-        const u8* m = in.get<const u8>(mask, "mask", {rlimp::boolt, rlimp::u8t}, {static_cast<i64>(num_starts())}, false);
+        const u8* m =
+            in.get<const u8>(mask, "mask", {rlimp::boolt, rlimp::u8t}, {static_cast<i64>(num_starts())}, false);
         nb::gil_scoped_release release;
         m_pool->set_starts(v, m);
     }
@@ -1474,7 +1475,7 @@ public:
         column("bank_goal_pos", s.goal_pos, rl::DType::U64, {B, W});
         column("bank_goal_neg", s.goal_neg, rl::DType::U64, {B, W});
         column("bank_length", s.length, rl::DType::I32, {B});
-        rl::HostEnv::copy_starts(*bank, s);
+        rl::HostEnv::copy_starts(bank->view(), s);
         return out;
     }
 
@@ -1764,7 +1765,7 @@ public:
     }
 
 private:
-    /// The instances a call's envs name (`task_ids`), or with a bank of starts the entries (`start_ids`); null for None.
+    /// The instances a call's envs name (`task_ids`), or with a bank of starts the entries (`start_ids`); null: None.
     const i32* choices_of(PoolArgs& a, std::vector<i32>& copy, std::shared_ptr<void>& keep, nb::handle task_ids,
                           nb::handle start_ids, const char* task_name, const char* start_name) const
     {
@@ -3138,8 +3139,8 @@ void bind_rl(nb::module_& parent)
             "each a step as step() makes it, and stops after the step that ends its episode or got an inapplicable "
             "action; autoreset happens in that step. With actions=\"label\" step k of row i takes the label "
             "schema[i, k] [n, T], binding[i, k] [n, T, L] instead, and index is not read. reward is the sum of gamma^k "
-            "times the reward of step k, steps the steps made. next_task_ids / next_start_ids [n]: as for step; final: with "
-            "final_states. Of the actions, the arrays that the pool does not read may be None (or those of a "
+            "times the reward of step k, steps the steps made. next_task_ids / next_start_ids [n]: as for step; final: "
+            "with final_states. Of the actions, the arrays that the pool does not read may be None (or those of a "
             "lookahead). PathStep.batch is a PoolBatch of the observations of these envs after their paths, as reset "
             "returns them. inputs: the "
             "rl.HostInputs of the pool's input providers, which takes the batch of every step. An env without a step "

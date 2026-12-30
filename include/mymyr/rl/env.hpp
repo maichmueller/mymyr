@@ -39,9 +39,9 @@
 //      reset(mask) (TorchRL's convention).
 // Starts: with a bank (EnvConfig::starts, rl/starts.hpp) a reset and an autoreset begin from an entry of the bank, its
 // start state and goal, instead of the initial state of an instance. Where the rules above name instances to draw or to
-// give (instance_thresholds, next_task_ids), they name the bank's entries then; a row keeps its entry's number and length
-// (EnvBatch::start_ids, start_length) until its next reset, and the step reports those of the episode (final_start_ids,
-// final_start_length). Each row needs goal masks: every entry has its own goal.
+// give (instance_thresholds, next_task_ids), they name the bank's entries then; a row keeps its entry's number and
+// length (EnvBatch::start_ids, start_length) until its next reset, and the step reports those of the episode
+// (final_start_ids, final_start_length). Each row needs goal masks: every entry has its own goal.
 // Special cases: goals and terminal dead ends are absorbing until reset: no move, reward zero and no step-counter
 // advance; draw counters still advance. Whether the current state is a goal (the start of an absorbing step) is the
 // batch's at_goal flag where it has one: reset, step and refresh keep it (a reset into a goal state, a relabelled goal
@@ -72,6 +72,7 @@
 #include <algorithm>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace mymyr::rl
@@ -160,7 +161,7 @@ struct EnvBatch
     /// sampled or given. null: no counting and no sampling.
     u32* reset_counts = nullptr;
     const u64* sampling_seeds = nullptr;  // [rows] per-row sampling keys (null: EnvConfig::seed)
-    const u32* instance_thresholds = nullptr;  // [instances, or the bank's entries] the distribution (null: the config's)
+    const u32* instance_thresholds = nullptr;  // [instances or bank entries] the distribution (null: the config's)
     /// [rows] whether each row's state is a goal (by its goal masks, else its instance's goal test): written by reset,
     /// step and refresh, read by step instead of testing the state (null: the host env tests it; the device env
     /// requires it). Writing states or goal masks directly needs refresh().
@@ -170,7 +171,10 @@ struct EnvBatch
     // reset and autoreset (required)
     i32* start_ids = nullptr;     // [rows]
     i32* start_length = nullptr;  // [rows]
-    const StartBank* bank = nullptr;  // the host env's bank (null: its own); unused by the device env
+    // the bank that resets and autoresets read in place of the environment's own (entries 0: its own), as
+    // write_starts() filled it: EnvConfig::starts entries of the suite's widths, host memory for the host env and
+    // device memory for the device env
+    BankView bank;
 
     u64* visited = nullptr;       // [rows, visited_capacity]; null with tracking disabled
     i32* visited_count = nullptr;  // [rows]; capacity denotes overflow
@@ -248,6 +252,10 @@ void check_records(const EnvConfig& config, const EnvBatch& b, const StepOutputs
 /// Throws std::invalid_argument when a batch of an environment with a bank of starts lacks goal masks, start_ids or
 /// start_length. Reads no array.
 void check_bank_batch(const EnvBatch& b);
+/// Throws std::invalid_argument when a bank of EnvBatch::bank or write_starts() is not one of the suite under the
+/// configuration: a bank without EnvConfig::starts, another number of entries, other widths or a missing array (the
+/// device env's caches are checked by the device env). A bank of 0 entries passes. Reads no array.
+void check_bank(const TaskSuite& suite, const EnvConfig& config, const BankView& bank);
 /// Throws std::invalid_argument when the arrays of `starts` cannot be written into a bank of `entries` starts of the
 /// suite: another number of rows, too narrow rows or a missing array. Reads no array.
 void check_starts(const TaskSuite& suite, const StartsView& starts, u64 entries);
@@ -284,10 +292,10 @@ public:
 
     /// Resets the rows with mask[i] != 0 (every row if mask is null) to the initial states of their instances
     /// (task_ids, which the caller sets first; with a bank of starts: to the starts start_ids, which the caller sets
-    /// first, with their goals, instances and lengths): steps and the episode's record 0, goal masks (if the batch has them and
-    /// keep_goals is false) the instances' goals, count (if set) the initial states' successor counts (Label: 0/1),
-    /// at_goal (if set) their goal tests (kept goal masks included). Draw counters are kept (set_seed and the caller
-    /// decide when streams restart).
+    /// first, with their goals, instances and lengths): steps and the episode's record 0, goal masks (if the batch has
+    /// them and keep_goals is false) the instances' goals, count (if set) the initial states' successor counts (Label:
+    /// 0/1), at_goal (if set) their goal tests (kept goal masks included). Draw counters are kept (set_seed and the
+    /// caller decide when streams restart).
     /// Reset clears each selected visited table and inserts its initial state. `sample`: the selected rows' task ids
     /// are first drawn from the config's sampler (it needs one and the batch's reset counters). With reset counters
     /// every selected row's counter advances.
@@ -333,8 +341,8 @@ public:
     void step_row(EnvBatch& b, u64 row, const StepOutputs& out, u64 out_row, i32 schema, const i32* binding,
                   i32 next_instance, Scratch& scratch) const;
     /// Resets row `row` into `next`, an instance, or with a bank of starts an entry of it (steps and the episode's
-    /// record 0, goal masks unless keep_goals, the task id; with a bank also start_ids and start_length); returns the new
-    /// state's successor count (Label: 0/1). `dirty`: how many of the row's atom words (and goal mask words) may be
+    /// record 0, goal masks unless keep_goals, the task id; with a bank also start_ids and start_length); returns the
+    /// new state's successor count (Label: 0/1). `dirty`: how many of the row's atom words (and goal mask words) may be
     /// nonzero, the words of the instance it held (the rest is zero padding); the reset writes max(dirty, the new
     /// instance's words).
     u32 reset_row(EnvBatch& b, u64 row, u32 next, bool keep_goals, u32 dirty) const;
@@ -344,25 +352,33 @@ public:
     /// goal_row of a row that reset_row just put into `instance` (or into a start of it): its goal masks' test (with
     /// masks), else the instance's initial_goal.
     [[nodiscard]] bool reset_goal(const EnvBatch& b, u64 row, u32 instance) const;
-    /// The bank of starts that the batch's resets and autoresets begin from (EnvBatch::bank, else the env's own; null:
-    /// none).
-    [[nodiscard]] const StartBank* bank_of(const EnvBatch& b) const noexcept { return b.bank ? b.bank : m_bank.get(); }
+    /// The bank of starts that the batch's resets and autoresets begin from: EnvBatch::bank, else the env's own
+    /// (entries 0: the env has none, EnvConfig::starts is 0).
+    [[nodiscard]] BankView bank_of(const EnvBatch& b) const noexcept
+    {
+        if (!m_bank)
+            return {};
+        return b.bank.entries ? b.bank : std::as_const(*m_bank).view();
+    }
     /// The env's own bank (null: EnvConfig::starts is 0).
     [[nodiscard]] const std::shared_ptr<StartBank>& bank() const noexcept { return m_bank; }
-    /// Writes `starts` into `bank`: entry b becomes starts' row b where starts.valid[b] != 0 and mask[b] != 0 (null:
-    /// everywhere), the other entries stay. Throws std::invalid_argument, and writes nothing, for arrays that do not fit
+    /// Writes `starts` into `bank`, the env's own or a caller's of the same size and widths: entry b becomes starts'
+    /// row b where starts.valid[b] != 0 and mask[b] != 0 (null: everywhere). The other entries keep what `bank` held,
+    /// so a caller that makes a new bank from another one copies that one's arrays into it first. Throws
+    /// std::invalid_argument, and writes nothing, for a bank that does not fit (check_bank), arrays that do not fit
     /// (check_starts) and for a written row whose task id is outside the suite or whose state or goal masks set fluent
     /// slots its instance does not have. Counts the successors of the new states (over `pool` where given).
-    void write_starts(StartBank& bank, const StartsView& starts, const u8* mask = nullptr,
+    void write_starts(const BankOut& bank, const StartsView& starts, const u8* mask = nullptr,
                       ThreadPool* pool = nullptr) const;
     /// write_starts into the env's own bank (throws without one). Running episodes keep their states and goals.
     void set_starts(const StartsView& starts, const u8* mask = nullptr, ThreadPool* pool = nullptr);
     /// The entries of `bank` into `out` (rows: the bank's size; words past the suite's are zero).
-    static void copy_starts(const StartBank& bank, const StartsOut& out);
+    static void copy_starts(const BankView& bank, const StartsOut& out);
 
     /// The distribution of the weights [instances] (with a bank of starts: its entries; doubles, or floats without f64;
-    /// rl::instance_thresholds) into `thresholds` of as many (null: the config's own, EnvConfig::instance_thresholds). Throws std::invalid_argument
-    /// for weights that are negative, not finite or all zero; the distribution is then unchanged.
+    /// rl::instance_thresholds) into `thresholds` of as many (null: the config's own, EnvConfig::instance_thresholds).
+    /// Throws std::invalid_argument for weights that are negative, not finite or all zero; the distribution is then
+    /// unchanged.
     void set_instance_weights(const void* weights, bool f64, u32* thresholds = nullptr);
     /// The distribution that the batch's resets and autoresets draw instances from (null: no sampling).
     [[nodiscard]] const u32* thresholds_of(const EnvBatch& b) const noexcept
@@ -371,19 +387,15 @@ public:
                : m_config.instance_thresholds.empty() ? nullptr
                                                        : m_config.instance_thresholds.data();
     }
-    /// The number of choices of the batch's resets: the entries of its bank of starts, else the suite's instances
-    /// (what the distributions of instance_thresholds range over).
-    [[nodiscard]] u32 choices(const EnvBatch& b) const noexcept
-    {
-        const StartBank* bank = bank_of(b);
-        return bank ? static_cast<u32>(bank->size()) : m_suite->size();
-    }
+    /// The number of choices of the env's resets: the entries of a bank of starts, else the suite's instances (what the
+    /// distributions of instance_thresholds range over).
+    [[nodiscard]] u32 choices() const noexcept { return m_config.starts ? m_config.starts : m_suite->size(); }
     /// Row `row`'s next sampled instance, or start of a bank (the batch needs reset counters and a distribution).
     [[nodiscard]] i32 sample_row(const EnvBatch& b, u64 row) const noexcept
     {
         return rng::instance_draw(b.sampling_seeds ? b.sampling_seeds[row] : m_config.seed,
                                   b.env_ids ? u64{b.env_ids[row]} : b.first_env + row, b.reset_counts[row],
-                                  choices(b), thresholds_of(b));
+                                  choices(), thresholds_of(b));
     }
 
 private:

@@ -280,8 +280,8 @@ __global__ void k_goal_rows(rl::dev::TaskView task, Finish p, u8* goal)
     }
 }
 
-/// Row i := the initial state of instance k, or with a bank of starts its entry k (and, on the fast path, its cache: the
-/// cache words, of rows `stride` apart, and view words), its goal masks unless keep_goals; returns that state's
+/// Row i := the initial state of instance k, or with a bank of starts its entry k (and, on the fast path, its cache:
+/// the cache words, of rows `stride` apart, and view words), its goal masks unless keep_goals; returns that state's
 /// successor count.
 __device__ __forceinline__ u32 reset_row(const Instances& in, u32 k, u64 i, u64* states, u32 words, u32 row_words,
                                          u32* cache_counts, u64 stride, u64* views, u64* goal_pos, u64* goal_neg,

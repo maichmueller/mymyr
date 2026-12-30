@@ -217,10 +217,10 @@ public:
     void clear_visited(const u32* env_ids = nullptr, u64 n = 0);
 
     /// Resets envs `env_ids` [n] (null: every env, n ignored) into instances `task_ids` [n] (with a bank of starts:
-    /// into its entries `task_ids`; null: sampled ones with a distribution, else their current ones) with goal masks `goal_pos` / `goal_neg` [n, goal_words]
-    /// (null: their instances' goals; per-env goals only; bits past the instance's fluent slots must be zero); returns
-    /// their observations. Draw counters are kept.
-    /// Throws if one of them has a step in flight.
+    /// into its entries `task_ids`; null: sampled ones with a distribution, else their current ones) with goal masks
+    /// `goal_pos` / `goal_neg` [n, goal_words] (null: their instances' goals; per-env goals only; bits past the
+    /// instance's fluent slots must be zero); returns their observations. Draw counters are kept. Throws if one of them
+    /// has a step in flight.
     PoolBatch reset(const u32* env_ids, u64 n, const i32* task_ids, const u64* goal_pos = nullptr,
                     const u64* goal_neg = nullptr, u32 goal_words = 0);
     /// Copies the state of every env into `out` (num_envs rows; every array of something the pool has). Throws if one
@@ -235,7 +235,8 @@ public:
     /// restore() of every env from its own row, with the seed of the random streams and, unless `thresholds` is empty
     /// or the pool does not sample, the distribution that resets and later sends draw instances from
     /// (instance_thresholds()). `starts` (null: the bank stays) replaces the whole bank of starts (set_starts).
-    PoolBatch load(const PoolState& from, u64 seed, std::span<const u32> thresholds, const StartsView* starts = nullptr);
+    PoolBatch load(const PoolState& from, u64 seed, std::span<const u32> thresholds,
+                   const StartsView* starts = nullptr);
     /// Enqueues one step of envs `env_ids` [n] (null: every env): `actions` [n] (none: the random policy),
     /// `next_task_ids` [n] (optional: the instances autoresetting envs restart in; null: sampled ones with
     /// a distribution, else their own). Returns the send's ticket.

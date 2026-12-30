@@ -23,8 +23,10 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace mymyr;
@@ -1364,5 +1366,119 @@ TEST(TablePool, ASendBeginsFromTheBankItWasSentWith)
         }
         writer.join();
         EXPECT_EQ(version(pool.step(nullptr, 0, {}, nullptr)), 208);
+    }
+}
+
+TEST(TableEnv, ABankThatTheBatchNamesTakesThePlaceOfTheEnvsOwn)
+{
+    // EnvBatch::bank: resets and autoresets read the caller's bank as an env that holds the same entries reads its own,
+    // and a bank that is not one of the env's size and widths is refused
+    for (const Set& s : sets(TaskOptions::Atoms::Dense))
+    {
+        if (s.name != "blocks")
+            continue;
+        const rl::TaskTable& T = *s.table;
+        const u32 I = T.size(), B = 2 * I + 1, N = 33;
+        std::vector<i32> own_ids(I);
+        for (u32 i = 0; i < I; ++i)
+            own_ids[i] = static_cast<i32>(i);
+        rl::EnvConfig cfg = config();
+        cfg.max_steps = {3};
+        cfg.starts = B;
+        cfg.instance_thresholds = rl::uniform_thresholds(B);
+        rl::HostEnv env(s.table, cfg), holder(s.table, cfg);
+
+        // entry k: the own problem of instance (k + 1) mod I, five moves long
+        rl::EnvConfig plain = config();
+        Envs own(T, own_ids, true);
+        rl::HostEnv(s.table, plain).reset(own.b, nullptr, own.count.data());
+        const u32 W = own.W, RW = own.RW;
+        std::vector<u64> states(u64{B} * RW), pos(u64{B} * W), neg(u64{B} * W);
+        std::vector<i32> ids(B), length(B, 5);
+        for (u32 k = 0; k < B; ++k)
+        {
+            const u32 i = (k + 1) % I;
+            std::copy_n(own.states.data() + u64{i} * RW, RW, states.data() + u64{k} * RW);
+            std::copy_n(own.gpos.data() + u64{i} * W, W, pos.data() + u64{k} * W);
+            std::copy_n(own.gneg.data() + u64{i} * W, W, neg.data() + u64{k} * W);
+            ids[k] = static_cast<i32>(i);
+        }
+        const rl::StartsView starts{states.data(), ids.data(), pos.data(), neg.data(), length.data(), nullptr, B, W};
+        holder.set_starts(starts);
+        rl::StartBank mine = *env.bank();
+        env.write_starts(mine.out(), starts);
+        EXPECT_EQ(mine.task_ids, holder.bank()->task_ids);
+        EXPECT_EQ(mine.counts, holder.bank()->counts);
+        EXPECT_NE(mine.task_ids, env.bank()->task_ids);
+
+        struct Run
+        {
+            Envs e;
+            std::vector<i32> start_ids, start_length, final_ids, final_length;
+            std::vector<u32> resets;
+        };
+        const auto make = [&]
+        {
+            auto r = std::make_unique<Run>(Run{Envs(T, std::vector<i32>(N, 0), true), {}, {}, {}, {}, {}});
+            r->start_ids.assign(N, 0);
+            r->start_length.assign(N, 0);
+            r->final_ids.assign(N, 0);
+            r->final_length.assign(N, 0);
+            r->resets.assign(N, 0);
+            r->e.b.start_ids = r->start_ids.data();
+            r->e.b.start_length = r->start_length.data();
+            r->e.b.reset_counts = r->resets.data();
+            r->e.out.final_start_ids = r->final_ids.data();
+            r->e.out.final_start_length = r->final_length.data();
+            for (u32 k = 0; k < N; ++k)
+                r->start_ids[k] = static_cast<i32>(k % B);
+            return r;
+        };
+        const auto a = make(), b = make();
+        a->e.b.bank = mine.view();
+        env.reset(a->e.b, nullptr, a->e.count.data());
+        holder.reset(b->e.b, nullptr, b->e.count.data());
+        for (u32 k = 0; k < N; ++k)
+            ASSERT_EQ(a->e.task_ids[k], static_cast<i32>((k % B + 1) % I)) << k;
+        for (u32 t = 0; t < 12; ++t)
+        {
+            env.step(a->e.b, a->e.out);
+            holder.step(b->e.b, b->e.out);
+            ASSERT_EQ(a->e.states, b->e.states) << t;
+            ASSERT_EQ(a->e.task_ids, b->e.task_ids) << t;
+            ASSERT_EQ(a->e.gpos, b->e.gpos) << t;
+            ASSERT_EQ(a->e.count, b->e.count) << t;
+            ASSERT_EQ(a->start_ids, b->start_ids) << t;
+            ASSERT_EQ(a->start_length, b->start_length) << t;
+            ASSERT_EQ(a->final_ids, b->final_ids) << t;
+            ASSERT_EQ(a->final_length, b->final_length) << t;
+        }
+
+        // another size (a larger one would be drawn past the thresholds), other widths, a missing array
+        rl::StartBank longer = mine;
+        longer.task_ids.resize(B + 7, 0);
+        longer.states.resize(u64{B + 7} * RW);
+        longer.goal_pos.resize(u64{B + 7} * W);
+        longer.goal_neg.resize(u64{B + 7} * W);
+        longer.length.resize(B + 7);
+        longer.counts.resize(B + 7, 1);
+        longer.hashes.resize(B + 7);
+        rl::BankView wider = mine.view(), short_of = mine.view();
+        wider.words += 1;
+        short_of.counts = nullptr;
+        for (const rl::BankView& bad : {std::as_const(longer).view(), wider, short_of})
+        {
+            a->e.b.bank = bad;
+            EXPECT_THROW(env.reset(a->e.b), std::invalid_argument);
+            EXPECT_THROW(env.step(a->e.b, a->e.out), std::invalid_argument);
+        }
+        EXPECT_THROW(env.write_starts(longer.out(), starts), std::invalid_argument);
+        EXPECT_THROW(env.write_starts(rl::BankOut{}, starts), std::invalid_argument);
+        // and a bank for an env that was made without one
+        rl::HostEnv without(s.table, plain);
+        own.b.bank = mine.view();
+        EXPECT_THROW(without.reset(own.b), std::invalid_argument);
+        EXPECT_THROW(without.step(own.b, own.out), std::invalid_argument);
+        EXPECT_THROW(without.write_starts(mine.out(), starts), std::invalid_argument);
     }
 }

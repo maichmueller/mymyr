@@ -84,8 +84,9 @@ void check_start_ids(const i32* ids, u64 n, u64 entries)
 {
     for (u64 i = 0; i < n; ++i)
         if (ids[i] < 0 || static_cast<u64>(ids[i]) >= entries)
-            throw std::invalid_argument("mymyr: env: start id " + std::to_string(ids[i]) + " of row " + std::to_string(i) +
-                                        " is outside the bank of " + std::to_string(entries) + " starts");
+            throw std::invalid_argument("mymyr: env: start id " + std::to_string(ids[i]) + " of row " +
+                                        std::to_string(i) + " is outside the bank of " + std::to_string(entries) +
+                                        " starts");
 }
 
 StateView view_of(const u64* row, u32 W, u32 nn) { return StateView{row, bits::trimmed_size(row, W), nn ? row + W : nullptr, nn}; }
@@ -148,10 +149,32 @@ void check_env(const TaskSuite& table, const EnvBatch& b, const StepOutputs* out
 void check_bank_batch(const EnvBatch& b)
 {
     if (!b.goals() && b.rows)
-        throw std::invalid_argument("mymyr: env: a bank of starts needs per-env goal masks (goals=True): every start has "
-                                    "its own goal");
+        throw std::invalid_argument("mymyr: env: a bank of starts needs per-env goal masks (goals=True): every start "
+                                    "has its own goal");
     if (b.rows && (!b.start_ids || !b.start_length))
         throw std::invalid_argument("mymyr: env: a bank of starts needs the start_ids and start_length arrays");
+}
+
+void check_bank(const TaskSuite& suite, const EnvConfig& config, const BankView& bank)
+{
+    if (!bank.entries)
+        return;
+    if (!config.starts)
+        throw std::invalid_argument("mymyr: env: a bank of starts for an environment made without one "
+                                    "(EnvConfig::starts is 0)");
+    if (bank.entries != config.starts)
+        throw std::invalid_argument("mymyr: env: a bank of " + std::to_string(bank.entries) +
+                                    " starts for an environment made for " + std::to_string(config.starts) +
+                                    " (EnvConfig::starts)");
+    const u32 words = std::max(suite.words(), 1u), numeric = suite.numeric_words();
+    if (bank.words != words || bank.numeric_words != numeric)
+        throw std::invalid_argument("mymyr: env: a bank with rows of " + std::to_string(bank.words) + " + " +
+                                    std::to_string(bank.numeric_words) + " words; the " + suite.noun() + " takes " +
+                                    std::to_string(words) + " + " + std::to_string(numeric));
+    if (!bank.states || !bank.task_ids || !bank.goal_pos || !bank.goal_neg || !bank.length || !bank.counts ||
+        !bank.hashes)
+        throw std::invalid_argument("mymyr: env: a bank of starts needs its states, task_ids, goal_pos, goal_neg, "
+                                    "length, counts and hashes arrays");
 }
 
 void check_starts(const TaskSuite& suite, const StartsView& s, u64 entries)
@@ -235,8 +258,8 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
         throw std::invalid_argument("mymyr: HostEnv: null task suite");
     if (m_config.starts > static_cast<u32>(std::numeric_limits<i32>::max()))
         throw std::invalid_argument("mymyr: env: a bank of more than 2^31 - 1 starts");
-    if (const usize given = m_config.instance_thresholds.size(), want = m_config.starts ? m_config.starts : m_suite->size();
-        given && given != want)
+    const usize want = m_config.starts ? m_config.starts : m_suite->size();
+    if (const usize given = m_config.instance_thresholds.size(); given && given != want)
         throw std::invalid_argument("mymyr: env: instance thresholds for " + std::to_string(given) + " instances; " +
                                     (m_config.starts ? "the bank has " + std::to_string(want) + " starts"
                                                      : "the " + std::string(m_suite->noun()) + " has " +
@@ -267,7 +290,8 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
     if (!m_config.starts)
         return;
     // the bank begins with the instances' own problems
-    const u32 B = m_config.starts, I = m_suite->size(), W = std::max(m_suite->words(), 1u), NN = m_suite->numeric_words();
+    const u32 B = m_config.starts, I = m_suite->size();
+    const u32 W = std::max(m_suite->words(), 1u), NN = m_suite->numeric_words();
     m_bank = std::make_shared<StartBank>();
     StartBank& bank = *m_bank;
     bank.words = W;
@@ -292,9 +316,12 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
     }
 }
 
-void HostEnv::write_starts(StartBank& bank, const StartsView& s, const u8* mask, ThreadPool* pool) const
+void HostEnv::write_starts(const BankOut& bank, const StartsView& s, const u8* mask, ThreadPool* pool) const
 {
-    check_starts(*m_suite, s, bank.size());
+    if (!m_config.starts || !bank.entries)
+        throw std::invalid_argument("mymyr: env: write_starts needs a bank of starts (starts=)");
+    check_bank(*m_suite, m_config, bank);
+    check_starts(*m_suite, s, bank.entries);
     const u32 W = bank.words, NN = bank.numeric_words, RW = W + NN, SW = s.words + NN;
     const auto written = [&](u64 k) { return (!s.valid || s.valid[k]) && (!mask || mask[k]); };
     // every written row is checked before the first one is written
@@ -326,14 +353,14 @@ void HostEnv::write_starts(StartBank& bank, const StartsView& s, const u8* mask,
             const Task& task = *m_tasks[g];
             const u32 w = m_suite->instance(g).words, nn = task.numeric_words();
             const u64* from = s.states + k * SW;
-            u64* to = bank.states.data() + k * RW;
+            u64* to = bank.states + k * RW;
             std::fill_n(to, RW, u64{0});
             std::copy_n(from, w, to);
             std::copy_n(from + s.words, nn, to + W);
-            std::fill_n(bank.goal_pos.data() + k * W, W, u64{0});
-            std::fill_n(bank.goal_neg.data() + k * W, W, u64{0});
-            std::copy_n(s.goal_pos + k * s.words, w, bank.goal_pos.data() + k * W);
-            std::copy_n(s.goal_neg + k * s.words, w, bank.goal_neg.data() + k * W);
+            std::fill_n(bank.goal_pos + k * W, W, u64{0});
+            std::fill_n(bank.goal_neg + k * W, W, u64{0});
+            std::copy_n(s.goal_pos + k * s.words, w, bank.goal_pos + k * W);
+            std::copy_n(s.goal_neg + k * s.words, w, bank.goal_neg + k * W);
             bank.task_ids[k] = s.task_ids[k];
             bank.length[k] = s.length ? s.length[k] : 0;
             const StateView state{to, bits::trimmed_size(to, w), nn ? to + W : nullptr, nn};
@@ -359,23 +386,23 @@ void HostEnv::set_starts(const StartsView& starts, const u8* mask, ThreadPool* p
 {
     if (!m_bank)
         throw std::invalid_argument("mymyr: env: set_starts needs an environment with a bank of starts (starts=)");
-    write_starts(*m_bank, starts, mask, pool);
+    write_starts(m_bank->out(), starts, mask, pool);
 }
 
-void HostEnv::copy_starts(const StartBank& bank, const StartsOut& out)
+void HostEnv::copy_starts(const BankView& bank, const StartsOut& out)
 {
     const u32 W = bank.words, NN = bank.numeric_words;
-    if (out.rows != bank.size() || out.words < W ||
+    if (out.rows != bank.entries || out.words < W ||
         (out.rows && (!out.states || !out.task_ids || !out.goal_pos || !out.goal_neg || !out.length)))
         throw std::invalid_argument("mymyr: env: copy_starts: arrays that do not fit the bank of " +
-                                    std::to_string(bank.size()) + " starts");
+                                    std::to_string(bank.entries) + " starts");
     for (u64 k = 0; k < out.rows; ++k)
     {
         u64* state = out.states + k * (out.words + NN);
-        std::copy_n(bank.states.data() + k * (W + NN), W, state);
+        std::copy_n(bank.states + k * (W + NN), W, state);
         std::fill(state + W, state + out.words, u64{0});
-        std::copy_n(bank.states.data() + k * (W + NN) + W, NN, state + out.words);
-        for (auto [from, to] : {std::pair{bank.goal_pos.data(), out.goal_pos}, std::pair{bank.goal_neg.data(), out.goal_neg}})
+        std::copy_n(bank.states + k * (W + NN) + W, NN, state + out.words);
+        for (auto [from, to] : {std::pair{bank.goal_pos, out.goal_pos}, std::pair{bank.goal_neg, out.goal_neg}})
         {
             std::copy_n(from + k * W, W, to + k * out.words);
             std::fill_n(to + k * out.words + W, out.words - W, u64{0});
@@ -389,18 +416,19 @@ HostEnv::~HostEnv() = default;
 
 u32 HostEnv::reset_row(EnvBatch& b, u64 i, u32 next, bool keep_goals, u32 dirty) const
 {
-    const StartBank* bank = bank_of(b);
-    const u32 instance = bank ? static_cast<u32>(bank->task_ids[next]) : next;
-    if (bank)
+    const BankView bank = bank_of(b);
+    const bool banked = bank.entries != 0;
+    const u32 instance = banked ? static_cast<u32>(bank.task_ids[next]) : next;
+    if (banked)
     {
-        const u32 W = bank->words, w = m_suite->instance(instance).words;
-        const u64* from = bank->states.data() + u64{next} * (W + bank->numeric_words);
+        const u32 W = bank.words, w = m_suite->instance(instance).words;
+        const u64* from = bank.states + u64{next} * (W + bank.numeric_words);
         u64* row = b.states + i * b.row_words();
         std::copy_n(from, w, row);
         std::fill(row + w, row + std::min(b.words, std::max(w, dirty)), u64{0});
         std::copy_n(from + W, b.numeric_words, row + b.words);
         b.start_ids[i] = static_cast<i32>(next);
-        b.start_length[i] = bank->length[next];
+        b.start_length[i] = bank.length[next];
     }
     else
         m_suite->initial_row(instance, b.states + i * b.row_words(), b.words, b.numeric_words, dirty);
@@ -421,18 +449,19 @@ u32 HostEnv::reset_row(EnvBatch& b, u64 i, u32 next, bool keep_goals, u32 dirty)
         const u32 w = in.words, z = std::min(b.words, std::max(w, dirty));
         u64* gp = b.goal_pos + i * b.words;
         u64* gn = b.goal_neg + i * b.words;
-        std::copy_n(bank ? bank->goal_pos.data() + u64{next} * bank->words : in.goal_pos.data(), w, gp);
+        std::copy_n(banked ? bank.goal_pos + u64{next} * bank.words : in.goal_pos.data(), w, gp);
         std::fill(gp + w, gp + z, u64{0});
-        std::copy_n(bank ? bank->goal_neg.data() + u64{next} * bank->words : in.goal_neg.data(), w, gn);
+        std::copy_n(banked ? bank.goal_neg + u64{next} * bank.words : in.goal_neg.data(), w, gn);
         std::fill(gn + w, gn + z, u64{0});
     }
     if (b.visited_capacity)
     {
         u64* table = b.visited + i * b.visited_capacity;
         visited_clear(table, b.visited_capacity, b.visited_count[i]);
-        visited_insert(table, b.visited_capacity, b.visited_count[i], bank ? bank->hashes[next] : m_init_hash[instance]);
+        visited_insert(table, b.visited_capacity, b.visited_count[i],
+                       banked ? bank.hashes[next] : m_init_hash[instance]);
     }
-    return bank ? bank->counts[next] : m_init_count[instance];
+    return banked ? bank.counts[next] : m_init_count[instance];
 }
 
 void HostEnv::set_instance_weights(const void* weights, bool f64, u32* thresholds)
@@ -471,13 +500,15 @@ void HostEnv::reset(EnvBatch& b, const u8* mask, i32* count, bool keep_goals, bo
         throw std::invalid_argument("mymyr: env: a sampling reset needs a distribution of the instances");
     if (sample && b.rows && !b.reset_counts)
         throw std::invalid_argument("mymyr: env: a sampling reset needs the reset counters");
-    const StartBank* bank = bank_of(b);
-    if (bank)
+    check_bank(*m_suite, m_config, b.bank);
+    const BankView bank = bank_of(b);
+    const bool banked = bank.entries != 0;
+    if (banked)
         check_bank_batch(b);
     // the rows' instances (with a bank: its entries) after the reset, checked (with given goals) before any row changes
     std::vector<i32> drawn, instances;
     EnvBatch after = b;
-    const i32* chosen = bank ? b.start_ids : b.task_ids;
+    const i32* chosen = banked ? b.start_ids : b.task_ids;
     if (sample && chosen)
     {
         drawn.assign(chosen, chosen + b.rows);
@@ -485,15 +516,15 @@ void HostEnv::reset(EnvBatch& b, const u8* mask, i32* count, bool keep_goals, bo
             if (!mask || mask[i])
                 drawn[i] = sample_row(b, i);
         chosen = drawn.data();
-        if (!bank)
+        if (!banked)
             after.task_ids = drawn.data();
     }
-    if (bank)
+    if (banked)
     {
-        check_start_ids(chosen, b.rows, bank->size());
+        check_start_ids(chosen, b.rows, bank.entries);
         instances.resize(b.rows);
         for (u64 i = 0; i < b.rows; ++i)
-            instances[i] = !mask || mask[i] ? bank->task_ids[static_cast<u32>(chosen[i])]
+            instances[i] = !mask || mask[i] ? bank.task_ids[static_cast<u32>(chosen[i])]
                                             : static_cast<i32>(b.instance(i));
         after.task_ids = instances.data();
     }
@@ -504,7 +535,7 @@ void HostEnv::reset(EnvBatch& b, const u8* mask, i32* count, bool keep_goals, bo
     {
         if (mask && !mask[i])
             continue;
-        const u32 next = bank ? static_cast<u32>(chosen[i]) : after.instance(i);
+        const u32 next = banked ? static_cast<u32>(chosen[i]) : after.instance(i);
         const u32 c = reset_row(b, i, next, keep_goals, b.words);  // what the row held: unknown
         if (count)
             count[i] = static_cast<i32>(c);
@@ -590,12 +621,13 @@ void HostEnv::check_step(const EnvBatch& b, const StepOutputs& out, Actions acti
     if (m_config.actions == ActionSpace::Index && !action.given() && b.rows && !b.draws)
         throw std::invalid_argument("mymyr: env: the random policy needs the draw counters");
     check_records(m_config, b, out);
-    if (const StartBank* bank = bank_of(b))
+    check_bank(*m_suite, m_config, b.bank);
+    if (const BankView bank = bank_of(b); bank.entries)
     {
         check_bank_batch(b);
-        check_start_ids(b.start_ids, b.rows, bank->size());
+        check_start_ids(b.start_ids, b.rows, bank.entries);
         if (next_task_ids)
-            check_start_ids(next_task_ids, b.rows, bank->size());
+            check_start_ids(next_task_ids, b.rows, bank.entries);
     }
     else
         m_suite->check_task_ids(next_task_ids, b.rows);
@@ -771,10 +803,10 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
         out.final_steps[o] = t2;
     if (out.final_return)
         out.final_return[o] = total;
-    const StartBank* bank = bank_of(b);
-    if (bank && out.final_start_ids)
+    const bool banked = m_config.starts != 0;
+    if (banked && out.final_start_ids)
         out.final_start_ids[o] = b.start_ids[i];
-    if (bank && out.final_start_length)
+    if (banked && out.final_start_length)
         out.final_start_length[o] = b.start_length[i];
     if (out.cost)
         out.cost[o] = cost;
@@ -806,7 +838,7 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     {
         const u32 next = next_instance >= 0 ? static_cast<u32>(next_instance)
                          : b.reset_counts && thresholds_of(b) ? static_cast<u32>(sample_row(b, i))
-                         : bank                               ? static_cast<u32>(b.start_ids[i])
+                         : banked                             ? static_cast<u32>(b.start_ids[i])
                                                               : inst;
         if (b.reset_counts)
             ++b.reset_counts[i];

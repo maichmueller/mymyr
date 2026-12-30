@@ -217,7 +217,7 @@ struct Finish
     u32 dead_end = 1;           // 1: a non-goal state without successors (and a stuck one) is a dead end; 0: none
     u32 dead_end_terminal = 1;  // a dead end terminates
     Instances in;
-    const i32* next_task_ids = nullptr;  // [rows]: the instance (bank entry) an autoresetting row restarts in (null: own)
+    const i32* next_task_ids = nullptr;  // [rows]: instance (bank entry) an autoresetting row restarts in (null: own)
     Sampling sampling;                   // without a next task id: the row's next sampled instance (with a sampler)
     u32* error = nullptr;                // bit 4 (16): per-env goals outside the instance's fluent slots;
                                          // value 4: a task id outside the table or a start id outside the bank (a next
@@ -309,9 +309,9 @@ struct Reset
 cudaError_t launch_reset(const Reset& p, cudaStream_t s);
 
 /// Writes starts into a device bank (rl::HostEnv::write_starts): entry k where valid[k] and mask[k] (each null: all)
-/// takes its instance, its state's and goals' words (its instance's words; zeros elsewhere), its length (null: 0) and the
-/// state's hash (State::hash). An entry with a task id outside the instances (error value 4) or a state or goal with
-/// slots its instance does not have (value 16) stays as it is.
+/// takes its instance, its state's and goals' words (its instance's words; zeros elsewhere), its length (null: 0) and
+/// the state's hash (State::hash). An entry with a task id outside the instances (error value 4) or a state or goal
+/// with slots its instance does not have (value 16) stays as it is.
 struct WriteStarts
 {
     u64 entries = 0;

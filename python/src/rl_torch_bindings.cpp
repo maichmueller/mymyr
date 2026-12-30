@@ -721,7 +721,7 @@ private:
         if (m_dev)
             return m_dev->copy_starts(out);
 #endif
-        rl::HostEnv::copy_starts(*m_host->bank(), out);
+        rl::HostEnv::copy_starts(m_host->bank()->view(), out);
     }
     /// The batch's entry ids and lengths (None without a bank).
     static void starts_of(Imports& in, rl::EnvBatch& b, nb::handle start_ids, nb::handle start_length)
@@ -1102,9 +1102,10 @@ void bind_rl_torch(nb::module_& parent)
             "starts"_a = nb::none(),
             "sampler (an rl.InstanceSampler over the table's instances, or None) draws the instances of sampling resets "
             "and of the autoresets of steps given reset_counts and no next_task_ids. costs: the steps have costs, the "
-            "task's action costs (step()'s cost, final_cost and episode_cost). starts=B: the environment has a bank of B "
-            "starts (set_starts), each a state with its instance and goal, which begins as the instances' own problems "
-            "(entry k: instance k modulo num_instances). Resets and autoresets then draw entries of the bank, the "
+            "task's action costs (step()'s cost, final_cost and episode_cost). starts=B: the environment has a bank of "
+            "B starts (set_starts), each a state with its instance and goal, which begins as the instances' own "
+            "problems (entry k: instance k modulo num_instances). Resets and autoresets then draw entries of the "
+            "bank, the "
             "sampler and the distributions are over the B entries, and every call that begins episodes takes "
             "start_ids and start_length [N] int32 (the rows' entries and their lengths) and per-env goal masks.")
         .def_prop_ro("actions", [](const PyEnv& e) { return e.config().actions == rl::ActionSpace::Label ? "label" : "index"; },
@@ -1325,8 +1326,8 @@ void bind_rl_torch(nb::module_& parent)
              "next_task_ids, reward, terminated, truncated, count, final_states, schema, binding, invalid, goal, "
              "at_goal, action_schema, action_binding, visited, visited_count, visited_status, revisited, reset_counts, "
              "instance_thresholds, episode_return, episode_cost, episode_over, outcome, final_task_ids, final_steps, "
-             "final_return, cost, final_cost, start_ids, start_length, final_start_ids, final_start_length; 0: None) of "
-             "checked tensors, and those of the rollout inputs' arrays "
+             "final_return, cost, final_cost, start_ids, start_length, final_start_ids, final_start_length; 0: None) "
+             "of checked tensors, and those of the rollout inputs' arrays "
              "(_set_inputs); binding_stride is the input binding width.")
         .def("_set_inputs", &PyEnv::set_inputs, "rows"_a, "words"_a, "row_words"_a, "state_words"_a, "label_width"_a,
              "autoreset"_a, "capacities"_a, "present"_a,

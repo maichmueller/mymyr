@@ -412,7 +412,7 @@ struct CpuEnvPool::Impl
         EnvBatch b = batch;  // with the send's sampling: an env that finishes draws its next instance and counts the reset
         b.reset_counts = j.count_resets ? resets.data() : nullptr;
         b.instance_thresholds = j.sample ? j.thresholds->data() : nullptr;
-        b.bank = j.bank.get();
+        b.bank = j.bank ? j.bank->view() : BankView{};
         for (u64 p = lo; p < hi; ++p)
         {
             const u32 e = j.all ? static_cast<u32>(p) : j.env_ids[p];
@@ -763,7 +763,7 @@ void CpuEnvPool::set_starts(const StartsView& starts, const u8* mask)
         throw std::invalid_argument("mymyr: CpuEnvPool.set_starts needs a pool with a bank of starts (starts=)");
     std::lock_guard serial(I.starts_mu);
     auto next = std::make_shared<StartBank>(*bank());
-    I.env.write_starts(*next, starts, mask);  // without the pool's lock: steps and receives go on
+    I.env.write_starts(next->out(), starts, mask);  // without the pool's lock: steps and receives go on
     std::shared_ptr<const StartBank> held = std::move(next);
     std::lock_guard lock(I.mu);
     I.bank.swap(held);
@@ -823,7 +823,7 @@ PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, cons
     PoolBatch out = I.take_spare();
     size_batch(out, ids.size(), W, I.NN, I.L, I.goals, I.env.config().costs, false, starts != nullptr);
     EnvBatch b = I.batch;  // (the workers read I.batch: the bank goes into a copy)
-    b.bank = starts;
+    b.bank = starts ? starts->view() : BankView{};
     for (u64 p = 0; p < ids.size(); ++p)
     {
         const u32 e = ids[p];
@@ -916,7 +916,7 @@ PoolBatch CpuEnvPool::load(const PoolState& from, u64 seed, std::span<const u32>
             throw std::invalid_argument("mymyr: CpuEnvPool.load_state_dict: a bank of starts for a pool without one");
         serial = std::unique_lock(I.starts_mu);
         auto made = std::make_shared<StartBank>(*bank());
-        I.env.write_starts(*made, *starts);
+        I.env.write_starts(made->out(), *starts);
         held = std::move(made);
     }
     std::lock_guard lock(I.mu);
