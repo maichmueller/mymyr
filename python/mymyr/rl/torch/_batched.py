@@ -94,7 +94,7 @@ class StepResult(NamedTuple):
     action_visited: Any = None  # bool [targets] of obs: the target's successor was visited (track_visited, obs_actions)
     inputs: Any = None  # the input providers' arrays of obs ({input name: arrays}; obs_inputs)
     final_inputs: Any = None  # those of final_obs (final=True; obs_inputs; owned with copy=True)
-    # with a bank of starts (starts=), else None: the entry the episode began from and that entry's length, as it was then
+    # with a bank of starts (starts=), else None: the entry the episode began from and that entry's length then
     final_start_ids: Optional[Tensor] = None  # int32
     final_start_length: Optional[Tensor] = None  # int32
 
@@ -142,21 +142,31 @@ def _task_ids(core: Any, call: str, ids: Any, mask: Optional[Tensor], n: int, de
 
 def _starts_field(call: str, name: str, value: Any, dtype: torch.dtype, shape: tuple, device: torch.device) -> Tensor:
     """The array ``value`` of the field ``name`` of a :class:`mymyr.rl.Starts` as a tensor of ``dtype`` and ``shape`` on
-    ``device``: 64-bit words for int64 (of either signedness), integers for int32, booleans for bool."""
+    ``device``: 64-bit words for int64 (of either signedness), integers for int32, booleans for bool. A ``task_ids``
+    value that int32 cannot hold stays an id that names nothing. A ``length`` of another integer type that may not fit
+    int32 is checked where its values are read, in host memory, and refused where they are not (a device tensor, under
+    torch.compile)."""
     t = as_tensor(value)
-    if t.dtype in _state._SIGNED:
-        t = t.view(_state._SIGNED[t.dtype])
     if dtype == torch.int32:
         kind = "integers"
         fits = not (t.dtype.is_floating_point or t.dtype.is_complex or t.dtype == torch.bool)
     else:
+        if t.dtype in _state._SIGNED:  # the same bits: 64-bit words
+            t = t.view(_state._SIGNED[t.dtype])
         kind = "64-bit words" if dtype == torch.int64 else "booleans"
         fits = t.dtype == dtype
     if not fits or tuple(t.shape) != shape:
         raise ValueError(f"mymyr: {call}: '{name}' must have {kind} and shape {list(shape)}, not {t.dtype} of shape "
                          f"{list(t.shape)}")
-    if dtype == torch.int32 and t.dtype == torch.int64:
-        t = t.clamp(-1, 0x7FFFFFFF)  # an id past int32 stays one that names nothing
+    if dtype == torch.int32 and t.dtype not in (torch.int32, torch.int16, torch.int8, torch.uint16, torch.uint8):
+        signed, t = t.dtype.is_signed, t.to(torch.int64)  # (uint64 past int64 becomes negative)
+        if name == "task_ids":
+            t = t.clamp(-1, 0x7FFFFFFF)
+        elif torch.compiler.is_compiling() or t.device.type != "cpu":
+            raise ValueError(f"mymyr: {call}: '{name}' must be int32 on a device and under torch.compile, where its "
+                             "values are not read: convert it with .to(torch.int32)")
+        elif bool(((t < (-0x80000000 if signed else 0)) | (t > 0x7FFFFFFF)).any()):
+            raise ValueError(f"mymyr: {call}: '{name}' has a value that int32 cannot hold")
     return to_device(call, "starts", t, device, dtype).contiguous()
 
 
@@ -323,12 +333,13 @@ class BatchedEnv:
             if not 1 <= starts <= 0x7FFFFFFF:
                 raise ValueError("mymyr: starts must be the number of entries of the bank, in [1, 2**31 - 1]")
             if not goals:
-                raise ValueError("mymyr: BatchedEnv: a bank of starts needs per-env goals (goals=True): every start has "
-                                 "its own goal")
+                raise ValueError("mymyr: BatchedEnv: a bank of starts needs per-env goals (goals=True): every start "
+                                 "has its own goal")
             if task_ids is not None:
                 raise ValueError("mymyr: BatchedEnv: with a bank of starts, task_ids= is refused: episodes begin from "
                                  "entries of the bank (reset(start_ids=) names them)")
-        given = _instance_sampler(sampler, starts or _num_instances(table), default_uniform=task_ids is None)
+        given = _instance_sampler(sampler, starts or _num_instances(table), default_uniform=task_ids is None,
+                                  starts=starts is not None)
         self.core = _rl_torch.Env(
             table, device=index, ctx=ctx, seed=seed, max_steps=max_steps, step_reward=step_reward,
             goal_reward=goal_reward, dead_end=dead_end, dead_end_reward=dead_end_reward,
@@ -595,8 +606,8 @@ class BatchedEnv:
         a bank of starts its entries ``start_ids``. The other one is refused."""
         if self.num_starts:
             if task_ids is not None:
-                raise ValueError(f"mymyr: {call}: environments with a bank of starts take {start_name}= (entries of the "
-                                 f"bank), not {task_name}=")
+                raise ValueError(f"mymyr: {call}: environments with a bank of starts take {start_name}= (entries of "
+                                 f"the bank), not {task_name}=")
             return start_ids, start_name
         if start_ids is not None:
             raise ValueError(f"mymyr: {call}: {start_name}= is for environments with a bank of starts (starts=)")
@@ -618,11 +629,15 @@ class BatchedEnv:
         return ids if self.multi or self.num_starts else None  # a table of one: every instance is 0
 
     def set_starts(self, starts: Starts, mask: Optional[Tensor] = None) -> None:
-        """Replaces entries of the bank of starts (``starts=``): entry k takes the start state, instance, goal and length
-        of row k of ``starts`` (a :class:`mymyr.rl.Starts` of tensors with ``num_starts`` rows) where
+        """Replaces entries of the bank of starts (``starts=``): entry k takes the start state, instance, goal and
+        length of row k of ``starts`` (a :class:`mymyr.rl.Starts` of tensors with ``num_starts`` rows) where
         ``starts.valid[k]`` and ``mask[k]`` (bool [B]; None: all); the others stay. Later resets and autoresets begin
         their episodes from the new entries; running episodes, whose states and goals are their own, and
         ``start_length`` of them are untouched.
+
+        ``task_ids`` and ``length`` may be of any integer type. A ``length`` that int32 cannot hold raises ValueError; a
+        length of a type that may hold such a value (int64, uint32, uint64) must be in host memory for that check, so a
+        device tensor, and any tensor under torch.compile, is int32 (or narrower).
 
         On a device in stream order on torch's current stream: steps enqueued before read the old entries, steps and
         graph replays after the new ones. On the fast path nothing waits with arrays on the device, and the call may be
@@ -772,8 +787,8 @@ class BatchedEnv:
 
         Returns a :class:`mymyr.rl.PathStep` of tensors: ``reward`` is the sum of ``gamma^k`` times the reward
         of step k, ``steps`` the steps made; ``final=True`` retains the reached states before any autoreset.
-        ``next_task_ids`` / ``next_start_ids`` [N]: as for :meth:`step`. No observation is encoded: :meth:`observation` gives the one after
-        the paths.
+        ``next_task_ids`` / ``next_start_ids`` [N]: as for :meth:`step`. No observation is encoded:
+        :meth:`observation` gives the one after the paths.
 
         It makes T steps of all N environments and keeps a copy of their state for each, so its cost is that of T steps
         and T :meth:`snapshot` copies, whatever the lengths (on the CPU it stops once no path goes on). It waits for
@@ -824,7 +839,8 @@ class BatchedEnv:
         return (
             self.handle, self.states, self._ids(), self.steps, self.episode_return, self.episode_cost,
             self.episode_over, self.draws, self.counts, self.views, self.count, self.at_goal, self.goal_pos,
-            self.goal_neg, action, next_ids, self.first_env, final, [] if self._inputs is None else self._inputs.tensors(), schema, binding,
+            self.goal_neg, action, next_ids, self.first_env, final,
+            [] if self._inputs is None else self._inputs.tensors(), schema, binding,
             self.visited, self.visited_count, self.visited_status, revisited, self._counters(), self._distribution(),
             self.start_ids, self.start_length,
         )  # fmt: skip
@@ -899,7 +915,8 @@ class BatchedEnv:
         checked."""
         if self._thresholds is None:
             raise ValueError("mymyr: set_instance_weights needs environments that sample their instances (a sampler)")
-        weights = _device_weights("BatchedEnv.set_instance_weights", weights, self._thresholds.shape[0], self.device)
+        weights = _device_weights("BatchedEnv.set_instance_weights", weights, self._thresholds.shape[0], self.device,
+                                  starts=self.num_starts > 0)
         _ops.set_instance_weights(self.handle, weights, self._thresholds)
 
     def snapshot(self, out: Optional[EnvSnapshot] = None) -> EnvSnapshot:

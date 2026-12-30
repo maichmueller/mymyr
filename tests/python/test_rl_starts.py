@@ -17,10 +17,43 @@ import mymyr
 from mymyr import rl
 from conftest import cuda_graph, no_host_waits, text_task, walk
 from numeric_levels_task import table as numeric_table
-from test_rl_table import gpu_device, sets  # noqa: F401
+from test_rl_costs import lakes
+from test_rl_table import SETS, gpu_device, sets  # noqa: F401
 
 SEED = 7
-CASES = ["blocks", "logistics", "conditional", "numeric", "suite", "axioms"]
+CASES = ["blocks", "logistics", "conditional", "numeric", "suite", "axioms", "openstacks"]
+
+
+def reach_tasks():
+    """Two instances of different sizes whose actions need a recursive derived predicate; the goals are fluent atoms."""
+    domain = mymyr.Domain.from_string("""(define (domain reach)
+      (:requirements :strips :negative-preconditions :derived-predicates :existential-preconditions)
+      (:predicates (on ?x ?y) (stackable ?x ?y) (clear ?x) (marked ?x) (above ?x ?y))
+      (:derived (above ?x ?y) (on ?x ?y))
+      (:derived (above ?x ?y) (exists (?z) (and (on ?x ?z) (above ?z ?y))))
+      (:action stack :parameters (?x ?y) :precondition (and (stackable ?x ?y) (clear ?y))
+        :effect (and (on ?x ?y) (not (clear ?y))))
+      (:action unstack :parameters (?x ?y) :precondition (on ?x ?y) :effect (and (not (on ?x ?y)) (clear ?y)))
+      (:action mark :parameters (?x ?y) :precondition (and (above ?x ?y) (not (marked ?x))) :effect (marked ?x)))""")
+
+    def task(n):
+        init = [f"(clear b{i})" for i in range(n)]
+        init += [f"(stackable b{i} b{j})" for i in range(n) for j in range(i + 1, n)]
+        return mymyr.Task(domain.instantiate_string(
+            f"(define (problem p{n}) (:domain reach) (:objects {' '.join(f'b{i}' for i in range(n))})"
+            f" (:init {' '.join(init)}) (:goal (and (marked b0) (marked b1))))"), atoms="dense")
+
+    return [task(3), task(9)]
+
+
+def conditional_tasks():
+    """Two instances of miconic with conditional effects; their goals are conjunctions of atoms."""
+    domain, problems = SETS["miconic-simpleadl"]
+    domain = mymyr.Domain.from_file(domain)
+    small, large = problems[0].read_text(), problems[1].read_text()
+    goal = large[large.index("(:goal") :]
+    large = large.replace(goal, "(:goal (and (served p0) (served p1))))")
+    return [mymyr.Task(domain.instantiate_string(text), atoms="dense") for text in (small, large)]
 
 
 class Case(NamedTuple):
@@ -41,11 +74,14 @@ def cases(sets):  # noqa: F811
         elif name == "suite":
             parts = [sets["blocks"][:2], sets["logistics"][:3]]
             made[name] = Case(rl.TaskSuite([rl.TaskTable(p) for p in parts]), [t for p in parts for t in p])
-        elif name == "axioms":  # derived preconditions, a goal over fluent atoms
+        elif name == "axioms":
+            tasks = reach_tasks()
+            made[name] = Case(rl.TaskTable(tasks), tasks)
+        elif name == "openstacks":  # derived preconditions and conditional effects, a goal over fluent atoms
             tasks = [text_task("openstacks-opt08-adl__p03")]
             made[name] = Case(rl.TaskTable(tasks), tasks)
         elif name == "conditional":
-            tasks = [text_task("miconic-simpleadl__s10-2")]
+            tasks = conditional_tasks()
             made[name] = Case(rl.TaskTable(tasks), tasks)
         else:
             tasks = sets[name][:4]
@@ -416,7 +452,8 @@ def banks(case, B):
 
 def torch_env(case, device, N, B, **options):
     rt = pytest.importorskip("mymyr.rl.torch")
-    return rt.BatchedEnv(case.table, N, goals=True, starts=B, seed=SEED, max_steps=3, device=device, **options)
+    options.setdefault("max_steps", 3)
+    return rt.BatchedEnv(case.table, N, goals=True, starts=B, seed=SEED, device=device, **options)
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -609,6 +646,72 @@ def test_rollouts_and_paths_from_a_bank(cases, dev):
         e.check_errors()
 
 
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_costs_beside_the_entries(dev):
+    """Rollouts, captured ones on a device, of environments with costs and a bank against eager host steps."""
+    torch = pytest.importorskip("torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu_device()
+    table = lakes("static")  # steps of different costs
+    case = Case(table, list(table.tasks))
+    N, B, K = 24, 11, 6
+    env, loop = torch_env(case, device, N, B, costs=True), torch_env(case, "cpu", N, B, costs=True)
+    for e in (env, loop):
+        e.reset()
+    named = ((torch.arange(N, dtype=torch.int32) + torch.arange(K, dtype=torch.int32)[:, None]) % B)
+    ids = named.to(device)
+    captured = env.capture(K, next_start_ids=ids, final=True) if dev == "cuda" else None
+    costs = set()
+    for round_ in range(3):
+        starts = make_starts(case, B, seed=4 + round_, valid=False)
+        env.set_starts(tensors(starts, device))
+        loop.set_starts(tensors(starts, "cpu"))
+        rollout = captured.replay() if captured else env.rollout(K, next_start_ids=ids, final=True)
+        for k in range(K):
+            step = loop.step(next_start_ids=named[k], final=True)
+            for name in ("reward", "cost", "final_cost", "final_return", "terminated", "truncated", "final_states",
+                         "final_start_ids", "final_start_length"):
+                np.testing.assert_array_equal(host_array(getattr(rollout, name)[k]), host_array(getattr(step, name)),
+                                              err_msg=f"{name} of step {k}, round {round_}")
+            costs.update(step.cost.tolist())
+        assert_rows(env, loop, (*FIELDS, "episode_cost"), f"after round {round_}")
+    assert len(costs) > 3
+    env.check_errors()
+
+
+@pytest.mark.parametrize("name", ["logistics", "suite"])
+def test_a_large_bank_on_the_device(cases, name):
+    """A bank of more entries than one chunk of the successor counts holds."""
+    dev = gpu_device()
+    torch = pytest.importorskip("torch")
+    case = cases(name)
+    N, B = 1500, 3000
+    some = make_starts(case, 200, seed=1, valid=False)
+
+    def large(seed):
+        pick = np.random.default_rng(seed).integers(len(some.task_ids), size=B)
+        return rl.Starts(*(None if x is None else x[pick] for x in some))
+
+    env, host = torch_env(case, dev, N, B), torch_env(case, "cpu", N, B)
+    for e in (env, host):
+        e.reset()
+    highest = 0
+    for round_ in range(3):
+        starts, mask = large(round_), torch.from_numpy(np.arange(B) % (round_ + 2) != 0)
+        env.set_starts(tensors(starts, dev), mask.to(dev))
+        host.set_starts(tensors(starts, "cpu"), mask)
+        named = (2 * torch.arange(N, dtype=torch.int32) + round_) % B  # entries over the whole bank
+        env.reset(start_ids=named.to(dev))
+        host.reset(start_ids=named)
+        assert_rows(env, host, FIELDS, f"after the reset of round {round_}")
+        for step in range(4):
+            got, want = env.step(final=True), host.step(final=True)
+            assert_rows(got, want, RESULTS, f"of step {step}, round {round_}")
+            assert_rows(env, host, FIELDS, f"after step {step}, round {round_}")
+        highest = max(highest, int(env.start_ids.max()))
+    assert highest >= 2048
+    env.check_errors()
+
+
 def test_a_replay_reads_the_bank_of_its_time(cases):
     dev = gpu_device()
     torch = pytest.importorskip("torch")
@@ -678,26 +781,32 @@ def test_a_bank_under_torch_compile(cases, dev):
     device = torch.device("cpu") if dev == "cpu" else gpu_device()
     case = cases("blocks")
     N, B = 16, 8
-    env, eager = torch_env(case, device, N, B), torch_env(case, device, N, B)
+    env, eager = (torch_env(case, device, N, B, max_steps=1) for _ in range(2))  # every step autoresets
     for e in (env, eager):
         e.reset()
     source = tensors(make_starts(case, B, seed=1, valid=False), device)
 
-    def step(e):
+    def steps(e):
         def call():
+            first = e.step()  # begins from the bank as it was
+            held, lengths = e.states.clone(), e.start_length.clone()
             e.set_starts(source)
-            e.reset()
-            return e.step().final_start_length
+            second = e.step()  # and this one from the new entries
+            return first.final_start_length, held, lengths, second.final_start_length, e.states.clone()
         return call
 
-    compiled = torch.compile(step(env), fullgraph=True, backend="aot_eager")
+    compiled = torch.compile(steps(env), fullgraph=True, backend="aot_eager")
     for k in range(3):
         other = tensors(make_starts(case, B, seed=2 + k, valid=False), device)
         for x, y in zip(source, other):
             if x is not None:
                 x.copy_(y)
-        np.testing.assert_array_equal(host_array(compiled()), host_array(step(eager)()))
+        for got, want in zip(compiled(), steps(eager)()):
+            np.testing.assert_array_equal(host_array(got), host_array(want), err_msg=f"call {k}")
         assert_rows(env, eager, FIELDS, f"after call {k}")
+    wide = source._replace(length=source.length.to(torch.int64))  # values that a trace cannot check
+    with pytest.raises(Exception, match="'length' must be int32"):
+        torch.compile(lambda: env.set_starts(wide), fullgraph=True, backend="aot_eager")()
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
@@ -795,6 +904,58 @@ def test_a_batched_env_refuses_what_does_not_fit_its_bank(cases, dev):
     for call in calls:
         with pytest.raises(ValueError, match="mymyr: .*starts="):
             call()
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_lengths_of_any_integers(cases, dev):
+    """A batched env holds the lengths that the pool holds, and refuses what the pool refuses."""
+    torch = pytest.importorskip("torch")
+    device = torch.device("cpu") if dev == "cpu" else gpu_device()
+    case = cases("blocks")
+    B = 4
+    good = make_starts(case, B, seed=5, valid=False)
+    env = torch_env(case, device, B, B)
+    pool = rl.CpuEnvPool(case.table, B, goals=True, starts=B)
+    every = np.arange(B, dtype=np.int32)
+    for value, dtype in ((-5, np.int64), (-(2**31), np.int64), (2**31 - 1, np.uint32), (7, np.uint64), (-3, np.int16),
+                         (200, np.uint8), (-5, np.int32)):
+        starts = good._replace(length=np.full(B, value, dtype))
+        pool.set_starts(starts)
+        env.set_starts(starts)
+        env.reset(start_ids=every)
+        np.testing.assert_array_equal(host_array(env.start_length), pool.reset(None, start_ids=every).start_length,
+                                      err_msg=f"{value} {dtype.__name__}")
+        assert env.start_length.tolist() == [value] * B
+    for value, dtype in ((2**40, np.int64), (-(2**31) - 1, np.int64), (2**31, np.uint32), (2**64 - 1, np.uint64)):
+        starts = good._replace(length=np.full(B, value, dtype))
+        with pytest.raises(ValueError, match="^mymyr: 'length' has a value that int32 cannot hold$"):
+            pool.set_starts(starts)
+        with pytest.raises(ValueError, match="^mymyr: BatchedEnv.set_starts: 'length' has a value that int32 cannot"):
+            env.set_starts(starts)
+        np.testing.assert_array_equal(host_array(env.state_dict()["bank_length"]), [-5] * B)
+    if dev == "cuda":  # a device tensor's values are not read
+        on_device = tensors(good, device)
+        with pytest.raises(ValueError, match="^mymyr: BatchedEnv.set_starts: 'length' must be int32"):
+            env.set_starts(on_device._replace(length=on_device.length.to(torch.int64)))
+    env.check_errors()
+
+
+@pytest.mark.parametrize("framework", ["numpy", "torch"])
+def test_a_sampler_or_weights_over_the_instances_are_refused_with_the_entries_named(cases, framework):
+    case = cases("blocks")
+    I, B = len(case.tasks), 9
+    if framework == "torch":
+        rt = pytest.importorskip("mymyr.rl.torch")
+        make = lambda **options: rt.BatchedEnv(case.table, 4, goals=True, starts=B, device="cpu", **options)
+    else:
+        make = lambda **options: rl.CpuEnvPool(case.table, 4, goals=True, starts=B, **options)
+    start = "^mymyr: with a bank of starts the "
+    sampler = f"sampler is over its {B} entries, not the table's instances: "
+    with pytest.raises(ValueError, match=start + sampler + rf"it must be an InstanceSampler\({B}\), not one over {I}$"):
+        make(sampler=rl.InstanceSampler(I))
+    weights = f"instance weights are over its {B} entries: one value per entry, "
+    with pytest.raises(ValueError, match=start + weights + rf"shape \[{B}\], not \[{I}\]$"):
+        make().set_instance_weights(np.ones(I))
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])

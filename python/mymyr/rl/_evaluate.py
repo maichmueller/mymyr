@@ -176,8 +176,8 @@ class Pairs:
 
         self.start = time.perf_counter()
         if "starts" in options:
-            raise ValueError("mymyr: evaluate: starts= is not taken: evaluate runs every instance from its initial state "
-                             "with its own goal; evaluate other problems as instances of a table")
+            raise ValueError("mymyr: evaluate: starts= is not taken: evaluate runs every instance from its initial "
+                             "state with its own goal; evaluate other problems as instances of a table")
         for name in _RESERVED:
             if name in options:
                 raise ValueError(f"mymyr: evaluate: {name} is chosen by evaluate and cannot be given")

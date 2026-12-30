@@ -108,7 +108,7 @@ def _host_table(*arguments: Any) -> np.ndarray:
     return table
 
 
-def _host_weights(call: Optional[str], weights: Any, num_instances: int) -> np.ndarray:
+def _host_weights(call: Optional[str], weights: Any, num_instances: int, starts: bool = False) -> np.ndarray:
     """Instance weights for the native code on the host: a contiguous float32 or float64 array [num_instances], other
     real dtypes as float64. ``call`` reads the arrays of a device, too, and announces the wait (None: a TypeError)."""
     torch = sys.modules.get("torch")
@@ -119,17 +119,17 @@ def _host_weights(call: Optional[str], weights: Any, num_instances: int) -> np.n
         if np.iscomplexobj(values):
             raise TypeError(f"mymyr: instance weights must be real numbers, not {values.dtype}")
         values = values.astype(np.float64)
-    _check_weights(values.shape, num_instances)
+    _check_weights(values.shape, num_instances, starts)
     return np.ascontiguousarray(values)
 
 
-def _device_weights(call: str, weights: Any, num_instances: int, device: Any) -> Any:
+def _device_weights(call: str, weights: Any, num_instances: int, device: Any, starts: bool = False) -> Any:
     """Instance weights as :func:`_host_weights`, as a tensor on ``device``."""
     torch = _torch()
     if not isinstance(weights, torch.Tensor):
-        weights = _host_weights(call, weights, num_instances)
+        weights = _host_weights(call, weights, num_instances, starts)
     weights = _real(to_device(call, "weights", weights, device).detach())
-    _check_weights(tuple(weights.shape), num_instances)
+    _check_weights(tuple(weights.shape), num_instances, starts)
     return weights.contiguous()
 
 
@@ -153,8 +153,12 @@ def _real_jax(weights: Any, num_instances: int) -> Any:
     return weights if wide else weights.astype(jax.dtypes.canonicalize_dtype(jnp.float64))
 
 
-def _check_weights(shape: tuple, num_instances: int) -> None:
+def _check_weights(shape: tuple, num_instances: int, starts: bool = False) -> None:
+    """``starts``: the weights are those of the ``num_instances`` entries of a bank of starts."""
     if tuple(shape) != (num_instances,):
+        if starts:
+            raise ValueError(f"mymyr: with a bank of starts the instance weights are over its {num_instances} entries: "
+                             f"one value per entry, shape [{num_instances}], not {list(shape)}")
         raise ValueError(f"mymyr: instance weights need one value per instance, shape [{num_instances}], not "
                          f"{list(shape)}")
 
@@ -269,7 +273,9 @@ def _num_instances(table: Any) -> int:
     return len(table) if isinstance(table, (_rl.TaskTable, _rl.TaskSuite)) else 1
 
 
-def _instance_sampler(value: Any, num_instances: int, default_uniform: bool = True) -> Optional[InstanceSampler]:
+def _instance_sampler(value: Any, num_instances: int, default_uniform: bool = True,
+                      starts: bool = False) -> Optional[InstanceSampler]:
+    """The environments' sampler (None: none) of ``num_instances`` instances, or with ``starts`` entries of a bank."""
     if isinstance(value, str):
         if value not in ("auto", "uniform"):
             raise ValueError("mymyr: sampler must be 'auto', 'uniform', an InstanceSampler or None")
@@ -278,6 +284,10 @@ def _instance_sampler(value: Any, num_instances: int, default_uniform: bool = Tr
         if not isinstance(value, InstanceSampler):
             raise TypeError("mymyr: sampler must be 'auto', 'uniform', an InstanceSampler or None")
         if value.num_instances != num_instances:
+            if starts:
+                raise ValueError(f"mymyr: with a bank of starts the sampler is over its {num_instances} entries, not "
+                                 f"the table's instances: it must be an InstanceSampler({num_instances}), not one over "
+                                 f"{value.num_instances}")
             raise ValueError("mymyr: sampler instance count does not match the environment's table or suite")
         value = value._frozen("an environment with another's sampler")
     return None if num_instances == 1 else value

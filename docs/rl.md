@@ -1481,7 +1481,9 @@ data set, of a search or a walk, goals relabelled from transitions, or whatever 
 | `valid` | `[B]` bool: the rows that hold a problem (`None`: all) |
 
 `set_starts(starts, mask=None)` replaces entry `b` with row `b` where `valid[b]` and `mask[b]`; the others stay. The
-bank begins as the instances' own problems (entry `b`: instance `b % num_instances`).
+bank begins as the instances' own problems (entry `b`: instance `b % num_instances`). `task_ids` and `length` are
+integers of any width, and a length that int32 cannot hold is refused; a `BatchedEnv` does not read the values of a
+device tensor or of a tensor under `torch.compile`, whose `length` must be int32 or narrower.
 
 ```python
 import numpy as np

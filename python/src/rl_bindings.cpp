@@ -1346,9 +1346,10 @@ ArrayOut table_array(std::shared_ptr<const std::vector<u32>> table)
 
 /// The pool's instance sampling from a `sampler` argument ("auto" / "uniform": uniform, None: none, or an
 /// mymyr.rl.InstanceSampler), and the InstanceSampler object (None without sampling or over one instance).
-std::pair<std::vector<u32>, nb::object> pool_sampling(nb::handle sampler, u32 instances)
+std::pair<std::vector<u32>, nb::object> pool_sampling(nb::handle sampler, u32 instances, bool starts)
 {
-    nb::object s = nb::module_::import_("mymyr.rl._sampling").attr("_instance_sampler")(sampler, instances, true);
+    nb::object s =
+        nb::module_::import_("mymyr.rl._sampling").attr("_instance_sampler")(sampler, instances, true, starts);
     return {thresholds_of(s), std::move(s)};
 }
 
@@ -1429,7 +1430,7 @@ public:
     {
         const auto w = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(
             nb::module_::import_("mymyr.rl._sampling")
-                .attr("_host_weights")("CpuEnvPool.set_instance_weights", weights, num_choices()));
+                .attr("_host_weights")("CpuEnvPool.set_instance_weights", weights, num_choices(), num_starts() != 0));
         const bool f64 = w.dtype() == nb::dtype<double>();
         nb::gil_scoped_release release;
         m_pool->set_instance_weights(w.data(), f64);
@@ -2932,7 +2933,8 @@ void bind_rl(nb::module_& parent)
                 o.first_env = first_env;
                 const Framework fw = framework.is_none() ? Framework::Numpy : parse_framework(framework, nb::none());
                 c.starts = opt_int_arg<u32>(starts, "starts", 1, u32{0x7fffffff}).value_or(0);
-                auto [thresholds, sampler_obj] = pool_sampling(sampler, c.starts ? c.starts : ref.suite->size());
+                auto [thresholds, sampler_obj] =
+                    pool_sampling(sampler, c.starts ? c.starts : ref.suite->size(), c.starts != 0);
                 c.instance_thresholds = std::move(thresholds);
                 new (self) PyCpuPool(std::move(ref), c, num_envs, o, fw, std::move(sampler_obj));
             },

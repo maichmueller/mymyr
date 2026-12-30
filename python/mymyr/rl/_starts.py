@@ -11,10 +11,10 @@ class Starts(NamedTuple):
     torch tensors for a ``BatchedEnv``), each with B rows.
 
     A goal is a pair of word masks over the instance's atom slots, the atoms that must hold and those that must not, as
-    the per-env goals of ``goals=True``. An entry may be any solvable problem of its instance's slots: from a data set, a
-    search, a state space or a walk from the initial state. ``set_starts`` replaces the entries where ``valid`` (and its
-    mask) says so and leaves the others as they are, so a row that holds no problem (a solved start, an empty goal) is
-    marked invalid and needs no special care.
+    the per-env goals of ``goals=True``. An entry may be any solvable problem of its instance's slots: from a data set,
+    a search, a state space or a walk from the initial state. ``set_starts`` replaces the entries where ``valid`` (and
+    its mask) says so and leaves the others as they are, so a row that holds no problem (a solved start, an empty goal)
+    is marked invalid and needs no special care.
     """
 
     states: Any  #: [B, row_words] 64-bit words: the start states
