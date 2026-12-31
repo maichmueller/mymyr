@@ -425,8 +425,9 @@ def test_jax_scan_with_command_buffers_equals_without(name, path, tmp_path):
     for mode, a in runs.items():
         assert bool(a["gpu_fast"]) == (path == "auto"), mode
     keys = sorted(k[4:] for k in runs["off"] if k.startswith("cpu_") and k != "cpu_fast")
-    # the final state's leaves (one per field; no input providers, so ``inputs`` has none), then two scans of 18
-    assert len(keys) == len(rj.EnvState._fields) - 1 + 2 * 18
+    # the final state's leaves (one per field; without input providers and a bank of starts ``inputs``, ``start_ids`` and
+    # ``start_length`` have none), then two scans of 18
+    assert len(keys) == len(rj.EnvState._fields) - 3 + 2 * 18
     cache = [f"{rj.EnvState._fields.index(name):02d}" for name in ("counts", "views")]  # ([N, 0] on the CPU)
     for mode, a in runs.items():
         for k in keys:
