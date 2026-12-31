@@ -328,6 +328,7 @@ def without_jit():
     search = rj.BatchSearch(table, "gbfs", searches=8 // SHARDS, max_states=100)
     look = rj.IwLookahead(table, searches=N // SHARDS, max_nodes=40)
     walker = rj.RandomWalks(table, max_prefix=4, max_length=4)
+    tree = rj.TreeSearch(table, searches=8 // SHARDS, simulations=4)
     ids = jnp.arange(8, dtype=jnp.int32) % 2
     calls = (
         ("Env.step", lambda s: env.step(1, s)[0], state),
@@ -336,6 +337,7 @@ def without_jit():
         ("Env.rollout", lambda s: env.rollout(0, s, 3)[0], state),
         ("Env.load_state_dict", lambda s: env.load_state_dict(env.state_dict(s)), state),
         ("BatchSearch.init", lambda i: search.result(search.run(search.init(i), value, max_steps=3)).status, ids),
+        ("TreeSearch.init", lambda i: tree.result(tree.run(tree.init(i), network, max_steps=5)).status, ids),
         ("IwLookahead", lambda o: look(o.states, o.task_ids).count, obs),
         ("RandomWalks", lambda i: walker(3, i, prefix=3, length=2).states, ids),
         ("mymyr_expand_flat", lambda o: rj.expand_flat(table, o.states, o.task_ids, capacity=64).succ, obs),
@@ -705,6 +707,49 @@ def lookahead():
 
     want = jax.jit(run(whole))(obs.states, obs.task_ids)
     assert_equal(on_shards(run(part), (obs.states, obs.task_ids)), want, "IwLookahead")
+
+
+def network(batch):
+    """A logit per successor row and a value per state, from the state and the row."""
+    logits = (jnp.arange(batch.actions.schema.shape[0]) - batch.actions.offsets[batch.actions.parent]) % 5
+    return logits.astype(jnp.float32) / 4, (batch.states.sum(1, dtype=jnp.uint32) % 64).astype(jnp.float32) / 64
+
+
+@case
+def tree_search():
+    table = table_of_blocks()
+    ids = jnp.arange(8, dtype=jnp.int32) % 2
+    env_ids = jnp.arange(8, dtype=jnp.uint32) * 3 + 1
+    draws = jnp.arange(8, dtype=jnp.uint32) + 2
+    options = dict(simulations=12, max_edges=256, successors=256, result_rows=128)
+    whole = rj.TreeSearch(table, searches=8, **options)
+    part = rj.TreeSearch(table, searches=8 // SHARDS, **options)
+    fields = ("action", "schema", "binding", "value", "raw_value", "simulations", "status", "goal_node", "truncated")
+
+    def run(search, max_steps):
+        def call(i, e, d):
+            state = search.init(i, seed=jax.random.key(4), env_ids=e, draws=d)
+            result = search.result(search.run(state, network, max_steps=max_steps))
+            paths = result.paths(4)
+            own = tuple(getattr(result, name) for name in fields) + (paths.schema, paths.length)
+            return own, (result.offsets, result.policy, result.visits, result.q)
+
+        return call
+
+    rows = (ids, env_ids, draws)
+    for max_steps in (13, None):  # a scan and a while loop
+        searches, edges = jax.jit(run(whole, max_steps))(*rows)
+        got_searches, got_edges = on_shards(run(part, max_steps), rows)
+        assert_equal(got_searches, searches, "TreeSearch")
+        offsets, *per_edge = (np.asarray(x) for x in edges)
+        local, *found = (np.asarray(x).reshape(SHARDS, -1) for x in got_edges)
+        each = 8 // SHARDS
+        for k in range(SHARDS):
+            begin, end = offsets[k * each], offsets[(k + 1) * each]
+            assert_equal(local[k], offsets[k * each:(k + 1) * each + 1] - begin, "offsets")
+            for want, got in zip(per_edge, found):
+                assert_equal(got[k][:end - begin], want[begin:end], "the rows of TreeSearch")
+                assert not got[k][end - begin:].any()
 
 
 # ------------------------------------------------------------------------------------------------ statistics

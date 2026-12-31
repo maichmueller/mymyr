@@ -18,6 +18,13 @@
 //                              observation's device_sizes: not zero halts); results arrays, in place
 //   mymyr_search_paths         operands the arrays of the searches, node int32 [n]; results schema [n, T], binding
 //                              [n, T, L], index [n, T], length [n], replaced [n, T]
+// Tree searches (mymyr.rl.jax.TreeSearch) replace supply and add their results:
+//   mymyr_search_supply_tree   operands arrays, logits float32 [M], values float32 [P], overflow as for supply;
+//                              results arrays, in place; the attribute flat_exponent is that of the values' type
+//   mymyr_search_tree_result   operands the arrays of the searches, begin uint32 [n, 2] (where the successors of each
+//                              start go), policy float32 [rows], visits int32 [rows], q float32 [rows]; results action
+//                              int32 [n], schema [n], binding [n, L], value float32 [n], raw_value [n], and policy,
+//                              visits and q with the rows of these searches written (what lies past them is left out)
 // Attributes of every target: handle, domain (of the searches' instances), pad (the instance of unused batch rows) and
 // goals (init was given goal masks).
 //
@@ -452,6 +459,130 @@ PathArgs path_args(const SearchEntry& e, const ffi::RemainingArgs& ops, const ff
     return out;
 }
 
+/// The operands of supply_tree after the arrays.
+struct TreeSupplyArgs
+{
+    const f32 *logits = nullptr, *values = nullptr;
+    const i64* overflow = nullptr;
+    u32 flat_exponent = 0;
+};
+
+TreeSupplyArgs tree_supply_args(const SearchEntry& e, const ffi::Dictionary& attrs, const ffi::RemainingArgs& ops,
+                                usize arrays)
+{
+    if (ops.size() != arrays + 3)
+        fail("supply_tree has the arrays, the logits, the values and the overflow word: the state was made for another "
+             "device (or another search)");
+    const rl::BatchSearchConfig& c = e.host->config();
+    if (c.algorithm != bs::Algorithm::Tree)
+        fail("supply_tree is a tree search's");
+    const auto flat = attrs.get<i64>("flat_exponent");
+    if (!flat.has_value() || flat.value() < 0 || flat.value() > 0xFFFFFFFF)
+        fail("supply_tree needs 'flat_exponent'");
+    TreeSupplyArgs out;
+    out.flat_exponent = static_cast<u32>(flat.value());
+    out.logits = typed<const f32>(operand(ops, arrays), "logits", ffi::DataType::F32, c.successors);
+    out.values = typed<const f32>(operand(ops, arrays + 1), "value", ffi::DataType::F32, c.parents);
+    const ffi::AnyBuffer overflow = operand(ops, arrays + 2);
+    if (overflow.element_count())
+    {
+        out.overflow = reinterpret_cast<const i64*>(typed<const u32>(overflow, "overflow", ffi::DataType::U32, 2));
+        if (reinterpret_cast<std::uintptr_t>(out.overflow) % alignof(i64) != 0)
+            fail("'overflow' is not 8-byte aligned");
+    }
+    return out;
+}
+
+/// The arrays of tree_result.
+struct TreeResultArgs
+{
+    rl::BatchSearchArrays a;
+    rl::TreeSearchOutputs out;
+    u64 rows = 0;
+};
+
+/// copy(dst, src, bytes) brings policy, visits and q into their results where XLA gave them their own buffers.
+template<class Copy>
+TreeResultArgs tree_result_args(const SearchEntry& e, const ffi::RemainingArgs& ops, const ffi::RemainingRets& rets,
+                                Copy&& copy)
+{
+    if (e.host->config().algorithm != bs::Algorithm::Tree)
+        fail("tree_result is a tree search's");
+    std::vector<const rl::BatchSearchArray*> own;
+    usize control = 0;
+    for (const rl::BatchSearchArray& s : e.layout)
+        if (s.scope == rl::BatchSearchArray::Scope::Search)
+        {
+            if (std::strcmp(s.name, "control") == 0)
+                control = own.size();
+            own.push_back(&s);
+        }
+    if (ops.size() != own.size() + 4 || rets.size() != 8)
+        fail("tree_result has the arrays of the searches, where their rows begin, policy, visits, q and 8 results");
+    TreeResultArgs out;
+    const ffi::AnyBuffer words = operand(ops, control);
+    if (words.dimensions().size() != 2)
+        fail("'control' must have one row per search");
+    const u32 n = static_cast<u32>(words.dimensions()[0]);
+    out.a.searches = n;
+    for (usize i = 0; i < own.size(); ++i)
+    {
+        ffi::AnyBuffer b = operand(ops, i);
+        if (b.size_bytes() != bytes_of(*own[i], n))
+            fail(std::string("the array '") + own[i]->name + "' has the wrong size");
+        rl::HostBatchSearch::assign(out.a, own[i]->name, b.untyped_data());
+    }
+    const u64 L = e.host->suite()->label_width();
+    const i32* begin = reinterpret_cast<const i32*>(
+        typed<const u32>(operand(ops, own.size()), "begin", ffi::DataType::U32, u64{n} * 2));
+    if (reinterpret_cast<std::uintptr_t>(begin) % alignof(i64) != 0)
+        fail("'begin' is not 8-byte aligned");
+    out.out.begin = reinterpret_cast<const i64*>(begin);
+    out.out.action = typed<i32>(result(rets, 0), "action", ffi::DataType::S32, n);
+    out.out.schema = typed<i32>(result(rets, 1), "schema", ffi::DataType::S32, n);
+    out.out.binding = typed<i32>(result(rets, 2), "binding", ffi::DataType::S32, u64{n} * L);
+    out.out.value = typed<f32>(result(rets, 3), "value", ffi::DataType::F32, n);
+    out.out.raw_value = typed<f32>(result(rets, 4), "raw_value", ffi::DataType::F32, n);
+    out.rows = static_cast<u64>(operand(ops, own.size() + 1).element_count());
+    const auto rows = [&]<class T>(usize i, const char* name, ffi::DataType type, T*& to)
+    {
+        ffi::AnyBuffer in = operand(ops, own.size() + 1 + i), written = result(rets, 5 + i);
+        to = typed<T>(written, name, type, out.rows);
+        (void)typed<const T>(in, name, type, out.rows);
+        if (out.rows && written.untyped_data() != in.untyped_data())
+            copy(written.untyped_data(), in.untyped_data(), written.size_bytes());
+    };
+    rows(0, "policy", ffi::DataType::F32, out.out.policy);
+    rows(1, "visits", ffi::DataType::S32, out.out.visits);
+    rows(2, "q", ffi::DataType::F32, out.out.q);
+    return out;
+}
+
+/// The host engine writes every successor of every start: into arrays of their number where the given ones are too
+/// short.
+void host_tree_result(rl::HostBatchSearch& host, const TreeResultArgs& p)
+{
+    const u64 nodes = host.config().max_states;
+    u64 total = 0;
+    for (u32 b = 0; b < p.a.searches; ++b)
+        total = std::max(total, static_cast<u64>(p.out.begin[b]) + static_cast<u64>(p.a.num_edges[b * nodes]));
+    if (total <= p.rows)
+        return host.result(p.a, p.out);
+    std::vector<f32> policy(total), q(total);
+    std::vector<i32> visits(total);
+    std::copy_n(p.out.policy, p.rows, policy.data());
+    std::copy_n(p.out.visits, p.rows, visits.data());
+    std::copy_n(p.out.q, p.rows, q.data());
+    rl::TreeSearchOutputs all = p.out;
+    all.policy = policy.data();
+    all.visits = visits.data();
+    all.q = q.data();
+    host.result(p.a, all);
+    std::copy_n(policy.data(), p.rows, p.out.policy);
+    std::copy_n(visits.data(), p.rows, p.out.visits);
+    std::copy_n(q.data(), p.rows, p.out.q);
+}
+
 // ------------------------------------------------------------------------------------------------ CPU
 
 const std::vector<rl::BatchSearchArray> k_no_scratch;
@@ -538,6 +669,38 @@ ffi::Error search_paths_cpu(CpuSearchCall* call, ffi::Dictionary, ffi::Remaining
         });
 }
 
+ffi::Error search_supply_tree_cpu(CpuSearchCall* call, ffi::Dictionary attrs, ffi::RemainingArgs ops,
+                                  ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            SearchEntry& e = *call->entry;
+            const TreeSupplyArgs s = tree_supply_args(e, attrs, ops, e.layout.size());
+            rl::BatchSearchArrays a;
+            bind_arrays(e, k_no_scratch, ops, rets, searches_of(e, ops), a, k_no_device_scratch, k_host_copy);
+            a.pad_instance = call->pad;
+            std::lock_guard lock(e.host_mutex);
+            ++e.cpu_calls;
+            e.host->supply_tree(a, s.logits, s.values, s.flat_exponent, s.overflow && *s.overflow != 0);
+        });
+}
+
+ffi::Error search_tree_result_cpu(CpuSearchCall* call, ffi::Dictionary, ffi::RemainingArgs ops,
+                                  ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            SearchEntry& e = *call->entry;
+            TreeResultArgs p = tree_result_args(e, ops, rets, k_host_copy);
+            p.a.pad_instance = call->pad;
+            std::lock_guard lock(e.host_mutex);
+            ++e.cpu_calls;
+            host_tree_result(*e.host, p);
+        });
+}
+
 #define MYMYR_SEARCH_BINDING .Attrs().RemainingArgs().RemainingRets()
 #define MYMYR_SEARCH_CPU ffi::Ffi::Bind().Ctx<ffi::State<CpuSearchCall>>() MYMYR_SEARCH_BINDING
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_instantiate_cpu, instantiate_search<CpuSearchCall>,
@@ -546,6 +709,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_init_cpu, search_init_cpu, MYMYR_
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_advance_cpu, search_advance_cpu, MYMYR_SEARCH_CPU);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_supply_cpu, search_supply_cpu, MYMYR_SEARCH_CPU);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_paths_cpu, search_paths_cpu, MYMYR_SEARCH_CPU);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_supply_tree_cpu, search_supply_tree_cpu, MYMYR_SEARCH_CPU);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_tree_result_cpu, search_tree_result_cpu, MYMYR_SEARCH_CPU);
 
 // ------------------------------------------------------------------------------------------------ CUDA
 
@@ -724,6 +889,44 @@ ffi::Error search_paths_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call,
         });
 }
 
+ffi::Error search_supply_tree_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, ffi::Dictionary attrs,
+                                   ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            const cuda::CallScope scope("TreeSearch.step");
+            SearchEntry& e = *call->entry;
+            const auto d = e.device(ordinal);
+            const TreeSupplyArgs s = tree_supply_args(e, attrs, ops, e.layout.size() + d->scratch.size());
+            const DeviceArrays x = device_arrays(e, *d, ops, rets, searches_of(e, ops), call->pad, st);
+            ++e.cuda_calls;
+            Engine& shared = *d->engines.at(call->domain);
+            const EndOfCall<cuda::DeviceBatchSearch> end{capturing(st) ? nullptr : &shared, st};
+            shared.tables->supply_tree(x.a, x.d, s.logits, s.values, s.flat_exponent, s.overflow, st);
+        });
+}
+
+ffi::Error search_tree_result_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, ffi::Dictionary,
+                                   ffi::RemainingArgs ops, ffi::RemainingRets rets)
+{
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            const cuda::CallScope scope("TreeSearch.result");
+            SearchEntry& e = *call->entry;
+            const auto d = e.device(ordinal);
+            TreeResultArgs p = tree_result_args(e, ops, rets, StreamCopy{st});
+            p.a.pad_instance = call->pad;
+            ++e.cuda_calls;
+            Engine& shared = *d->engines.at(call->domain);
+            const EndOfCall<cuda::DeviceBatchSearch> end{capturing(st) ? nullptr : &shared, st};
+            shared.tables->tree_result(p.a, {}, p.out, p.rows, st);
+        });
+}
+
 /// The starts of IW searches from the call's device buffers (the arrays are zero): the call waits for nothing.
 void start_on_device(SearchEntry& e, SearchEntry::Device& d, CudaSearchCall& call, const InitArgs& args,
                      const DeviceArrays& x, cudaStream_t st)
@@ -850,6 +1053,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_supply_cuda, search_supply_cuda, 
                               {ffi::Traits::kCmdBufferCompatible});
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_paths_cuda, search_paths_cuda, MYMYR_SEARCH_CUDA,
                               {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_supply_tree_cuda, search_supply_tree_cuda, MYMYR_SEARCH_CUDA,
+                              {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_search_tree_result_cuda, search_tree_result_cuda, MYMYR_SEARCH_CUDA,
+                              {ffi::Traits::kCmdBufferCompatible});
 #endif  // MYMYR_HAS_CUDA
 #endif  // MYMYR_HAS_XLA_FFI
 
@@ -878,6 +1085,8 @@ std::vector<Target> ffi_targets()
     cpu("mymyr_search_advance_sync", mymyr_ffi_search_advance_cpu);
     cpu("mymyr_search_supply", mymyr_ffi_search_supply_cpu);
     cpu("mymyr_search_paths", mymyr_ffi_search_paths_cpu);
+    cpu("mymyr_search_supply_tree", mymyr_ffi_search_supply_tree_cpu);
+    cpu("mymyr_search_tree_result", mymyr_ffi_search_tree_result_cpu);
 #if defined(MYMYR_HAS_CUDA)
     const auto gpu = [&](const char* name, XLA_FFI_Handler* execute, bool command_buffer)
     {
@@ -889,6 +1098,8 @@ std::vector<Target> ffi_targets()
     gpu("mymyr_search_advance_sync", mymyr_ffi_search_advance_sync_cuda, false);
     gpu("mymyr_search_supply", mymyr_ffi_search_supply_cuda, true);
     gpu("mymyr_search_paths", mymyr_ffi_search_paths_cuda, true);
+    gpu("mymyr_search_supply_tree", mymyr_ffi_search_supply_tree_cuda, true);
+    gpu("mymyr_search_tree_result", mymyr_ffi_search_tree_result_cuda, true);
 #endif
 #endif
     return out;

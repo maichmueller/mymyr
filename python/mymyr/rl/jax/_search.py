@@ -45,8 +45,8 @@ def _unbatched(function: Callable[..., Any]) -> Callable[..., Any]:
 
     @mapped.def_vmap
     def _(size: int, in_batched: Any, *args: Any) -> Any:
-        raise _error(f"the searches are already a batch (searches=B): jax.vmap does not map them; make a BatchSearch "
-                     "with more searches")
+        raise _error("the searches are already a batch (searches=B): jax.vmap does not map them; make the search with "
+                     "more searches")
 
     return mapped
 
@@ -174,8 +174,14 @@ class BatchSearch(base.BatchSearch):
     :meth:`resume` on the state and step on."""
 
     _whole_step = False  # whether a step is the advance call alone
+    _name = "BatchSearch"  # in messages
 
     def __init__(self, table: Any, algorithm: str, *, device: Any = None, **options: Any) -> None:
+        self._place(device, options.get("pool"))
+        super().__init__(table, algorithm, **options)
+
+    def _place(self, device: Any, pool: Any) -> None:
+        """What the construction of the searches needs of their device."""
         _ffi.register()
         place = _device_of(device)
         index = _cuda_index(place)
@@ -184,14 +190,13 @@ class BatchSearch(base.BatchSearch):
         if index is not None:
             if not _ffi.on_cuda() or not hasattr(_rl_search, "DeviceBatchSearch"):
                 raise _error("this build of mymyr has no CUDA backend for JAX; use device=\"cpu\"")
-            if options.get("pool") is not None:
+            if pool is not None:
                 raise _error("pool runs the searches on the CPU; leave it out on a device")
         self.device = place
         self._index = index
         self._id = next(_ids)
         self._version = 0
         self._compiled: dict[tuple, Callable[..., Any]] = {}
-        super().__init__(table, algorithm, **options)
 
     # ------------------------------------------------------------------------------------------ construction
 
@@ -299,7 +304,7 @@ class BatchSearch(base.BatchSearch):
         included)."""
         B, table = self.searches, self.table
         suite = isinstance(table, mymyr.rl.TaskSuite)
-        call, why = "BatchSearch.init", "the start states"
+        call, why = f"{self._name}.init", "the start states"
         if task_ids is None:
             if len(table) != 1:
                 raise _error(f"a table of {len(table)} instances needs task_ids, one per search")
@@ -442,22 +447,22 @@ class BatchSearch(base.BatchSearch):
             run = self._compiled[key] = jax.jit(_unbatched(call))
         return run
 
-    def _supply_call(self, domain: int, goals: bool) -> Callable[..., Any]:
-        key = ("supply", domain, goals)
+    def _supply_call(self, domain: int, goals: bool, static: tuple) -> Callable[..., Any]:
+        key = ("supply", domain, goals, static)
         run = self._compiled.get(key)
         if run is None:
-            attributes = self._attributes(domain, goals)
+            attributes, target = self._attributes(domain, goals), self._supply_target
 
             def call(*operands: Any) -> Any:
-                return tuple(_ffi.search_supply(attributes, operands[:-2], *operands[-2:]))
+                return tuple(target(attributes, operands, static))
 
             unbatched = _unbatched(call)
 
-            def split(trees: tuple, rest: tuple, values: Any, overflow: Any) -> tuple:
+            def split(trees: tuple, rest: tuple, *given_values: Any) -> tuple:
                 order = self._engine_order
                 given = {"search": trees, "set": rest[0], "scratch": rest[1]}
                 arrays = [self._array(scope, given[scope], name) for scope, name in order]
-                out = dict(zip(order, unbatched(*arrays, values, overflow)))
+                out = dict(zip(order, unbatched(*arrays, *given_values)))
                 return tuple(tuple(out[scope, name] for name, _, _ in self._layout[scope])
                              for scope in ("search", "set", "scratch"))
 
@@ -465,13 +470,17 @@ class BatchSearch(base.BatchSearch):
             run = self._compiled[key] = jax.jit(split, donate_argnums=(0,))
         return run
 
+    def _supply_target(self, attributes: dict, operands: tuple, static: tuple) -> Any:
+        """The call that takes what the function returned: operands are the arrays, its values and the overflow word."""
+        return _ffi.search_supply(attributes, operands[:-2], *operands[-2:])
+
     # ------------------------------------------------------------------------------------------ steps
 
     def _check_state(self, state: Any) -> None:
         if not isinstance(state, SearchState):
-            raise TypeError(f"mymyr: BatchSearch: the call takes the SearchState of init, not {type(state).__name__}")
+            raise TypeError(f"mymyr: {self._name}: the call takes the SearchState of init, not {type(state).__name__}")
         if state.meta.search != self._id:
-            raise _error("the state is of another BatchSearch")
+            raise self._error(f"the state is of another {self._name}")
 
     @renews_empty_arrays
     def resume(self, state: SearchState) -> SearchState:
@@ -503,7 +512,7 @@ class BatchSearch(base.BatchSearch):
         trees, sets, scratch = (tuple(own[scope, name] for name, _, _ in self._layout[scope])
                                 for scope in ("search", "set", "scratch"))
         batch = self._batch(part, goals, trees, sets, scratch)
-        values = self._values(fn(batch))
+        values, static = self._values(fn(batch))
         overflow = self._placed(np.zeros(0, np.uint32))
         sizes = state.sizes
         if batch.obs is not None:
@@ -516,11 +525,12 @@ class BatchSearch(base.BatchSearch):
             kept = jnp.where(sizes[i][_OVERFLOW_WORD, 0] != 0, sizes[i], found)
             kept = jnp.where(live & (found[_OVERFLOW_WORD, 0] != 0), kept, sizes[i])
             sizes = (*sizes[:i], kept, *sizes[i + 1:])
-        trees, sets, scratch = self._supply_call(domain, goals)(trees, (sets, scratch), values, overflow)
+        trees, sets, scratch = self._supply_call(domain, goals, static)(trees, (sets, scratch), *values, overflow)
         return state._replace(trees=(*state.trees[:i], trees, *state.trees[i + 1:]),
                               sets=(*state.sets[:i], sets, *state.sets[i + 1:]), scratch=scratch, sizes=sizes)
 
-    def _values(self, values: Any) -> jax.Array:
+    def _values(self, values: Any) -> tuple:
+        """(the arrays that the supply call takes, what else it is compiled for) from what the function returned."""
         size = self.evaluations if self.scores == "state" else self.successors
         what = "state" if self.scores == "state" else "successor row"
         if not isinstance(values, jax.Array):
@@ -535,7 +545,7 @@ class BatchSearch(base.BatchSearch):
         elif not isinstance(values, jax.core.Tracer) and values.committed and values.devices() != {self.device}:
             found = ", ".join(sorted(str(d) for d in values.devices()))
             raise _error(f"the function must return values on {self.device}, the search's device, not on {found}")
-        return jax.lax.stop_gradient(self._placed(values).reshape(size).astype(jnp.float32))
+        return (jax.lax.stop_gradient(self._placed(values).reshape(size).astype(jnp.float32)),), ()
 
     def _domain_rows(self, part: Any, rows: Any) -> Any:
         """Rows [n, R, 2] of the suite's width as halves [n, 2 RW] of the domain's table."""
@@ -624,7 +634,7 @@ class BatchSearch(base.BatchSearch):
         self._check_state(state)
         if _traced(state.sets):
             return self._alive(state)
-        return self._raise_halted("BatchSearch.running", state)
+        return self._raise_halted(f"{self._name}.running", state)
 
     @renews_empty_arrays
     def run(self, state: SearchState, fn: Callable[[SearchBatch], Any], max_steps: Optional[int] = None) -> SearchState:
@@ -638,7 +648,7 @@ class BatchSearch(base.BatchSearch):
         else:
             steps = operator.index(max_steps)
             if steps < 0:
-                raise _error(f"max_steps must be at least 0, not {steps}")
+                raise self._error(f"max_steps must be at least 0, not {steps}")
 
             def loop(start: SearchState) -> SearchState:
                 return jax.lax.scan(lambda s, _: (self.step(s, fn), None), start, None, length=steps)[0]
@@ -648,7 +658,7 @@ class BatchSearch(base.BatchSearch):
             loop = jax.jit(loop)
         out = loop(varying(state))
         if not _traced(out.sets) and any(part.encoder is not None for part in self._domains):
-            self._raise_halted("BatchSearch.run", out)
+            self._raise_halted(f"{self._name}.run", out)
         return out
 
     # ------------------------------------------------------------------------------------------ results

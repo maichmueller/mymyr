@@ -30,7 +30,7 @@ GROUPS = {
     "starts": ("bank_and_walks", "walks"),
     "encoders": ("encoder_relations", "encoder_actions", "encoder_graphs", "encoder_call", "wl"),
     "rows": ("rows", "relabelling", "lifted"),
-    "searches": ("search_best_first", "search_astar", "search_beam", "lookahead"),
+    "searches": ("search_best_first", "search_astar", "search_beam", "tree_search", "lookahead"),
     "training": ("episode_stats", "episode_stats_carries", "one_process_training"),
 }
 

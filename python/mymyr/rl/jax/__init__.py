@@ -31,6 +31,8 @@
 - :class:`BatchSearch`: B beam, greedy best-first or A* searches with a learned function for their values, as functions
   over a pytree of the searches (:class:`SearchState`): ``init``, ``step``, ``run``, ``result``
   (:class:`mymyr.rl.BatchSearch`).
+- :class:`TreeSearch`: B Monte Carlo tree searches (Gumbel MuZero) with a function for their policy and values,
+  over the same kind of state (:class:`mymyr.rl.TreeSearch`).
 - :class:`IwLookahead`: the IW(1) trees of many states at once (:class:`mymyr.rl.IwLookahead`), a function of JAX
   arrays; its :class:`IwTrees` are a pytree with ``paths`` and ``tree()``, the input of a horizon encoder.
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once
@@ -78,6 +80,7 @@ from ._rollout import Rollout
 from ._lookahead import IwLookahead, IwTrees
 from ._search import BatchSearch, SearchState
 from ._starts import StartBank
+from ._tree import TreeSearch
 from ._walks import RandomWalks
 from . import rng
 
@@ -85,6 +88,7 @@ __all__ = [
     "ActionRows",
     "BatchSearch",
     "IwLookahead",
+    "TreeSearch",
     "IwTrees",
     "Env",
     "EnvState",

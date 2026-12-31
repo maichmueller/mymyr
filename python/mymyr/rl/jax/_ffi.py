@@ -19,8 +19,8 @@ and batches that the bounded ``mymyr_expand_flat`` cannot run without waiting
 (:func:`mymyr.rl.jax.expand_unsupported`).
 
 The searches of a batch (:class:`mymyr.rl.jax.BatchSearch`) update their arrays in place too:
-``mymyr_search_advance`` and ``mymyr_search_supply`` are command-buffer compatible, and
-``mymyr_search_advance_sync`` is the step of the tables whose expansion needs the host. ``mymyr_search_init`` computes
+``mymyr_search_advance``, ``mymyr_search_supply`` and the ``mymyr_search_supply_tree`` of a tree search are
+command-buffer compatible, and ``mymyr_search_advance_sync`` is the step of the tables whose expansion needs the host. ``mymyr_search_init`` computes
 the start states on the host and waits.
 """
 
@@ -69,6 +69,8 @@ TARGETS = (
     "mymyr_search_advance_sync",
     "mymyr_search_supply",
     "mymyr_search_paths",
+    "mymyr_search_supply_tree",
+    "mymyr_search_tree_result",
 )
 
 _lock = threading.Lock()
@@ -430,3 +432,18 @@ def search_paths(attributes: dict, shapes: list, operands: tuple) -> Any:
     """schema, binding, index, length and replaced of the paths to the nodes (the last operand) in the searches' arrays
     (the others)."""
     return ffi_call("mymyr_search_paths", tuple(shapes))(*operands, **attributes)
+
+
+def search_supply_tree(attributes: dict, arrays: tuple, logits, values, overflow, flat_exponent: int) -> Any:
+    """:func:`search_supply` of a tree search: logits (float32 [M]) and values (float32 [P])."""
+    return _aliased("mymyr_search_supply_tree", arrays)(*arrays, logits, values, overflow,
+                                                        flat_exponent=np.int64(flat_exponent), **attributes)
+
+
+def search_tree_result(attributes: dict, shapes: list, arrays: tuple, begin, rows: tuple) -> Any:
+    """action, schema, binding, value and raw_value of the tree searches in ``arrays``, then ``rows`` (policy, visits,
+    q) with the rows of these searches written from ``begin`` (uint32 [n, 2]) on."""
+    given = len(arrays) + 1
+    specs = (*shapes, *(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in rows))
+    return ffi_call("mymyr_search_tree_result", specs, input_output_aliases={given + i: len(shapes) + i for i in range(
+        len(rows))})(*arrays, begin, *rows, **attributes)
