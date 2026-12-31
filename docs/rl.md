@@ -3492,7 +3492,8 @@ for t in range(4):
     assert not invalid.any() and not status.any()
 ```
 
-For a search over several steps in JAX, see the [mctx adapter](#the-mctx-adapter).
+For a search over several steps there are [`rl.TreeSearch`](search.md#tree-searches-with-a-network) on the host and,
+in JAX, the [mctx adapter](#the-mctx-adapter).
 
 ### Rectangular batches
 

@@ -1242,3 +1242,131 @@ the host (CPU-fallback schemas, axioms with numeric comparisons, numeric rows of
 of more than 512 objects, an instance with
 [numeric conditions or effects and no numeric value](cuda.md)) is stepped with a wait for the device in each step, and
 `capture` is refused for it.
+
+## Tree searches with a network
+
+`rl.TreeSearch` runs a Monte Carlo tree search from many states at once and returns for each the action to take and the
+improved policy to learn. It is Gumbel MuZero (Danihelka, Guez, Schrittwieser, Silver,
+[Policy improvement by planning with Gumbel](https://openreview.net/forum?id=bERaNdoegnO), ICLR 2022) with the planning
+task itself as the model: the successors of a state, their goal tests and their labels are exact, and a function of
+yours gives a policy and a value. It runs on the host with NumPy arrays; for a search in JAX on a device there is the
+[mctx adapter](rl.md#the-mctx-adapter), and where one step of lookahead is enough, no tree is needed
+([improved policies](rl.md#improved-policies)).
+
+```python
+import numpy as np
+import mymyr
+from mymyr import rl
+
+blocks = "tests/data/pddl/blocks"
+table = rl.TaskTable([mymyr.Task.from_pddl(f"{blocks}/domain.pddl", f"{blocks}/probBLOCKS-8-0.pddl")])
+
+
+def fn(batch):
+    """A stand-in for a network: the same probability for every action, and a value from the unmet goals."""
+    logits = np.zeros(len(batch.actions.schema), np.float32)          # [M], one per action
+    unmet = rl.num_unsatisfied_goals(table, batch.states, batch.task_ids)
+    return logits, (0.97 ** unmet).astype(np.float32)                 # [P], one per state
+
+
+search = rl.TreeSearch(table, searches=16, simulations=32)
+pool = rl.CpuEnvPool(table, num_envs=16, seed=0, max_steps=50)        # step_reward 0, goal_reward 1
+step = pool.reset()
+targets = []
+for t in range(4):
+    states, ids = step.states.copy(), step.task_ids.copy()
+    result = search.run(fn, task_ids=ids, states=states, seed=0, env_ids=pool.env_ids[step.env_ids],
+                        draws=np.full(16, t))
+    result.check()
+    targets.append((states, ids, result.offsets, result.policy, result.value))
+    step = pool.step(step.env_ids, result.action)
+
+sums = np.add.reduceat(result.policy, result.offsets[:-1])
+assert np.allclose(sums, 1)
+```
+
+**The search.** A search has a tree of at most `simulations + 1` nodes, the start and one node per simulation.
+
+- At the start, `considered` actions (or as many as have nonzero probability) are drawn without replacement as the
+  largest `g(a) + logits(a)`, where `g` is Gumbel noise, and share the simulations by sequential halving.
+- Below the start a node takes the action with the largest `improved(a) - N(a) / (1 + sum N)`, `N` the visit counts.
+  `improved` is the softmax of `logits + sigma(q)`: `q` of a visited action is its reward plus `gamma` times the mean
+  return of the state it leads to, and an action without a visit is completed with the mixed value of the node, as in
+  [`rl.segment_improve`](rl.md#improved-policies), whose `visit_offset` and `value_scale` scale the values here too, with
+  its rule for values that count as equal.
+- A simulation ends at a state that is not in the tree, which the function values, or at a goal, a dead end (a state
+  without successors), a node all of whose actions have probability 0, or a node of depth `max_depth`. A goal and a dead
+  end end an episode: nothing is added after their reward, and a goal needs no value of the function.
+- The action returned has the largest `g(a) + logits(a) + sigma(q(a))` among the most visited actions of the start.
+  With `noise=False` there is no `g`: the search is deterministic.
+
+The reward of an action is `step_reward`, plus `goal_reward` into a goal, plus `dead_end_reward` into a dead end, as the
+environments give them, minus `cost_weight` times the action's cost (0 by default; costs that depend on the state are
+refused). The defaults are `gamma=0.99`, `step_reward=0`, `goal_reward=1`, `dead_end_reward=0`.
+
+**Actions back to a state of the path.** Most actions of a planning task can be undone. With `revisits="mask"`, the
+default, an action whose successor equals a state on the path from the start to its node has probability 0, a no-op
+included: with `step_reward <= 0` and `gamma <= 1` no way to a goal gets better by a loop, and no simulation is spent on
+walking back. Only where every other way ends in a penalty worse than going round for ever does this hide the loop. A
+positive `step_reward` is refused. `revisits="keep"` searches such successors as new nodes. A state reached on two
+different paths has two nodes either way.
+
+**The function** gets an [`rl.SearchBatch`](#searches-in-a-batch) as `rl.BatchSearch` with `scores="policy"` gives it, of
+at most one state per search, and returns `(logits, value)`: float32 `[M]`, one per action row of `batch.actions`, of any
+scale, `-inf` for an action of probability 0, and float32 `[P]`, the expected discounted return of each state. Only the
+first `batch.count[0]` states are live, and a step on which every simulation ends inside its tree does not call the
+function. With an `observation` encoder `batch.obs` is the encoding of the states and their actions, and
+`batch.scores_of_targets` turns a score per target of a policy head into one per action row:
+
+```python
+from mymyr import encoding
+
+encoder = encoding.FlatRelationEncoder(table, targets=("action",))
+
+
+def policy_and_value(batch):
+    scores = batch.scores_of_targets(np.zeros(len(batch.obs.target_entity), np.float32))  # a network's two heads
+    return scores, np.full(len(batch.states), 0.5, np.float32)
+
+
+search = rl.TreeSearch(table, searches=2, simulations=8, observation=encoder)
+result = search.run(policy_and_value, task_ids=[0, 0], seed=1)
+assert (result.simulations == 8).all()
+```
+
+**The result** is an `rl.TreeSearchResult` of arrays over the `searches`:
+
+| field | |
+|---|---|
+| `action` `[B]`, `schema` `[B]`, `binding` `[B, L]` | the chosen successor's position and label; -1 without an action |
+| `value`, `raw_value` `[B]` | the value of the start after the search, and the function's |
+| `offsets` `[B + 1]`, `policy`, `visits`, `q` `[M]` | over the successors of each start, the rows of `rl.expand` in the same order: the improved policy (probabilities), the visit counts and the completed values |
+| `goal_node` `[B]`, `paths(T)` | the first goal in the tree (-1) and the actions to it, as `rl.BatchPaths` |
+| `status` `[B]`, `simulations` `[B]`, `check()` | see below |
+
+| event | status |
+|---|---|
+| all simulations done, a goal in the tree; or the start is a goal (`action` -1, `value` 0, `policy` 0) | `SOLVED` |
+| all simulations done, no goal; or every action of the start has probability 0 (`action` -1) | `EXHAUSTED` |
+| the start has no successor (`action` -1, `value` `dead_end_reward`) | `UNSOLVABLE` |
+| a state's successors do not fit `max_edges`: the result of the `simulations` done, a valid one | `OUT_OF_STATES` |
+| the start's successors do not fit `max_edges`; a state has more than `successors`; a logit of NaN or `+inf`, or a value that is not finite | `FAILED` |
+| a result read while a search runs: that of its simulations so far | `RUNNING` |
+
+`max_edges` (default `max(16 * (simulations + 1), 1024)`) is the number of successors that the expanded states of one
+search have in all. Raise it for tasks with many actions per state. `successors` bounds the rows of one step over all
+searches; what does not fit waits for the next step, so it changes the number of steps and nothing about the results. All
+arrays are allocated by the constructor (`search.nbytes`): per successor about `8` bytes per word of a state row, `4`
+per argument of the longest action, and 33 more.
+
+**Steps.** `run` is `reset(task_ids, states, goals, seed=, env_ids=, draws=, noise=)`, `step(fn)` while
+`search.running`, and `result()`; where no search waits for room that is `simulations + 1` steps. `states=` gives the
+start of each search and `goals=(goal_pos, goal_neg)` its goal, as for `rl.BatchSearch`. Over a suite of several domains
+the function is called for one domain at a time.
+
+**Noise and equal results.** The noise of search `i` is a function of `seed`, `env_ids[i]` (default `i`), `draws[i]`
+(default 0) and the action, the names that `rl.segment_sample` uses: in a loop over environments pass their seed, env ids
+and draw counters. A search's result depends on nothing else in its batch, not on the capacities of a step and not on the
+number of threads (`pool=`). The search computes with IEEE additions, multiplications and divisions and with its own
+`exp` and `log`, so equal logits and values give equal results byte for byte. A network's last bits can differ between
+batches and machines, as for [the searches in a batch](#searches-in-a-batch).
