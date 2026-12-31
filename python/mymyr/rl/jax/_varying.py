@@ -10,7 +10,7 @@ leaves a ``shard_map`` or a loop of a program with FFI calls, so the calls of th
 traced program computes them from nothing instead of passing them on."""
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, TypeVar
 from typing import cast as typed
 
@@ -22,17 +22,27 @@ __all__ = ["axes_of", "cast", "in_trace", "renewed", "renews_empty_arrays", "var
 _Function = TypeVar("_Function", bound=Callable[..., Any])
 
 
+def _leaves(tree: Any) -> Iterator[Any]:
+    """The leaves of ``tree``. A dict of the caller's (``inputs=``) may mix handles and names as keys, which
+    ``jax.tree_util`` cannot flatten: dicts, lists and tuples are walked here."""
+    if isinstance(tree, Mapping) or type(tree) in (tuple, list):
+        for x in tree.values() if isinstance(tree, Mapping) else tree:
+            yield from _leaves(x)
+    else:
+        yield from jax.tree_util.tree_leaves(tree)
+
+
 def in_trace(*trees: Any) -> bool:
     """Whether a call with the pytrees ``trees`` is part of a trace."""
     # (a trace over none of the arrays: a constant made now is its tracer)
-    return (any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(trees))
+    return (any(isinstance(x, jax.core.Tracer) for x in _leaves(trees))
             or isinstance(jnp.zeros((), jnp.uint8), jax.core.Tracer))
 
 
 def axes_of(*trees: Any) -> frozenset:
     """The axes that any array of the pytrees ``trees`` varies over."""
     axes: frozenset = frozenset()
-    for x in jax.tree_util.tree_leaves(trees):
+    for x in _leaves(trees):
         if isinstance(x, jax.core.Tracer):  # (only an array of a trace varies over an axis)
             axes |= jax.typeof(x).mat.varying
     return axes
@@ -52,7 +62,13 @@ def varying(tree: Any, *others: Any) -> Any:
 
 
 def renewed(tree: Any, axes: frozenset = frozenset()) -> Any:
-    """``tree`` with every array without elements made anew, as one that varies over ``axes``."""
+    """``tree`` with every array without elements made anew, as one that varies over ``axes``. Dicts keep their keys
+    and order."""
+    if isinstance(tree, Mapping):
+        return {key: renewed(x, axes) for key, x in tree.items()}
+    if type(tree) in (tuple, list):
+        return type(tree)(renewed(x, axes) for x in tree)
+
     def anew(x):
         if isinstance(x, jax.Array) and not x.size:
             return cast(jnp.zeros(x.shape, x.dtype), axes)

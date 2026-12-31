@@ -648,7 +648,7 @@ not the mean. Rows are exchanged with `jax.lax.all_gather` (a bank of starts tha
 which adds the tables exactly (their sums are pairs of uint32, which a plain `psum` would add without the carry). An
 `EpisodeStats` carried through a loop inside `shard_map` starts from zeros that the type check wants marked as differing
 between devices: `jax.tree.map(lambda x: jax.lax.pcast(x, "rows", to="varying"), rj.EpisodeStats(n))`. A call's
-`status` words and counts are per device; `env.check_errors()` covers all devices.
+`status` words and counts are per device; `env.check_errors()` covers all devices of its process.
 
 **Arrays without elements.** XLA's compiler crashes (a segmentation fault, also in programs without mymyr) when an
 input of `shard_map` without elements reaches a result, or the carry of a loop, as it is. `EnvState` has such columns
