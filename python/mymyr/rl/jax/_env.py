@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from mymyr._core import _rl, _rl_jax
-from mymyr._waits import host_wait, read_scope
+from mymyr._waits import as_numpy, host_wait, read_scope
 from mymyr.rl._actions import ActionRows
 from mymyr.rl._labels import (NARROW_BINDING, NEEDS_LABEL_MODE, NEEDS_LABELS, NO_RANDOM_POLICY, is_label_pair)
 from mymyr.rl._ops import host_array
@@ -596,9 +596,9 @@ class Env:
         states, ids, pos, neg = self.native.initial_starts()
 
         def words(x: list, columns: int) -> np.ndarray:
-            return np.asarray(x, np.uint32).reshape(B, columns)
+            return as_numpy(x, np.uint32).reshape(B, columns)  # (x: a list of the handle's, on the host)
 
-        starts = Starts(words(states, 2 * self.row_words), np.asarray(ids, np.uint32).astype(np.int32),
+        starts = Starts(words(states, 2 * self.row_words), as_numpy(ids, np.uint32).astype(np.int32),
                         words(pos, 2 * self.words), words(neg, 2 * self.words))
         with self._dev():
             shapes = bank_shapes(B, self.row_words, self.words, self.native.bank_cache_words,
