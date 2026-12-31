@@ -54,7 +54,11 @@ def _exercise_ops(task_path, traced=None):
                 handles.append(template_handle)
             env = rt.BatchedEnv(table, 2, device=device, track_visited=32, observation=encoder, obs_actions=True,
                                 obs_capacities=dict(entities=256, args=1024, targets=256), costs=True)
+            banked = rt.BatchedEnv(table, 2, device=device, goals=True, starts=2)
             states = env.states
+            no_goal = torch.zeros_like(banked.goal_pos)
+            starts = (banked.handle, banked.start_ids, states, banked.task_ids.clone(), no_goal, no_goal.clone(), None,
+                      None, None)
             schema = torch.zeros(2, dtype=torch.int32, device=device)
             binding = torch.zeros((2, table.label_width), dtype=torch.int32, device=device)
             refresh = (env.handle, states, None, env.counts, env.views, None, None, env.count, env.at_goal)
@@ -101,6 +105,8 @@ def _exercise_ops(task_path, traced=None):
                 "step": step,
                 "step_sync": step,
                 "random_actions": (env.handle, env.draws, env.count, 0, None),
+                "set_starts": starts,
+                "set_starts_sync": starts,
                 "clear_visited": (env.handle, states, None, env.visited, env.visited_count,
                                   env.visited_status, None),
                 "visited_mask": (env.visited, env.visited_count, hashes, parents),
@@ -174,6 +180,7 @@ def _exercise_ops(task_path, traced=None):
             if device != "cpu":
                 torch.cuda.synchronize()
             env.close()
+            banked.close()
     finally:
         for handle in handles:
             rt.unregister(handle)

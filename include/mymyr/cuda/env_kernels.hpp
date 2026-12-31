@@ -160,6 +160,15 @@ struct Instances
     const u64* init_hash = nullptr;      // [I]
     const u32* numeric_words = nullptr;  // [I]
     const u32* max_steps = nullptr;      // [I] the step limits of the instances' episodes (0: none; null: none has one)
+    // with a bank of starts (starts = B > 0, rl/starts.hpp): an autoreset or reset begins from an entry k of the bank.
+    // The arrays of the initial rows above, init_hash and goal_pos / goal_neg then have a row per entry, the entry's
+    // instance is start_inst[k] (the other per-instance arrays stay per instance), and the row's entry and length are
+    // written to start_ids and start_length
+    u32 starts = 0;
+    const i32* start_inst = nullptr;   // [B]
+    const i32* bank_length = nullptr;  // [B]
+    i32* start_ids = nullptr;          // [rows] (required with a bank)
+    i32* start_length = nullptr;       // [rows]
 };
 
 /// The distribution of the instances of autoresets and sampling resets (rl/sampling.hpp, rl::rng::instance_draw) and
@@ -168,7 +177,7 @@ struct Instances
 struct Sampling
 {
     u32* reset_counts = nullptr;      // [rows], advanced by every reset and autoreset of the row (null: no counting)
-    u32 instances = 0;                // 0: no sampling
+    u32 instances = 0;                // 0: no sampling (with a bank of starts: its entries)
     const u32* thresholds = nullptr;  // [instances] (device)
     u64 seed = 0;
     const u64* seed_dev = nullptr;  // the key in device memory instead of `seed` (captured steps follow set_seed)
@@ -208,11 +217,12 @@ struct Finish
     u32 dead_end = 1;           // 1: a non-goal state without successors (and a stuck one) is a dead end; 0: none
     u32 dead_end_terminal = 1;  // a dead end terminates
     Instances in;
-    const i32* next_task_ids = nullptr;  // [rows]: the instance an autoresetting row restarts in (null: its own)
+    const i32* next_task_ids = nullptr;  // [rows]: instance (bank entry) an autoresetting row restarts in (null: own)
     Sampling sampling;                   // without a next task id: the row's next sampled instance (with a sampler)
     u32* error = nullptr;                // bit 4 (16): per-env goals outside the instance's fluent slots;
-                                         // value 4: a task id outside the table (a next id of any row, used or not;
-                                         // an autoresetting row keeps its instance; the row's own: instance 0)
+                                         // value 4: a task id outside the table or a start id outside the bank (a next
+                                         // id of any row, used or not; an autoresetting row keeps its own; the row's
+                                         // own: instance or entry 0)
     u32* order_bad = nullptr;            // reset to 0 for the next step (Select sets it)
     // outputs (null: not written)
     f32* reward = nullptr;
@@ -227,6 +237,8 @@ struct Finish
     i32* final_steps = nullptr;
     f32* final_return = nullptr;
     f32* final_cost = nullptr;
+    i32* final_start_ids = nullptr;     // with a bank: the entry and length the episode began with
+    i32* final_start_length = nullptr;
     f32* cost = nullptr;            // the cost of the row's move (0: none)
     // the running episode's record [rows] (rl::EnvBatch: required as there)
     f32* episode_return = nullptr;
@@ -289,12 +301,41 @@ struct Reset
     u64* goal_neg = nullptr;
     u32 keep_goals = 0;
     u8* at_goal = nullptr;  // [rows] (null: not written)
-    u32* error = nullptr;  // value 4: a task id outside the table (the row is reset into instance 0)
+    u32* error = nullptr;  // value 4: a task or start id outside the table or bank (the row is reset into 0)
     VisitedRows visited;
     Sampling sampling;
     u32 sample = 0;
 };
 cudaError_t launch_reset(const Reset& p, cudaStream_t s);
+
+/// Writes starts into a device bank (rl::HostEnv::write_starts): entry k where valid[k] and mask[k] (each null: all)
+/// takes its instance, its state's and goals' words (its instance's words; zeros elsewhere), its length (null: 0) and
+/// the state's hash (State::hash). An entry with a task id outside the instances (error value 4) or a state or goal
+/// with slots its instance does not have (value 16) stays as it is.
+struct WriteStarts
+{
+    u64 entries = 0;
+    u32 words = 0, row_words = 0;  // the bank's atom words and row words
+    u32 from_words = 0;            // atom words of the given rows (>= words)
+    const u64* states = nullptr;   // [entries, from_words + row_words - words]
+    const i32* task_ids = nullptr;
+    const u64* goal_pos = nullptr;  // [entries, from_words]
+    const u64* goal_neg = nullptr;
+    const i32* length = nullptr;
+    const u8* valid = nullptr;
+    const u8* mask = nullptr;
+    u32 instances = 0;
+    const u32* fluent_slots = nullptr;   // [instances]
+    const u32* numeric_words = nullptr;  // [instances] (null: none)
+    u64* bank_states = nullptr;          // [entries, row_words]
+    i32* bank_inst = nullptr;
+    u64* bank_goal_pos = nullptr;  // [entries, words]
+    u64* bank_goal_neg = nullptr;
+    i32* bank_length = nullptr;
+    u64* bank_hash = nullptr;
+    u32* error = nullptr;
+};
+cudaError_t launch_write_starts(const WriteStarts& p, cudaStream_t s);
 
 /// rl::HostEnv::clear_visited: the visited tables of the rows with mask[i] != 0 (all without a mask) are cleared and
 /// hold the row's current state only (its key: the row's atom words and its instance's numeric words); the overflow

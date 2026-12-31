@@ -123,7 +123,8 @@ def load_state_dict(env: "Env", saved: Mapping[str, Any]) -> "EnvState":
     if len(np.shape(ids)) != 1:
         raise ValueError(f"mymyr: {call}: 'task_ids' must be int32 [N], not of shape {list(np.shape(ids))}")
     n = np.shape(ids)[0]
-    like: Any = jax.eval_shape(lambda ids: env._initial(None, ids, 0), jax.ShapeDtypeStruct((n,), jnp.int32))
+    like: Any = jax.eval_shape(lambda ids: env._initial(None, ids, 0, bank=env._initial_bank),
+                               jax.ShapeDtypeStruct((n,), jnp.int32))
     expected, structure = _named(env, like)
     names = [name for name in expected if name not in DERIVED]
     values = saved_columns(call, saved, names)
@@ -135,6 +136,8 @@ def load_state_dict(env: "Env", saved: Mapping[str, Any]) -> "EnvState":
                              f"not {x.dtype} {list(x.shape)}")
         columns[name] = x
     env._checked(columns["task_ids"], "task_ids")
+    if env.num_starts:
+        env._checked(columns["start_ids"], "start_ids", starts=True)
     env._reads(call, columns)
     with env._dev():
         for name in names:

@@ -10,6 +10,15 @@ the library as it is.
 - [`Task.from_problem`](parsing-and-tasks.md#problems-from-values) builds a task from objects, initial atoms, numeric
   values and a goal given as Python values, and `task.variant` gives the same task with another goal, initial state or
   set of objects. In C++ this is `frontend::ProblemSpec` and `Domain::instantiate`.
+- [A bank of starts](rl.md#a-bank-of-starts): `CpuEnvPool`, the torch environments and the JAX environments, on the
+  CPU and on CUDA, made with `starts=B` and `goals=True` begin their episodes from `B` problems (a state, a goal and a
+  length) that `set_starts` replaces while they run, eager, captured and compiled. In JAX the bank is a
+  [pytree](rl.md#a-bank-in-jax) that `make_starts` makes and that the calls take as `starts=`. In C++ a bank is also an
+  argument: `rl::EnvBatch::bank` names one of the caller's, which `write_starts` fills.
+- [Random walks](rl.md#random-walks) as generated problems: `rl.RandomWalks`, `mymyr.rl.torch.RandomWalks` and
+  `mymyr.rl.jax.RandomWalks` walk from the instances' initial states, on the CPU and on CUDA (eager, one CUDA graph, or
+  under `jit`), and give the `Starts` that a bank takes, with the same results bit for bit. `rl.predicate_atoms`
+  restricts their goals to the atoms of named predicates.
 - The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run
   on GPUs of compute capability 8.x, 9.x, 10.x and 12.x, the A100 and Blackwell GPUs included. A wheel holds the device
   code once and is smaller than those of 0.5.1. A context on a GPU without matching code is refused with an error that

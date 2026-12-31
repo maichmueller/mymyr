@@ -280,12 +280,14 @@ __global__ void k_goal_rows(rl::dev::TaskView task, Finish p, u8* goal)
     }
 }
 
-/// Row i := the initial state of instance k (and, on the fast path, its cache: the instance's cache words, of rows
-/// `stride` apart, and view words), its goal masks unless keep_goals; returns the initial state's successor count.
+/// Row i := the initial state of instance k, or with a bank of starts its entry k (and, on the fast path, its cache:
+/// the cache words, of rows `stride` apart, and view words), its goal masks unless keep_goals; returns that state's
+/// successor count.
 __device__ __forceinline__ u32 reset_row(const Instances& in, u32 k, u64 i, u64* states, u32 words, u32 row_words,
                                          u32* cache_counts, u64 stride, u64* views, u64* goal_pos, u64* goal_neg,
                                          bool keep_goals)
 {
+    const u32 instance = in.start_inst ? static_cast<u32>(in.start_inst[k]) : k;
     u64* row = states + i * row_words;
     const u64* init = in.init_row + u64{k} * row_words;
     for (u32 w = 0; w < row_words; ++w)
@@ -300,7 +302,7 @@ __device__ __forceinline__ u32 reset_row(const Instances& in, u32 k, u64 i, u64*
     {
         // the instance's own view words (its kernels read no others)
         const u64* v = in.init_view + u64{k} * in.view_words;
-        const u64 vw = in.inst_view_words ? in.inst_view_words[k] : in.view_words;
+        const u64 vw = in.inst_view_words ? in.inst_view_words[instance] : in.view_words;
         for (u64 w = 0; w < vw; ++w)
             views[i * in.view_words + w] = v[w];
         for (u32 w = 0; w < in.derived_words; ++w)
@@ -313,7 +315,12 @@ __device__ __forceinline__ u32 reset_row(const Instances& in, u32 k, u64 i, u64*
             goal_neg[i * words + w] = in.goal_neg[u64{k} * words + w];
         }
     if (in.inst)
-        in.inst[i] = static_cast<i32>(k);
+        in.inst[i] = static_cast<i32>(instance);
+    if (in.start_ids)
+    {
+        in.start_ids[i] = static_cast<i32>(k);
+        in.start_length[i] = in.bank_length[k];
+    }
     return in.init_count[k];
 }
 
@@ -352,10 +359,27 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
             atomicOr(p.error, 4u);
         k = 0;
     }
+    // what an autoreset may name: instances, or with a bank of starts its entries
+    const u32 choices = p.in.starts ? p.in.starts : p.in.count;
     // every row's next task id is checked, autoresetting or not (as the host checks them)
     if (p.next_task_ids && p.error &&
-        (p.next_task_ids[i] < 0 || static_cast<u32>(p.next_task_ids[i]) >= p.in.count))
+        (p.next_task_ids[i] < 0 || static_cast<u32>(p.next_task_ids[i]) >= choices))
         atomicOr(p.error, 4u);
+    u32 start = 0;  // with a bank: the row's entry
+    if (p.in.start_ids)
+    {
+        start = static_cast<u32>(p.in.start_ids[i]);
+        if (p.final_start_ids)
+            p.final_start_ids[i] = p.in.start_ids[i];
+        if (p.final_start_length)
+            p.final_start_length[i] = p.in.start_length[i];
+        if (start >= choices)
+        {
+            if (p.error)
+                atomicOr(p.error, 4u);
+            start = 0;
+        }
+    }
     bool g = st == k_goal;
     if (st == k_ok)
         g = goal_row(t, p, i, k);
@@ -419,11 +443,11 @@ __device__ __forceinline__ u32 finish_row(rl::dev::TaskView t, const Finish& p, 
         p.revisited[i] = revisited ? 1 : 0;
     if (p.autoreset && (term || trunc))
     {
-        u32 next = k;
+        u32 next = p.in.start_ids ? start : k;
         if (p.next_task_ids)
         {
             const i32 x = p.next_task_ids[i];
-            if (x >= 0 && static_cast<u32>(x) < p.in.count)
+            if (x >= 0 && static_cast<u32>(x) < choices)
                 next = static_cast<u32>(x);
         }
         else if (p.sampling.reset_counts && p.sampling.instances)
@@ -520,10 +544,12 @@ __global__ void k_reset(Reset p)
     {
         if (p.mask && !p.mask[i])
             continue;
-        u32 k = p.sample ? sample_row(p.sampling, i) : instance_of(p.in, i);
+        u32 k = p.sample        ? sample_row(p.sampling, i)
+                : p.in.start_ids ? static_cast<u32>(p.in.start_ids[i])
+                                 : instance_of(p.in, i);
         if (p.sampling.reset_counts)
             ++p.sampling.reset_counts[i];
-        if (k >= p.in.count)
+        if (k >= (p.in.starts ? p.in.starts : p.in.count))
         {
             if (p.error)
                 atomicOr(p.error, 4u);
@@ -548,8 +574,10 @@ __global__ void k_reset(Reset p)
             p.episode_over[i] = 0;
         if (p.count)
             p.count[i] = static_cast<i32>(n0);
+        const u32 instance = p.in.start_inst ? static_cast<u32>(p.in.start_inst[k]) : k;
         const bool valid = !p.goal_pos || !p.keep_goals ||
-                           check_masks(p.in, k, p.goal_pos + i * p.words, p.goal_neg + i * p.words, p.words, p.error);
+                           check_masks(p.in, instance, p.goal_pos + i * p.words, p.goal_neg + i * p.words, p.words,
+                                       p.error);
         if (p.at_goal)
             p.at_goal[i] = p.goal_pos ? (valid && masks_hold(p.states + i * p.row_words, p.goal_pos + i * p.words,
                                                              p.goal_neg + i * p.words, p.words)
@@ -568,6 +596,46 @@ __global__ void k_visited_zero(VisitedRows v, u64 rows, const u8* mask)
     for (u64 j = u64{blockIdx.x} * blockDim.x + threadIdx.x; j < n; j += u64{gridDim.x} * blockDim.x)
         if (!mask || mask[j >> shift])
             v.table[j] = 0;
+}
+
+__global__ void k_write_starts(WriteStarts p)
+{
+    const u32 numeric = p.row_words - p.words;
+    for (u64 k = u64{blockIdx.x} * blockDim.x + threadIdx.x; k < p.entries; k += u64{gridDim.x} * blockDim.x)
+    {
+        if ((p.valid && !p.valid[k]) || (p.mask && !p.mask[k]))
+            continue;
+        const i32 g = p.task_ids[k];
+        if (g < 0 || static_cast<u32>(g) >= p.instances)
+        {
+            atomicOr(p.error, 4u);
+            continue;
+        }
+        const u32 slots = p.fluent_slots[g];
+        const u64* state = p.states + k * (p.from_words + numeric);
+        const u64* pos = p.goal_pos + k * p.from_words;
+        const u64* neg = p.goal_neg + k * p.from_words;
+        if (!rl::goal_masks_fit(state, state, p.from_words, slots) ||
+            !rl::goal_masks_fit(pos, neg, p.from_words, slots))
+        {
+            atomicOr(p.error, 16u);
+            continue;
+        }
+        const u32 used = (slots + 63) / 64;
+        const u32 nn = p.numeric_words ? p.numeric_words[g] : 0;
+        u64* row = p.bank_states + k * p.row_words;
+        for (u32 w = 0; w < p.words; ++w)
+        {
+            row[w] = w < used ? state[w] : 0;
+            p.bank_goal_pos[k * p.words + w] = w < used ? pos[w] : 0;
+            p.bank_goal_neg[k * p.words + w] = w < used ? neg[w] : 0;
+        }
+        for (u32 j = 0; j < numeric; ++j)
+            row[p.words + j] = j < nn ? state[p.from_words + j] : 0;
+        p.bank_inst[k] = g;
+        p.bank_length[k] = p.length ? p.length[k] : 0;
+        p.bank_hash[k] = row_key(row, p.words, p.numeric_words, static_cast<u32>(g));
+    }
 }
 
 __global__ void k_clear_visited(ClearVisited p)
@@ -790,6 +858,17 @@ cudaError_t launch_reset(const Reset& p, cudaStream_t s)
             return e;
     }
     k_reset<<<grid_for(p.rows), k_block, 0, s>>>(p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_write_starts(const WriteStarts& p, cudaStream_t s)
+{
+    if (p.entries == 0)
+        return cudaSuccess;
+    if (!p.states || !p.task_ids || !p.goal_pos || !p.goal_neg || !p.fluent_slots || !p.bank_states || !p.bank_inst ||
+        !p.bank_goal_pos || !p.bank_goal_neg || !p.bank_length || !p.bank_hash || !p.error || p.from_words < p.words)
+        return cudaErrorInvalidValue;
+    k_write_starts<<<grid_for(p.entries), k_block, 0, s>>>(p);
     return cudaGetLastError();
 }
 

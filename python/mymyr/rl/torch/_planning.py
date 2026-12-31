@@ -45,6 +45,11 @@ class PlanningEnv(EnvBase):
     Every reset waits for the device work and raises the device environment's errors (``BatchedEnv.check_errors``: a
     ``task_id`` outside the table, states written into ``batched`` without ``refresh``).
 
+    With ``starts=B`` (and ``goals=True``) the environments begin their episodes from a bank of B starts
+    (``batched.set_starts``; see :class:`BatchedEnv`): the observation also holds ``start_id`` and ``start_length`` [N]
+    int64, the entry the episode began from and its length, the reset tensordict may carry ``next_start_id`` [N] in
+    place of ``next_task_id``, and reset takes ``start_ids`` in place of ``task_ids``.
+
     ``device``: ``"cpu"`` runs the host environments (any table, numeric ones included; ``threads`` splits a batch),
     ``"cuda[:i]"`` the device ones, including numeric tables, with identical trajectories for the same actions; None:
     torch's default device.
@@ -98,13 +103,14 @@ class PlanningEnv(EnvBase):
         graph: bool = True,
         track_visited: bool | int = False,
         costs: bool = False,
+        starts: Optional[int] = None,
     ) -> None:
         env = BatchedEnv(
             table, num_envs, task_ids=task_ids, sampler=sampler, device=device, goals=goals, seed=seed,
             max_steps=max_steps, step_reward=step_reward, goal_reward=goal_reward, dead_end=dead_end,
             dead_end_reward=dead_end_reward, dead_end_terminal=dead_end_terminal, autoreset=False,
             canonical_order=canonical_order, witness_pruning=witness_pruning, path=path, threads=threads, ctx=ctx,
-            first_env=first_env, track_visited=track_visited, costs=costs,
+            first_env=first_env, track_visited=track_visited, costs=costs, starts=starts,
         )  # fmt: skip
         super().__init__(device=env.device, batch_size=torch.Size([num_envs]), allow_done_after_reset=True)
         self._env = env
@@ -127,6 +133,9 @@ class PlanningEnv(EnvBase):
             "episode_return": Unbounded(shape=(n,), dtype=torch.float32, device=d),
             "outcome": Unbounded(shape=(n,), dtype=torch.uint8, device=d),
         }
+        if env.num_starts:
+            obs["start_id"] = Unbounded(shape=(n,), dtype=torch.int64, device=d)
+            obs["start_length"] = Unbounded(shape=(n,), dtype=torch.int64, device=d)
         if env.costs:
             obs["cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
             obs["episode_cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
@@ -162,6 +171,8 @@ class PlanningEnv(EnvBase):
         obs = {"state": keep(e.states), "task_id": e.task_ids.to(torch.int64), "count": e.count.to(torch.int64),
                "steps": e.steps.to(torch.int64), "episode_return": keep(e.episode_return),
                "outcome": keep(self._outcome)}
+        if e.num_starts:
+            obs["start_id"], obs["start_length"] = e.start_ids.to(torch.int64), e.start_length.to(torch.int64)
         if e.costs:
             obs["cost"], obs["episode_cost"] = keep(self._cost), keep(e.episode_cost)
         if self._revisited is not None:
@@ -203,7 +214,7 @@ class PlanningEnv(EnvBase):
 
     def _reset(self, tensordict: Optional[TensorDictBase] = None, **kwargs: Any) -> TensorDictBase:
         mask = None
-        task_ids = kwargs.get("task_ids")
+        task_ids, start_ids = kwargs.get("task_ids"), kwargs.get("start_ids")
         goal_pos, goal_neg = kwargs.get("goal_pos"), kwargs.get("goal_neg")
         if tensordict is not None:
             keys = tensordict.keys()
@@ -211,12 +222,14 @@ class PlanningEnv(EnvBase):
                 mask = tensordict.get("_reset").reshape(self._env.num_envs)
             if "next_task_id" in keys:
                 task_ids = tensordict.get("next_task_id")
+            if "next_start_id" in keys:
+                start_ids = tensordict.get("next_start_id")
             if "next_goal_pos" in keys or "next_goal_neg" in keys:
                 goal_pos, goal_neg = tensordict.get("next_goal_pos"), tensordict.get("next_goal_neg")
         env = self._env
         on_device = env.device.type == "cuda"
         with wait_scope("PlanningEnv.reset", "the errors of the reset") if on_device else nullcontext():
-            env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg)
+            env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg, start_ids=start_ids)
             env.check_errors()  # device errors (task ids outside the table, ...) surface here
         rows = None if mask is None else env._mask("PlanningEnv.reset", mask)
         for last in self._last().values():

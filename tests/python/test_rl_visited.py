@@ -649,7 +649,8 @@ def test_captured_rollout_replays_tables_and_action_visited():
     graph.close()
 
 
-def test_replay_invalidates_saved_tensors():
+@pytest.mark.parametrize("starts", [None, 3])
+def test_replay_invalidates_saved_tensors(starts):
     """A replay writes the environments' tensors and the rollout's outputs in place on the device: like the eager
     steps, it gives every tensor mymyr::step mutates and every output of the rollout (observations, their action rows
     and action_visited too) a new version, so a backward through one of them saved before the replay raises."""
@@ -663,11 +664,12 @@ def test_replay_invalidates_saved_tensors():
     encoder = encoding.FlatRelationEncoder(table, targets=("action",))
     env = BatchedEnv(table, 8, device=device, seed=3, max_steps=3, goals=True, track_visited=True, costs=True,
                      observation=encoder, obs_actions=True,
-                     obs_capacities=dict(entities=1 << 10, args=1 << 12, targets=1 << 10))
+                     obs_capacities=dict(entities=1 << 10, args=1 << 12, targets=1 << 10), starts=starts)
     rollout = env.capture(2, final=True)
     schema = torch.ops.mymyr.step.default._schema
     mutated = [a.name for a in schema.arguments if a.alias_info is not None and a.alias_info.is_write]
-    written = {name: getattr(env, name) for name in mutated if name not in ("revisited", "inputs")}
+    absent = () if starts else ("start_ids", "start_length")  # tensors of a bank of starts
+    written = {name: getattr(env, name) for name in mutated if name not in ("revisited", "inputs", *absent)}
 
     def add(name, value):
         if isinstance(value, torch.Tensor):

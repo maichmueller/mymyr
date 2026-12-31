@@ -19,8 +19,9 @@ __all__: list[str] = []
 
 
 def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: Any, length: Any, gamma: Any,
-              next_task_ids: Any, instance_thresholds: Any, final: bool) -> tuple["EnvState", PathStep]:
-    """The body of :meth:`Env.step_path`."""
+              next_ids: Any, instance_thresholds: Any, final: bool, bank: Any, name: str
+              ) -> tuple["EnvState", PathStep]:
+    """The body of :meth:`Env.step_path`; ``next_ids`` (the argument ``name``) and ``bank`` as for ``Env._step``."""
     from ._env import _actions
 
     call = "Env.step_path"
@@ -37,9 +38,9 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
     T = path_length(call, n, labelled, schema, binding, index, length)
     if labelled and binding.shape[2] < env.label_width:
         raise ValueError(NARROW_BINDING)
-    env._one_of(instance_thresholds, next_task_ids, "next_task_ids")
+    env._one_of(instance_thresholds, next_ids, name)
     traced = any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(
-        (state, schema, binding, index, length, next_task_ids, instance_thresholds)))
+        (state, schema, binding, index, length, next_ids, instance_thresholds, bank)))
     with env._dev():
         if labelled:
             schema, binding = _actions(schema, "schema"), _actions(binding, "binding")
@@ -51,8 +52,8 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
         if length.dtype.itemsize < 4:
             length = length.astype(jnp.int32)  # (clipped in a narrower dtype, T could wrap)
         length = jnp.clip(length, 0, T).astype(jnp.int32)
-        if next_task_ids is not None:
-            next_task_ids = env._checked(next_task_ids, "next_task_ids")
+        if next_ids is not None:
+            next_ids = env._checked(next_ids, name, starts=env.num_starts > 0)
         factors = jnp.asarray(np.array([factor(gamma, k) for k in range(T)], np.float32))
 
         def zeros(dtype: Any) -> jax.Array:
@@ -66,6 +67,8 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
         }  # fmt: skip
         if env.costs:
             sums.update(cost=zeros(jnp.float32), final_cost=state.episode_cost)
+        if env.num_starts:
+            sums.update(final_start_ids=state.start_ids, final_start_length=state.start_length)
         if final:
             sums["final_states"] = state.states
 
@@ -78,8 +81,9 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
             else:
                 action = jnp.where(moving, index[:, k], -1)
             stepped, _, reward, terminated, truncated, info = env._step(
-                0, state, action, next_task_ids, instance_thresholds, None, final,
-                encode=False, encode_final=False, observe=False)  # (the key draws nothing for given actions)
+                0, state, action, next_ids, instance_thresholds, None, final,
+                encode=False, encode_final=False, observe=False, bank=bank, name=name)  # (the key draws nothing for
+                # given actions)
             state = _state.restore(env, stepped, state, None, ~moving, True)
 
             def took(name: str, value: jax.Array) -> jax.Array:
@@ -98,6 +102,8 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
             if env.costs:
                 new.update(cost=took("cost", sums["cost"] + info["cost"]), final_cost=took("final_cost",
                                                                                             info["final_cost"]))
+            if env.num_starts:
+                new.update({key: took(key, info[key]) for key in ("final_start_ids", "final_start_length")})
             if final:
                 new["final_states"] = took("final_states", info["final_states"])
             return (state, new), None

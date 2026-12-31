@@ -2,10 +2,12 @@
 mymyr.encoding.wl): registration and the typed ``jax.ffi.ffi_call`` wrappers of the environments and expansions.
 
 Every call carries the environment's registry handle as the int64 attribute ``handle`` (FFI attributes are scalars; the
-table and the configuration stay native), and the rows' instances as an int32 operand ``task_ids``. The environment state is updated in place: its arrays are both operands and
-results (``input_output_aliases``), so a ``lax.scan`` carries them without copies. Batching (``jax.vmap``) broadcasts
-the unbatched operands and flattens the leading dimensions into more environments (``vmap_method="broadcast_all"``);
-the flat expansion loops instead (its capacity is per call).
+table and the configuration stay native), and the rows' instances as an int32 operand ``task_ids``. The environment
+state is updated in place: its arrays are both operands and results (``input_output_aliases``), so a ``lax.scan``
+carries them without copies. A bank of starts is the caller's too: its arrays are operands of the resets and steps (all
+empty without one). Batching (``jax.vmap``) broadcasts the unbatched operands and flattens the leading dimensions into
+more environments (``vmap_method="broadcast_all"``); the flat expansion loops instead (its capacity is per call), and so
+do calls with a bank, whose entries are not rows of environments.
 
 Command buffers: on CUDA, the environment targets are compatible with XLA's command buffers (the FFI trait
 ``kCmdBufferCompatible``: XLA traces them into CUDA graphs, so a jitted ``lax.scan`` of steps runs as graphs), and
@@ -41,6 +43,8 @@ TARGETS = (
     "mymyr_env_refresh_sync",
     "mymyr_env_step",
     "mymyr_env_step_sync",
+    "mymyr_env_make_starts",
+    "mymyr_env_make_starts_sync",
     "mymyr_instance_thresholds",
     "mymyr_env_restored",
     "mymyr_expand",
@@ -140,35 +144,66 @@ def _bool(shape: tuple) -> jax.ShapeDtypeStruct:
     return jax.ShapeDtypeStruct(shape, jnp.bool_)
 
 
+def _env_shapes(n: tuple, rw2: int, c: int, v2: int, g2: int, h: int) -> tuple:
+    """The results of mymyr_env_init for rows of batch shape ``n``."""
+    return (_u32((*n, rw2)), _i32(n), _i32(n), _u32((*n, c)), _u32((*n, v2)), _u32((*n, g2)), _u32((*n, g2)), _bool(n),
+            _u32((*n, 2 * h)), _i32(n), _i32(n if h else (*n, 0)))
+
+
 def env_init(handle: int, task_ids, rw2: int, c: int, v2: int, g2: int, h: int) -> tuple[Any, ...]:
-    """states [n, rw2], steps, count [n], counts [n, c], views [n, v2], goal_pos / goal_neg [n, g2], at_goal [n]: every
-    row at the initial state of its instance task_ids[i]."""
-    n = tuple(task_ids.shape)
-    call = jax.ffi.ffi_call(
-        "mymyr_env_init",
-        (_u32((*n, rw2)), _i32(n), _i32(n), _u32((*n, c)), _u32((*n, v2)), _u32((*n, g2)), _u32((*n, g2)), _bool(n),
-         _u32((*n, 2 * h)), _i32(n), _i32(n if h else (*n, 0))),
-        vmap_method="broadcast_all",
-    )
+    """states [n, rw2], steps, count [n], counts [n, c], views [n, v2], goal_pos / goal_neg [n, g2], at_goal [n],
+    visited [n, 2h], visited_count, visited_status [n]: every row at the initial state of its instance task_ids[i]."""
+    shapes = _env_shapes(tuple(task_ids.shape), rw2, c, v2, g2, h)
+    call = jax.ffi.ffi_call("mymyr_env_init", shapes, vmap_method="broadcast_all")
     return call(task_ids, handle=np.int64(handle))
 
 
-def env_reset(
-    handle: int, states, task_ids, steps, count, counts, views, goal_pos, goal_neg, at_goal,
-    visited, visited_count, visited_status, mask, keep_goals: bool, clear_visited: bool = False
-):
-    """states, steps, count, counts, views, goal_pos, goal_neg, at_goal after resetting the rows with mask[i]."""
-    same = (states, steps, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status)
+def env_blank(n: int, rw2: int, c: int, v2: int, g2: int, h: int) -> tuple[Any, ...]:
+    """The arrays of :func:`env_init` as zeros, for rows that a reset fills (from a bank of starts)."""
+    return tuple(jnp.zeros(x.shape, x.dtype) for x in _env_shapes((n,), rw2, c, v2, g2, h))
+
+
+def env_reset(handle: int, state: tuple, mask, bank: tuple, keep_goals: bool, clear_visited: bool = False) -> tuple:
+    """The environments' arrays after resetting the rows with mask[i]: ``state`` and the results are states, task_ids,
+    steps, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, start_ids,
+    start_length (the last two [N, 0] without a bank), all updated in place. ``bank``: the nine arrays of a bank of
+    starts (:func:`no_bank` without one), whose entries ``start_ids`` the rows then take."""
     call = jax.ffi.ffi_call(
         "mymyr_env_reset",
-        tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in same),
-        input_output_aliases={0: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 7, 9: 8, 10: 9, 11: 10},
-        vmap_method="broadcast_all",
+        tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in state),
+        input_output_aliases={i: i for i in range(len(state))},
+        vmap_method=_batched(bank),
     )
-    return call(
-        states, task_ids, steps, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, mask, handle=np.int64(handle),
-        keep_goals=bool(keep_goals), clear_visited=bool(clear_visited),
+    return tuple(call(*state, mask, *bank, handle=np.int64(handle), keep_goals=bool(keep_goals),
+                      clear_visited=bool(clear_visited)))
+
+
+def no_bank(row_words: int, words: int) -> tuple:
+    """The nine empty arrays that stand for the bank of starts in environments without one."""
+    return (
+        jnp.zeros((0, 2 * row_words), jnp.uint32), jnp.zeros((0,), jnp.int32),
+        jnp.zeros((0, 2 * words), jnp.uint32), jnp.zeros((0, 2 * words), jnp.uint32), jnp.zeros((0,), jnp.int32),
+        jnp.zeros((0,), jnp.uint32), jnp.zeros((0, 2), jnp.uint32), jnp.zeros((0, 0), jnp.uint32),
+        jnp.zeros((0, 0), jnp.uint32),
     )  # fmt: skip
+
+
+def _batched(bank: tuple) -> str:
+    """The vmap method of a call with these arrays of a bank: its entries are not rows to flatten."""
+    return "sequential" if bank[0].shape[0] else "broadcast_all"
+
+
+def env_make_starts(handle: int, bank: tuple, starts: tuple) -> tuple:
+    """The nine arrays of ``bank``, updated in place from ``starts``: states, task_ids, goal_pos, goal_neg, length,
+    valid and mask (the last three may be empty)."""
+    call = jax.ffi.ffi_call(
+        # (the columns of the bank's cache say which device path its states are for)
+        "mymyr_env_make_starts" if bank[7].shape[-1] else "mymyr_env_make_starts_sync",
+        tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in bank),
+        input_output_aliases={i: i for i in range(len(bank))},
+        vmap_method="sequential",
+    )
+    return tuple(call(*bank, *starts, handle=np.int64(handle)))
 
 
 def _fast(counts) -> bool:
@@ -191,25 +226,27 @@ def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg
     return call(states, task_ids, counts, views, goal_pos, goal_neg, handle=np.int64(handle))
 
 
-STEP_OUTPUTS = 15  # the results of mymyr_env_step after the state arrays, before the input providers'
+STEP_OUTPUTS = 17  # the results of mymyr_env_step after the state arrays, before the input providers'
 
 
 def env_step(
-    handle: int, state: tuple, env_ids, seed, sampling_seeds, action, binding, next_task_ids,
+    handle: int, state: tuple, env_ids, seed, sampling_seeds, action, binding, next_task_ids, bank: tuple,
     label_width: Optional[int], final: bool, provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None,
     provided_results: Sequence[Any] = (),
 ):  # fmt: skip
     """The results of mymyr_env_step. ``state``: the environments' arrays that it updates in place (states, task_ids,
     steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
-    reset_counts, episode_return, episode_cost, episode_over), its first results; then follow reward, terminated,
-    truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids, final_steps,
-    final_return, cost and final_cost (these two empty where episode_cost is, in environments without costs).
+    reset_counts, episode_return, episode_cost, episode_over, start_ids, start_length), its first results; then follow
+    reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids,
+    final_steps, final_return, cost, final_cost (these two empty where episode_cost is, in environments without costs),
+    final_start_ids and final_start_length (empty where start_ids is, without a bank). ``next_task_ids`` names the
+    entries of the ``bank`` in environments with one.
     ``action``: successor indices (empty: the random policy), in label mode the schemas, with their objects
     ``binding`` [N, L] (else [0, 0]). ``label_width`` None: no binding labels (an empty [0, 1] output), else their
     columns (0 when every schema is nullary). ``provided``: the input providers' operands (updated in place: aliased
     results follow the step's own), ``capacities`` their recorders' capacities and ``provided_results`` the shapes of
     their further results."""
-    states, counts, episode_cost = state[0], state[5], state[15]
+    states, counts, episode_cost, start_ids = state[0], state[5], state[15], state[17]
     n = states.shape[:-1]
 
     def same(arrays: Sequence[Any]) -> tuple:
@@ -230,8 +267,9 @@ def env_step(
         _i32(n),
         _f32(n),
         *(_f32(n if episode_cost.shape == n else (0,)) for _ in range(2)),
+        *(_i32(n if start_ids.shape == n else (0,)) for _ in range(2)),
     )
-    inputs = (env_ids, seed, sampling_seeds, action, binding, next_task_ids)
+    inputs = (env_ids, seed, sampling_seeds, action, binding, next_task_ids, *bank)
     first_operand, first_result = len(state) + len(inputs), len(state) + STEP_OUTPUTS
     aliases = {i: i for i in range(len(state))}
     aliases |= {first_operand + k: first_result + k for k in range(len(provided))}
@@ -239,7 +277,7 @@ def env_step(
         "mymyr_env_step" if _fast(counts) else "mymyr_env_step_sync",
         (*same(state), *outputs, *same(provided), *provided_results),
         input_output_aliases=aliases,
-        vmap_method="broadcast_all",
+        vmap_method=_batched(bank),
     )
     return call(*state, *inputs, *provided, handle=np.int64(handle),
                 capacities=np.zeros(0, np.int64) if capacities is None else capacities)

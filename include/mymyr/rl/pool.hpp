@@ -23,6 +23,10 @@
 // distribution while environments run. Without one every env starts at instance 0 and keeps its instance unless told
 // otherwise.
 //
+// With a bank of starts (EnvConfig::starts, per-env goals only) resets and autoresets begin from its entries, and every
+// call and array that names or draws an instance above names or draws an entry instead; without a distribution every
+// env starts at entry 0 and keeps its entry. set_starts replaces entries while environments run.
+//
 // Thread safety: every member function may be called from any number of threads at once (free-threaded Python calls
 // them without holding a lock of its own). Sends from several threads are ordered by the pool's lock; each thread's
 // recv(ticket) gets its own sends' results. A send's rows are cut into home ranges, one per worker (at least 128 rows
@@ -118,6 +122,10 @@ struct PoolBatch
     PoolArray<i32> final_task_ids, final_steps;  // [B]
     PoolArray<f32> final_return;               // [B]
     PoolArray<f32> cost, final_cost;           // [B] with costs, else empty
+    // with a bank of starts, else empty: the entry each env's episode began from and its length, and (a step) those of
+    // the episode up to and including it
+    PoolArray<i32> start_ids, start_length;              // [B]
+    PoolArray<i32> final_start_ids, final_start_length;  // [B]
 
     [[nodiscard]] u32 row_words() const noexcept { return words + numeric_words; }
 };
@@ -153,6 +161,8 @@ struct PoolState
     f32* episode_return = nullptr;
     f32* episode_cost = nullptr;
     u8* episode_over = nullptr;
+    i32* start_ids = nullptr;  // with a bank of starts
+    i32* start_length = nullptr;
     // what follows from the others: restore() computes it where the array is null
     i32* count = nullptr;   // the successors of the state
     u8* at_goal = nullptr;  // whether it is a goal
@@ -196,14 +206,21 @@ public:
     /// running episodes stay. Throws std::invalid_argument for weights that are negative, not finite or all zero, and
     /// for a pool without sampling (over one instance the weight is only checked).
     void set_instance_weights(const void* weights, bool f64);
+    /// The bank of starts that resets and later sends begin from (EnvConfig::starts; null: none). Never written: a
+    /// change makes a new bank.
+    [[nodiscard]] std::shared_ptr<const StartBank> bank() const;
+    /// Replaces entries of the bank (HostEnv::write_starts) for the resets and sends after the call; a step in flight
+    /// reads the bank it was sent with, and no env has to be idle. Running episodes stay. Throws, and changes nothing,
+    /// for a pool without a bank and for starts that do not fit (write_starts).
+    void set_starts(const StartsView& starts, const u8* mask = nullptr);
     /// Clears selected idle environments and inserts their current states.
     void clear_visited(const u32* env_ids = nullptr, u64 n = 0);
 
-    /// Resets envs `env_ids` [n] (null: every env, n ignored) into instances `task_ids` [n] (null: sampled ones with
-    /// a distribution, else their current ones) with goal masks `goal_pos` / `goal_neg` [n, goal_words]
-    /// (null: their instances' goals; per-env goals only; bits past the instance's fluent slots must be zero); returns
-    /// their observations. Draw counters are kept.
-    /// Throws if one of them has a step in flight.
+    /// Resets envs `env_ids` [n] (null: every env, n ignored) into instances `task_ids` [n] (with a bank of starts:
+    /// into its entries `task_ids`; null: sampled ones with a distribution, else their current ones) with goal masks
+    /// `goal_pos` / `goal_neg` [n, goal_words] (null: their instances' goals; per-env goals only; bits past the
+    /// instance's fluent slots must be zero); returns their observations. Draw counters are kept. Throws if one of them
+    /// has a step in flight.
     PoolBatch reset(const u32* env_ids, u64 n, const i32* task_ids, const u64* goal_pos = nullptr,
                     const u64* goal_neg = nullptr, u32 goal_words = 0);
     /// Copies the state of every env into `out` (num_envs rows; every array of something the pool has). Throws if one
@@ -217,8 +234,9 @@ public:
     PoolBatch restore(const PoolState& from, const u32* env_ids, u64 n, const i64* index, bool rng = true);
     /// restore() of every env from its own row, with the seed of the random streams and, unless `thresholds` is empty
     /// or the pool does not sample, the distribution that resets and later sends draw instances from
-    /// (instance_thresholds()).
-    PoolBatch load(const PoolState& from, u64 seed, std::span<const u32> thresholds);
+    /// (instance_thresholds()). `starts` (null: the bank stays) replaces the whole bank of starts (set_starts).
+    PoolBatch load(const PoolState& from, u64 seed, std::span<const u32> thresholds,
+                   const StartsView* starts = nullptr);
     /// Enqueues one step of envs `env_ids` [n] (null: every env): `actions` [n] (none: the random policy),
     /// `next_task_ids` [n] (optional: the instances autoresetting envs restart in; null: sampled ones with
     /// a distribution, else their own). Returns the send's ticket.

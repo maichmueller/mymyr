@@ -16,10 +16,8 @@ __all__: list[str] = []
 
 
 def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: Any, gamma: Any,
-              next_task_ids: Any, final: bool) -> PathStep:
-    """The body of :meth:`BatchedEnv.step_path`."""
-    from ._batched import _task_ids
-
+              next_ids: Optional[torch.Tensor], final: bool) -> PathStep:
+    """The body of :meth:`BatchedEnv.step_path`; ``next_ids``: what ``BatchedEnv._next_ids`` gave."""
     call = "BatchedEnv.step_path"
     gamma, final = check_gamma(call, gamma), bool(final)
     labels, n, device = env.actions == "label", env.num_envs, env.device
@@ -31,8 +29,6 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
         binding = to_device(call, "binding", binding, device, torch.int32)
     else:
         index = to_device(call, "index", index, device, torch.int64)
-    if next_task_ids is not None:
-        next_task_ids = _task_ids(env.core, call, next_task_ids, None, n, device, "next_task_ids")
 
     def zeros(dtype: torch.dtype) -> torch.Tensor:
         return torch.zeros(n, dtype=dtype, device=device)
@@ -43,6 +39,8 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
     episode_steps, returns = env.steps.clone(), env.episode_return.clone()
     cost, episode_cost = (zeros(torch.float32), env.episode_cost.clone()) if env.costs else (None, None)
     final_states = env.states.clone() if final else None
+    banked = env.num_starts > 0
+    start_ids, start_length = (env.start_ids.clone(), env.start_length.clone()) if banked else (None, None)
     # on the CPU, reading whether a row still moves costs nothing
     reads = device.type == "cpu" and not torch.compiler.is_compiling()
     kept = None
@@ -56,9 +54,10 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
             action = (torch.where(moving, schema[:, k], -1), binding[:, k])
         else:
             action = torch.where(moving, index[:, k], -1)
-        args = env._step_args(action, next_task_ids, final)
+        args = env._step_args(action, next_ids, final)
         (r_reward, r_terminated, r_truncated, r_goal, r_invalid, _, _, r_final_states, r_outcome, r_task_ids, r_steps,
-         r_return, r_cost, r_final_cost) = (_ops.step if env.capturable else _ops.step_sync)(*args)  # fmt: skip
+         r_return, r_cost, r_final_cost, r_start_ids, r_start_length) = (
+            _ops.step if env.capturable else _ops.step_sync)(*args)  # fmt: skip
         env.restore(kept, mask=~moving)
 
         term = r_reward * factor(gamma, k)
@@ -71,6 +70,9 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
         stopped = stopped | (moving & (r_terminated | r_truncated | r_invalid))
         outcome = torch.where(moving, r_outcome, outcome)
         task_ids = torch.where(moving, r_task_ids, task_ids)
+        if banked:
+            start_ids = torch.where(moving, r_start_ids, start_ids)
+            start_length = torch.where(moving, r_start_length, start_length)
         episode_steps = torch.where(moving, r_steps, episode_steps)
         returns = torch.where(moving, r_return, returns)
         if env.costs:
@@ -79,4 +81,4 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
         if final:
             final_states = torch.where(moving[:, None], r_final_states, final_states)
     return PathStep(reward, steps, terminated, truncated, goal, invalid, final_states, cost, outcome, task_ids,
-                    episode_steps, returns, episode_cost)
+                    episode_steps, returns, episode_cost, None, start_ids, start_length)

@@ -36,8 +36,9 @@ def mulhilo32(a, b):
     return hi, lo
 
 
-def philox(c0, c1, c2, c3, k0, k1):
-    """Philox-4x32-10 of the counter (c0, c1, c2, c3) under the key (k0, k1): four uint32 arrays (broadcast)."""
+def philox(c0, c1, c2, c3, k0, k1, *, unroll=False):
+    """Philox-4x32-10 of the counter (c0, c1, c2, c3) under the key (k0, k1): four uint32 arrays (broadcast).
+    ``unroll``: the ten rounds as one computation, several times faster on a GPU and slow to compile on the CPU."""
     c = jnp.broadcast_arrays(*(jnp.asarray(x, jnp.uint32) for x in (c0, c1, c2, c3, k0, k1)))
 
     def round_(_, v):
@@ -46,22 +47,22 @@ def philox(c0, c1, c2, c3, k0, k1):
         hi1, lo1 = mulhilo32(jnp.uint32(_M1), c2)
         return (hi1 ^ c1 ^ k0, lo1, hi0 ^ c3 ^ k1, lo0, k0 + jnp.uint32(_W0), k1 + jnp.uint32(_W1))
 
-    # a loop, not ten unrolled rounds: XLA's CPU backend compiles the unrolled graph slowly (12-16 s per shape)
-    c0, c1, c2, c3, _, _ = jax.lax.fori_loop(0, 10, round_, tuple(c))
+    # a loop, unless asked: XLA's CPU backend compiles the unrolled graph slowly (12-16 s per shape)
+    c0, c1, c2, c3, _, _ = jax.lax.fori_loop(0, 10, round_, tuple(c), unroll=unroll)
     return c0, c1, c2, c3
 
 
-def block(seed, env, draw, purpose):
+def block(seed, env, draw, purpose, *, unroll=False):
     """The Philox block of (seed; draw, env, purpose) (rl::rng::block): seed and draw as uint32 [..., 2] (low, high)
     pairs, env and purpose uint32."""
     seed = jnp.asarray(seed, jnp.uint32)
     draw = jnp.asarray(draw, jnp.uint32)
-    return philox(draw[..., 0], draw[..., 1], env, purpose, seed[..., 0], seed[..., 1])
+    return philox(draw[..., 0], draw[..., 1], env, purpose, seed[..., 0], seed[..., 1], unroll=unroll)
 
 
-def bits64(seed, env, draw, purpose):
+def bits64(seed, env, draw, purpose, *, unroll=False):
     """The first two words of the block: 64 random bits as uint32 (low, high)."""
-    b = block(seed, env, draw, purpose)
+    b = block(seed, env, draw, purpose, unroll=unroll)
     return b[0], b[1]
 
 

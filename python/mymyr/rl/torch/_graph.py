@@ -79,6 +79,8 @@ class Rollout(NamedTuple):
     extras: Optional[dict] = None  # the policy's extras, {name: [K, N, ...]} (None: it returns none)
     bootstrap: Any = None  # what ``bootstrap`` returned for the observation after the last step
     obs_sizes: Any = None  # int64 [K + 1, 6 + ...]: the observations' size words (obs_capacities; a tuple per domain)
+    final_start_ids: Optional[Tensor] = None  # int32 [K, N]: the bank entry each step's episode began from (starts=)
+    final_start_length: Optional[Tensor] = None  # int32 [K, N]: that entry's length, as it was then
 
     def observed(self, rows: Any = None) -> "Observation":
         """The K observations that the policy acted on (``initial``, then those after steps 0 .. K - 2) as one
@@ -257,7 +259,7 @@ class _SizeStack:
         return self._stacks if self.observer.suite is not None else self._stacks[0]
 
 
-def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional[Tensor], final: bool, record_obs: bool,
+def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_ids: Optional[Tensor], final: bool, record_obs: bool,
          bootstrap: Optional[Callable]) -> tuple[Rollout, list[Tensor]]:
     """``steps`` times the policy and the step, on torch's current stream. The steps write into slices of the stacked
     outputs, and a state is encoded only for the policy, the bootstrap or the recording: once. Returns the rollout and
@@ -265,6 +267,8 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
     from ._batched import _STACKED, _WRITTEN, Observation, StepResult
 
     K, n, dev = steps, env.num_envs, env.device
+    if not (env.multi or env.num_starts):
+        next_ids = None  # a table of one: every instance is 0
     acting, labels = policy.policy is not None, env.actions == "label"
     observer, providers = env._observer, env._inputs
 
@@ -280,6 +284,8 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
         stacked(torch.int32, n), stacked(words, n, env.row_words), stacked(torch.int32, n),
         stacked(words, n, goal_words), stacked(words, n, goal_words), stacked(torch.bool, n),
         revisited=torch.zeros((K, n), dtype=torch.bool, device=dev),
+        final_start_ids=stacked(torch.int32, n) if env.num_starts else None,
+        final_start_length=stacked(torch.int32, n) if env.num_starts else None,
     )  # fmt: skip
     inputs = None if providers is None else _InputStack(K, providers.arrays(False))
     final_inputs = None
@@ -311,11 +317,14 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
                 extras[name][k].copy_(value)
             del extra
         obs = None  # an encoding that is not recorded is freed before the next one is made
-        step = StepResult(*(None if x is None else x[k] for x in out[:_STACKED]), revisited=out.revisited[k])
+        step = StepResult(*(None if x is None else x[k] for x in out[:_STACKED]), revisited=out.revisited[k],
+                          final_start_ids=out.final_start_ids[k] if env.num_starts else None,
+                          final_start_length=out.final_start_length[k] if env.num_starts else None)
         if k == 0:  # the slices of the later steps are like these
-            check_step_outputs(env.handle, env.states, final, env.costs,
-                               tuple(x for x in step[:_WRITTEN] if x is not None))
-        ids = next_task_ids if next_task_ids is None or next_task_ids.dim() == 1 else next_task_ids[k]
+            written = (*step[:_WRITTEN], step.final_start_ids, step.final_start_length)
+            check_step_outputs(env.handle, env.states, final, env.costs, env.num_starts > 0,
+                               tuple(x for x in written if x is not None))
+        ids = next_ids if next_ids is None or next_ids.dim() == 1 else next_ids[k]
         needed = record_obs or (acting if k + 1 < K else bootstrap is not None)
         encoding, final_encoding, action_rows, action_visited, env_written = env._step_into(
             step, action, ids, final, encode=needed, encode_final=record_obs)
@@ -337,6 +346,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_task_ids: Optional
         tuple(visited) if recorded and visited[0] is not None else None, initial,
         None if inputs is None else inputs.arrays, None if final_inputs is None else final_inputs.arrays,
         extras or None, None if bootstrap is None else _bootstrapped(env, bootstrap, obs, policy.what), sizes.arrays,
+        out.final_start_ids, out.final_start_length,
     ), env_written  # fmt: skip
 
 
@@ -348,25 +358,25 @@ def _check(env: "BatchedEnv", steps: int, policy: Optional[Callable], what: str)
 
 
 def rollout(env: "BatchedEnv", steps: int, policy: Optional[Callable], next_task_ids: Any, final: bool,
-            record_obs: bool, bootstrap: Optional[Callable]) -> Rollout:
+            record_obs: bool, bootstrap: Optional[Callable], next_start_ids: Any = None) -> Rollout:
     """The body of :meth:`BatchedEnv.rollout`."""
     from ._batched import _task_ids
 
     steps = int(steps)
     _check(env, steps, policy, "rollout")
-    if next_task_ids is not None:
-        ids, n = as_tensor(next_task_ids), env.num_envs
+    next_ids, name = env._named("BatchedEnv.rollout", next_task_ids, next_start_ids, "next_task_ids", "next_start_ids")
+    if next_ids is not None:
+        ids, n = as_tensor(next_ids), env.num_envs
         if tuple(ids.shape) not in ((n,), (steps, n)):
-            raise ValueError(f"mymyr: rollout: next_task_ids must have shape [{n}] or [{steps}, {n}], not "
-                             f"{list(ids.shape)}")
+            raise ValueError(f"mymyr: rollout: {name} must have shape [{n}] or [{steps}, {n}], not {list(ids.shape)}")
         # host ids are checked before the first step
-        next_task_ids = _task_ids(env.core, "BatchedEnv.rollout", ids, None, ids.numel(), env.device,
-                                  "next_task_ids").reshape(ids.shape)
+        next_ids = _task_ids(env.core, "BatchedEnv.rollout", ids, None, ids.numel(), env.device, name,
+                             starts=env.num_starts > 0).reshape(ids.shape)
     waits: Any = contextlib.nullcontext()
     if env._exact_observations() and (record_obs or policy is not None or bootstrap is not None):
         waits = wait_scope("BatchedEnv.rollout", "the sizes of its observations, without obs_capacities")
     with waits, torch.no_grad():
-        return _run(env, steps, _Policy(env, policy, "rollout"), next_task_ids, bool(final), bool(record_obs),
+        return _run(env, steps, _Policy(env, policy, "rollout"), next_ids, bool(final), bool(record_obs),
                     bootstrap)[0]
 
 
@@ -419,7 +429,8 @@ class CapturedRollout:
     cache, goals, the input providers' buffers and every output), from whatever the environments' tensors hold when it
     runs: write into ``env.states`` (then :meth:`BatchedEnv.refresh`, eagerly), reset rows or change the seed between
     replays as with eager steps. ``next_task_ids`` (int32 [N] or [K, N] on the environments' device) is read at every
-    replay: write the next instances into it between replays.
+    replay: write the next instances into it between replays. With a bank of starts ``next_start_ids`` is that tensor,
+    and :meth:`BatchedEnv.set_starts` between replays changes what they begin from.
 
     ``policy(env, obs)`` and ``bootstrap(env, obs)`` (see :meth:`BatchedEnv.rollout`) must be capturable: torch
     operations on the device without host synchronization, of fixed shapes. They run twice with the current observation
@@ -451,6 +462,7 @@ class CapturedRollout:
         record_obs: bool = True,
         bootstrap: Optional[Callable[["BatchedEnv", "Observation"], Any]] = None,
         pool: Any = None,
+        next_start_ids: Optional[Tensor] = None,
     ) -> None:
         steps = int(steps)
         if env.device.type != "cuda":
@@ -464,17 +476,20 @@ class CapturedRollout:
         if env._observer is not None and env._observer.capacities is None:
             raise ValueError("mymyr: capture: a captured rollout encodes observations at fixed sizes: construct the "
                              "BatchedEnv with obs_capacities")
-        if next_task_ids is not None:
+        next_ids, name = env._named("BatchedEnv.capture", next_task_ids, next_start_ids, "next_task_ids",
+                                    "next_start_ids")
+        if next_ids is not None:
             n = env.num_envs
-            if (not isinstance(next_task_ids, Tensor) or next_task_ids.dtype != torch.int32
-                    or next_task_ids.device != env.device or tuple(next_task_ids.shape) not in ((n,), (steps, n))):
-                raise ValueError(f"mymyr: capture: next_task_ids must be a torch.int32 tensor of shape [{n}] or "
-                                 f"[{steps}, {n}] on {env.device}, not {_describe(next_task_ids)}")
+            if (not isinstance(next_ids, Tensor) or next_ids.dtype != torch.int32 or next_ids.device != env.device
+                    or tuple(next_ids.shape) not in ((n,), (steps, n))):
+                raise ValueError(f"mymyr: capture: {name} must be a torch.int32 tensor of shape [{n}] or "
+                                 f"[{steps}, {n}] on {env.device}, not {_describe(next_ids)}")
         host_wait("BatchedEnv.capture", "a CUDA graph capture begins with an idle device")
         self.env = env
         self.steps = steps
         self.policy = policy
         self.next_task_ids = next_task_ids
+        self.next_start_ids = next_start_ids
         self.final = bool(final)
         self.record_obs = bool(record_obs)
         self.bootstrap = bootstrap
@@ -496,7 +511,7 @@ class CapturedRollout:
                 # thread_local: CUDA work that the process's other threads (a JAX runtime, a data loader) do meanwhile
                 # on their own streams cannot invalidate the capture; this thread's calls are still checked
                 with torch.cuda.graph(self.graph, pool=pool, stream=side, capture_error_mode="thread_local"):
-                    self._result, env_written = _run(env, steps, calls, next_task_ids, self.final, self.record_obs,
+                    self._result, env_written = _run(env, steps, calls, next_ids, self.final, self.record_obs,
                                                      bootstrap)
             finally:
                 torch.clear_autocast_cache()

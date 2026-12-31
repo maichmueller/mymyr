@@ -1082,3 +1082,137 @@ TEST(DeviceEnvGoals, CapturedRefreshChecksWrittenGoals)
     cuda::check(cudaGraphExecDestroy(exec), "destroy graph exec");
     cuda::check(cudaGraphDestroy(graph), "destroy graph");
 }
+
+// ------------------------------------------------------------------------------------------------ banks of starts
+
+TEST(DeviceEnvStarts, ABankThatTheBatchNamesEqualsTheHosts)
+{
+    // EnvBatch::bank: write_starts() fills a caller's bank in device memory, resets and autoresets read it as the host
+    // env reads the same entries, and the env's own bank stays as it was
+    SKIP_WITHOUT_GPU();
+    auto ctx = context();
+    const auto suite = rl::TaskSuite::group({load("blocks__probBLOCKS-8-0", true), load("gripper__prob05", true)});
+    const u32 W = suite->words(), I = suite->size(), B = 67, N = 129;
+    rl::EnvConfig cfg = config(5, true);
+    cfg.max_steps = {3};
+    cfg.starts = B;
+    cfg.instance_thresholds = rl::uniform_thresholds(B);
+    cuda::DeviceEnv env(ctx, suite, cfg);
+    ASSERT_TRUE(env.fast());
+    rl::HostEnv host(suite, cfg);
+
+    // the starts: the states two random steps after the instances' initial states, with the instances' goals
+    std::vector<i32> ids(B), length(B, 2);
+    std::vector<u64> pos = host.bank()->goal_pos, neg = host.bank()->goal_neg;
+    rl::EnvConfig plain = config(9, false);
+    HostBatch walk(W, env.label_width(), B, 0);
+    for (u32 k = 0; k < B; ++k)
+        ids[k] = static_cast<i32>(k % I);
+    walk.b.task_ids = ids.data();
+    rl::HostEnv walker(suite, plain);
+    walker.reset(walk.b, nullptr, walk.out.count);
+    walker.step(walk.b, walk.out);
+    walker.step(walk.b, walk.out);
+    const rl::StartsView starts{walk.v.states.data(), ids.data(), pos.data(), neg.data(), length.data(), nullptr, B, W};
+    rl::StartBank mine = *host.bank();
+    host.write_starts(mine.out(), starts);
+    ASSERT_NE(mine.states, host.bank()->states);
+
+    // the caller's arrays of the device bank, of the shapes of the env's own and copied from it
+    const rl::BankView own = env.bank();
+    ASSERT_EQ(own.entries, B);
+    std::vector<cuda::DeviceBuffer> arrays;
+    const cudaStream_t s = env.stream();
+    const auto copy_of = [&]<class T>(const T* from, u64 n) -> T*
+    {
+        arrays.emplace_back(ctx, std::max<u64>(n, 1) * sizeof(T), s);
+        if (n)
+            cuda::check(cudaMemcpyAsync(arrays.back().data(), from, n * sizeof(T), cudaMemcpyDeviceToDevice, s), "D2D");
+        return static_cast<T*>(arrays.back().data());
+    };
+    rl::BankOut given{own.entries,
+                      own.words,
+                      own.numeric_words,
+                      copy_of(own.states, u64{B} * (own.words + own.numeric_words)),
+                      copy_of(own.task_ids, B),
+                      copy_of(own.goal_pos, u64{B} * own.words),
+                      copy_of(own.goal_neg, u64{B} * own.words),
+                      copy_of(own.length, B),
+                      copy_of(own.counts, B),
+                      copy_of(own.hashes, B),
+                      own.cache_words,
+                      own.view_words,
+                      copy_of(own.cache, u64{B} * own.cache_words),
+                      copy_of(own.views, u64{B} * own.view_words)};
+    const auto upload = [&]<class T>(const std::vector<T>& v) -> const T*
+    {
+        arrays.emplace_back(ctx, v.size() * sizeof(T), s);
+        to_device(arrays.back(), v, s);
+        return static_cast<const T*>(arrays.back().data());
+    };
+    env.write_starts(given,
+                     {upload(walk.v.states), upload(ids), upload(pos), upload(neg), upload(length), nullptr, B, W});
+    env.check_errors();
+
+    HostBatch h(W, env.label_width(), N, 0);
+    DeviceBatch d(ctx, env, N, 0);
+    std::vector<i32> h_task(N), h_start(N), h_length(N), h_final(N), h_final_length(N);
+    std::vector<u32> h_resets(N);
+    std::vector<u64> h_pos(u64{N} * W), h_neg(u64{N} * W);
+    h.b.task_ids = h_task.data();
+    h.b.start_ids = h_start.data();
+    h.b.start_length = h_length.data();
+    h.b.reset_counts = h_resets.data();
+    h.b.goal_pos = h_pos.data();
+    h.b.goal_neg = h_neg.data();
+    h.out.final_start_ids = h_final.data();
+    h.out.final_start_length = h_final_length.data();
+    cuda::DeviceBuffer d_task(ctx, N * 4, s), d_start(ctx, N * 4, s), d_length(ctx, N * 4, s), d_resets(ctx, N * 4, s),
+        d_final(ctx, N * 4, s), d_final_length(ctx, N * 4, s), d_pos(ctx, u64{N} * W * 8, s),
+        d_neg(ctx, u64{N} * W * 8, s);
+    cuda::check(cudaMemsetAsync(d_resets.data(), 0, N * 4, s), "memset");
+    d.b.task_ids = static_cast<i32*>(d_task.data());
+    d.b.start_ids = static_cast<i32*>(d_start.data());
+    d.b.start_length = static_cast<i32*>(d_length.data());
+    d.b.reset_counts = static_cast<u32*>(d_resets.data());
+    d.b.goal_pos = static_cast<u64*>(d_pos.data());
+    d.b.goal_neg = static_cast<u64*>(d_neg.data());
+    d.out.final_start_ids = static_cast<i32*>(d_final.data());
+    d.out.final_start_length = static_cast<i32*>(d_final_length.data());
+    h.b.bank = mine.view();
+    d.b.bank = given;
+
+    host.reset(h.b, nullptr, h.out.count, false, true);
+    env.reset(d.b, nullptr, d.out.count, false, true);
+    for (int t = 0; t < 12; ++t)
+    {
+        host.step(h.b, h.out);
+        env.step(d.b, d.out);
+        expect_equal(d.snapshot(), h.v, "given bank", t);
+        ASSERT_EQ(to_host<i32>(d_task, N, s), h_task) << t;
+        ASSERT_EQ(to_host<i32>(d_start, N, s), h_start) << t;
+        ASSERT_EQ(to_host<i32>(d_length, N, s), h_length) << t;
+        ASSERT_EQ(to_host<i32>(d_final, N, s), h_final) << t;
+        ASSERT_EQ(to_host<i32>(d_final_length, N, s), h_final_length) << t;
+    }
+    EXPECT_NO_THROW(env.check_errors());
+
+    // the env's own bank holds the instances' problems still
+    cuda::DeviceBuffer left(ctx, u64{B} * W * 8, s);
+    cuda::check(cudaMemcpyAsync(left.data(), own.states, u64{B} * W * 8, cudaMemcpyDeviceToDevice, s), "D2D");
+    EXPECT_EQ(to_host<u64>(left, u64{B} * W, s), host.bank()->states);
+
+    // banks that do not fit: another size, a missing cache, and a bank for an env made without one
+    rl::EnvBatch bad = d.b;
+    bad.bank.entries = B + 1;
+    EXPECT_THROW(env.reset(bad), std::invalid_argument);
+    bad.bank = given;
+    bad.bank.cache = nullptr;
+    EXPECT_THROW(env.step(bad, d.out), std::invalid_argument);
+    rl::BankOut uncached = given;
+    uncached.cache_words += 1;
+    EXPECT_THROW(env.write_starts(uncached, {}), std::invalid_argument);
+    rl::EnvConfig none = config(5, true);
+    cuda::DeviceEnv without(ctx, suite, none);
+    EXPECT_THROW(without.reset(d.b), std::invalid_argument);
+}

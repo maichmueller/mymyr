@@ -144,6 +144,25 @@ public:
     /// order: calls enqueued before draw from what it held. Weights that are negative, not finite or all zero leave the
     /// distribution as it is and are reported by check_errors(). Capturable on every path.
     void set_instance_weights(const void* weights, bool f64, u32* thresholds = nullptr);
+    /// The env's own bank of starts (EnvConfig::starts; entries 0: none), device memory that stays the env's. A caller
+    /// that passes banks as arguments (EnvBatch::bank) takes the shapes of their arrays from it and may copy it, in
+    /// stream order, into a new one.
+    [[nodiscard]] rl::BankView bank() const noexcept;
+    /// rl::HostEnv::write_starts on device arrays: writes `starts` (device memory) into `bank` (device memory: the
+    /// env's own, or a caller's of the same shapes, which reset() and step() read as EnvBatch::bank) where
+    /// starts.valid[k] and mask[k] (device, null: all), and derives the successor counts and caches of every entry, in
+    /// stream order: resets and steps enqueued before begin from what the bank held, those after (and replays of graphs
+    /// captured before) from the new entries. The entries that are not written keep what `bank` held, so a caller that
+    /// makes a bank from another copies that one's arrays into it first. A task id outside the suite, or a state or
+    /// goal with slots its instance does not have, leaves the entry as it was and is reported by check_errors().
+    /// Capturable on the fast path and in Label mode (reserve(), or a call before the capture, sizes the scratch); the
+    /// general path synchronizes. Throws std::invalid_argument without EnvConfig::starts and for arrays that do not fit
+    /// the bank (rl::check_bank, rl::check_starts).
+    void write_starts(const rl::BankOut& bank, const rl::StartsView& starts, const u8* mask = nullptr);
+    /// write_starts into the env's own bank (throws without one).
+    void set_starts(const rl::StartsView& starts, const u8* mask = nullptr);
+    /// The bank's entries into device arrays `out` (rows: the bank's size; words: words()), in stream order.
+    void copy_starts(const rl::StartsOut& out);
     [[nodiscard]] bool fast() const noexcept;
     /// Empty if reset(), refresh() and step() can be captured into a CUDA graph (the fast path), else why not.
     [[nodiscard]] std::string capture_unsupported() const;
@@ -182,10 +201,10 @@ public:
     /// Successors of an instance's initial state.
     [[nodiscard]] u32 initial_count(u32 instance) const;
 
-    /// rl::HostEnv::reset on device arrays; mask [rows] (device, null: all rows). The rows' task ids (device) are the
-    /// caller's (global ids of the suite), or with `sample` the selected rows' next sampled instances (the config's
-    /// sampler and the batch's reset counters; drawn on the device); an id outside the suite resets the row into
-    /// instance 0 and is reported by check_errors().
+    /// rl::HostEnv::reset on device arrays; mask [rows] (device, null: all rows). The rows' task ids (device; with a
+    /// bank of starts: their start_ids) are the caller's (global ids of the suite), or with `sample` the selected rows'
+    /// next sampled instances (the config's sampler and the batch's reset counters; drawn on the device); an id outside
+    /// the suite resets the row into instance 0 and is reported by check_errors().
     void reset(rl::EnvBatch& b, const u8* mask = nullptr, i32* count = nullptr, bool keep_goals = false,
                bool sample = false);
     /// Recomputes the cache (fast path: counts, views, launch order), the successor counts of the current states and

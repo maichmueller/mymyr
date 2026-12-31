@@ -76,6 +76,8 @@ class Rollout(NamedTuple):
     extras: Any = None  # the policy's extras, {name: [K, N, ...]} (None: it returns none)
     bootstrap: Any = None  # what ``bootstrap`` returned for the observation after the last step
     obs_sizes: Any = None  # uint32 [K + 1, 6 + ..., 2]: the observations' size words (a tuple per domain of a suite)
+    final_start_ids: Any = None  # int32 [K, N]: the bank entry each step's episode began from (starts=, else None)
+    final_start_length: Any = None  # int32 [K, N]: that entry's length (likewise)
 
     @where_its_arrays_are
     def observed(self, rows: Any = None) -> "Observation":
@@ -166,15 +168,15 @@ def _sizes(encoding: Any) -> tuple:
     return tuple(batch.device_sizes for batch in getattr(encoding, "batches", (encoding,)))
 
 
-def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optional[Callable], next_task_ids: Any,
-            instance_thresholds: Any, inputs: Any, final: bool, record_obs: bool, bootstrap: Optional[Callable]
-            ) -> tuple["EnvState", Rollout]:
-    """The body of :meth:`Env.rollout`."""
+def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optional[Callable], next_ids: Any,
+            instance_thresholds: Any, inputs: Any, final: bool, record_obs: bool, bootstrap: Optional[Callable],
+            bank: Any, name: str) -> tuple["EnvState", Rollout]:
+    """The body of :meth:`Env.rollout`; ``next_ids`` (the argument ``name``) and ``bank`` as for ``Env._step``."""
     call = "Env.rollout"
     steps = operator.index(steps)
     if steps <= 0:
         raise ValueError(f"mymyr: {call}: steps must be positive, not {steps}")
-    env._one_of(instance_thresholds, next_task_ids, "next_task_ids")
+    env._one_of(instance_thresholds, next_ids, name)
     acting, n = policy is not None, state.task_ids.shape[0]
     labels = env.actions == "label"
     if labels and not acting:
@@ -182,11 +184,10 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
     encoders = env.observation_encoders
     if encoders is not None and env.obs_capacities is None and (record_obs or acting or bootstrap is not None):
         raise ValueError(f"mymyr: {call}: encoded observations need obs_capacities (a scan has arrays of fixed shapes)")
-    with env._reading(call, key, state, next_task_ids, instance_thresholds, inputs), env._dev():
-        ids = None if next_task_ids is None else env._checked(next_task_ids, "next_task_ids")
+    with env._reading(call, key, state, next_ids, instance_thresholds, inputs, bank), env._dev():
+        ids = None if next_ids is None else env._checked(next_ids, name, starts=env.num_starts > 0)
         if ids is not None and ids.shape not in ((n,), (steps, n)):
-            raise ValueError(f"mymyr: {call}: next_task_ids must have shape [{n}] or [{steps}, {n}], not "
-                             f"{list(ids.shape)}")
+            raise ValueError(f"mymyr: {call}: {name} must have shape [{n}] or [{steps}, {n}], not {list(ids.shape)}")
         policy_key = _policy_key(key) if acting else None
         encode = record_obs or acting  # in every step; without either only what bootstrap reads
         first = env._observed(state, inputs, encode)
@@ -201,7 +202,8 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
             if ids_of_steps is None:
                 own_ids = ids
             state, obs, reward, terminated, truncated, info = env._step(
-                key, state, action, own_ids, instance_thresholds, inputs, final, encode, record_obs)
+                key, state, action, own_ids, instance_thresholds, inputs, final, encode, encode_final=record_obs,
+                bank=bank, name=name)
             out = dict(info, action=None if labels else action, extras=extras, reward=reward, terminated=terminated,
                        truncated=truncated)
             if labels:
@@ -242,5 +244,5 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
         out["action"], *(out.get(name) for name in fields), obs.count, obs.states, obs.task_ids, obs.goal_pos,
         obs.goal_neg, obs.at_goal, obs.encoding, out.get("final_obs"), out["revisited"], out.get("action_schema"),
         out.get("action_binding"), obs.actions, obs.action_visited, first, obs.inputs, out.get("final_inputs"),
-        out["extras"], value, sizes,
+        out["extras"], value, sizes, out.get("final_start_ids"), out.get("final_start_length"),
     )  # fmt: skip
