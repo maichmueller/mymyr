@@ -1357,7 +1357,7 @@ assert (result.simulations == 8).all()
 search have in all. Raise it for tasks with many actions per state. `successors` bounds the rows of one step over all
 searches; what does not fit waits for the next step, so it changes the number of steps and nothing about the results. All
 arrays are allocated by the constructor (`search.nbytes`): per successor about `8` bytes per word of a state row, `4`
-per argument of the longest action, and 33 more.
+per argument of the longest action, and 29 more.
 
 **Steps.** `run` is `reset(task_ids, states, goals, seed=, env_ids=, draws=, noise=)`, `step(fn)` while
 `search.running`, and `result()`; where no search waits for room that is `simulations + 1` steps. `states=` gives the
