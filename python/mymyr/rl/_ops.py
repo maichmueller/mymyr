@@ -328,7 +328,7 @@ def her_relabel(
         if torch is not None and isinstance(env_ids, torch.Tensor):  # by the ids' own type, not by the states'
             env_ids = env_ids.to(torch.int32)
         else:
-            env_ids = np.asarray(env_ids).astype(np.uint32)
+            env_ids = env_ids.astype(np.uint32)
     _rl_ops.her_relabel(
         v(states), v(done), v(goal), v(source), v(achieved), v(reward), v(valid), prev_states=v(prev_states),
         strategy=strategy, subset=m, seed=int(seed), first_env=int(first_env), env_ids=v(env_ids),
