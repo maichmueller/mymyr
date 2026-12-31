@@ -293,8 +293,14 @@ def segment_pad(offsets: Any, width: int, *, size: Optional[int] = None) -> Padd
 # ------------------------------------------------------------------------------------------------ improved policies
 
 # Q values of a segment whose range is at most this share of their larger magnitude count as equal: rounding errors
-# must not be scaled up to a preference
+# must not be scaled up to a preference. For half precision it is one unit in the last place of the type
 FLAT_RANGE = 2.0**-16
+HALF_EPS = {"float16": 2.0**-10, "bfloat16": 2.0**-7}
+
+
+def _flat_range(*arrays: Any) -> float:
+    """The share of FLAT_RANGE for values that come from these arrays: by their dtypes alone, so nothing is read."""
+    return max([FLAT_RANGE, *(HALF_EPS.get(_dtype(x), 0.0) for x in arrays if x is not None)])
 
 
 def segment_improve(logits: Any, q: Any, offsets: Any, visits: Any = None, value: Any = None, *,
@@ -305,17 +311,20 @@ def segment_improve(logits: Any, q: Any, offsets: Any, visits: Any = None, value
 
     ``logits`` [T] are the prior policy's scores and ``q`` [T] the values of the actions. ``visits`` int [T] (int32 or
     int64) says how often each action was tried; None means once each, so that ``q`` holds a value for every action.
-    With ``visits`` the float array ``value`` [G], the value of each state itself, is needed, and an action without a
-    visit is completed with the mixed value (``value`` plus the number of the segment's visits times the mean ``q`` of
-    its visited actions, weighted by their prior probabilities), divided by 1 + that number; its own ``q`` is not read.
+    A negative count counts as 0. With ``visits`` the float array ``value`` [G], the value of each state itself, is
+    needed, and an action without a visit is completed with the mixed value (``value`` plus the number of the
+    segment's visits times the mean ``q`` of its visited actions, weighted by their prior probabilities), divided by
+    1 + that number; its own ``q`` is not read.
     The completed values of a segment are scaled to [0, 1] by their smallest and largest, and count as equal (all 0)
-    when their range is at most 2**-16 of their larger magnitude, so that equal values leave the prior as it is.
+    when their range is at most 2**-16 of their larger magnitude, so that equal values leave the prior as it is. Where
+    ``q`` or ``value`` is half precision, that share is one unit in the last place of the type (2**-10 for float16,
+    2**-7 for bfloat16): compute them in float32 to keep finer differences.
     ``sigma`` multiplies them by ``(visit_offset + the largest visit count of the segment) * value_scale``.
 
     An entry whose logit is -inf is masked: neither its ``q`` nor its visits are read, and its log-probability is -inf,
-    as is that of every entry outside every segment. A NaN or infinite value that is read (a logit of NaN, a ``q`` or a
-    ``value`` that is not finite) makes its segment NaN. The result is in the widest dtype of ``logits``, ``q`` and
-    ``value`` (at least float32). It is a training target and has no gradient."""
+    as is that of every entry outside every segment. A NaN or infinite value that is read (a logit of NaN or +inf, a
+    ``q`` or a ``value`` that is not finite) makes its segment NaN. The result is in the widest dtype of ``logits``,
+    ``q`` and ``value`` (at least float32). It is a training target and has no gradient."""
     function = "segment_improve"
     fw = _check(function, logits, offsets, "logits")
     _same_framework(function, fw, "logits", logits, q=q)
@@ -336,8 +345,9 @@ def segment_improve(logits: Any, q: Any, offsets: Any, visits: Any = None, value
     for name, x in (("visit_offset", visit_offset), ("value_scale", value_scale)):
         if not 0.0 <= x < math.inf:
             raise ValueError(f"mymyr: {function}: {name} must be finite and at least 0, not {x}")
+    flat_range = _flat_range(q, value)
     if fw != "numpy":
-        return _module(fw).segment_improve(logits, q, offsets, visits, value, visit_offset, value_scale)
+        return _module(fw).segment_improve(logits, q, offsets, visits, value, visit_offset, value_scale, flat_range)
     dtype = np.result_type(logits.dtype, q.dtype, np.float32, *([] if value is None else [value.dtype]))
     cut, lengths = _cut(offsets, t)
     owner, starts = _owner(lengths), cut - cut[0]
@@ -357,18 +367,21 @@ def segment_improve(logits: Any, q: Any, offsets: Any, visits: Any = None, value
             total, most = reduce(np.add, count, 0.0), reduce(np.maximum, count, 0.0)[owner]
             top = reduce(np.maximum, np.where(seen, prior, -math.inf), -math.inf)
             weight = np.where(seen, np.exp(prior - top[owner]), dtype.type(0))
-            mean = reduce(np.add, weight * np.where(seen, completed, 0), 0.0) / reduce(np.add, weight, 0.0)
+            # as a distance from the smallest, so that the rounding of a long sum is small against the range
+            least = reduce(np.minimum, np.where(seen, completed, math.inf), math.inf)
+            above = np.where(seen, completed - least[owner], 0)
+            mean = least + reduce(np.add, weight * above, 0.0) / reduce(np.add, weight, 0.0)
             value = value.astype(dtype)
             mixed = np.where(total > 0, (value + total * mean) / (1 + total), value)
             completed = np.where(seen, completed, mixed[owner])
         low = reduce(np.minimum, np.where(live, completed, math.inf), math.inf)
         high = reduce(np.maximum, np.where(live, completed, -math.inf), -math.inf)
         span = high - low
-        flat = span <= dtype.type(FLAT_RANGE) * np.maximum(np.abs(low), np.abs(high))
+        flat = span <= dtype.type(flat_range) * np.maximum(np.abs(low), np.abs(high))
         span, flat, low = span[owner], flat[owner], low[owner]
         scaled = np.where(span < math.inf, np.where(flat, 0, (completed - low) / span), math.nan)
         sigma = (dtype.type(visit_offset) + most) * dtype.type(value_scale) * scaled
-        out[held] = np.where(live, prior + sigma, -math.inf)
+        out[held] = np.where(live, np.where(prior == math.inf, math.nan, prior + sigma), -math.inf)
     return segment_log_softmax(out, offsets)
 
 

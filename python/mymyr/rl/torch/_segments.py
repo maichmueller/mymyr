@@ -11,7 +11,7 @@ import math
 import torch
 from torch import Tensor
 
-from mymyr.rl._segments import CUTOFF, FLAT_RANGE, SCALE, draw_below, draw_weights
+from mymyr.rl._segments import CUTOFF, SCALE, draw_below, draw_weights
 
 from .rng import PURPOSE_POLICY, block
 
@@ -89,7 +89,7 @@ def segment_entropy(logits: Tensor, offsets: Tensor) -> Tensor:
 
 
 def segment_improve(logits: Tensor, q: Tensor, offsets: Tensor, visits: Tensor | None, value: Tensor | None,
-                    visit_offset: float, value_scale: float) -> Tensor:
+                    visit_offset: float, value_scale: float, flat_range: float) -> Tensor:
     dtype = _promoted(logits, q, *(() if value is None else (value,)))
     prior, completed = logits.detach().to(dtype), q.detach().to(dtype)
     closed, owner = _segments(prior, offsets)
@@ -103,7 +103,9 @@ def segment_improve(logits: Tensor, q: Tensor, offsets: Tensor, visits: Tensor |
         most = _reduce(count, "max", closed).clamp(min=0.0)[owner]
         top = _reduce(torch.where(seen, prior, -_INF), "max", closed)
         weight = torch.where(seen, (prior - top[owner]).exp(), 0.0)
-        mean = _reduce(weight * torch.where(seen, completed, 0.0), "sum", closed) / _reduce(weight, "sum", closed)
+        least = _reduce(torch.where(seen, completed, _INF), "min", closed)
+        above = torch.where(seen, completed - least[owner], 0.0)
+        mean = least + _reduce(weight * above, "sum", closed) / _reduce(weight, "sum", closed)
         value = value.detach().to(dtype)
         value = torch.cat((value.new_zeros(1), value, value.new_zeros(1)))  # by the segments of _segments
         mixed = torch.where(total > 0, (value + total * mean) / (1 + total), value)
@@ -111,11 +113,11 @@ def segment_improve(logits: Tensor, q: Tensor, offsets: Tensor, visits: Tensor |
     low = _reduce(torch.where(live, completed, _INF), "min", closed)
     high = _reduce(torch.where(live, completed, -_INF), "max", closed)
     span = high - low
-    flat = span <= FLAT_RANGE * torch.maximum(low.abs(), high.abs())
+    flat = span <= flat_range * torch.maximum(low.abs(), high.abs())
     span, flat, low = span[owner], flat[owner], low[owner]
     scaled = torch.where(span < _INF, torch.where(flat, 0.0, (completed - low) / span), math.nan)
     sigma = (visit_offset + most) * value_scale * scaled
-    return segment_log_softmax(torch.where(live, prior + sigma, -_INF), offsets)
+    return segment_log_softmax(torch.where(live, torch.where(prior == _INF, math.nan, prior + sigma), -_INF), offsets)
 
 
 def segment_argmax(values: Tensor, offsets: Tensor) -> Tensor:

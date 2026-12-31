@@ -670,9 +670,79 @@ def test_equal_values_leave_the_prior(backend):
         got = rl.segment_improve(v, backend.to(q), o, visits, value)
         np.testing.assert_array_equal(backend.back(got), want)
     # a range just past rounding does count
-    offsets, q = np.array([0, 2], np.int32), np.array([1, 1.001], np.float32)
+    offsets, q = np.array([0, 2], np.int32), np.array([1, 1 + 2.0**-15], np.float32)
     got = backend.back(rl.segment_improve(backend.to(np.zeros(2, np.float32)), backend.to(q), backend.to(offsets)))
     np.testing.assert_allclose(got[1] - got[0], 5.1, rtol=1e-4)
+
+
+@pytest.mark.parametrize("level", [0.1, 0.3, 0.9])
+def test_equal_values_of_a_long_segment_leave_the_prior(backend, level):
+    """The mean over thousands of visited actions does not drift away from their equal q values."""
+    n = 10_000
+    o = backend.to(np.array([0, n], np.int32))
+    v, q = backend.to(np.zeros(n, np.float32)), backend.to(np.full(n, level, np.float32))
+    visits = np.ones(n, np.int32)
+    visits[-1] = 0
+    got = rl.segment_improve(v, q, o, backend.to(visits), backend.to(np.full(1, level, np.float32)))
+    np.testing.assert_array_equal(backend.back(got), backend.back(rl.segment_log_softmax(v, o)))
+
+
+def test_negative_visit_counts_count_as_none(backend):
+    logits, q = np.array([0.5, 0.0, -0.5], np.float32), np.array([9.0, 1.0, 2.0], np.float32)
+    offsets, value = np.array([0, 3], np.int32), np.array([1.5], np.float32)
+    visits = np.array([-3, 2, 1], np.int32)
+    args = [backend.to(x) for x in (logits, q, offsets)]
+    got = backend.back(rl.segment_improve(*args, backend.to(visits), backend.to(value)))
+    np.testing.assert_allclose(got, improved(logits, q, offsets, visits, value), rtol=2e-5, atol=2e-5)
+    np.testing.assert_array_equal(
+        got, backend.back(rl.segment_improve(*args, backend.to(np.maximum(visits, 0)), backend.to(value))))
+
+
+def test_improved_policies_with_visits_to_unlikely_actions_only(backend):
+    """The weights of the mixed value are relative to the likeliest visited action: a float32 prior of -200 is 0."""
+    logits, q = np.array([0.0, -200.0, -201.0], np.float32), np.array([0.0, 1.0, 3.0], np.float32)
+    offsets, value = np.array([0, 3], np.int32), np.array([0.5], np.float32)
+    visits = np.array([0, 1, 1], np.int32)
+    got = backend.back(rl.segment_improve(backend.to(logits), backend.to(q), backend.to(offsets), backend.to(visits),
+                                          backend.to(value)))
+    np.testing.assert_allclose(got, improved(logits, q, offsets, visits, value), rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_one_unit_in_the_last_place_of_half_precision_is_no_preference(backend, dtype):
+    if backend.name == "numpy":
+        if dtype == "bfloat16":
+            pytest.skip("NumPy has no bfloat16")
+
+        def half(x):
+            return np.asarray(x, np.float16)
+    else:
+        lib = backend.jax.numpy if backend.name == "jax" else backend.torch
+
+        def half(x):
+            values = backend.to(np.asarray(x, np.float32))
+            kind = getattr(lib, dtype)
+            return values.astype(kind) if backend.name == "jax" else values.to(kind)
+
+    ulp = 2.0**-11 if dtype == "float16" else 2.0**-8  # just above 0.5
+    logits, offsets = backend.to(np.zeros(2, np.float32)), backend.to(np.array([0, 2], np.int32))
+    prior = backend.back(rl.segment_log_softmax(logits, offsets))
+    np.testing.assert_array_equal(backend.back(rl.segment_improve(logits, half([0.5, 0.5 + ulp]), offsets)), prior)
+    # the same where only the value is of half precision: it completes the action without a visit
+    visits = backend.to(np.array([1, 0], np.int32))
+    q = backend.to(np.array([0.5, 0.0], np.float32))
+    np.testing.assert_array_equal(
+        backend.back(rl.segment_improve(logits, q, offsets, visits, half([0.5 + ulp]))), prior)
+    # a difference that the type resolves well counts
+    got = backend.back(rl.segment_improve(logits, half([0.5, 0.53125]), offsets))
+    np.testing.assert_allclose(got[1] - got[0], 5.1, rtol=1e-4)
+
+
+def test_improved_policies_of_an_infinite_logit(backend):
+    offsets = backend.to(np.array([0, 3, 5], np.int32))
+    logits = backend.to(np.array([INF, -INF, 1, 0, 0], np.float32))
+    got = backend.back(rl.segment_improve(logits, backend.to(np.arange(5, dtype=np.float32)), offsets))
+    assert np.isnan(got[:3]).all() and np.isfinite(got[3:]).all()
 
 
 def test_improved_policies_of_values_that_are_not_finite(backend):
