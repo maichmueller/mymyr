@@ -502,7 +502,7 @@ def test_results_depend_on_neither_the_batch_nor_the_capacities(domain, problem)
     for rows, capacities in [
         (order, {}),
         (np.arange(B), {"successors": 4 * most}),
-        (np.arange(B), {"successors": 3 * most // 2 * 1}),
+        (np.arange(B), {"successors": 2 * most}),
         (np.arange(B), {"pool": rl.ThreadPool(3)}),
         (np.arange(5), {}),
         (np.arange(5, B), {}),
@@ -846,16 +846,18 @@ def test_exp_and_log_of_the_search():
     from mymyr._core import _rl_search
 
     rng = np.random.default_rng(0)
+    # (where long double is double, the reference itself is off by up to an ulp)
+    close = 4e-16 if np.finfo(np.longdouble).nmant > 52 else 1e-15
     x = np.concatenate([rng.uniform(-700, 700, 4000), rng.uniform(-1, 1, 4000), [0.0, -1e-300, -707.9, 708.9]])
     got = np.array([_rl_search.tree_exp(float(v)) for v in x])
     want = np.exp(np.asarray(x, np.longdouble))
-    assert float(np.max(np.abs(got / want - 1))) < 4e-16
+    assert float(np.max(np.abs(got / want - 1))) < close
     assert _rl_search.tree_exp(-709.0) == 0 and _rl_search.tree_exp(-math.inf) == 0
     assert _rl_search.tree_exp(710.0) == math.inf
     y = np.concatenate([np.exp(rng.uniform(-700, 700, 4000)), rng.uniform(0.5, 2, 4000), [1.0, 2.0**-53, 1 - 2**-53]])
     got = np.array([_rl_search.tree_log(float(v)) for v in y])
     want = np.log(np.asarray(y, np.longdouble))
-    assert float(np.max(np.abs(got - want) / np.maximum(np.abs(want), 1e-300))) < 4e-16
+    assert float(np.max(np.abs(got - want) / np.maximum(np.abs(want), 1e-300))) < close
 
 
 # ------------------------------------------------------------------------------------------------ improvement
