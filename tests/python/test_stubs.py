@@ -318,7 +318,8 @@ def test_cuda_stubs_are_typed():
     helpful = "helpful_actions: Literal['auto', 'off', 'only', 'first'] = 'auto', fallback: Literal['gbfs', 'none'] = 'gbfs'"
     assert f"{kinds} = 'ff', {helpful}" in cuda
     assert "-> DeviceEhcResult:" in cuda and "def ehc(self) -> mymyr._core._search.EhcStatistics" in cuda
-    assert "variant: Literal['auto', 'sweep', 'frontier'] = 'auto') -> DeviceSearchResult" in cuda
+    cancel = "cancel: mymyr._core._search.CancelToken | None = None"
+    assert f"variant: Literal['auto', 'sweep', 'frontier'] = 'auto', {cancel}) -> DeviceSearchResult" in cuda
     assert "def stats(self) -> mymyr._core._search.Statistics" in cuda
     assert "def counters(self) -> dict[str, float | int | bool | str]" in cuda
     # device state spaces, IW over task tables, samplers over device spaces
