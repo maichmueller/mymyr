@@ -1465,12 +1465,41 @@ shares = env.sampler.thresholds.to(torch.int64) & 0xFFFFFFFF
 assert shares[-1] == 2**32 - 1 and bool((shares[1:] > shares[:-1]).all())
 ```
 
+A curriculum over the difficulty of generated problems has [random walks](#random-walks) fill a
+[bank of starts](#a-bank-of-starts) and counts the episodes per walk length, which `final_start_length` reports: the
+walks are made longer as the policy solves the shorter ones throughout. In torch:
+
+```python needs-torch
+from mymyr.rl.torch import RandomWalks
+
+data = "tests/data/pddl/blocks"
+blocks = rl.TaskTable.from_pddl(f"{data}/domain.pddl", [f"{data}/probBLOCKS-8-0.pddl", f"{data}/smedium.pddl"])
+B, longest_walk = 128, 16
+env = BatchedEnv(blocks, 64, seed=0, max_steps=8, goals=True, starts=B)  # device="cuda" runs the same code
+walks = RandomWalks(blocks, B, max_prefix=8, max_length=longest_walk, seed=1, device=env.device)
+stats = EpisodeStats(longest_walk + 1, device=env.device)  # one row per walk length, 0 to 16 moves
+length = torch.ones(B, dtype=torch.int32, device=env.device)
+for _ in range(8):
+    env.set_starts(walks(prefix=8, length=length, atoms=2))
+    out = env.rollout(16)  # a policy here; this one is random
+    stats.update({"outcome": out.outcome, "final_task_ids": out.final_start_length,
+                  "final_steps": out.final_steps, "final_return": out.final_return})
+    episodes = stats.totals().episodes  # [17, 3]: by walk length, solved episodes first
+    solved = episodes[:, 0] / episodes.sum(1).clamp(min=1) > 0.8
+    longest = (1 + solved[1:].long().cumprod(0).sum()).clamp(max=longest_walk)  # one more than it solves throughout
+    length.copy_(1 + (torch.rand(B, device=env.device) * longest).long())  # for the next filling
+assert bool((length >= 1).all()) and int(stats.totals().episodes.sum()) > 0
+```
+
+Nothing in the loop waits for a CUDA device, so it may be part of a captured graph. A walk's length is only an upper
+bound of the distance from the start to the goal, so the lengths order the problems roughly.
+
 ## A bank of starts
 
 Episodes begin in the initial states of the table's instances. With `starts=B` and `goals=True`, `CpuEnvPool` and
 `mymyr.rl.torch.BatchedEnv` begin them from a bank of `B` starts that you write while the environments run: states of a
-data set, of a search or a walk, goals relabelled from transitions, or whatever a curriculum chooses. An entry is a
-`mymyr.rl.Starts` row:
+data set, of a search or a [random walk](#random-walks), goals relabelled from transitions, or whatever a curriculum
+chooses. An entry is a `mymyr.rl.Starts` row:
 
 | Field | Value |
 | --- | --- |
@@ -1545,6 +1574,75 @@ env.reset()
 rollout = env.rollout(16)
 assert int(env.start_ids.max()) < B and env.start_length.shape == (16,)
 ```
+
+## Random walks
+
+`mymyr.rl.RandomWalks(table, rows, max_prefix, max_length, seed=7)` fills a [bank of starts](#a-bank-of-starts) with
+problems that the instances' own moves make. A call walks `rows` rows at once, each from the initial state of its
+instance through `prefix` moves to a start and then through `length` further moves; its goal is made of atoms of the
+state reached there. `mymyr.rl.torch.RandomWalks(..., device=)` is the same walk on torch tensors, on the CPU or a CUDA
+device, bit for bit. The result is a `Starts`, so `set_starts` takes it:
+
+```python
+walks = rl.RandomWalks(blocks, B, max_prefix=8, max_length=16, seed=7)
+among = rl.predicate_atoms(blocks, ["on"])  # [1, words]: the atoms of `on`; goals are made of these
+starts = walks(prefix=8, length=4, atoms=2, among=among)
+pool.set_starts(starts)
+assert starts.valid.any() and (starts.length[starts.valid] == 4).all()
+value = rl.RowHeuristic(blocks, "ff")(starts.states, starts.task_ids, goals=(starts.goal_pos, starts.goal_neg)).value
+assert np.isfinite(value[starts.valid]).all()
+```
+
+`walks(prefix, length, atoms=None, among=None, task_ids=None, new=True)`:
+
+| Argument | Meaning |
+| --- | --- |
+| `prefix`, `length` | moves to the start and on to the goal's state: int or int32 `[rows]`, at most `max_prefix` / `max_length` |
+| `atoms` | how many atoms of the reached state make the goal, drawn without replacement; `None`: all of them |
+| `among` | the atoms a goal may have: 64-bit words `[words]` or `[rows, words]` |
+| `task_ids` | `[rows]`: the instance of each row (`None`: row `r` walks in instance `r % num_instances`) |
+| `new` | `True`: only atoms that do not hold in the start; `False`: any, and the goal must still not hold there |
+
+`rl.predicate_atoms(table, predicates, task_ids=None)` gives `among` by name: the atoms of fluent predicates as masks
+`[n, words]`, row `i` those of instance `task_ids[i]` (`None`: of every instance, row `g` instance `g`). Atom slots
+differ between instances, so over several instances give it the rows' `task_ids`.
+
+- **Result.** `goal_neg` is zero, so goals have positive atoms only. `length` is the moves made towards the goal: fewer
+  than asked for where the walk met a dead end. `valid` marks the rows whose goal is not empty and does not hold in the
+  start; `set_starts` leaves the entries of the others as they are.
+- **A walk's length is only an upper bound of the distance.** A plan of `length` moves reaches the goal from the start,
+  and often a much shorter one does: a walk undoes its own moves, and a goal of few atoms holds in many states. A
+  [heuristic](heuristics.md#batches-of-rows) of the entries, as `RowHeuristic` above, estimates the distance more
+  closely.
+- **Draws.** The moves and the atoms are draws of `seed`, the row and the number of the call: two walkers with the same
+  arguments give the same results call by call, on every backend.
+- **Tasks.** Numeric tasks, axioms, conditional effects and suites walk as they step. Goals are atoms, so an instance
+  without fluent atoms is refused.
+
+On a CUDA device a call of the torch walks runs in stream order and, where the environments' steps can be captured,
+waits for nothing: it may be captured together with `set_starts`, or alone with `capture()`. `prefix`, `length`,
+`among` and `task_ids` that are tensors on the device are read at every replay, so a schedule changes them between
+replays:
+
+```python needs-torch skip-if-no-cuda
+import torch
+from mymyr.rl.torch import BatchedEnv, RandomWalks
+
+env = BatchedEnv(blocks, 256, device="cuda", goals=True, starts=1024, max_steps=16)
+walks = RandomWalks(blocks, 1024, max_prefix=8, max_length=16, seed=7, device="cuda")
+length = torch.full((1024,), 2, dtype=torch.int32, device="cuda")
+filling = walks.capture(prefix=8, length=length, atoms=2)  # one call as one CUDA graph
+rollout = env.capture(16)
+for moves in (2, 4, 8):
+    length.fill_(moves)
+    env.set_starts(filling.replay())  # nothing waits; the captured rollout begins from the new entries
+    out = rollout.replay()
+env.check_errors()
+walks.check_errors()
+assert int(env.start_length.max()) <= 8
+```
+
+The torch walks do not trace under `torch.compile`.
 
 ## Encoding the pool's states
 

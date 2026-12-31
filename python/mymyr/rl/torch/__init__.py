@@ -133,6 +133,7 @@ from ._search_ops import (
     batch_search_supply,
 )
 from ._state import EnvSnapshot
+from ._walks import CapturedWalks, RandomWalks
 
 __all__ = [
     "applicable_objects",
@@ -157,12 +158,14 @@ __all__ = [
     "batch_search_start",
     "batch_search_supply",
     "CapturedRollout",
+    "CapturedWalks",
     "Env",
     "EnvSnapshot",
     "EpisodeStats",
     "Observation",
     "PathStep",
     "PlanningEnv",
+    "RandomWalks",
     "Rollout",
     "StepResult",
     "SuiteObservation",

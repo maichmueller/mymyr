@@ -235,6 +235,7 @@ from mymyr.rl._sampling import InstanceSampler
 from mymyr.rl._search import BatchPaths, BatchSearch, BatchSearchResult, SearchBatch
 from mymyr.rl._starts import Starts
 from mymyr.rl._state import EnvSnapshot
+from mymyr.rl._walks import RandomWalks, predicate_atoms
 from mymyr.rl._lookahead import IwLookahead, IwTrees
 from mymyr.rl._segments import (
     PaddedSegments,
@@ -312,8 +313,10 @@ __all__ = [
     "numeric_values",
     "object_offsets",
     "popcount",
+    "predicate_atoms",
     "prefix_masks",
     "random_walks",
+    "RandomWalks",
     "RowHeuristic",
     "row_status",
     "schema_masks",

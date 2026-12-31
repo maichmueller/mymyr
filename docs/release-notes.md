@@ -11,6 +11,10 @@ the library as it is.
   with `starts=B` and `goals=True` begin their episodes from `B` problems (a state, a goal and a length) that
   `set_starts` replaces while they run, eager, captured and compiled. In C++ a bank is also an argument:
   `rl::EnvBatch::bank` names one of the caller's, which `write_starts` fills.
+- [Random walks](rl.md#random-walks) as generated problems: `rl.RandomWalks` and `mymyr.rl.torch.RandomWalks` walk
+  from the instances' initial states, on the CPU and on CUDA (eager, or one CUDA graph), and give the `Starts` that a
+  bank takes, with the same results bit for bit. `rl.predicate_atoms` restricts their goals to the atoms of named
+  predicates.
 - The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run
   on GPUs of compute capability 8.x, 9.x, 10.x and 12.x, the A100 and Blackwell GPUs included. A wheel holds the device
   code once and is smaller than those of 0.5.1. A context on a GPU without matching code is refused with an error that
