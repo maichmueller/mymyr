@@ -1,7 +1,7 @@
 #pragma once
 // The device kernels of the tree searches of a batch (cuda::DeviceBatchSearch drives them; rl/batch_search.hpp is the
 // host reference, whose arrays they reproduce byte for byte). What one search does with its arrays is the code of
-// rl/tree_search.hpp, on one thread per search; the expansion between the two halves of a step is that of all searches.
+// rl/tree_search.hpp, on a warp per search; the expansion between the two halves of a step is that of all searches.
 // Destination-passing as the kernels of cuda/batch_search_kernels.hpp: no allocation and no synchronization, and every
 // kernel of a step does nothing while batch_control[k_halted] is set.
 //
