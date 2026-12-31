@@ -12,7 +12,7 @@ from conftest import no_host_waits
 from test_rl_batch_search import past_int32
 from test_rl_batch_search_torch import deep_condition, assert_scratch, assert_searches, device_of, mixed, on_host, snapshot
 from test_rl_table import gpu_device
-from test_rl_tree_search import TASKS, graph, load
+from test_rl_tree_search import ROADS, TASKS, TOLLS, TOWNS, from_strings, graph, load
 import numeric_levels_task
 
 torch = pytest.importorskip("torch")
@@ -398,3 +398,83 @@ def test_the_arguments_and_outputs_are_checked(device):
     if device.type == "cuda":
         with pytest.raises(ValueError, match="mymyr: TreeSearch: pool runs the searches on the CPU"):
             rt.TreeSearch(table, searches=2, device=device, pool=rl.ThreadPool(2))
+
+
+@pytest.mark.parametrize("revisits", ["mask", "keep"])
+def test_costs_as_the_numpy_search(revisits):
+    places = sorted({p for edge in TOWNS for p in edge})
+    facts = " ".join(f"(e {a} {b})" for a, b in TOWNS)
+    problem = f"""(define (problem p) (:domain roads) (:objects {' '.join(places)})
+      (:init (at s) (= (total-cost) 0) {facts}) (:goal (at g)) (:metric minimize (total-cost)))"""
+    table = rl.TaskTable([from_strings(ROADS, problem)])
+    lockstep(table, gpu_device(), dict(searches=4, simulations=40, cost_weight=0.1, revisits=revisits),
+             start={"seed": 2})
+
+
+def test_a_negative_cost_that_pays_as_in_the_numpy_search():
+    problem = """(define (problem p) (:domain tolls) (:objects s a g)
+      (:init (at s) (= (total-cost) 0) (e s a) (= (toll s a) 1) (e a s) (= (toll a s) -9) (e s g) (= (toll s g) 1))
+      (:goal (at g)) (:metric minimize (total-cost)))"""
+    table = rl.TaskTable([from_strings(TOLLS, problem)])
+    _, search = lockstep(table, gpu_device(), dict(searches=2, simulations=16, cost_weight=1.0),
+                         expect={rl.TreeSearchResult.FAILED}, start={"noise": False})
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: search 0: an action has a negative cost"):
+        search.result().check()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_starts_that_end_at_once_as_the_numpy_search(device):
+    device = device_of(device)
+    goal = graph([("s", "a"), ("a", "s")], goal="s")
+    for capacities in ({"max_edges": 1}, {"successors": 1}, {}):
+        lockstep(rl.TaskTable([goal]), device, dict(searches=2, simulations=8, **capacities),
+                 expect={rl.TreeSearchResult.SOLVED})
+    lockstep(rl.TaskTable([graph([("a", "b")])]), device, dict(searches=1, simulations=8, dead_end_reward=-1.0),
+             expect={rl.TreeSearchResult.UNSOLVABLE})
+    lockstep(rl.TaskTable([graph([("s", "s")])]), device, dict(searches=2, simulations=8),
+             expect={rl.TreeSearchResult.EXHAUSTED})
+    lockstep(task_table("gripper", "p02"), device, dict(searches=2, simulations=16, max_depth=1, max_edges=64))
+
+
+@pytest.mark.needs_gil  # (opcheck loads torch._dynamo)
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_ops_pass_opcheck(device):
+    device = device_of(device)
+    search = rt.TreeSearch(task_table("blocks", "probBLOCKS-8-0"), searches=2, simulations=4, device=device)
+    search.reset()
+    handle, tensors = search._engine._parts[0].arrays
+    search.step(hashed)
+    torch.ops.mymyr.batch_search_advance(handle, tensors, False)
+    logits, values = torch.zeros(search.successors, device=device), torch.zeros(2, device=device)
+    torch.library.opcheck(torch.ops.mymyr.tree_search_supply.default, (handle, tensors, logits, values, 16))
+    L = search._engine._search_arrays["binding"].shape[2]
+
+    def zeros(dtype, *shape):
+        return torch.zeros(shape, dtype=dtype, device=device)
+
+    outputs = (zeros(torch.int64, 2), zeros(torch.int32, 2), zeros(torch.int32, 2), zeros(torch.int32, 2, L),
+               zeros(torch.float32, 2), zeros(torch.float32, 2), zeros(torch.float32, 64), zeros(torch.int32, 64),
+               zeros(torch.float32, 64))
+    torch.library.opcheck(torch.ops.mymyr.tree_search_result.default, (handle, tensors, *outputs))
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: 'logits' must be a contiguous"):
+        torch.ops.mymyr.tree_search_supply(handle, tensors, logits[:-1], values, 16)
+
+
+@pytest.mark.needs_gil  # (a custom op under inference mode loads torch._dynamo)
+@pytest.mark.parametrize("device", DEVICES)
+def test_searches_go_between_inference_mode_and_outside_it(device):
+    device = device_of(device)
+    table = task_table("blocks", "probBLOCKS-8-0")
+    options = dict(searches=3, simulations=6, device=device)
+    want = rt.TreeSearch(table, **options).run(hashed, seed=1)
+    first = rt.TreeSearch(table, **options)
+    with torch.inference_mode():
+        inside = first.run(hashed, seed=1)
+        made = rt.TreeSearch(table, **options)
+        made.reset(seed=1)
+    after = first.run(hashed, seed=1)
+    while made.running:
+        made.step(hashed)
+    for name in FIELDS + ROW_FIELDS:
+        for got in (inside, after, made.result()):
+            assert torch.equal(getattr(want, name), getattr(got, name)), name
