@@ -1043,3 +1043,71 @@ def test_the_policy_improves_on_the_prior_under_exact_values(domain, problem):
             taken_under_noise.append(exact[span][result.action[i]])
             under_prior.append((prior * exact[span]).sum())
     assert len(under_prior) > 20 and np.mean(taken_under_noise) >= np.mean(under_prior)
+
+
+def tower(n):
+    """(a table of n blocks that start as one tower, the state row with all of them on the table), from which there are
+    n times the successors of the start."""
+    domain = (PDDL / "blocks/domain.pddl").read_text()
+    blocks = [f"b{i}" for i in range(n)]
+    facts = " ".join(f"(on {a} {b})" for a, b in zip(blocks, blocks[1:]))
+    problem = f"""(define (problem tower) (:domain blocks) (:objects {' '.join(blocks)})
+      (:init (clear b0) (ontable b{n - 1}) (handempty) {facts}) (:goal (and (on b3 b0))))"""
+    table = rl.TaskTable([from_strings(domain, problem)])
+    state, one = table.initial_states()[[0]], np.zeros(1, np.int32)
+    names = list(table.schema_names)
+    for step in range(2 * (n - 1)):
+        x = rl.expand(table, state, one)
+        schema = names.index(("unstack", "put-down")[step % 2])
+        state = x.succ[[int(np.flatnonzero(x.schema == schema)[0])]]
+    return table, state
+
+
+def two_counters():
+    """Two instances of a numeric domain, the second of which starts just below the largest int32."""
+    domain = """(define (domain counting) (:requirements :strips :numeric-fluents) (:predicates (on) (g))
+      (:functions (x))
+      (:action up :parameters () :precondition (on) :effect (and (increase (x) 1)))
+      (:action off :parameters () :precondition (on) :effect (and (not (on))))
+      (:action go :parameters () :precondition (and (on) (>= (x) 100)) :effect (and (g))))"""
+
+    def problem(value):
+        return f"(define (problem p) (:domain counting) (:init (on) (= (x) {value})) (:goal (and (g) (<= (x) 50))))"
+
+    parsed = mymyr.Domain.from_string(domain)
+    return rl.TaskTable([mymyr.Task(parsed.instantiate_string(problem(value))) for value in (0, 2**31 - 3)])
+
+
+def break_arrays(arrays, zeroed, zero):
+    """Makes the arrays of running searches hold no tree: all zeros, as a zero fill that lands late leaves them, or
+    every node its own parent and child."""
+    for name, array in arrays.items():
+        if zeroed or name in ("parent", "edge_child"):
+            zero(array)
+
+
+@pytest.mark.parametrize("zeroed", [True, False])
+def test_arrays_that_hold_no_tree_fail_the_search(zeroed):
+    search = rl.TreeSearch(rl.TaskTable([load("blocks", "probBLOCKS-8-0")]), searches=3, simulations=12)
+    search.reset(seed=1)
+    for _ in range(3):
+        search.step(constant())
+    break_arrays(search._engine._search_arrays, zeroed, lambda a: a.fill(0))
+    search.result().paths(8)  # ends
+    for _ in range(search.simulations + 1):
+        search.step(constant())
+    assert search.running == 0
+    result = search.result()
+    assert (result.status == result.FAILED).all()
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: search 0: the search's arrays hold no tree"):
+        result.check()
+
+
+def test_the_rows_of_host_results_are_exact():
+    table = rl.TaskTable([load("gripper", "p02")])
+    want = rl.TreeSearch(table, searches=3, simulations=4).run(constant())
+    got = rl.TreeSearch(table, searches=3, simulations=4, result_rows=1).run(constant())
+    assert len(got.policy) == got.offsets[-1] > 1 and not got.truncated.any()
+    assert np.array_equal(want.policy, got.policy)
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: result_rows"):
+        rl.TreeSearch(table, result_rows=0)

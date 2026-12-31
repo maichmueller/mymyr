@@ -21,7 +21,7 @@ _MOST_EDGES = 2**23  # rl::tree_search::k_max_edges
 # rl::batch_search::Control, and rl::tree_search::control
 _STATUS, _SIMULATIONS, _GOAL_NODE, _REASON = 0, 3, 9, 15
 # why a search failed (rl::batch_search::Failure)
-_VALUE, _SUCCESSORS, _EDGES = 1, 2, 7
+_VALUE, _SUCCESSORS, _EDGES, _INCONSISTENT = 1, 2, 7, 8
 _HALTED, _RUNNING = 0, 1
 # the exponent of the range below which values count as equal (rl::tree_search::k_flat_exponent), and the last places
 # of the half precision types
@@ -77,7 +77,7 @@ class _Engine(BatchSearch):
                  step_reward: float, goal_reward: float, dead_end_reward: float, cost_weight: float, revisits: str,
                  visit_offset: float, value_scale: float, max_depth: Optional[int], observation: Any,
                  obs_capacities: Any, max_edges: Optional[int], successors: Optional[int],
-                 pool: Optional[ThreadPool]) -> None:
+                 result_rows: Optional[int], pool: Optional[ThreadPool]) -> None:
         from mymyr import rl
 
         searches = _number(searches, "searches", 1)
@@ -106,6 +106,9 @@ class _Engine(BatchSearch):
             raise _error(f"searches * max_edges must be at most 2**31 - 1, not {searches * max_edges}")
         successors = (min(max(_SUCCESSORS_PER_PARENT * searches, _LEAST_SUCCESSORS), _MOST) if successors is None
                       else _number(successors, "successors", 1))
+        if result_rows is not None:
+            result_rows = _number(result_rows, "result_rows", 1)
+        self.result_rows = result_rows  # (None: on a device chosen from the initial states; not used here)
 
         self.table = table
         self.searches, self.simulations, self.considered = searches, simulations, considered
@@ -183,6 +186,9 @@ class TreeSearchResult:
       learn), the visit counts of the actions and their completed values (equation 10). An action of probability 0 (a
       logit of -inf, or a state that the path already has) has 0 in all three, and a start that satisfies the goal and a
       failed search have 0 everywhere.
+    - ``truncated`` bool [B]: the successors of the start did not fit the rows of ``policy``, ``visits`` and ``q``, which
+      hold 0 for this search (``offsets`` stay exact). Only the results of :class:`mymyr.rl.torch.TreeSearch` have a
+      fixed number of rows (``result_rows``); here it is all False.
     - ``goal_node`` int32 [B]: the node of the first goal in the search's tree (0: the start), -1 without one;
       ``simulations`` int32 [B]: the simulations done.
     - ``status`` uint8 [B], with the constants of :class:`mymyr.rl.BatchSearchResult`: SOLVED (all simulations done and a
@@ -236,6 +242,8 @@ class TreeSearchResult:
                              'actions back to a state of the path cannot be masked; use revisits="keep" or '
                              'cost_weight=0'),
             _EDGES: (f"the start has more successors than max_edges={engine.max_edges}; pass a larger max_edges="),
+            _INCONSISTENT: ("the search's arrays hold no tree: they were written from outside, or a step did not wait "
+                            "for the reset on another stream (torch.cuda.Stream.wait_stream)"),
         }[reason]
         raise _error(f"search {i}: {why}")
 
@@ -280,7 +288,9 @@ class TreeSearch:
     most successors of a state; the default is that for the A of the widest initial state of the table (and at least
     max(16 * (simulations + 1), 1024)), so check ``status`` where later states are wider. ``successors`` (default max(16 *
     searches, 65536)) the most successor rows of one step, shared by the searches: what does not fit waits for the next
-    step. All arrays are allocated here (:attr:`nbytes`). ``pool`` (a ``rl.ThreadPool``) runs the searches of a step in
+    step. All arrays are allocated here (:attr:`nbytes`). ``result_rows`` is the number of rows of ``policy``,
+    ``visits`` and ``q`` of the results of :class:`mymyr.rl.torch.TreeSearch`, which waits for nothing to learn it; the
+    results here have exactly ``offsets[-1]`` rows. ``pool`` (a ``rl.ThreadPool``) runs the searches of a step in
     parallel. An object is used from one thread at a time."""
 
     _engine_class = _Engine
@@ -290,13 +300,14 @@ class TreeSearch:
                  dead_end_reward: float = 0.0, cost_weight: float = 0.0, revisits: str = "mask",
                  visit_offset: float = 50.0, value_scale: float = 0.1, max_depth: Optional[int] = None,
                  observation: Any = None, obs_capacities: Any = None, max_edges: Optional[int] = None,
-                 successors: Optional[int] = None, pool: Optional[ThreadPool] = None) -> None:
+                 successors: Optional[int] = None, result_rows: Optional[int] = None,
+                 pool: Optional[ThreadPool] = None) -> None:
         self._engine = self._engine_class(
             table, searches=searches, simulations=simulations, considered=considered, gamma=gamma,
             step_reward=step_reward, goal_reward=goal_reward, dead_end_reward=dead_end_reward,
             cost_weight=cost_weight, revisits=revisits, visit_offset=visit_offset, value_scale=value_scale,
             max_depth=max_depth, observation=observation, obs_capacities=obs_capacities, max_edges=max_edges,
-            successors=successors, pool=pool)
+            successors=successors, result_rows=result_rows, pool=pool)
 
     table = property(lambda self: self._engine.table)
     searches = property(lambda self: self._engine.searches, doc="B.")
@@ -394,7 +405,7 @@ class TreeSearch:
             return TreeSearchResult(engine, {
                 "action": action[places], "schema": schema[places], "binding": binding[places],
                 "value": value[places], "raw_value": raw[places], "offsets": offsets.astype(np.int32),
-                "policy": policy, "visits": visits, "q": q,
+                "policy": policy, "visits": visits, "q": q, "truncated": np.zeros(B, bool),
                 "goal_node": np.where(status == TreeSearchResult.FAILED, -1, goal).astype(np.int32),
                 "simulations": control[:, _SIMULATIONS].astype(np.int32), "status": status,
                 "reason": control[:, _REASON].copy(),

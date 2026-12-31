@@ -12,14 +12,16 @@ from conftest import no_host_waits
 from test_rl_batch_search import past_int32
 from test_rl_batch_search_torch import deep_condition, assert_scratch, assert_searches, device_of, mixed, on_host, snapshot
 from test_rl_table import gpu_device
-from test_rl_tree_search import ROADS, TASKS, TOLLS, TOWNS, from_strings, graph, gripper, load
+from test_rl_tree_search import (ROADS, TASKS, TOLLS, TOWNS, break_arrays, from_strings, graph, gripper, load, tower,
+                                 two_counters)
 import numeric_levels_task
 
 torch = pytest.importorskip("torch")
 rt = pytest.importorskip("mymyr.rl.torch")
 
 DEVICES = ["cpu", "cuda"]
-FIELDS = ("action", "schema", "binding", "value", "raw_value", "offsets", "goal_node", "simulations", "status")
+FIELDS = ("action", "schema", "binding", "value", "raw_value", "offsets", "goal_node", "simulations", "status",
+          "truncated")
 ROW_FIELDS = ("policy", "visits", "q")
 
 
@@ -240,22 +242,23 @@ def test_a_value_past_int32_fails_the_search():
 # ------------------------------------------------------------------------------------------------ waits and graphs
 
 
-def _compare_captured(table, device, options, start=None, steps=None, fn=hashed, check=no_host_waits):
+def _compare_captured(table, device, options, start=None, steps=None, fn=hashed, check=no_host_waits, then=None):
+    """Eager and captured searches against the NumPy search, from ``start`` and then from ``then`` (default: the same
+    starts, another seed), which one capture replays."""
     start = start or {}
     eager = rt.TreeSearch(table, device=device, **options)
     other = rt.TreeSearch(table, device=device, **options)
-    ids = start.get("task_ids")
-    other.reset(ids)
+    other.reset(**start)  # (a capture fixes the instances of each domain and whether goals are given)
     captured = other.capture(fn, steps=steps)
     ref = rl.TreeSearch(table, **options)
-    for seed in (5, 6):
-        given = dict(start, seed=seed)
+    for seed, begin in ((5, start), (6, start if then is None else then)):
+        given = dict(begin, seed=seed)
         want = ref.run(numpy_of(fn), **given)
         assert_results(want, eager.run(fn, **given), seed)
         assert_results(want, captured.run(**given), seed)
         assert_searches(ref._engine, eager._engine, seed)
         assert_searches(ref._engine, other._engine, seed)
-    other.reset(**start, seed=6)
+    other.reset(**(start if then is None else then), seed=6)
     with check(device):
         for _ in range(-(-(other.simulations + 1) // captured.steps)):
             captured.replay()
@@ -360,19 +363,156 @@ def test_an_observation_that_does_not_fit_stops_until_the_capacities_grow(device
         assert torch.equal(getattr(want, field), getattr(got, field)), field
 
 
+def assert_cut(want, got, rows):
+    """A result of ``rows`` rows against the NumPy result of the same searches: the searches whose successors end past
+    the rows are marked and have no rows, the others are as in NumPy."""
+    cut = want.offsets[1:] > rows
+    assert len(got.policy) == len(got.visits) == len(got.q) == rows and cut.any() and not cut.all()
+    assert np.array_equal(got.truncated.cpu().numpy(), cut)
+    for name in FIELDS[:-1]:
+        assert getattr(want, name).tobytes() == getattr(got, name).cpu().numpy().tobytes(), name
+    kept = int(want.offsets[:-1][cut].min())
+    for name in ROW_FIELDS:
+        a, b = getattr(want, name), getattr(got, name).cpu().numpy()
+        assert a[:kept].tobytes() == b[:kept].tobytes() and not b[kept:].any(), name
+
+
 @pytest.mark.parametrize("device", DEVICES)
-def test_rows_of_the_results_that_do_not_fit_are_said(device):
+def test_rows_of_the_results_that_do_not_fit_are_marked(device):
     device = device_of(device)
     table = task_table("gripper", "p02")
-    search = rt.TreeSearch(table, searches=3, simulations=2, device=device)
-    result = search.run(hashed)
+    want = rl.TreeSearch(table, searches=3, simulations=2).run(numpy_of(hashed))
+    rows = int(want.offsets[-1]) - 2
+    search = rt.TreeSearch(table, searches=3, simulations=2, result_rows=rows, device=device)
+    assert search.result_rows == rows
+    with pytest.warns(RuntimeWarning, match="mymyr: TreeSearch: the starts have .* result_rows="):
+        result = search.run(hashed)
+    assert_cut(want, result, rows)
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: the starts have .* result_rows="):
+        result.check()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_wider_states_than_the_initial_ones_are_marked_with_the_default_sizes(device):
+    device = device_of(device)
+    table, state = tower(24)
+    B = 4096  # 24 successors from the state, 1 from the initial one: more rows than the default `successors`
+    start = {"states": np.repeat(state, B, 0), "seed": 1}
+    want = rl.TreeSearch(table, searches=B, simulations=1, max_edges=64).run(numpy_of(hashed), **start)
+    search = rt.TreeSearch(table, searches=B, simulations=1, max_edges=64, device=device)
+    assert search.result_rows == search.successors < int(want.offsets[-1]) and not want.truncated.any()
+    search.reset(**start)
+    for _ in range(2):
+        search.step(hashed)
+    if device.type == "cuda":
+        with no_host_waits(device):
+            result = search.result()  # marks them without a wait
+    else:
+        result = search.result()
+    while search.running:
+        search.step(hashed)
+    result = search.result()
+    assert_cut(want, result, search.result_rows)
+    with pytest.warns(RuntimeWarning, match="result_rows="):
+        search.run(hashed, **start)
+    wide = rt.TreeSearch(table, searches=B, simulations=1, max_edges=64, result_rows=int(want.offsets[-1]),
+                         device=device)
+    result = wide.run(hashed, **start)
     result.check()
-    full = result.policy.clone()
-    search._engine.result_rows = int(result.offsets[-1]) - 2
-    short = search.result()
-    assert torch.equal(short.policy, full[:len(short.policy)]) and torch.equal(short.action, result.action)
-    with pytest.raises(ValueError, match="mymyr: TreeSearch: the starts have .* successors="):
-        short.check()
+    assert_results(want, result)
+
+
+@pytest.mark.parametrize("zeroed", [True, False])
+@pytest.mark.parametrize("device", DEVICES)
+def test_arrays_that_hold_no_tree_fail_the_search(device, zeroed):
+    search = rt.TreeSearch(task_table("blocks", "probBLOCKS-8-0"), searches=3, simulations=12, device=device_of(device))
+    search.reset(seed=1)
+    for _ in range(3):
+        search.step(hashed)
+    break_arrays(search._engine._search_arrays, zeroed, lambda a: a.zero_())
+    search.result().paths(8)  # ends
+    for _ in range(search.simulations + 1):
+        search.step(hashed)
+    assert search.running == 0
+    result = search.result()
+    assert (result.status.cpu().numpy() == result.FAILED).all()
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: search 0: the search's arrays hold no tree"):
+        result.check()
+
+
+def test_a_value_past_int32_of_one_instance_ends_every_search_of_the_step():
+    device = gpu_device()
+    search = rt.TreeSearch(two_counters(), searches=4, simulations=12, device=device)
+    assert (search.run(hashed, [0, 0, 0, 0], seed=1).status.cpu().numpy() != rl.TreeSearchResult.FAILED).all()
+    result = search.run(hashed, [0, 0, 0, 1], seed=1)
+    assert (result.status.cpu().numpy() == result.FAILED).all()
+    with pytest.raises(OverflowError, match="not an int32"):
+        result.check()
+
+
+def test_a_capture_replayed_from_other_states_instances_and_goals():
+    device = gpu_device()
+    suite = two_domains()
+    ids = np.array([0, 1, 1, 0], np.int32)
+    other_ids = np.array([1, 0, 0, 1], np.int32)
+
+    def start(ids, steps):
+        states = suite.initial_states()[ids]
+        for k in range(steps):
+            x = rl.expand(suite, states, ids)
+            states = x.succ[x.offsets[:-1] + (np.arange(4) + k) % np.diff(x.offsets)]
+        # a goal of one atom of a successor of the start
+        x = rl.expand(suite, states, ids)
+        made = x.succ[x.offsets[:-1], :1] & ~states[:, :1]
+        pos = np.zeros_like(states[:, :suite.words])
+        pos[:, :1] = made & (~made + 1)
+        return {"task_ids": ids, "states": states, "goals": (pos, np.zeros_like(pos))}
+
+    _compare_captured(suite, device, dict(searches=4, simulations=12), start=start(ids, 0), then=start(other_ids, 3))
+
+
+@pytest.mark.needs_gil
+@pytest.mark.torch_compile
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_ops_under_torch_compile(device):
+    device = device_of(device)
+    table = task_table("blocks", "probBLOCKS-8-0")
+    options = dict(searches=3, simulations=6, device=device)
+    want = rt.TreeSearch(table, **options).run(level, noise=False)
+    search = rt.TreeSearch(table, **options)
+    search.reset(noise=False)
+    handle, tensors = search._engine._parts[0].arrays
+
+    def step(logits, values):
+        torch.ops.mymyr.batch_search_advance(handle, tensors, False)
+        torch.ops.mymyr.tree_search_supply(handle, tensors, logits, values, 16)
+        return logits.sum() + values.sum()
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(step, fullgraph=True, backend="aot_eager")
+        logits = torch.zeros(search.successors, device=device)
+        values = torch.full((3,), 0.5, device=device)
+        for _ in range(search.simulations + 1):
+            compiled(logits, values)
+    finally:
+        torch._dynamo.reset()
+    assert search.running == 0
+    got = search.result()
+    for name in FIELDS + ROW_FIELDS:
+        assert torch.equal(getattr(want, name), getattr(got, name)), name
+
+
+def test_a_device_that_is_not_the_current_one():
+    gpu_device()
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    device, table = torch.device("cuda:1"), task_table("blocks", "probBLOCKS-8-0")
+    with torch.cuda.device(0):
+        _, search = lockstep(table, device, dict(searches=3, simulations=10), start={"seed": 3})
+        assert search.result().policy.device == device
+        _compare_captured(table, device, dict(searches=3, simulations=10))
+        assert torch.cuda.current_device() == 0
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -1969,8 +1969,8 @@ __global__ void k_paths(Args x, const i32* node, u32 steps, i32* schema, i32* bi
         const i32 to = node[b];
         u32 len = 0;
         const bool known = to >= 0 && static_cast<u32>(to) < control(x, static_cast<u32>(b))[bs::k_nodes];
-        if (known)
-            for (i32 v = to; x.a.parent[first + v] >= 0; v = x.a.parent[first + v])
+        if (known)  // (a path has at most N nodes: the walk ends also over arrays that hold no tree)
+            for (i32 v = to; len < x.c.N && x.a.parent[first + v] >= 0; v = x.a.parent[first + v])
                 ++len;
         length[b] = static_cast<i32>(len);
         for (u32 k = 0; k < steps; ++k)
@@ -1984,7 +1984,7 @@ __global__ void k_paths(Args x, const i32* node, u32 steps, i32* schema, i32* bi
         }
         u32 k = len;
         if (known)
-            for (i32 v = to; x.a.parent[first + v] >= 0; v = x.a.parent[first + v])
+            for (i32 v = to; k != 0 && x.a.parent[first + v] >= 0; v = x.a.parent[first + v])
             {
                 if (--k >= steps)
                     continue;

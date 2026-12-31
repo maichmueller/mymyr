@@ -1680,7 +1680,9 @@ void HostBatchSearch::paths(const BatchSearchArrays& a, const i32* node, u32 ste
         const Impl::Search s{*m, a, b};
         chain.clear();
         if (node[b] >= 0 && static_cast<u32>(node[b]) < s.word(k_nodes))
-            for (i32 v = node[b]; a.parent[s.at(static_cast<u32>(v))] >= 0; v = a.parent[s.at(static_cast<u32>(v))])
+            // (a path has at most N nodes: the walk ends also over arrays that hold no tree)
+            for (i32 v = node[b]; chain.size() < m->c.max_states && a.parent[s.at(static_cast<u32>(v))] >= 0;
+                 v = a.parent[s.at(static_cast<u32>(v))])
                 chain.push_back(static_cast<u32>(v));
         length[b] = static_cast<i32>(chain.size());
         std::reverse(chain.begin(), chain.end());

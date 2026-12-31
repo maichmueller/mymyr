@@ -1,6 +1,7 @@
 """Monte Carlo tree searches with torch, on the CPU and on CUDA: :class:`TreeSearch` and :class:`CapturedTreeSearch`
 (use them through :mod:`mymyr.rl.torch`)."""
 
+import warnings
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -30,7 +31,8 @@ class _Engine(_search.BatchSearch, base._Engine):
         self._place(device, options["pool"])
         base._Engine.__init__(self, table, **options)
         # the rows of the results over the successors of the starts, whose number a device does not know beforehand
-        self.result_rows = min(max(self.successors, self.searches * base._widest_start(self.table)), _MOST)
+        if self.result_rows is None:
+            self.result_rows = min(max(self.successors, self.searches * base._widest_start(self.table)), _MOST)
 
     def _native(self, arguments: tuple, domain: int) -> Any:
         return _rl_search.DeviceBatchSearch.tree(*arguments, domain, self.device.index)
@@ -136,6 +138,12 @@ class _Engine(_search.BatchSearch, base._Engine):
                 _search_ops.tree_search_result(handle, tensors, begin[block].contiguous(), action[block],
                                                schema[block], binding[block], value[block], raw[block], policy,
                                                visits, q)
+            # a search whose rows end past the arrays gets none of them: offsets do not decrease, so all that lies past
+            # the last search that fits belongs to such searches
+            truncated = (offsets[1:] > rows) & (offsets[1:] > offsets[:-1])
+            tail = torch.arange(rows, device=self.device) >= torch.where(offsets <= rows, offsets, 0).max()
+            for edges in (policy, visits, q):
+                edges.masked_fill_(tail, 0)
 
             def column(word: int) -> Tensor:
                 return control[:, word].index_select(0, places)
@@ -146,7 +154,7 @@ class _Engine(_search.BatchSearch, base._Engine):
                 "action": action.index_select(0, places), "schema": schema.index_select(0, places),
                 "binding": binding.index_select(0, places), "value": value.index_select(0, places),
                 "raw_value": raw.index_select(0, places), "offsets": offsets.clamp(max=_MOST).to(torch.int32),
-                "policy": policy, "visits": visits, "q": q, "goal_node": goal,
+                "policy": policy, "visits": visits, "q": q, "truncated": truncated, "goal_node": goal,
                 "simulations": column(base._SIMULATIONS), "status": status.to(torch.uint8),
                 "reason": column(base._REASON),
             })
@@ -154,8 +162,8 @@ class _Engine(_search.BatchSearch, base._Engine):
 
 class _TorchResult(base.TreeSearchResult):
     """:class:`mymyr.rl.TreeSearchResult` of tensors on the searches' device. ``policy``, ``visits`` and ``q`` have a
-    fixed number of rows, at least the successors of all starts unless :meth:`check` says otherwise: entries past
-    ``offsets[-1]`` are 0."""
+    fixed number of rows (``result_rows``): entries past ``offsets[-1]`` are 0, and so are the rows of the searches
+    that ``truncated`` marks."""
 
     def __repr__(self) -> str:
         if self._engine.device.type == "cuda":  # reads nothing
@@ -170,14 +178,27 @@ class _TorchResult(base.TreeSearchResult):
         return base.TreeSearchResult(self._engine, fields)
 
     def check(self) -> None:
-        """:meth:`mymyr.rl.TreeSearchResult.check` (on a device: a wait). ValueError as well when the starts have more
-        successors than ``policy``, ``visits`` and ``q`` have rows."""
+        """:meth:`mymyr.rl.TreeSearchResult.check` (on a device: a wait). ValueError as well when the successors of a
+        start did not fit the rows of ``policy``, ``visits`` and ``q`` (``truncated``)."""
         host = self._host()
         host.check()
         total, rows = int(host.offsets[-1]), len(self.policy)
         if total > rows:
-            raise _error(f"the starts have {total} successors in all, more than the {rows} rows of policy, visits and "
-                         "q; pass a larger successors=")
+            raise _error(_cut(total, rows))
+
+
+def _cut(total: int, rows: int) -> str:
+    return (f"the starts have {total} successors in all, more than the {rows} rows of policy, visits and q, which hold "
+            "0 for the searches that truncated marks; pass a larger result_rows=")
+
+
+def _warn_cut(search: "TreeSearch", result: Any) -> None:
+    """A RuntimeWarning after a ``run``, which waits anyway, when results were cut."""
+    call, why = "TreeSearch.run", "whether the results of searches were cut"
+    with wait_scope(call, why):
+        total = int(to_numpy(call, why, result.offsets[-1]))
+    if total > search.result_rows:
+        warnings.warn(f"mymyr: TreeSearch: {_cut(total, search.result_rows)}", RuntimeWarning, stacklevel=3)
 
 
 class TreeSearch(base.TreeSearch):
@@ -191,8 +212,11 @@ class TreeSearch(base.TreeSearch):
     searches and their results are the same, byte for byte, on every device. The function gets an
     :class:`mymyr.rl.SearchBatch` of tensors on the device and returns ``(logits, value)`` there; it runs under
     ``torch.no_grad``. The fields of the result are tensors on the device; ``policy``, ``visits`` and ``q`` have a
-    fixed number of rows (at least ``successors``, and ``searches`` times the most successors of an initial state),
-    those past ``offsets[-1]`` all 0.
+    fixed number of rows, ``result_rows`` (default: ``successors``, and at least ``searches`` times the most successors
+    of an initial state), those past ``offsets[-1]`` all 0. Starts given by ``states=`` can be wider than the initial
+    states: a search whose successors end past the rows has 0 there and True in ``truncated``; leave it out of a
+    training batch, or pass a larger ``result_rows``. :meth:`run` warns about such searches (RuntimeWarning) and
+    ``result().check()`` raises.
 
     On a CUDA device the trees stay on the device, and :meth:`step`, :meth:`result` and its ``paths`` wait for nothing.
     :meth:`step` calls the function on every step, once per domain, and raises nothing when an observation does not fit
@@ -208,15 +232,17 @@ class TreeSearch(base.TreeSearch):
                  dead_end_reward: float = 0.0, cost_weight: float = 0.0, revisits: str = "mask",
                  visit_offset: float = 50.0, value_scale: float = 0.1, max_depth: Optional[int] = None,
                  observation: Any = None, obs_capacities: Any = None, max_edges: Optional[int] = None,
-                 successors: Optional[int] = None, pool: Optional[ThreadPool] = None, device: Any = "cuda") -> None:
+                 successors: Optional[int] = None, result_rows: Optional[int] = None,
+                 pool: Optional[ThreadPool] = None, device: Any = "cuda") -> None:
         self._engine = self._engine_class(
             table, device=device, searches=searches, simulations=simulations, considered=considered, gamma=gamma,
             step_reward=step_reward, goal_reward=goal_reward, dead_end_reward=dead_end_reward,
             cost_weight=cost_weight, revisits=revisits, visit_offset=visit_offset, value_scale=value_scale,
             max_depth=max_depth, observation=observation, obs_capacities=obs_capacities, max_edges=max_edges,
-            successors=successors, pool=pool)
+            successors=successors, result_rows=result_rows, pool=pool)
 
     device = property(lambda self: self._engine.device)
+    result_rows = property(lambda self: self._engine.result_rows, doc="The rows of policy, visits and q.")
 
     def run(self, fn: Callable[[SearchBatch], Any], task_ids: Any = None, states: Any = None, goals: Any = None, *,
             seed: Any = 0, env_ids: Any = None, draws: Any = None, noise: bool = True,
@@ -233,7 +259,9 @@ class TreeSearch(base.TreeSearch):
         while self.running:
             for _ in range(check_every if cuda else 1):
                 self.step(fn)
-        return self.result()
+        result = self.result()
+        _warn_cut(self, result)
+        return result
 
     def result(self) -> base.TreeSearchResult:
         """The results so far (searches that still run have status RUNNING and the policy of their simulations):
@@ -276,7 +304,9 @@ class CapturedTreeSearch:
             self.replay()
         while search.running:
             self.replay()
-        return search.result()
+        result = search.result()
+        _warn_cut(search, result)
+        return result
 
     def __repr__(self) -> str:
         return f"CapturedTreeSearch(steps={self.steps}, search={self.search!r})"

@@ -97,6 +97,8 @@ enum class Failure : u32
     NotInt32,      // a successor's numeric value is not an int32 (i32 storage), found by an expansion that does not
                    // wait for the device (a waiting step raises std::overflow_error instead)
     Edges,         // tree search: the successors of the start do not fit into `max_edges`
+    Inconsistent,  // tree search: the links of the tree's nodes form no tree (arrays written from outside, or a
+                   // step that did not wait for the reset on another stream)
 };
 
 /// The bits of a node's flags (the low two: its state in the search).

@@ -458,17 +458,21 @@ struct Tree
     // ---------------------------------------------------------------------------------------- the steps
 
     /// Adds the return `value` of the node `node` to it and, discounted and with the rewards of the edges, to every node
-    /// above it.
-    MYMYR_HD void backup(u32 node, f64 value) const
+    /// above it. False where that walk does not end within max_nodes nodes, as every walk up a tree does.
+    [[nodiscard]] MYMYR_HD bool backup(u32 node, f64 value) const
     {
+        u32 length = 0;
         for (i32 v = static_cast<i32>(node); v >= 0;)
         {
+            if (length++ == p.max_nodes)
+                return false;
             const usize n = node_at(static_cast<u32>(v));
             ++a.visits[n];
             a.returns[n] += value;
             value = a.reward[n] + p.gamma * value;
             v = a.parent[n];
         }
+        return true;
     }
 
     /// Counts a simulation that was backed up; the last one ends the search.
@@ -503,12 +507,13 @@ struct Tree
     /// One simulation of a running search whose root has its edges and that waits for no insert(): walks from the root
     /// to an edge without a node, which then waits (leaf()), or ends at a leaf of the tree, whose value is backed up: a
     /// goal (a goal successor becomes its node here, without the function), a dead end, a node whose actions all have
-    /// probability 0 or one of depth max_depth.
+    /// probability 0 or one of depth max_depth. Every walk over the links of the nodes is bounded by max_nodes, so a
+    /// search whose arrays hold no tree fails (Failure::Inconsistent) instead of walking for ever.
     template<class Lanes = OneLane>
     MYMYR_HD void select(const Lanes& lanes = {}) const
     {
         u32 node = 0;
-        for (;;)
+        for (u32 length = 0; length < p.max_nodes; ++length)
         {
             const Stats s = stats(node, lanes);
             const u32 edge =
@@ -534,7 +539,8 @@ struct Tree
                 a.flags[node_at(goal)] = k_terminal;
                 if (static_cast<i32>(word(batch_search::k_goal_node)) < 0)
                     word(batch_search::k_goal_node) = goal;
-                backup(goal, 0.0);
+                if (!backup(goal, 0.0))
+                    return fail(batch_search::Failure::Inconsistent);
                 return simulated();
             }
             node = static_cast<u32>(child);
@@ -546,15 +552,21 @@ struct Tree
             lanes.sync();
             if (lanes.lane() != 0)
                 return;
-            backup(node, over ? 0.0 : static_cast<f64>(a.raw_value[n]));
+            if (!backup(node, over ? 0.0 : static_cast<f64>(a.raw_value[n])))
+                return fail(batch_search::Failure::Inconsistent);
             return simulated();
         }
+        lanes.sync();
+        if (lanes.lane() == 0)
+            fail(batch_search::Failure::Inconsistent);
     }
 
     /// Whether the state `row` of hash h is that of `node` or of a node above it.
     [[nodiscard]] MYMYR_HD bool on_path(u32 node, const u64* row, u64 h) const
     {
-        for (i32 v = static_cast<i32>(node); v >= 0; v = a.parent[node_at(static_cast<u32>(v))])
+        u32 length = 0;  // bounded as in backup(), which then fails the search
+        for (i32 v = static_cast<i32>(node); v >= 0 && length < p.max_nodes;
+             v = a.parent[node_at(static_cast<u32>(v))], ++length)
         {
             if (a.node_hash[node_at(static_cast<u32>(v))] != h)
                 continue;
@@ -687,7 +699,8 @@ struct Tree
         }
         if (dead)
             a.reward[n] += p.dead_end_reward;
-        backup(node, static_cast<f64>(a.raw_value[n]));
+        if (!backup(node, static_cast<f64>(a.raw_value[n])))
+            return fail(batch_search::Failure::Inconsistent);
         simulated();
     }
 
