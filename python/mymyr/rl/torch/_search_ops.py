@@ -16,6 +16,15 @@ the arrays in place.
 - ``mymyr::batch_search_paths(search, arrays, node, schema, binding, index, length, replaced)``: the actions to
   ``node`` int32 [B] of each search into ``schema`` and ``index`` int32 [B, T], ``binding`` int32 [B, T, L] and
   ``length`` int32 [B]; ``replaced`` int32 [B, T]: the position of the action that a plan takes instead, else -1.
+
+Tree searches (mymyr.rl.torch.TreeSearch) step with ``batch_search_advance`` (and its ``_sync`` form) and take
+``batch_search_paths``; beside those:
+
+- ``mymyr::tree_search_supply(search, arrays, logits, values, flat_exponent, overflow=None)``: the logits float32 [M]
+  of the successor rows and the values float32 [P] of the expanded states; ``flat_exponent``: 16, or 10 or 7 for values
+  that came as float16 or bfloat16.
+- ``mymyr::tree_search_result(search, arrays, begin, action, schema, binding, value, raw_value, policy, visits, q)``:
+  the results into tensors of the searches and, from ``begin`` int64 [B], of their starts' successors.
 """
 
 from typing import Any, List, Optional
@@ -27,7 +36,7 @@ from torch import Tensor
 from ._ops import _op, _stream, _unsafe, lookup
 
 __all__ = ["Bound", "batch_search_advance", "batch_search_advance_sync", "batch_search_paths", "batch_search_start",
-           "batch_search_supply"]
+           "batch_search_supply", "tree_search_result", "tree_search_supply"]
 
 DTYPES = {"uint64": torch.int64, "uint32": torch.int32, "int32": torch.int32, "uint8": torch.uint8,
           "float32": torch.float32, "float64": torch.float64}
@@ -42,6 +51,9 @@ class Bound:
                  per_state: bool) -> None:
         self.engine, self.specs, self.searches, self.pad, self.device = engine, specs, searches, pad, device
         shapes = {name: shape for name, _, shape in specs}
+        self.names = [name for name, _, _ in specs]
+        # the states of a step's batch
+        self.states = shapes["parent_states"][0]
         self.label_width = shapes["binding"][2]
         # the values that a supply takes: one per state of the batch, or one per successor row
         self.values = shapes["batch_states" if per_state else "succ"][0]
@@ -184,4 +196,82 @@ def batch_search_paths(search: int, arrays: List[Tensor], node: Tensor, schema: 
 
 @batch_search_paths.register_fake
 def _(search, arrays, node, schema, binding, index, length, replaced):
+    return None
+
+
+# ------------------------------------------------------------------------------------------------ tree searches
+
+
+def _checked(bound: Bound, name: str, t: Tensor, dtype: torch.dtype, shape: tuple) -> Tensor:
+    if t.dtype != dtype or t.device != bound.device or tuple(t.shape) != shape or not t.is_contiguous():
+        raise ValueError(f"mymyr: TreeSearch: '{name}' must be a contiguous {dtype} tensor of shape {list(shape)} on "
+                         f"{bound.device}, not a {t.dtype} tensor of shape {list(t.shape)} on {t.device}")
+    return t
+
+
+def _overflow_pointer(bound: Bound, overflow: Optional[Tensor]) -> int:
+    if overflow is None:
+        return 0
+    if overflow.dtype != torch.int64 or overflow.device != bound.device or overflow.numel() != 1:
+        raise ValueError("mymyr: TreeSearch: overflow must be one int64 word on the searches' device")
+    return overflow.data_ptr()
+
+
+@_op("mymyr::tree_search_supply", mutates_args=("arrays",))
+def tree_search_supply(search: int, arrays: List[Tensor], logits: Tensor, values: Tensor, flat_exponent: int,
+                       overflow: Optional[Tensor] = None) -> None:
+    """``mymyr::tree_search_supply``: the function's logits of the step's successor rows and values of its states."""
+    bound = lookup(search)
+    _checked(bound, "logits", logits, torch.float32, (bound.values,))
+    _checked(bound, "values", values, torch.float32, (bound.states,))
+    native = bound.arrays(arrays)
+    if bound.device.type == "cuda":
+        bound.engine.supply_tree(native, logits.data_ptr(), values.data_ptr(), flat_exponent,
+                                 _overflow_pointer(bound, overflow), _stream(bound.device))
+    else:
+        bound.engine.supply_tree(native, logits.detach().numpy(), values.detach().numpy(), flat_exponent,
+                                 overflow is not None and bool(overflow.numpy()[0]))
+
+
+@tree_search_supply.register_fake
+def _(search, arrays, logits, values, flat_exponent, overflow=None):
+    return None
+
+
+@_op("mymyr::tree_search_result", mutates_args=("action", "schema", "binding", "value", "raw_value", "policy",
+                                                "visits", "q"))
+def tree_search_result(search: int, arrays: List[Tensor], begin: Tensor, action: Tensor, schema: Tensor,
+                       binding: Tensor, value: Tensor, raw_value: Tensor, policy: Tensor, visits: Tensor,
+                       q: Tensor) -> None:
+    """``mymyr::tree_search_result``: the results of the searches, those over the successors of search i's start from
+    ``begin[i]`` of ``policy``, ``visits`` and ``q``; what lies past them is left out."""
+    bound = lookup(search)
+    B, L, rows = bound.searches, bound.label_width, policy.shape[0]
+    _checked(bound, "begin", begin, torch.int64, (B,))
+    for name, t, shape in (("action", action, (B,)), ("schema", schema, (B,)), ("binding", binding, (B, L))):
+        _checked(bound, name, t, torch.int32, shape)
+    for name, t, shape in (("value", value, (B,)), ("raw_value", raw_value, (B,)), ("policy", policy, (rows,)),
+                           ("q", q, (rows,))):
+        _checked(bound, name, t, torch.float32, shape)
+    _checked(bound, "visits", visits, torch.int32, (rows,))
+    native = bound.arrays(arrays)
+    if bound.device.type == "cuda":
+        bound.engine.tree_result(native, begin.data_ptr(), action.data_ptr(), schema.data_ptr(), binding.data_ptr(),
+                                 value.data_ptr(), raw_value.data_ptr(), policy.data_ptr(), visits.data_ptr(),
+                                 q.data_ptr(), rows, _stream(bound.device))
+        return
+    # the host engine writes every successor: into arrays of their number where the given ones are too short
+    counts = arrays[bound.names.index("num_edges")][:, 0]
+    total = int((begin + counts).max()) if B else 0
+    edges = [t.numpy() for t in (policy, visits, q)]
+    given = edges if total <= rows else [np.zeros(total, a.dtype) for a in edges]
+    bound.engine.tree_result(native, begin.numpy(), action.numpy(), schema.numpy(), binding.numpy(), value.numpy(),
+                             raw_value.numpy(), *given)
+    if total > rows:
+        for to, full in zip(edges, given):
+            to[:] = full[:rows]
+
+
+@tree_search_result.register_fake
+def _(search, arrays, begin, action, schema, binding, value, raw_value, policy, visits, q):
     return None

@@ -79,6 +79,16 @@ public:
     /// rl::HostBatchSearch::supply: `values` (device) [E] or [M]; `overflow` (device, may be null): not zero halts.
     void supply(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const f32* values, const i64* overflow,
                 cudaStream_t s);
+    // Tree searches (Algorithm::Tree): init, then the caller writes seeds, env_ids, draws and noise, then advance and
+    // supply_tree while searches run, and tree_result for the answers.
+
+    /// rl::HostBatchSearch::supply_tree: `logits` (device) [M], `values` (device) [P]; `overflow` as for supply.
+    void supply_tree(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const f32* logits, const f32* values,
+                     u32 flat_exponent, const i64* overflow, cudaStream_t s);
+    /// rl::HostBatchSearch::result into device arrays, without a wait. The successors of the starts that lie past
+    /// the first `rows` of policy, visits and q are left out.
+    void tree_result(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const rl::TreeSearchOutputs& out,
+                     u64 rows, cudaStream_t s);
     /// rl::HostBatchSearch::paths, device arrays.
     void paths(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* node, u32 steps, i32* schema,
                i32* binding, i32* index, i32* length, i32* replaced, cudaStream_t s);

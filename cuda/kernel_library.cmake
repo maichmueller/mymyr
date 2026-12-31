@@ -68,10 +68,10 @@ target_sources(mymyr_cuda_kernels PRIVATE src/encoding.cu src/encoding_goal_node
 target_sources(mymyr_cuda_kernels PRIVATE ${_mymyr_encoding_sources})
 # the Weisfeiler-Leman refinement, the task suites, action costs, numeric programs, goals of rows and batched searches
 target_sources(mymyr_cuda_kernels PRIVATE src/wl.cu src/suite.cu src/row_costs.cu src/numeric.cu src/numeric_multi.cu
-    src/numeric_env.cu src/numeric_pad.cu src/row_goals.cu src/batch_search.cu)
+    src/numeric_env.cu src/numeric_pad.cu src/row_goals.cu src/batch_search.cu src/tree_search.cu)
 # Numeric programs use the CPU's operation order and rounding at every arithmetic instruction.
 set_source_files_properties(src/numeric.cu src/numeric_multi.cu src/numeric_env.cu src/masks_numeric.cu src/row_goals.cu
-                            src/batch_search.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
+                            src/batch_search.cu src/tree_search.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
 # Most of what the encode kernels write is read by later kernels, not by the encoder: their global stores are
 # cache-streaming (evict-first), which leaves the L2 to the rows and to the kernels around an encode.
 set_source_files_properties(src/encoding.cu src/encoding_goal_nodes.cu src/encoding_previous.cu src/encoding_sets.cu

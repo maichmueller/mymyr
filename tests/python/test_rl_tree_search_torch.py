@@ -1,0 +1,400 @@
+"""mymyr.rl.torch.TreeSearch: on the CPU and on CUDA the searches, arrays and results of mymyr.rl.TreeSearch, step for
+step; on CUDA steps and results without a wait for the device, capture into CUDA graphs, observations that do not fit
+and the tables whose expansion needs the host. The CUDA cases skip without a device."""
+
+import math
+
+import numpy as np
+import pytest
+
+from mymyr import encoding, rl
+from conftest import no_host_waits
+from test_rl_batch_search import past_int32
+from test_rl_batch_search_torch import deep_condition, assert_scratch, assert_searches, device_of, mixed, on_host, snapshot
+from test_rl_table import gpu_device
+from test_rl_tree_search import TASKS, graph, load
+import numeric_levels_task
+
+torch = pytest.importorskip("torch")
+rt = pytest.importorskip("mymyr.rl.torch")
+
+DEVICES = ["cpu", "cuda"]
+FIELDS = ("action", "schema", "binding", "value", "raw_value", "offsets", "goal_node", "simulations", "status")
+ROW_FIELDS = ("policy", "visits", "q")
+
+
+def hashed(batch, masks=False, dtype=None):
+    """(logits, value) from the state and the action alone, in torch, so that they are made on the batch's device
+    without a wait; rows that no search reads get NaN."""
+    h, live = mixed(batch._replace(scores="policy"))
+    logits = (h % 9).to(torch.float32) / 4 - 1
+    if masks:
+        logits = torch.where(h % 7 == 3, -torch.inf, logits)
+    logits = torch.where(live, logits, torch.nan)
+    factors = torch.arange(1, batch.states.shape[1] + 1, device=batch.states.device) * 6364136223846793005
+    of_state = ((batch.states * factors).sum(1) >> 40) & 0xFFFFFF
+    value = (of_state % 128).to(torch.float32) / 128  # exact on every device
+    value = torch.where(torch.arange(len(value), device=value.device) < batch.count, value, torch.nan)
+    return logits, value if dtype is None else value.to(dtype)
+
+
+def numpy_of(fn):
+    return lambda batch: tuple(x.numpy() for x in fn(on_host(batch)))
+
+
+def assert_results(want, got, where=""):
+    for name in FIELDS:
+        a, b = getattr(want, name), getattr(got, name).cpu().numpy()
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), (where, name, a, b)
+    M = int(want.offsets[-1])
+    for name in ROW_FIELDS:
+        a, b = getattr(want, name), getattr(got, name).cpu().numpy()
+        assert a.tobytes() == b[:M].tobytes() and not b[M:].any(), (where, name)
+
+
+def lockstep(table, device, options, fn=hashed, start=None, expect=None):
+    """Steps the NumPy search and the torch search together: the same batches, arrays and results."""
+    start = start or {}
+    ref = rl.TreeSearch(table, **options)
+    search = rt.TreeSearch(table, device=device, **options)
+    assert (search.max_edges, search.successors) == (ref.max_edges, ref.successors)
+    ref.reset(**start)
+    search.reset(**start)
+    host, mine = ref._engine, search._engine
+    assert_searches(host, mine, "after reset")
+    step = 0
+    while ref.running:
+        seen: dict = {}
+
+        def of_reference(batch, seen=seen):
+            seen[batch.domain] = (snapshot(host), batch.states.copy(), np.array(batch.task_ids))
+            return numpy_of(fn)(batch)
+
+        def of_search(batch, seen=seen, step=step):
+            out = fn(batch)
+            if batch.domain in seen:  # (a device also calls for the domains without a row)
+                (_, sets, scratch), states, task_ids = seen.pop(batch.domain)
+                where = (step, batch.domain)
+                assert batch.states.cpu().numpy().tobytes() == states.tobytes(), where
+                assert np.array_equal(batch.task_ids.cpu().numpy(), task_ids), where
+                _, got_sets, got_scratch = snapshot(mine)
+                at = next(i for i, p in enumerate(mine._parts) if p.domain == batch.domain)
+                for name, a in sets[at].items():
+                    assert a.tobytes() == got_sets[at][name].tobytes(), (where, name)
+                assert_scratch(scratch, got_scratch, mine, where)
+            return out
+
+        ref.step(of_reference)
+        search.step(of_search)
+        assert not seen, (step, "domains that the search did not value", sorted(seen))
+        assert_searches(host, mine, f"after step {step}")
+        step += 1
+        assert step < 2000
+    assert search.running == 0
+    want, got = ref.result(), search.result()
+    assert_results(want, got)
+    for a, b in zip(want.paths(8), got.paths(8)):
+        assert a.tobytes() == b.cpu().numpy().tobytes()
+    if expect is not None:
+        assert expect <= set(want.status.tolist()), want.status
+    return ref, search
+
+
+def task_table(domain, problem):
+    return rl.TaskTable([load(domain, problem)])
+
+
+def two_domains():
+    return rl.TaskSuite([task_table("blocks", "probBLOCKS-8-0"), task_table("gripper", "p02")])
+
+
+@pytest.mark.parametrize("domain, problem", TASKS)
+def test_every_domain_as_the_numpy_search(domain, problem):
+    table = task_table(domain, problem)
+    lockstep(table, gpu_device(), dict(searches=3, simulations=12, max_edges=4096),
+             fn=lambda b: hashed(b, masks=True), start={"seed": 3})
+
+
+@pytest.mark.parametrize("options", [
+    dict(simulations=24, considered=3, gamma=0.9, step_reward=-0.1, goal_reward=2.0, dead_end_reward=-1.0),
+    dict(simulations=24, revisits="keep", visit_offset=10.0, value_scale=1.0),
+    dict(simulations=16, max_depth=2),
+    dict(simulations=0),
+    dict(simulations=16, cost_weight=0.25, gamma=1.0),
+])
+@pytest.mark.parametrize("device", DEVICES)
+def test_options_as_the_numpy_search(device, options):
+    lockstep(task_table("logistics00", "probLOGISTICS-6-1"), device_of(device), dict(searches=5, **options),
+             start={"seed": 2**63 + 5, "env_ids": np.arange(5) * 7, "draws": np.full(5, 2**40)})
+
+
+@pytest.mark.parametrize("name", [[("s", "a"), ("a", "s"), ("a", "b"), ("s", "s")],
+                                  [("s", "a"), ("s", "d"), ("a", "g"), ("a", "s")]])
+@pytest.mark.parametrize("revisits", ["mask", "keep"])
+def test_dead_ends_and_cycles_as_the_numpy_search(name, revisits):
+    lockstep(rl.TaskTable([graph(name)]), gpu_device(),
+             dict(searches=4, simulations=16, revisits=revisits, dead_end_reward=-1.0), start={"seed": 1})
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_suite_of_two_domains_as_the_numpy_search(device):
+    suite = two_domains()
+    lockstep(suite, device_of(device), dict(searches=6, simulations=12), start={"task_ids": [1, 0, 1, 1, 0, 0]})
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_start_states_and_goal_masks_as_the_numpy_search(device):
+    table = task_table("blocks", "probBLOCKS-8-0")
+    B = 6
+    ids = np.zeros(B, np.int32)
+    states = table.initial_states()[ids]
+    for _ in range(3):
+        x = rl.expand(table, states, ids)
+        states = x.succ[x.offsets[:-1] + np.arange(B) % np.diff(x.offsets)]
+    # goals of one atom that some successor makes true, and a goal that the start satisfies
+    pos = np.zeros((B, table.words), np.uint64)
+    for b in range(B - 1):
+        pos[b, 0] = np.uint64(1) << np.uint64(b)
+    pos[B - 1] = states[B - 1, :table.words]
+    ref, _ = lockstep(table, device_of(device), dict(searches=B, simulations=16),
+                      start={"states": states, "goals": (pos, np.zeros_like(pos)), "noise": False})
+    result = ref.result()
+    assert result.status[B - 1] == result.SOLVED and result.action[B - 1] == -1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_capacities_that_are_too_small_end_as_the_numpy_search(device):
+    table = task_table("gripper", "p02")
+    device = device_of(device)
+    # the edges of a later node do not fit; the start's own do not fit
+    lockstep(table, device, dict(searches=3, simulations=16, max_edges=20), expect={rl.TreeSearchResult.OUT_OF_STATES})
+    lockstep(table, device, dict(searches=3, simulations=16, max_edges=2), expect={rl.TreeSearchResult.FAILED})
+    # rows of a step: what does not fit waits; a state with more successors than a step holds fails
+    lockstep(table, device, dict(searches=7, simulations=12, successors=13))
+    ref, search = lockstep(table, device, dict(searches=3, simulations=8, successors=3),
+                           expect={rl.TreeSearchResult.FAILED})
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: .*successors=3"):
+        search.result().check()
+
+
+@pytest.mark.parametrize("bad", [(math.nan, 0.5), (math.inf, 0.5), (0.0, math.nan), (0.0, -math.inf)])
+@pytest.mark.parametrize("device", DEVICES)
+def test_bad_logits_and_values_fail_as_the_numpy_search(device, bad):
+    def fn(batch):
+        logits, value = hashed(batch)
+        return (torch.where(logits > 0.5, bad[0], logits) if bad[0] else logits,
+                torch.full_like(value, bad[1]) if bad[1] != 0.5 else value)
+
+    _, search = lockstep(task_table("gripper", "p02"), device_of(device), dict(searches=2, simulations=6), fn=fn,
+                         expect={rl.TreeSearchResult.FAILED})
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: search 0: the function returned"):
+        search.result().check()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float64])
+def test_values_of_other_precisions_count_as_in_the_numpy_search(dtype):
+    device = gpu_device()
+    table = task_table("blocks", "probBLOCKS-8-0")
+    ref = rl.TreeSearch(table, searches=4, simulations=16)
+    search = rt.TreeSearch(table, searches=4, simulations=16, device=device)
+
+    def numpy(batch):
+        logits, value = hashed(on_host(batch), dtype=dtype)
+        if dtype == torch.bfloat16:  # NumPy has no such type of its own
+            ml_dtypes = pytest.importorskip("ml_dtypes")
+            return logits.numpy(), value.float().numpy().astype(ml_dtypes.bfloat16)
+        return logits.numpy(), value.numpy()
+
+    assert_results(ref.run(numpy, seed=4), search.run(lambda b: hashed(b, dtype=dtype), seed=4))
+    assert_searches(ref._engine, search._engine, dtype)
+
+
+@pytest.mark.parametrize("domain, problem", [("counters", "p02"), ("triage", "p01"), ("features", "p04")])
+def test_numeric_tables_step_without_a_wait_and_capture(domain, problem):
+    _compare_captured(task_table(domain, problem), gpu_device(), dict(searches=3, simulations=12, max_edges=4096))
+
+
+def test_a_numeric_table_of_two_instances():
+    table = numeric_levels_task.table((2, 4, 3), "i32")
+    start = {"task_ids": [1, 0, 2, 1]}
+    lockstep(table, gpu_device(), dict(searches=4, simulations=10), start=start)
+    _compare_captured(table, gpu_device(), dict(searches=4, simulations=10), start=start)
+
+
+def test_tables_whose_expansion_needs_the_host():
+    table = rl.as_table(deep_condition())
+    _, search = lockstep(table, gpu_device(), dict(searches=3, simulations=10))
+    assert search._engine._parts[0].sync
+    with pytest.raises(ValueError, match=r"mymyr: TreeSearch: capture: .*needs the host.*use run\(\)"):
+        search.capture(hashed)
+
+
+def test_a_value_past_int32_fails_the_search():
+    search = rt.TreeSearch(rl.as_table(past_int32()), searches=3, simulations=4, device=gpu_device())
+    result = search.run(hashed)
+    assert (result.status.cpu().numpy() == result.FAILED).all()
+    with pytest.raises(OverflowError, match="not an int32"):
+        result.check()
+
+
+# ------------------------------------------------------------------------------------------------ waits and graphs
+
+
+def _compare_captured(table, device, options, start=None, steps=None, fn=hashed, check=no_host_waits):
+    start = start or {}
+    eager = rt.TreeSearch(table, device=device, **options)
+    other = rt.TreeSearch(table, device=device, **options)
+    ids = start.get("task_ids")
+    other.reset(ids)
+    captured = other.capture(fn, steps=steps)
+    ref = rl.TreeSearch(table, **options)
+    for seed in (5, 6):
+        given = dict(start, seed=seed)
+        want = ref.run(numpy_of(fn), **given)
+        assert_results(want, eager.run(fn, **given), seed)
+        assert_results(want, captured.run(**given), seed)
+        assert_searches(ref._engine, eager._engine, seed)
+        assert_searches(ref._engine, other._engine, seed)
+    other.reset(**start, seed=6)
+    with check(device):
+        for _ in range(-(-(other.simulations + 1) // captured.steps)):
+            captured.replay()
+        result = other.result()
+        result.paths(4)
+    assert_results(want, result, "replay")
+    return captured
+
+
+def test_steps_and_results_do_not_wait():
+    device = gpu_device()
+    table = two_domains()
+    search = rt.TreeSearch(table, searches=5, simulations=10, device=device)
+    env_ids = torch.arange(5, device=device)
+    draws = torch.full((5,), 3, device=device)
+    search.reset(task_ids=[0, 1, 0, 1, 1], seed=9, env_ids=env_ids, draws=draws)
+    with no_host_waits(device):
+        for _ in range(11):
+            search.step(hashed)
+        result = search.result()
+        result.paths(6)
+        repr(result)
+    want = rl.TreeSearch(table, searches=5, simulations=10).run(numpy_of(hashed), task_ids=[0, 1, 0, 1, 1], seed=9,
+                                                                 draws=np.full(5, 3))
+    assert_results(want, result)
+
+
+@pytest.mark.parametrize("steps", [None, 1, 4])
+def test_captured_steps_equal_eager_steps(steps):
+    captured = _compare_captured(task_table("blocks", "probBLOCKS-8-0"), gpu_device(),
+                                 dict(searches=5, simulations=12), steps=steps)
+    assert captured.steps == (13 if steps is None else steps)
+
+
+def test_a_capture_of_a_suite_and_of_searches_that_wait():
+    device = gpu_device()
+    _compare_captured(two_domains(), device, dict(searches=4, simulations=8), start={"task_ids": [1, 0, 0, 1]})
+    table = task_table("gripper", "p02")
+    options = dict(searches=7, simulations=8, successors=13)
+    search = rt.TreeSearch(table, device=device, **options)
+    captured = search.capture(hashed)
+    assert_results(rl.TreeSearch(table, **options).run(numpy_of(hashed)), captured.run())
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: capture: reset the searches first"):
+        rt.TreeSearch(two_domains(), searches=2, device=device).capture(hashed)
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: capture: .*CUDA"):
+        rt.TreeSearch(table, searches=2, device="cpu").capture(hashed)
+
+
+def network(table, device, searches):
+    encoder = encoding.FlatRelationEncoder(table, targets=("action",))
+    weight = torch.nn.Parameter(torch.tensor(0.3, device=device))
+
+    def fn(batch):
+        entity = batch.obs.target_entity
+        scores = batch.scores_of_targets((entity % 5).to(torch.float32) * weight)
+        value = weight * torch.arange(searches, device=entity.device, dtype=torch.float32) * 0.25
+        return scores, value
+
+    return encoder, fn, weight
+
+
+def test_a_network_on_the_device_as_on_the_cpu_and_in_a_capture():
+    device = gpu_device()
+    table = task_table("blocks", "probBLOCKS-8-0")
+    results = {}
+    for name in ("cpu", "cuda"):
+        encoder, fn, weight = network(table, device_of(name), 4)
+        search = rt.TreeSearch(table, searches=4, simulations=10, observation=encoder, device=device_of(name))
+        results[name] = search.run(fn, seed=2)
+        if name == "cuda":
+            captured = search.capture(fn)
+            first = captured.run(seed=2)
+            for field in FIELDS + ROW_FIELDS:
+                assert torch.equal(getattr(first, field), getattr(results[name], field)), field
+            with torch.no_grad():
+                weight.fill_(-1.0)  # the graph reads the parameter where it is
+            second, eager = captured.run(seed=2), search.run(fn, seed=2)
+            assert not torch.equal(second.policy, first.policy)
+            assert torch.equal(second.policy, eager.policy) and torch.equal(second.visits, eager.visits)
+    for field in ("action", "offsets", "visits"):
+        assert torch.equal(getattr(results["cpu"], field), getattr(results["cuda"], field).cpu()), field
+    assert device.type == "cuda"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_an_observation_that_does_not_fit_stops_until_the_capacities_grow(device):
+    device = device_of(device)
+    table = task_table("blocks", "probBLOCKS-8-0")
+    encoder, fn, _ = network(table, device, 3)
+    options = dict(searches=3, simulations=8, observation=encoder, device=device)
+    want = rt.TreeSearch(table, **options).run(fn, seed=1)
+    search = rt.TreeSearch(table, **options)
+    full = dict(search.obs_capacities)
+    search.obs_capacities = dict(full, args=4)
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: an observation needs .*args="):
+        search.run(fn, seed=1)
+    search.obs_capacities = full
+    while search.running:
+        search.step(fn)
+    got = search.result()
+    for field in FIELDS + ROW_FIELDS:
+        assert torch.equal(getattr(want, field), getattr(got, field)), field
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_rows_of_the_results_that_do_not_fit_are_said(device):
+    device = device_of(device)
+    table = task_table("gripper", "p02")
+    search = rt.TreeSearch(table, searches=3, simulations=2, device=device)
+    result = search.run(hashed)
+    result.check()
+    full = result.policy.clone()
+    search._engine.result_rows = int(result.offsets[-1]) - 2
+    short = search.result()
+    assert torch.equal(short.policy, full[:len(short.policy)]) and torch.equal(short.action, result.action)
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: the starts have .* successors="):
+        short.check()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_arguments_and_outputs_are_checked(device):
+    device = device_of(device)
+    table = task_table("gripper", "p02")
+    search = rt.TreeSearch(table, searches=2, simulations=4, device=device)
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: .*reset"):
+        search.step(hashed)
+    search.reset()
+    M, P = search.successors, search.searches
+    zeros = torch.zeros(M, device=device), torch.zeros(P, device=device)
+    search.step(hashed)
+    for bad, message in (((torch.zeros(M, device=device),), "return \\(logits, value\\)"),
+                         ((zeros[0][:-1], zeros[1]), "logits must be a tensor"),
+                         ((zeros[0], np.zeros(P, np.float32)), "value must be a tensor")):
+        with pytest.raises(ValueError, match=f"mymyr: TreeSearch: .*{message}"):
+            search.step(lambda batch, bad=bad: bad)
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: draws must be integers"):
+        search.reset(draws=torch.zeros(2, device=device))
+    with pytest.raises(TypeError, match="mymyr: TreeSearch: seed must be an int"):
+        search.reset(seed=0.5)
+    if device.type == "cuda":
+        with pytest.raises(ValueError, match="mymyr: TreeSearch: pool runs the searches on the CPU"):
+            rt.TreeSearch(table, searches=2, device=device, pool=rl.ThreadPool(2))

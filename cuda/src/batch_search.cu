@@ -2052,6 +2052,12 @@ cudaError_t launch_init(const Args& x, const Starts& from, cudaStream_t s)
     return launch_count_running(x, s);
 }
 
+cudaError_t launch_init_set(const Args& x, cudaStream_t s)
+{
+    MYMYR_LAUNCH(k_init_set<<<1, 1, 0, s>>>(x));
+    return cudaSuccess;
+}
+
 cudaError_t launch_iw_rows(const Args& x, const StartRows& from, cudaStream_t s)
 {
     if (x.a.searches)

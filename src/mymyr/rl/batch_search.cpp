@@ -992,6 +992,7 @@ HostBatchSearch::~HostBatchSearch() = default;
 
 const BatchSearchConfig& HostBatchSearch::config() const noexcept { return m->c; }
 const TaskSuitePtr& HostBatchSearch::suite() const noexcept { return m->suite; }
+const tree_search::Params& HostBatchSearch::tree_params() const noexcept { return m->params; }
 
 std::vector<BatchSearchArray> HostBatchSearch::layout() const
 {

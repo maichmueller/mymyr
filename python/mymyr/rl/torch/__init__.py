@@ -125,12 +125,15 @@ from ._ops import (
 )
 from ._lookahead import CapturedIwLookahead, IwLookahead, IwTrees
 from ._search import BatchSearch, CapturedBatchSearch
+from ._tree import CapturedTreeSearch, TreeSearch
 from ._search_ops import (
     batch_search_advance,
     batch_search_advance_sync,
     batch_search_paths,
     batch_search_start,
     batch_search_supply,
+    tree_search_result,
+    tree_search_supply,
 )
 from ._state import EnvSnapshot
 from ._walks import CapturedWalks, RandomWalks
@@ -150,13 +153,17 @@ __all__ = [
     "BatchedEnv",
     "CapturedBatchSearch",
     "CapturedIwLookahead",
+    "CapturedTreeSearch",
     "IwLookahead",
+    "TreeSearch",
     "IwTrees",
     "batch_search_advance",
     "batch_search_advance_sync",
     "batch_search_paths",
     "batch_search_start",
     "batch_search_supply",
+    "tree_search_result",
+    "tree_search_supply",
     "CapturedRollout",
     "CapturedWalks",
     "Env",

@@ -173,6 +173,8 @@ public:
 
     [[nodiscard]] const BatchSearchConfig& config() const noexcept;
     [[nodiscard]] const TaskSuitePtr& suite() const noexcept;
+    /// Tree search: the options that the steps of rl/tree_search.hpp take, on the host and on a device.
+    [[nodiscard]] const tree_search::Params& tree_params() const noexcept;
 
     /// The arrays of this configuration, in the order of BatchSearchArrays.
     [[nodiscard]] std::vector<BatchSearchArray> layout() const;

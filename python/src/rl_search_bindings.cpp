@@ -222,6 +222,32 @@ rl::BatchSearchConfig config_of(const std::string& algorithm, const std::string&
     return c;
 }
 
+rl::BatchSearchConfig tree_config(u32 searches, u32 max_edges, u32 successors, u32 simulations, u32 considered,
+                                  double gamma, double step_reward, double goal_reward, double dead_end_reward,
+                                  double cost_weight, double visit_offset, double value_scale, bool mask_revisits,
+                                  const IntArg& max_depth)
+{
+    rl::BatchSearchConfig c;
+    c.algorithm = bs::Algorithm::Tree;
+    c.scores = bs::Scores::Policy;
+    c.searches = searches;
+    c.max_edges = max_edges;
+    c.successors = successors;
+    c.simulations = simulations;
+    c.considered = considered;
+    c.gamma = gamma;
+    c.step_reward = step_reward;
+    c.goal_reward = goal_reward;
+    c.dead_end_reward = dead_end_reward;
+    c.cost_weight = cost_weight;
+    c.visit_offset = visit_offset;
+    c.value_scale = value_scale;
+    c.mask_revisits = mask_revisits;
+    if (!max_depth.is_none())
+        c.max_depth = int_arg<u32>(max_depth, "max_depth", 0);
+    return c;
+}
+
 template<class Plan>
 nb::typed<nb::list, PyAction> actions_of(const SuiteRef& table, u32 instance, const Plan& plan)
 {
@@ -416,6 +442,60 @@ void bind_device(nb::module_& m)
             "table"_a, "algorithm"_a, "scores"_a, "searches"_a, "width"_a, "max_states"_a, "parents"_a, "successors"_a,
             "evaluations"_a, "weight"_a, "reopen"_a, "max_expanded"_a.none(), "max_depth"_a.none(), "unit_costs"_a,
             "root_successors"_a, "stop_at_goal"_a, "domain"_a, "device"_a)
+        .def_static(
+            "tree",
+            [](SuiteArg table, u32 searches, u32 max_edges, u32 successors, u32 simulations, u32 considered,
+               double gamma, double step_reward, double goal_reward, double dead_end_reward, double cost_weight,
+               double visit_offset, double value_scale, bool mask_revisits, IntArg max_depth, u32 domain, int device)
+            {
+                const rl::BatchSearchConfig c =
+                    tree_config(searches, max_edges, successors, simulations, considered, gamma, step_reward,
+                                goal_reward, dead_end_reward, cost_weight, visit_offset, value_scale, mask_revisits,
+                                max_depth);
+                SuiteRef ref = suite_of(table);
+                std::shared_ptr<cuda::DeviceBatchSearch> engine;
+                run(
+                    [&]
+                    {
+                        engine = std::make_shared<cuda::DeviceBatchSearch>(process_context(device), ref.suite,
+                                                                           domain, c);
+                    });
+                return PyDeviceSearch{std::move(engine), std::move(ref)};
+            },
+            "table"_a, "searches"_a, "max_edges"_a, "successors"_a, "simulations"_a, "considered"_a, "gamma"_a,
+            "step_reward"_a, "goal_reward"_a, "dead_end_reward"_a, "cost_weight"_a, "visit_offset"_a, "value_scale"_a,
+            "mask_revisits"_a, "max_depth"_a.none(), "domain"_a, "device"_a,
+            "The device engine of mymyr.rl.torch.TreeSearch for one domain.")
+        .def(
+            "supply_tree",
+            [](PyDeviceSearch& self, PyDeviceArrays& x, std::uintptr_t logits, std::uintptr_t values,
+               u32 flat_exponent, std::uintptr_t overflow, std::intptr_t stream)
+            {
+                run([&]
+                    { self.engine->supply_tree(x.a, x.d, at<const f32>(logits), at<const f32>(values), flat_exponent,
+                                               at<const i64>(overflow), cuda_stream(stream)); });
+            },
+            "arrays"_a, "logits"_a, "values"_a, "flat_exponent"_a, "overflow"_a, "stream"_a)
+        .def(
+            "tree_result",
+            [](PyDeviceSearch& self, PyDeviceArrays& x, std::uintptr_t begin, std::uintptr_t action,
+               std::uintptr_t schema, std::uintptr_t binding, std::uintptr_t value, std::uintptr_t raw_value,
+               std::uintptr_t policy, std::uintptr_t visits, std::uintptr_t q, u64 rows, std::intptr_t stream)
+            {
+                rl::TreeSearchOutputs out;
+                out.begin = at<const i64>(begin);
+                out.action = at<i32>(action);
+                out.schema = at<i32>(schema);
+                out.binding = at<i32>(binding);
+                out.value = at<f32>(value);
+                out.raw_value = at<f32>(raw_value);
+                out.policy = at<f32>(policy);
+                out.visits = at<i32>(visits);
+                out.q = at<f32>(q);
+                run([&] { self.engine->tree_result(x.a, x.d, out, rows, cuda_stream(stream)); });
+            },
+            "arrays"_a, "begin"_a, "action"_a, "schema"_a, "binding"_a, "value"_a, "raw_value"_a, "policy"_a,
+            "visits"_a, "q"_a, "rows"_a, "stream"_a)
         .def("layout", [](const PyDeviceSearch& self) { return described(self.engine->host().layout()); })
         .def("scratch_layout", [](const PyDeviceSearch& self) { return described(self.engine->scratch_layout()); })
         .def("async_unsupported", [](const PyDeviceSearch& self, u64 rows)
@@ -541,24 +621,10 @@ void bind_rl_search(nb::module_& parent)
                double gamma, double step_reward, double goal_reward, double dead_end_reward, double cost_weight,
                double visit_offset, double value_scale, bool mask_revisits, IntArg max_depth, PoolArg pool)
             {
-                rl::BatchSearchConfig c;
-                c.algorithm = bs::Algorithm::Tree;
-                c.scores = bs::Scores::Policy;
-                c.searches = searches;
-                c.max_edges = max_edges;
-                c.successors = successors;
-                c.simulations = simulations;
-                c.considered = considered;
-                c.gamma = gamma;
-                c.step_reward = step_reward;
-                c.goal_reward = goal_reward;
-                c.dead_end_reward = dead_end_reward;
-                c.cost_weight = cost_weight;
-                c.visit_offset = visit_offset;
-                c.value_scale = value_scale;
-                c.mask_revisits = mask_revisits;
-                if (!max_depth.is_none())
-                    c.max_depth = int_arg<u32>(max_depth, "max_depth", 0);
+                const rl::BatchSearchConfig c =
+                    tree_config(searches, max_edges, successors, simulations, considered, gamma, step_reward,
+                                goal_reward, dead_end_reward, cost_weight, visit_offset, value_scale, mask_revisits,
+                                max_depth);
                 PyPool* p = pool_arg(pool);
                 SuiteRef ref = suite_of(table);
                 std::shared_ptr<rl::HostBatchSearch> engine;

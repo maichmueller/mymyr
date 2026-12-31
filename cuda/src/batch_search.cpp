@@ -5,9 +5,11 @@
 #include "cost_program_build.hpp"
 #include "mymyr/cuda/expand.hpp"
 #include "mymyr/cuda/row_goals.hpp"
+#include "mymyr/cuda/tree_search_kernels.hpp"
 #include "mymyr/cuda/waits.hpp"
 
 #include "mymyr/rl/step_costs.hpp"
+#include "mymyr/rl/tree_search.hpp"  // k_flat_exponent
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
@@ -29,6 +31,7 @@ struct DeviceBatchSearch::Impl
     costs::Programs programs;
     DeviceBuffer initial_rows, local_ids, bits;
     searchk::Config c;
+    rl::tree_search::Params tree_params;  // tree search
     u32 numeric = 0;  // the numeric words of the domain's table
 
     [[nodiscard]] searchk::Args args(const rl::BatchSearchArrays& a, const BatchSearchScratch& d) const
@@ -48,6 +51,7 @@ struct DeviceBatchSearch::Impl
     u64 scan_size = 0;
 
     [[nodiscard]] bool lookahead() const noexcept { return c.algorithm == static_cast<u32>(bs::Algorithm::Iw); }
+    [[nodiscard]] bool tree() const noexcept { return c.algorithm == static_cast<u32>(bs::Algorithm::Tree); }
 
     static void ran(cudaError_t e) { check(e, "BatchSearch"); }
 
@@ -77,6 +81,12 @@ struct DeviceBatchSearch::Impl
     void before(const searchk::Args& x, cudaStream_t s) const
     {
         ran(searchk::launch_begin(x, s));
+        if (tree())
+        {
+            ran(searchk::launch_tree_select(x, tree_params, s));
+            ran(searchk::launch_tree_gather(x, tree_params, s));
+            return;
+        }
         if (!lookahead())  // (IW selects its next parents at the end of a step)
             ran(searchk::launch_select(x, s));
         if (c.stale)
@@ -88,6 +98,13 @@ struct DeviceBatchSearch::Impl
     {
         if (numeric != 0 && numeric < c.NN)
             ran(searchk::launch_widen(x, d.wide, numeric, s));
+        if (tree())
+        {
+            ran(searchk::launch_tree_accept(x, tree_params, s));
+            ran(searchk::launch_action_batch(x, s));
+            ran(searchk::launch_count_running(x, s));
+            return;
+        }
         ran(searchk::launch_accept(x, s));
         if (lookahead())
             ran(searchk::launch_iw_apply(x, s));
@@ -114,21 +131,24 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     I.domain = domain;
     if (domain >= I.suite->num_domains())
         throw std::invalid_argument("mymyr: BatchSearch: no such domain");
-    if (config.algorithm == bs::Algorithm::Tree)
-        throw std::invalid_argument("mymyr: TreeSearch: the tree search runs on the host; use mymyr.rl.TreeSearch");
     I.host = std::make_unique<rl::HostBatchSearch>(I.suite, config, nullptr);
     DeviceGuard guard(I.ctx->device());
     const PassiveWaits constructing;
     const cudaStream_t s = I.ctx->stream();
     const rl::TaskSuite& t = *I.suite;
 
+    // (the host fills in the sizes and costs that a tree search's options imply)
+    const bool tree = config.algorithm == bs::Algorithm::Tree;
+    const rl::BatchSearchConfig& set = I.host->config();
     searchk::Config& c = I.c;
+    if (tree)
+        I.tree_params = I.host->tree_params();
     const bool astar = config.algorithm == bs::Algorithm::Astar;
-    c.K = config.width;
-    c.N = config.max_states;
-    c.P = config.parents;
-    c.M = config.successors;
-    c.E = config.evaluations;
+    c.K = set.width;
+    c.N = set.max_states;
+    c.P = set.parents;
+    c.M = set.successors;
+    c.E = set.evaluations;
     c.W = t.words();
     c.NN = t.numeric_words();
     c.R = c.W + c.NN;
@@ -137,9 +157,9 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     c.scores = static_cast<u32>(config.scores);
     c.reopen = config.reopen;
     c.stale = astar && config.max_expanded != ~u64{0};
-    c.path_costs = config.scores == bs::Scores::Policy || (!astar && !config.unit_costs);
-    c.unit_costs = config.unit_costs;
-    c.cheaper = config.scores == bs::Scores::Policy && !config.unit_costs;
+    c.path_costs = !tree && (config.scores == bs::Scores::Policy || (!astar && !set.unit_costs));
+    c.unit_costs = set.unit_costs;
+    c.cheaper = !tree && config.scores == bs::Scores::Policy && !set.unit_costs;
     c.root_successors = config.root_successors;
     c.stop_at_goal = config.stop_at_goal;
     c.max_depth = config.max_depth;
@@ -174,7 +194,7 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     wait.copy(I.local_ids.data(), local.data(), local.size() * sizeof(i32), cudaMemcpyHostToDevice, s);
     I.bits = DeviceBuffer(I.ctx, own.size(), s);
     wait.copy(I.bits.data(), own.data(), own.size(), cudaMemcpyHostToDevice, s);
-    if (!config.unit_costs)
+    if (!set.unit_costs)
     {
         const rl::StepCosts costs(I.suite);
         std::vector<const heuristics::ActionCosts*> priced(table->size());
@@ -183,7 +203,8 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
                 priced[t.local_id(g)] = &costs.of(g);
         I.programs = costs::build(I.ctx, tasks, priced, s);
         if (!I.programs.why.empty())
-            throw std::invalid_argument("mymyr: BatchSearch: " + I.programs.why + "; use costs=\"unit\"");
+            throw std::invalid_argument(tree ? "mymyr: TreeSearch: " + I.programs.why + "; leave cost_weight 0"
+                                             : "mymyr: BatchSearch: " + I.programs.why + "; use costs=\"unit\"");
     }
     wait.stream(s);
     I.scan_size = searchk::scan_bytes(std::max<u64>(u64{c.M} + 1, u64{config.searches} + 1));
@@ -210,13 +231,26 @@ std::vector<rl::BatchSearchArray> DeviceBatchSearch::scratch_layout() const
     auto add = [&](const char* name, rl::DType d, std::vector<i64> shape)
     { out.push_back({name, d, std::move(shape), rl::BatchSearchArray::Scope::Scratch}); };
     add("dev_words", U32, {searchk::k_words});
-    add("dev_steps", U32, {B, searchk::k_step_words});
+    if (!m->tree())
+        add("dev_steps", U32, {B, searchk::k_step_words});
     add("dev_want", U32, {B + 1});
     add("dev_begins", U32, {B + 1});
-    add("dev_flags", U32, {M + 1});
-    add("dev_rank", U32, {M + 1});
-    add("dev_slot", U32, {M});
-    add("dev_node", U32, {M});
+    if (!m->tree())
+    {
+        add("dev_flags", U32, {M + 1});
+        add("dev_rank", U32, {M + 1});
+        add("dev_slot", U32, {M});
+        add("dev_node", U32, {M});
+    }
+    if (m->tree())
+    {
+        add("dev_ids", I32, {P});
+        add("dev_status", U32, {1});
+        add("dev_scan", U8, {static_cast<i64>(m->scan_size)});
+        if (m->numeric != 0 && m->numeric < c.NN)
+            add("dev_wide", U64, {M, static_cast<i64>(c.W + m->numeric)});
+        return out;
+    }
     if (m->lookahead())
     {
         add("dev_goal", U8, {M});
@@ -373,7 +407,15 @@ void DeviceBatchSearch::init(const rl::BatchSearchArrays& a, const BatchSearchSc
     in.flags = dnarrow + usize{n} * 4;
     in.reason = dnarrow + usize{n} * 5;
     in.has_goals = from.has_goals;
-    Impl::ran(searchk::launch_init(I.args(a, d), in, s));
+    const searchk::Args x = I.args(a, d);
+    if (!I.tree())
+    {
+        Impl::ran(searchk::launch_init(x, in, s));
+        return;
+    }
+    Impl::ran(searchk::launch_tree_init(x, in, I.tree_params.max_edges, s));
+    Impl::ran(searchk::launch_init_set(x, s));
+    Impl::ran(searchk::launch_count_running(x, s));
 }
 
 std::string DeviceBatchSearch::start_unsupported(bool goals) const
@@ -414,7 +456,8 @@ void DeviceBatchSearch::advance(const rl::BatchSearchArrays& a, const BatchSearc
     I.expander->expand_async(I.parents(x, I.c.P), d.d.ids, out, d.d.status, Impl::k_options,
                              d.d.words + searchk::k_used);
     if (I.numeric)
-        Impl::ran(searchk::launch_numeric_failures(x, s));
+        Impl::ran(I.tree() ? searchk::launch_tree_numeric_failures(x, I.tree_params, s)
+                           : searchk::launch_numeric_failures(x, s));
     I.after(x, d, s);
 }
 
@@ -457,6 +500,35 @@ void DeviceBatchSearch::supply(const rl::BatchSearchArrays& a, const BatchSearch
     else
         Impl::ran(searchk::launch_apply(x, values, s));
     Impl::ran(searchk::launch_count_running(x, s));
+}
+
+void DeviceBatchSearch::supply_tree(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const f32* logits,
+                                    const f32* values, u32 flat_exponent, const i64* overflow, cudaStream_t s)
+{
+    Impl& I = *m;
+    if (!I.tree())
+        throw std::invalid_argument("mymyr: BatchSearch: supply_tree is a tree search's");
+    if (flat_exponent < 1 || flat_exponent > rl::tree_search::k_flat_exponent)
+        throw std::invalid_argument("mymyr: TreeSearch: the flat exponent must be in [1, 16]");
+    DeviceGuard guard(I.ctx->device());
+    const searchk::Args x = I.args(a, d);
+    if (overflow)
+        Impl::ran(searchk::launch_halt(x, overflow, s));
+    Impl::ran(searchk::launch_tree_insert(x, I.tree_params, logits, values, flat_exponent, s));
+    Impl::ran(searchk::launch_count_running(x, s));
+}
+
+void DeviceBatchSearch::tree_result(const rl::BatchSearchArrays& a, const BatchSearchScratch& d,
+                                    const rl::TreeSearchOutputs& out, u64 rows, cudaStream_t s)
+{
+    Impl& I = *m;
+    if (!I.tree())
+        throw std::invalid_argument("mymyr: BatchSearch: tree_result is a tree search's");
+    DeviceGuard guard(I.ctx->device());
+    const searchk::TreeOutputs to{out.begin,     out.action, out.schema, out.binding, out.value,
+                                  out.raw_value, out.policy, out.visits, out.q,       rows};
+    if (a.searches)
+        Impl::ran(searchk::launch_tree_result(I.args(a, d), I.tree_params, to, s));
 }
 
 void DeviceBatchSearch::paths(const rl::BatchSearchArrays& a, const BatchSearchScratch& d, const i32* node, u32 steps,

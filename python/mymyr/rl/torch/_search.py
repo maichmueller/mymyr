@@ -68,23 +68,28 @@ class BatchSearch(base.BatchSearch):
     CUDA graph."""
 
     _name = "BatchSearch"  # the class in the messages of waits
+    _rows_option = "parents"  # the option that bounds the rows of one expansion
 
     def __init__(self, table: Any, algorithm: str, *, device: Any = "cuda", **options: Any) -> None:
+        self._place(device, options.get("pool"))
+        super().__init__(table, algorithm, **options)
+
+    def _place(self, device: Any, pool: Any) -> None:
+        """The device of the searches, before their arrays are made."""
         device = torch.device(device)
         if device.type == "cuda":
             if not hasattr(_rl_search, "DeviceBatchSearch"):
-                raise _error("this build of mymyr has no CUDA backend; use device=\"cpu\"")
+                raise self._error("this build of mymyr has no CUDA backend; use device=\"cpu\"")
             if device.index is None:
                 device = torch.device("cuda", torch.cuda.current_device())
-            if options.get("pool") is not None:
-                raise _error("pool runs the searches on the CPU; leave it out on a device")
+            if pool is not None:
+                raise self._error("pool runs the searches on the CPU; leave it out on a device")
         elif device.type != "cpu":
-            raise _error(f"device must be a CPU or a CUDA device, not {device}")
+            raise self._error(f"device must be a CPU or a CUDA device, not {device}")
         self.device = device
         self._cuda = device.type == "cuda"
         self._handles: set[int] = set()
         weakref.finalize(self, _unregister, self._handles)
-        super().__init__(table, algorithm, **options)
 
     # ------------------------------------------------------------------------------------------ the engines
 
@@ -254,18 +259,24 @@ class BatchSearch(base.BatchSearch):
             return
         with torch.no_grad():
             values = self._values(fn(batch))
-        sizes = None
-        if self._cuda and batch.obs is not None:
-            sizes = batch.obs.device_sizes[:_OVERFLOW_WORD + 1]
-            if batch.obs.device_static_sizes is not None:
-                sizes = torch.cat((sizes, batch.obs.device_static_sizes))
-        if sizes is not None:
-            # a batch without rows is all padding, whose instance may be larger than the searched ones: it fits
-            sizes = torch.where(part.set_arrays["count"][:1] > 0, sizes, 0)
-        overflow = None if sizes is None else sizes[_OVERFLOW_WORD:_OVERFLOW_WORD + 1]
+        sizes, overflow = self._device_sizes(part, batch)
         _search_ops.batch_search_supply(handle, tensors, values, overflow)
+        self._keep_sizes(part, sizes)
+
+    def _device_sizes(self, part: Any, batch: SearchBatch) -> tuple:
+        """(the size words of a batch's observation on a device, its overflow word); (None, None) without one."""
+        if not self._cuda or batch.obs is None:
+            return None, None
+        sizes = batch.obs.device_sizes[:_OVERFLOW_WORD + 1]
+        if batch.obs.device_static_sizes is not None:
+            sizes = torch.cat((sizes, batch.obs.device_static_sizes))
+        # a batch without rows is all padding, whose instance may be larger than the searched ones: it fits
+        sizes = torch.where(part.set_arrays["count"][:1] > 0, sizes, 0)
+        return sizes, sizes[_OVERFLOW_WORD:_OVERFLOW_WORD + 1]
+
+    def _keep_sizes(self, part: Any, sizes: Optional[Tensor]) -> None:
+        """Keeps the sizes of the first observation that did not fit."""
         if sizes is not None:
-            # the sizes of the first observation that did not fit
             part.kept_sizes.copy_(torch.where(part.kept_sizes[_OVERFLOW_WORD:_OVERFLOW_WORD + 1] != 0,
                                               part.kept_sizes, sizes))
 
@@ -436,14 +447,14 @@ class BatchSearch(base.BatchSearch):
         first, which fixes the number of searches of each domain. ValueError on the CPU and for a table whose expansion
         needs the host, or a ``parents`` above what one pass of the expansion takes."""
         if not self._cuda:
-            raise _error("capture: CUDA graphs capture searches on a CUDA device, and this one runs on the CPU; run() "
-                         "runs the same steps")
-        steps = _whole(steps, "steps", 1)
+            raise self._error("capture: CUDA graphs capture searches on a CUDA device, and this one runs on the CPU; "
+                              "run() runs the same steps")
+        steps = _whole(steps, "steps", 1, of=self._name)
         with self._exclusive():
             parts = self._parts
             if not parts:
                 if isinstance(self.table, mymyr.rl.TaskSuite):
-                    raise _error("capture: reset the searches first: a capture holds the searches of each domain")
+                    raise self._error("capture: reset the searches first: a capture holds the searches of each domain")
                 parts = self._domains[:1]
                 parts[0].begin, parts[0].end, parts[0].sync = 0, self.searches, False
             for part in parts:
@@ -451,8 +462,8 @@ class BatchSearch(base.BatchSearch):
                 if why:
                     most = min(self._natives[p.domain].chunk_rows(self.parents) for p in parts)
                     if most < self.parents and not any(self._natives[p.domain].async_unsupported(most) for p in parts):
-                        why += f"; give parents= at most {most}"
-                    raise _error(f"capture: a step of these searches needs the host: {why}; use run(), which steps "
+                        why += f"; give {self._rows_option}= at most {most}"
+                    raise self._error(f"capture: a step of these searches needs the host: {why}; use run(), which steps "
                                  "them with a wait in each step")
             # engines of the graph's own, whose scratch no eager step moves
             natives = [self._native(self._arguments, part.domain) for part in parts]
@@ -511,7 +522,7 @@ class CapturedBatchSearch:
 
     def __init__(self, search: BatchSearch, fn: Callable[[SearchBatch], Any], steps: int, parts: list, natives: list,
                  bound: list) -> None:
-        host_wait("BatchSearch.capture", "a CUDA graph capture begins with an idle device")
+        host_wait(f"{search._name}.capture", "a CUDA graph capture begins with an idle device")
         self.search, self.fn, self.steps = search, fn, steps
         self._signature = search._signature(parts)
         device = search.device
@@ -567,8 +578,8 @@ class CapturedBatchSearch:
 
     def _current(self) -> None:
         if self.search._signature(self.search._parts) != self._signature:
-            raise _error("the searches changed since the capture (the instances of each domain, whether goals were "
-                         "given, or obs_capacities): capture again")
+            raise self.search._error("the searches changed since the capture (the instances of each domain, whether "
+                                     "goals were given, or obs_capacities): capture again")
 
     def replay(self) -> None:
         """Runs the captured steps on torch's current stream of the searches' device."""

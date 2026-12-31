@@ -80,6 +80,10 @@ def _exercise_ops(task_path, traced=None):
             starting = lookahead._engine._parts[0].arrays
             values = torch.zeros(search.evaluations, device=device)
             label_width = table.label_width
+            tree = rt.TreeSearch(table, device=device, searches=2, simulations=4)
+            tree.reset(task_ids=[0, 0])
+            planting = tree._engine._parts[0].arrays
+            floats = torch.zeros(2, device=device)
 
             def numbers(*shape, device=device):
                 return torch.zeros(shape, dtype=torch.int32, device=device)
@@ -91,6 +95,11 @@ def _exercise_ops(task_path, traced=None):
                 "batch_search_supply": (*searching, values, None),
                 "batch_search_paths": (*searching, numbers(2), numbers(2, 5), numbers(2, 5, label_width),
                                        numbers(2, 5), numbers(2), numbers(2, 5)),
+                "tree_search_supply": (*planting, torch.zeros(tree.successors, device=device), floats, 16, None),
+                "tree_search_result": (*planting, torch.zeros(2, dtype=torch.int64, device=device), numbers(2),
+                                       numbers(2), numbers(2, label_width), floats.clone(), floats.clone(),
+                                       torch.zeros(64, device=device), numbers(64),
+                                       torch.zeros(64, device=device)),
                 "reset": (env.handle, states, None, env.steps, env.episode_return, env.episode_cost, env.episode_over,
                           env.counts, env.views, None, None, env.count, env.at_goal, None, False, env.visited,
                           env.visited_count, env.visited_status),

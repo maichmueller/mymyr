@@ -8,6 +8,25 @@
 
 namespace mymyr::rl
 {
+namespace tree_search
+{
+/// The options of a tree search (rl/tree_search.hpp) and the sizes of its arrays.
+struct Params
+{
+    u32 simulations = 0;
+    u32 considered = 16;
+    u32 max_depth = ~u32{0};  // nodes of this depth are not searched below
+    u32 max_nodes = 1;        // simulations + 1
+    u32 max_edges = 1;        // edges of one search
+    u32 row_words = 0;        // R: atom words and numeric words
+    u32 label_width = 0;      // L
+    f64 gamma = 1;
+    f64 step_reward = 0, goal_reward = 1, dead_end_reward = 0, cost_weight = 0;
+    f64 visit_offset = 50, value_scale = 0.1;
+    bool mask_revisits = true;  // an action back to a state on the path has probability 0
+};
+}  // namespace tree_search
+
 /// The layout of the arrays of a batch of searches and the keys by which its states are ordered.
 namespace batch_search
 {

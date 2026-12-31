@@ -54,12 +54,16 @@ def _widest_start(table: Any) -> int:
     """The most successors that an initial state of the table's instances has."""
     from mymyr import rl
 
-    rows, most = np.asarray(table.initial_states()), 0
-    for begin in range(0, len(rows), _INITIAL_CHUNK):
-        part = rows[begin:begin + _INITIAL_CHUNK]
-        offsets = rl.expand(table, part, np.arange(begin, begin + len(part), dtype=np.int32)).offsets
-        most = max(most, int(np.diff(np.asarray(offsets)).max()))
-    return most
+    rows = np.asarray(table.initial_states())
+
+    def widest(begin: int, end: int) -> int:
+        try:
+            offsets = rl.expand(table, rows[begin:end], np.arange(begin, end, dtype=np.int32)).offsets
+        except OverflowError:  # a successor's value is not an int32: a search from such a start fails when it steps
+            return max((widest(i, i + 1) for i in range(begin, end)), default=0) if end - begin > 1 else 0
+        return int(np.diff(np.asarray(offsets)).max())
+
+    return max(widest(begin, min(begin + _INITIAL_CHUNK, len(rows))) for begin in range(0, len(rows), _INITIAL_CHUNK))
 
 
 class _Engine(BatchSearch):
@@ -117,6 +121,28 @@ class _Engine(BatchSearch):
 
     def _make_engine(self, arguments: tuple, pool: Any) -> None:
         self._engine = _rl_search.BatchSearch.tree(*arguments, pool)
+
+    def _draw_inputs(self, env_ids: Any, draws: Any) -> tuple:
+        """env_ids and draws of a reset, checked, search by search."""
+        B = self.searches
+
+        def ids(value: Any, name: str, default: np.ndarray) -> np.ndarray:
+            if value is None:
+                return default
+            value = np.asarray(value)
+            if value.shape != (B,) or value.dtype.kind not in "iu":
+                raise _error(f"{name} must be integers [{B}], one per search, not {value.dtype} {list(value.shape)}")
+            return value.astype(np.uint64)
+
+        return ids(env_ids, "env_ids", np.arange(B, dtype=np.uint64)), ids(draws, "draws", np.zeros(B, np.uint64))
+
+    def _set_draws(self, seed: int, given: tuple, noise: bool) -> None:
+        """Where the noise of the started searches comes from."""
+        env_ids, draws = given
+        for part in self._parts:
+            index = self._order[part.begin:part.end]
+            self._engine.draws(part.arrays, seed, np.ascontiguousarray(env_ids[index]),
+                               np.ascontiguousarray(draws[index]), noise)
 
     def _step_part(self, part: _Part, fn: Callable[[SearchBatch], Any]) -> None:
         self._engine.advance(part.arrays)
@@ -313,28 +339,14 @@ class TreeSearch:
         (int [B]; default 0) and of the action, as :func:`mymyr.rl.segment_sample` names them: in a loop over
         environments pass their seed, env ids and draw counters. ``noise=False`` searches without noise."""
         engine = self._engine
-        B = engine.searches
         try:
             seed = int(seed.__index__())
         except AttributeError:
             raise TypeError(f"mymyr: TreeSearch: seed must be an int, not {type(seed).__name__}") from None
-
-        def ids(value: Any, name: str, default: np.ndarray) -> np.ndarray:
-            if value is None:
-                return default
-            value = np.asarray(value)
-            if value.shape != (B,) or value.dtype.kind not in "iu":
-                raise _error(f"{name} must be integers [{B}], one per search, not {value.dtype} {list(value.shape)}")
-            return value.astype(np.uint64)
-
-        env_ids = ids(env_ids, "env_ids", np.arange(B, dtype=np.uint64))
-        draws = ids(draws, "draws", np.zeros(B, np.uint64))
         with engine._exclusive():
+            given = engine._draw_inputs(env_ids, draws)
             engine._reset(task_ids, states, goals)
-            for part in engine._parts:
-                index = engine._order[part.begin:part.end]
-                engine._engine.draws(part.arrays, seed & 0xFFFFFFFFFFFFFFFF, np.ascontiguousarray(env_ids[index]),
-                                     np.ascontiguousarray(draws[index]), bool(noise))
+            engine._set_draws(seed & 0xFFFFFFFFFFFFFFFF, given, bool(noise))
 
     def step(self, fn: Callable[[SearchBatch], Any]) -> None:
         """One step of every running search: at most one simulation each, and ``fn(batch)`` once per domain of a suite
@@ -343,9 +355,12 @@ class TreeSearch:
         self._engine.step(fn)
 
     def run(self, fn: Callable[[SearchBatch], Any], task_ids: Any = None, states: Any = None, goals: Any = None, *,
-            seed: Any = 0, env_ids: Any = None, draws: Any = None, noise: bool = True) -> TreeSearchResult:
+            seed: Any = 0, env_ids: Any = None, draws: Any = None, noise: bool = True,
+            check_every: int = 8) -> TreeSearchResult:
         """:meth:`reset`, then :meth:`step` until no search runs (``simulations + 1`` steps, more if searches wait for
-        room in ``successors``), then :meth:`result`."""
+        room in ``successors``), then :meth:`result`. ``check_every`` is how often a loop on a device reads whether
+        searches still run after those steps; here every step knows it."""
+        _number(check_every, "check_every", 1)
         self.reset(task_ids, states, goals, seed=seed, env_ids=env_ids, draws=draws, noise=noise)
         while self.running:
             self.step(fn)

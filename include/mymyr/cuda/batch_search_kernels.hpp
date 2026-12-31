@@ -153,6 +153,8 @@ struct StartRows
 [[nodiscard]] u64 scan_bytes(u64 n);
 
 cudaError_t launch_init(const Args& x, const Starts& from, cudaStream_t s);
+/// Clears the words of the set of searches (batch_control, count) and of the step.
+cudaError_t launch_init_set(const Args& x, cudaStream_t s);
 
 // IW from start states in device memory, in this order, with the goals of the starts (RowGoals, into d.holds and
 // d.row_status) between the two

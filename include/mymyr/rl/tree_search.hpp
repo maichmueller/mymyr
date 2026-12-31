@@ -144,21 +144,6 @@ inline constexpr u32 k_max_edges = u32{1} << 23;
 /// or the last place of the half precision type of the function's values (10 for float16, 7 for bfloat16).
 inline constexpr u32 k_flat_exponent = 16;
 
-struct Params
-{
-    u32 simulations = 0;
-    u32 considered = 16;
-    u32 max_depth = ~u32{0};  // nodes of this depth are not searched below
-    u32 max_nodes = 1;        // simulations + 1
-    u32 max_edges = 1;        // edges of one search
-    u32 row_words = 0;        // R: atom words and numeric words
-    u32 label_width = 0;      // L
-    f64 gamma = 1;
-    f64 step_reward = 0, goal_reward = 1, dead_end_reward = 0, cost_weight = 0;
-    f64 visit_offset = 50, value_scale = 0.1;
-    bool mask_revisits = true;  // an action back to a state on the path has probability 0
-};
-
 /// The control words of a tree search: words of batch_search::Control that a tree has a use of its own for. k_status,
 /// k_nodes, k_goal_node, k_batch_take, k_batch_begin, k_fail_next and k_reason mean what they mean there.
 namespace control
@@ -603,7 +588,9 @@ struct Tree
     /// The result of the simulations so far: the chosen edge (its position among the root's successors, -1 without
     /// one), the value and the network's value of the root, and over the root's edges, if asked for, the improved
     /// policy, the visit counts and the completed values (0 for an edge of probability 0).
-    MYMYR_HD void result(i32& action, f32& value, f32& raw, f32* policy, i32* visit_counts, f32* values) const
+    /// Only the first `room` of the root's edges are written there.
+    MYMYR_HD void result(i32& action, f32& value, f32& raw, f32* policy, i32* visit_counts, f32* values,
+                         u32 room = ~u32{0}) const
     {
         const usize n = node_at(0);
         const u32 first = static_cast<u32>(a.first_edge[n]), count = static_cast<u32>(a.num_edges[n]);
@@ -611,7 +598,7 @@ struct Tree
         action = -1;
         value = dead && !goal ? static_cast<f32>(p.dead_end_reward) : 0.0f;
         raw = a.raw_value[n];
-        for (u32 i = 0; i < count; ++i)
+        for (u32 i = 0; i < count && i < room; ++i)
         {
             policy[i] = 0;
             visit_counts[i] = 0;
@@ -629,9 +616,12 @@ struct Tree
             const u32 e = first + i;
             if (!selectable(e))
                 continue;
-            policy[i] = static_cast<f32>(improved(e, s));
-            visit_counts[i] = static_cast<i32>(visits(e));
-            values[i] = static_cast<f32>(completed(e, s));
+            if (i < room)
+            {
+                policy[i] = static_cast<f32>(improved(e, s));
+                visit_counts[i] = static_cast<i32>(visits(e));
+                values[i] = static_cast<f32>(completed(e, s));
+            }
             most = visits(e) > most ? visits(e) : most;
         }
         action = static_cast<i32>(best_root_edge(s, most) - first);
