@@ -7,6 +7,10 @@ the library as it is.
 
 ### What is new
 
+- [`rl.segment_improve`](rl.md#improved-policies): the improved policy of Gumbel MuZero over the ragged action sets of a
+  batch, for NumPy, torch and JAX arrays, on the CPU and on CUDA, captured, compiled and jitted. With the successors of
+  an expansion and a value of each it is a one-step search that needs no tree. The documentation of the
+  [mctx adapter](rl.md#the-mctx-adapter) now says what its padding and its cycles do to a search.
 - [`Task.from_problem`](parsing-and-tasks.md#problems-from-values) builds a task from objects, initial atoms, numeric
   values and a goal given as Python values, and `task.variant` gives the same task with another goal, initial state or
   set of objects. In C++ this is `frontend::ProblemSpec` and `Domain::instantiate`.

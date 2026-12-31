@@ -16,6 +16,12 @@ without a prior_fn)::
 
 A step from a goal or dead-end state is terminal (discount 0); an invalid slot chosen inside the tree does not move,
 gets ``invalid_reward`` and discount 0. Successors past slot K are not searched (count > K truncates the action space).
+
+Every node has K actions for mctx. Its completed Q values give a slot without a successor the node's mixed value and
+scale by the smallest and largest value of all K, so once every successor of a node has been tried, the padding can widen
+that range: the action and the improved policy of a state can depend on whether K exceeds its number of successors
+(:func:`mymyr.rl.segment_improve` works on ragged action sets and has no padding). The tree's nodes are paths, not
+states: mctx follows cycles, such as an action and the one that undoes it.
 """
 
 from typing import Any, Callable, Optional

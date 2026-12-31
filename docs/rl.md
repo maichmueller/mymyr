@@ -505,16 +505,32 @@ at its next step or refresh. JAX uses the same checks on its CPU and CUDA backen
 through the FFI). After a device error,
 supply valid masks and refresh before using the observation or stepping; results produced with invalid masks are
 unusable. Refresh preserves visit histories; use `clear_visited()` when a direct write starts a new history.
-The mctx adapter reads the terminal test of the root and of each node from `at_goal` and the successor count, without
-a step; it preserves the entire embedding at absorbing nodes and sets reward, discount and value to zero.
-Zero-successor tree nodes are terminal even when the environment disables dead-end termination. With an observation
-encoder and `obs_actions=True` its value and prior functions read the encoding and the action rows of every node;
-`encoding.target_of_action(obs.encoding, actions)` with the actions `0..num_actions-1` of each row brings the scores of
-the action targets into the order of the slots.
 Both environments use successor indices as discrete actions. JAX, PyTorch and TorchRL are optional dependencies.
 A padded action space of K slots (`PlanningEnv(max_actions=K)`, padded expansions) holds a state's first K successors
 in canonical order: later successors are out of reach even when only they lead to a goal (a padded expansion reports
 such states by `count > K`).
+
+### The mctx adapter
+
+`mymyr.rl.jax.mctx_root` and `mctx_recurrent_fn` give [mctx](https://github.com/google-deepmind/mctx) the root and the
+model of a batched tree search over `num_actions=K` successor slots. The adapter reads the terminal test of the root and
+of each node from `at_goal` and the successor count, without a step; it preserves the entire embedding at absorbing
+nodes and sets reward, discount and value to zero. Zero-successor tree nodes are terminal even when the environment
+disables dead-end termination. With an observation encoder and `obs_actions=True` its value and prior functions read the
+encoding and the action rows of every node; `encoding.target_of_action(obs.encoding, actions)` with the actions
+`0..num_actions-1` of each row brings the scores of the action targets into the order of the slots.
+
+Two things differ from a search over the states' own action sets:
+
+- **Padding.** mctx sees K actions in every node. A slot past the state's successors has no prior probability to speak
+  of and is never tried, but mctx's completed Q values give it the mixed value of the node and include it in the
+  smallest and largest value by which they scale. While an action of the node is untried, that value is among them
+  anyway; once all are tried, it can widen the range. So the action and the improved policy (`action_weights`, the
+  training target) of a state can depend on whether K exceeds its number of successors.
+  [`rl.segment_improve`](#improved-policies), over ragged action sets, has no padding.
+- **Cycles.** Nodes are paths, not states: a successor that is a state further up the path, as after an action that
+  undoes the one before it, is searched like a new one. Where most actions can be undone, a good part of the
+  simulations walks back.
 
 ### JAX expansions
 
@@ -3167,6 +3183,7 @@ torch tensors on any device and JAX arrays, and return arrays of the same framew
 | `rl.segment_argmax(values, offsets)` | the position of the largest value within its segment `[G]`: the lowest on ties |
 | `rl.segment_topk(values, offsets, k)` | `(values, index)`, both `[G, k]`, in descending order, ties by position |
 | `rl.segment_sample(logits, offsets, *, seed, env_ids, draws)` | one draw per segment from its softmax `[G]` |
+| `rl.segment_improve(logits, q, offsets, visits=None, value=None)` | the [improved policy](#improved-policies), log-probabilities `[T]` |
 | `rl.segment_take(values, offsets, index, fill=0)` | the entries at such positions `[G]`, `fill` where there is none |
 | `rl.segment_pad(offsets, width, *, size=None)` | `(index, mask, overflow)`: the segments as rows of `width` slots |
 | `rl.gae(rewards, values, terminated, truncated, final_values, *, gamma, lam)` | `(advantages, returns)`, both `[K, N]` |
@@ -3327,6 +3344,135 @@ drawn = jax.jit(rl.segment_sample)(jnp.asarray(scores), jnp.asarray(offsets), se
 expected = rl.segment_sample(scores, offsets, seed=0, env_ids=np.arange(4), draws=np.full(4, 7))
 assert np.array_equal(drawn, expected)
 ```
+
+### Improved policies
+
+`rl.segment_improve(logits, q, offsets, visits=None, value=None, *, visit_offset=50.0, value_scale=0.1)` is the improved
+policy of Gumbel MuZero (Danihelka, Guez, Schrittwieser, Silver,
+[Policy improvement by planning with Gumbel](https://openreview.net/forum?id=bERaNdoegnO), ICLR 2022) over ragged action
+sets. From the prior policy's `logits` `[T]` and a value `q` `[T]` of every action it returns the log-probabilities
+`[T]` of `softmax(logits + sigma(completed_q))` in each segment:
+
+- `visits` `[T]` (int32 or int64) says how often an action was tried, None once each. With `visits`, `value` `[G]` is
+  the value of each state itself: an action without a visit is completed with the mixed value, `value` and the mean `q`
+  of the visited actions weighted by their prior probabilities, in the ratio 1 to the number of the state's visits
+  (equation 33). Its own `q` is not read.
+- The completed values of a state are scaled to [0, 1] by their smallest and largest. Where these differ by at most
+  `2**-16` of the larger magnitude, all count as equal, so that equal values leave the prior as it is.
+- `sigma` multiplies the scaled values by `(visit_offset + the state's largest visit count) * value_scale`. The defaults
+  are those of the paper and of mctx.
+- An entry with a logit of `-inf` stays masked: neither its `q` nor its visits are read. A NaN or an infinity that is
+  read makes its segment NaN, so give a dead end a finite value, not `-inf`.
+
+The result is a training target without a gradient, in the widest dtype of `logits`, `q` and `value` (at least float32).
+It takes the arrays of all three frameworks, waits for nothing, captures, compiles and jits like the other helpers.
+Frameworks agree up to rounding, which the scaling enlarges where the values of a state lie close together.
+
+**One step of lookahead.** Because the model is exact, `q` needs no tree: expand every state, value all successors in one
+forward pass, and improve the policy. An action drawn from the improved policy is distributed as the one that Gumbel
+MuZero takes when it has tried every action once, and the improved policy is the target of the policy's training (the value's target is
+what an actor-critic update takes, such as the returns of [`gae`](#policy-helpers-over-action-sets)). Use it when a
+network call over all successors of all states is affordable, a graph per successor, and one step of lookahead is
+enough. It sees no further than the successors, so where the value function cannot tell them apart the policy stays
+the prior, and nothing keeps it from walking back and forth: draw actions rather than take the best one, or give
+successors that the episode has [visited](#revisit-avoidance) a logit of `-inf`. With the rewards of the
+environments, `q` is `step_reward + goal_reward` for a successor that is a goal and `step_reward + gamma * value` for
+any other.
+
+Here a score by the schema stands for the policy, and `gamma` to the number of unsatisfied goal atoms for the value:
+
+```python
+table = rl.TaskTable([blocks])
+gamma = 0.97
+
+
+def value_of(states, task_ids):
+    return (gamma ** rl.num_unsatisfied_goals(table, states, task_ids)).astype(np.float32)
+
+
+one_pool = rl.CpuEnvPool(table, num_envs=4, seed=0, max_steps=20)          # step_reward 0, goal_reward 1
+rows = one_pool.reset()
+for t in range(8):
+    x = rl.expand(table, rows.states, rows.task_ids, goal=True)            # every successor of every state
+    q = np.where(x.goal, 1.0, gamma * value_of(x.succ, rows.task_ids[x.parent])).astype(np.float32)
+    target = rl.segment_improve(x.schema.astype(np.float32) / 8, q, x.offsets)
+    choice = rl.segment_sample(target, x.offsets, seed=1, env_ids=one_pool.env_ids[rows.env_ids],
+                               draws=np.full(4, t))
+    rows = one_pool.step(rows.env_ids, choice)
+assert np.array_equal(np.bincount(x.parent, np.exp(target)).round(5), np.ones(4))
+```
+
+The loss of the policy that is trained towards the target is the cross-entropy `-sum(exp(target) * log_p)` over the
+actions, where `log_p` is `segment_log_softmax` of the policy's current logits (equation 12 is this up to a constant).
+Leave out the masked entries, whose product is `0 * -inf`.
+
+In torch the same calls run on the environments' device. A CUDA graph needs arrays of a fixed size:
+`mymyr.rl.torch.expand_flat` with a capacity gives them, and the rows past the successors lie outside every segment, so
+whatever the network says of them changes nothing. Its `status` tells when the capacity was too small; the segments are
+then cut to it. Here the rollout keeps the targets as rows of a fixed width, with
+[`segment_pad`](#rectangular-batches):
+
+```python needs-torch
+from mymyr.rl.torch import BatchedEnv, expand_flat, register
+
+N, capacity, width = 8, 512, 32
+handle = register(table)
+
+
+def one_step(env, obs):
+    succ, parent, schema, _, goal, offsets, *_, status = expand_flat(handle, env.states, env.task_ids, capacity)
+    q = torch.where(goal, 1.0, gamma * value_of_tensor(succ, env.task_ids[parent.long()]))
+    target = rl.segment_improve(schema.float() / 8, q, offsets)
+    action = rl.segment_sample(target, offsets, seed=env.seed, env_ids=env.env_ids, draws=env.draws)
+    pad = rl.segment_pad(offsets, width, size=capacity)
+    kept = torch.where(pad.mask, target[pad.index], -torch.inf)
+    return action, {"target": kept, "cut": pad.overflow | (status & 1).bool()}
+
+
+def value_of_tensor(states, task_ids):
+    return gamma ** rl.num_unsatisfied_goals(table, states, task_ids).float()
+
+
+one_env = BatchedEnv(table, N, seed=0, max_steps=20)
+out = one_env.rollout(4, one_step)
+assert out.extras["target"].shape == (4, N, width) and not out.extras["cut"].any()
+```
+
+```python skip-if-no-cuda needs-torch
+cuda_env = BatchedEnv(table, N, seed=0, max_steps=20, device="cuda")
+graph = cuda_env.capture(4, one_step)                    # expansion, value, target, draw and step: one CUDA graph
+replayed = graph.replay()
+assert torch.equal(replayed.action.cpu(), out.action)
+assert torch.allclose(replayed.extras["target"].cpu(), out.extras["target"])
+```
+
+In JAX the expansion with a capacity is `Env.expand_flat`, and the step is one compiled function:
+
+```python needs-jax
+import mymyr.rl.jax as rj
+
+one_jax = rj.Env(table, device="cpu", max_steps=20)
+
+
+@jax.jit
+def one_jax_step(key, state):
+    x = one_jax.expand_flat(state.states, 512, state.task_ids)
+    value = gamma ** rl.num_unsatisfied_goals(table, x.succ, state.task_ids[x.parent])
+    q = jnp.where(x.goal, 1.0, gamma * value)
+    target = rl.segment_improve(x.schema / 8, q, x.offsets)
+    action = rl.segment_sample(target, x.offsets, seed=key, env_ids=state.env_ids, draws=state.draws)
+    state, obs, reward, terminated, truncated, info = one_jax.step(key, state, action)
+    return state, (reward, info["invalid"], x.status)
+
+
+key = jax.random.key(0)
+state, _ = one_jax.reset(key, 8)
+for t in range(4):
+    state, (reward, invalid, status) = one_jax_step(key, state)
+    assert not invalid.any() and not status.any()
+```
+
+For a search over several steps in JAX, see the [mctx adapter](#the-mctx-adapter).
 
 ### Rectangular batches
 
