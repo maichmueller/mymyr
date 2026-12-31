@@ -571,25 +571,30 @@ mymyr's worker that frees the memory of captured graphs waits on its own thread,
   and `result().check()`, and every step over a table whose expansion needs the host
   ([searches in a batch](search.md#searches-of-a-batch-with-jax)). The first runs of a compiled function with a search
   step, as of an encoder, size a device engine for its command buffers and wait;
+- `mymyr.rl.torch.TreeSearch`: `reset`, `running` (and so `run`), `result().check()`, and every step over a table whose
+  expansion needs the host ([tree searches](search.md#tree-searches-with-torch));
+- `mymyr.rl.jax.TreeSearch`: `init`, eager `running` and, with an observation encoder, eager `run`, `result().check()`,
+  and every step over a table whose expansion needs the host ([tree searches](search.md#tree-searches-with-jax)). The
+  first runs of a compiled function with a search step wait, as those of a `BatchSearch`;
 - `mymyr.rl.torch.IwLookahead` and `mymyr.rl.jax.IwLookahead`: a call without `steps`, which reads whether trees still
   run, a call with host inputs or over a suite of several domains (torch), `IwTrees.check()`, and every step over a table
   whose expansion needs the host ([lookaheads](search.md#lookaheads-with-iw1));
-- `BatchedEnv.capture`, `BatchSearch.capture`, `IwLookahead.capture` and the first step of a `PlanningEnv`: a CUDA graph capture of torch begins
-  with an idle device.
+- `BatchedEnv.capture`, `BatchSearch.capture`, `TreeSearch.capture`, `IwLookahead.capture` and the first step of a
+  `PlanningEnv`: a CUDA graph capture of torch begins with an idle device.
 
 A few cases are counted without being warned of or refused:
 
-- the construction of a `Context`, a table, an encoder, device goal templates, a `BatchedEnv` or a `BatchSearch`, and
-  the first use of a
-  table, an encoder or a `rl.RowHeuristic` on a device or a stream, which uploads what it needs: the first `encode` of an
-  encoder, the first runs of a jitted function that uses it (the first, and the one in which XLA records its command
-  buffers, usually the second or the third; an eager JAX call is such a function for its shapes and options), the first
-  `rl.initial_states`, `rl.goal_masks(table, task_ids)`, `rl.object_offsets`, `rl.task_domains`,
-  `encoding.goal_masks_of(source, keys, task_ids)` or weighted `InstanceSampler.sample` with CUDA ids, the first
-  `rl.numeric_values`, `rl.is_goal`, `rl.num_unsatisfied_goals` or `rl.row_status` of CUDA rows (one upload for the last
-  three), the first `rl.action_costs` or `rl.expand(..., costs=True)` of CUDA rows, which uploads the table's costs,
-  and the first `encoding.wl.refine` or `encoding.wl.stable` of a schema with an `ignore` and a `neighbors`. The later
-  ones do not wait. Make the first one before a CUDA graph capture, which it cannot be part of;
+- the construction of a `Context`, a table, an encoder, device goal templates, a `BatchedEnv`, a `BatchSearch` or a
+  `TreeSearch`, and the first use of a table, an encoder or a `rl.RowHeuristic` on a device or a stream, which uploads
+  what it needs: the first `encode` of an encoder, the first runs of a jitted function that uses it (the first, and
+  the one in which XLA records its command buffers, usually the second or the third; an eager JAX call is such a
+  function for its shapes and options), the first `rl.initial_states`, `rl.goal_masks(table, task_ids)`,
+  `rl.object_offsets`, `rl.task_domains`, `encoding.goal_masks_of(source, keys, task_ids)` or weighted
+  `InstanceSampler.sample` with CUDA ids, the first `rl.numeric_values`, `rl.is_goal`, `rl.num_unsatisfied_goals` or
+  `rl.row_status` of CUDA rows (one upload for the last three), the first `rl.action_costs` or `rl.expand(...,
+  costs=True)` of CUDA rows, which uploads the table's costs, and the first `encoding.wl.refine` or
+  `encoding.wl.stable` of a schema with an `ignore` and a `neighbors`. The later ones do not wait. Make the first one
+  before a CUDA graph capture, which it cannot be part of;
 - destruction, and the release of page-locked and managed host memory, which CUDA does not free while the device works;
 - the cleanup of a call that failed.
 

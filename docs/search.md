@@ -1588,6 +1588,12 @@ The result is as [that of torch](#tree-searches-with-torch), of JAX arrays: `pol
 computes the start states on the host), and so does `result.check()`. Call a compiled function whose inputs are not on
 the search's device under `jax.default_device(search.device)`. `jax.vmap` is refused: `searches` is the batch.
 
+A successor of a numeric table can have a value that is not an int32 (i32 storage). On a CUDA device this ends as
+[in the torch search](#tree-searches-with-torch): every search that expands a state in that step ends `FAILED`, and
+`result.check()` raises the OverflowError. On the CPU the call that runs the step, eager or compiled, raises
+`jax.errors.JaxRuntimeError` with the message of that error (not an `OverflowError`), and there is no result for any
+search of the batch.
+
 **In `jax.shard_map`** every device searches its own rows: make the object with `searches` equal to the rows of one
 device, and pass `env_ids`, whose default counts from 0 on every device. With the `env_ids` of the whole batch, each
 search and its rows of `policy` are those of one device that searches them all; `offsets` count the rows of one device.
@@ -1686,7 +1692,8 @@ model, or a discount that changes from step to step.
 | actions of a node | the successors of its state, however many | `num_actions=K` slots: successors past K are not searched |
 | a state's policy | does not depend on a padding size | can depend on whether K exceeds the number of successors |
 | actions back to a state of the path | probability 0 (`revisits="keep"` searches them) | searched as new nodes |
-| goals and dead ends | known when the parent is expanded; goals cost no call of the function | known once the node is stepped to |
+| goals | known when the parent is expanded; they cost no call of the function | known once the node is stepped to |
+| dead ends | known when the state itself is expanded; the function's value for it is not used | the same |
 | noise | of `seed`, `env_ids` and `draws`, the same on every device and framework | of the JAX key that the policy gets |
 | equal inputs on other devices | the same bytes | XLA's sums, `exp` and `log` can differ in the last bits |
 | frameworks | NumPy, torch and JAX | JAX |

@@ -582,16 +582,17 @@ assert np.array_equal(jax_kept.index[: host_kept.total], host_kept.index)
 
 ## Several GPUs in JAX
 
-One program can step environments on all the GPUs of a process: split the rows of a global batch over a mesh and run
-the loop in `jax.jit(jax.shard_map(...))`. `mymyr.rl.jax` works there with JAX's default settings (the default
-partitioner and `check_vma=True`): environments, banks of starts, random walks, encoders and `mymyr.encoding.wl`, the
-row functions, `BatchSearch` and `IwLookahead`. Each device runs the calls on its own rows, so a call's counts are
-those of one device: `env.rollout` over a state of `N / R` rows, a `BatchSearch(searches=B / R)` over its `B / R`
-tasks. The encoders' capacities are per device too.
+One program can step environments on all the GPUs of a process: split the rows of a global batch over a mesh and run the
+loop in `jax.jit(jax.shard_map(...))`. `mymyr.rl.jax` works there with JAX's default settings (the default partitioner
+and `check_vma=True`): environments, banks of starts, random walks, encoders and `mymyr.encoding.wl`, the row functions,
+`BatchSearch`, `TreeSearch` and `IwLookahead`. Each device runs the calls on its own rows, so a call's counts are those
+of one device: `env.rollout` over a state of `N / R` rows, a `BatchSearch(searches=B / R)` over its `B / R` tasks. The
+encoders' capacities are per device too.
 
 The `jax.jit` around the `shard_map` is required. Without it, or under `jax.disable_jit`, JAX runs the mapped function
 one operation at a time, where XLA cannot compile the arrays without elements of an environment's state: the calls of
-`Env`, `BatchSearch`, `IwLookahead` and `RandomWalks`, and other calls with such an array, raise a `ValueError` there.
+`Env`, `BatchSearch`, `TreeSearch`, `IwLookahead` and `RandomWalks`, and other calls with such an array, raise a
+`ValueError` there.
 
 The loop below gives the same environment states and episode statistics on any number of devices, and the same
 parameters up to the rounding of the gradients' mean. It runs on one device too.
@@ -660,8 +661,10 @@ device resets the same environments. `env_ids` travel in the state, so the rando
 `rl.segment_sample` with those ids give each row what it gets on one device. `rj.her_relabel` does with
 `env_ids=state.env_ids`, and `rj.RandomWalks` with the place of a device's rows among all `N` walks,
 `first_row=jax.lax.axis_index("rows") * (N // R), total_rows=N`; without them both number the rows of their own call,
-and every device draws the same. The key that a policy gets from `env.rollout` is the same on every device as well: draw
-with the ids, as above, or make it the device's own (`jax.random.fold_in(key, jax.lax.axis_index("rows"))`).
+and every device draws the same. A [`TreeSearch`](search.md#tree-searches-with-jax) needs `env_ids=state.env_ids` in
+`init`: the default counts from 0 on every device, so that all of them would draw the same noise. The key that a policy
+gets from `env.rollout` is the same on every device as well: draw with the ids, as above, or make it the device's own
+(`jax.random.fold_in(key, jax.lax.axis_index("rows"))`).
 
 **What devices exchange** is what the program says. In the loop, the loss is the mean over all rows, and `jax.grad` of
 it with respect to parameters that are equal on every device is the whole gradient: with JAX's type check (the default)
@@ -673,10 +676,10 @@ which adds the tables exactly (their sums are pairs of uint32, which a plain `ps
 between devices: `jax.tree.map(lambda x: jax.lax.pcast(x, "rows", to="varying"), rj.EpisodeStats(n))`. A call's
 `status` words and counts are per device; `env.check_errors()` covers all devices of its process.
 
-**A state that all devices share.** The loops of `env.rollout` and `BatchSearch.run` take from the state and the
-arguments of the call over which axes their state differs between devices. Where the state is equal on all devices and
-only the policy or the value function differs (weights or a key that it closes over), JAX's type check refuses the loop:
-mark the state first, `state = jax.tree.map(lambda x: jax.lax.pcast(x, "rows", to="varying"), state)`.
+**A state that all devices share.** The loops of `env.rollout`, `BatchSearch.run` and `TreeSearch.run` take from the
+state and the arguments of the call over which axes their state differs between devices. Where the state is equal on all
+devices and only the policy or the value function differs (weights or a key that it closes over), JAX's type check
+refuses the loop: mark the state first, `state = jax.tree.map(lambda x: jax.lax.pcast(x, "rows", to="varying"), state)`.
 
 **Arrays without elements.** XLA's compiler crashes (a segmentation fault, also in programs without mymyr) when an
 input of `shard_map` without elements reaches a result, or the carry of a loop, as it is. `EnvState` has such columns
