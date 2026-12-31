@@ -1345,6 +1345,7 @@ assert (result.simulations == 8).all()
 | `offsets` `[B + 1]`, `policy`, `visits`, `q` `[M]` | over the successors of each start, the rows of `rl.expand` in the same order: the improved policy (probabilities), the visit counts and the completed values |
 | `goal_node` `[B]`, `paths(T)` | the first goal in the tree (-1) and the actions to it, as `rl.BatchPaths` |
 | `status` `[B]`, `simulations` `[B]`, `check()` | see below |
+| `truncated` `[B]` | the search has no rows in `policy`, `visits` and `q`: only in [the torch search](#tree-searches-with-torch), all False here |
 
 | event | status |
 |---|---|
@@ -1374,9 +1375,10 @@ the function is called for one domain at a time.
 **Noise and equal results.** The noise of search `i` is a function of `seed`, `env_ids[i]` (default `i`), `draws[i]`
 (default 0) and the action, the names that `rl.segment_sample` uses: in a loop over environments pass their seed, env ids
 and draw counters. A search's result depends on nothing else in its batch, not on the capacities of a step and not on the
-number of threads (`pool=`). The search computes with IEEE additions, multiplications and divisions and with its own
-`exp` and `log`, so equal logits and values give equal results byte for byte. A network's last bits can differ between
-batches and machines, as for [the searches in a batch](#searches-in-a-batch).
+number of threads (`pool=`); the one exception is a numeric successor value that is not an int32, which ends the step for
+other searches too ([below](#tree-searches-with-torch)). The search computes with IEEE additions, multiplications and
+divisions and with its own `exp` and `log`, so equal logits and values give equal results byte for byte. A network's
+last bits can differ between batches and machines, as for [the searches in a batch](#searches-in-a-batch).
 
 ### Tree searches with torch
 
@@ -1423,17 +1425,117 @@ assert torch.equal(again.visits, there.visits)
 | `capture` | yes: a CUDA graph capture begins with an idle device |
 | `step` over a table whose expansion needs the host | yes, in every step |
 
-The `result` of a device search differs in one way, because no wait tells it how many successors the starts have:
-`policy`, `visits` and `q` have a fixed number of rows, at least `successors` and `searches` times the most successors
-of an initial state, and the rows past `offsets[-1]` are 0. Should the starts given by `states=` have more successors in
-all than there are rows, the rest is left out, and `result().check()` raises a ValueError that asks for a larger
-`successors`. The CPU torch search does the same, so that code runs on both.
+**The rows of a result.** No wait tells a device search how many successors the starts have, so `policy`, `visits` and
+`q` have a fixed number of rows, `result_rows`, and those past `offsets[-1]` are 0. The default is `successors`, and at
+least `searches` times the most successors of an initial state. Starts given by `states=` can be wider than the initial
+states. A search whose successors end past the rows gets 0 in all three and True in `truncated`, a tensor on the device,
+so a training batch can leave it out without a wait (`offsets` stay exact and then point past the arrays); its action and
+value are as always. `run`, which waits, warns about such searches (RuntimeWarning), and `result().check()` raises a
+ValueError. Pass a larger `result_rows`: unlike `successors` it sizes only the result. The CPU torch search does the
+same, so that code runs on both; `rl.TreeSearch` accepts the option and returns exactly `offsets[-1]` rows.
 
 Over a suite of several domains every step calls the function once per domain on a device, also for a domain without a
-row to value (`batch.count` is 0). An observation that does not fit `obs_capacities`, numeric values past int32 and
-tables that need the host behave as in [the batch searches with torch](#searches-of-a-batch-with-torch).
+row to value (`batch.count` is 0). An observation that does not fit `obs_capacities` and tables that need the host behave
+as in [the batch searches with torch](#searches-of-a-batch-with-torch).
+
+A successor of a numeric table whose value is not an int32 (i32 storage) is found by the expansion of all searches
+together, which does not say which search it belongs to. `rl.TreeSearch` and the CPU torch search raise OverflowError in
+`step`. A device search, whose step does not wait, ends every search that expands a state in that step with status
+`FAILED`, also those of other instances, and `result().check()` raises the OverflowError. Since a running search expands
+a state in nearly every step, one such start usually costs the results of its whole batch.
+
+The steps and the reset of a search use torch's current stream. A step on another stream must wait for the reset's
+(`torch.cuda.Stream.wait_stream`). A search whose arrays hold no tree, as after a missing wait, is `FAILED`, and
+`check()` says so.
 
 `capture(fn, steps=None)` captures `steps` steps (default `simulations + 1`) into one graph; its `run(task_ids, states,
 goals, seed=, env_ids=, draws=, noise=)` gives what `run` gives, with the conditions on `fn` and the encoder of
 [`BatchSearch.capture`](#searches-of-a-batch-with-torch). Where searches wait for room in `successors`, it replays
 further and reads after each replay whether searches still run.
+
+**Training.** The improved policy of a search is a target over the successors of its start, while a network scores the
+target slots of an encoding. `encoding.action_rows` gives the successor of each slot, in the order of `result.policy`
+within the states that were encoded together. A loop that acts with the search, keeps the states and targets, and then
+fits the policy by cross-entropy and the value by its squared error:
+
+```python needs-torch
+from mymyr import encoding, rl
+from mymyr.rl.torch import BatchedEnv
+
+encoder = encoding.FlatRelationEncoder(table, targets=("action",))
+
+
+class Net(torch.nn.Module):
+    """Two rounds of messages between the tuples and the entities of an encoding: a score per target, a value per graph."""
+
+    def __init__(self, relations, width=32, places=8):
+        super().__init__()
+        self.relations = relations
+        self.relation = torch.nn.Embedding(relations, width)
+        self.place = torch.nn.Embedding(places, width)
+        self.update = torch.nn.Linear(width, width)
+        self.policy, self.value = torch.nn.Linear(width, 1), torch.nn.Linear(width, 1)
+
+    def forward(self, obs):
+        columns = encoding.tuple_columns(obs)
+        entities, live = obs.relation_args.long(), columns.live[:, None]
+        graphs = obs.entity_offsets.shape[0] - 1
+        h = self.relation.weight.new_zeros((obs.entity_role.shape[0], self.relation.embedding_dim))
+        for _ in range(2):
+            said = torch.where(live, h[entities] + self.place(columns.position) + self.relation(columns.relation), 0)
+            tuples = said.new_zeros((len(entities) + graphs * self.relations, said.shape[1]))
+            tuples = torch.relu(self.update(tuples.index_add(0, columns.tuple, said)))
+            h = h + torch.zeros_like(h).index_add(0, entities, torch.where(live, tuples[columns.tuple], 0))
+        pooled = h.new_zeros((graphs, h.shape[1])).index_add(0, encoding.entity_graph(obs).long(), h)
+        return self.policy(h[obs.target_entity.long()])[:, 0], torch.sigmoid(self.value(pooled / 16))[:, 0]
+
+
+def train(device, captured=False, envs=8):
+    torch.manual_seed(0)
+    env = BatchedEnv(table, envs, seed=0, max_steps=20, device=device)
+    search = TreeSearch(table, searches=envs, simulations=8, observation=encoder, device=device)
+    net = Net(encoder.encode(env.states, env.task_ids, actions=True).num_relations).to(device)
+    optimizer = torch.optim.Adam(net.parameters(), lr=1e-2)
+
+    def fn(batch):
+        scores, value = net(batch.obs)
+        return batch.scores_of_targets(scores), value
+
+    graph = search.capture(fn) if captured else None  # reads the parameters where the optimizer updates them
+    seen = []
+    for t in range(4):
+        states, ids = env.states.clone(), env.task_ids.clone()
+        options = dict(seed=env.seed, env_ids=env.env_ids, draws=env.draws)
+        r = graph.run(ids, states, **options) if captured else search.run(fn, ids, states, **options)
+        r.check()  # a wait; raises for failed searches and for searches without their rows (r.truncated)
+        seen.append((states, ids, r.policy, r.value))
+        env.step(r.action)
+
+    def loss():
+        total = 0.0
+        for states, ids, policy, value in seen:
+            obs = encoder.encode(states, ids, actions=True)
+            scores, v = net(obs)
+            rows = encoding.action_rows(obs)  # the successor of each target slot, -1 without one
+            target = torch.where(rows >= 0, policy[rows.clamp(min=0)], 0.0)
+            log_p = rl.segment_log_softmax(scores, obs.target_offsets)
+            cross_entropy = -torch.where(target > 0, target * log_p, 0.0).sum() / envs
+            total = total + cross_entropy + (v - value).square().mean()
+        return total / len(seen)
+
+    before = loss().item()
+    for _ in range(20):
+        optimizer.zero_grad()
+        loss().backward()
+        optimizer.step()
+    assert loss().item() < before
+
+
+train("cpu")
+```
+
+On a CUDA device the same loop runs with the searches captured in one graph:
+
+```python skip-if-no-cuda
+train("cuda", captured=True)
+```
