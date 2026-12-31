@@ -20,10 +20,11 @@ from mymyr.rl._sampling import (InstanceSampler, _env_range, _host_weights, _ins
 from mymyr.rl._starts import Starts
 
 from . import _ffi, _state
-from ._expand import FlatExpansion, PaddedExpansion, _arrays_in, expand, expand_flat
+from ._expand import FlatExpansion, PaddedExpansion, _arrays_in, _device_of, expand, expand_flat
 from ._paths import step_path
 from ._rollout import Rollout, rollout
 from ._starts import StartBank, bank_shapes, checked_bank, flag_field, integer_field, length_field, word_field
+from ._varying import in_trace, renews_empty_arrays, varying
 
 __all__ = ["Env", "EnvState", "Observation", "SuiteObservation", "key_seed"]
 
@@ -179,17 +180,32 @@ def key_seed(key: Any) -> Any:
 
 
 def _jax_device(device: Any) -> jax.Device:
+    """The device that ``device`` names (see :class:`Env`): an index counts the devices of this process, which with
+    ``jax.distributed`` are not the first ones."""
     if device is None:
-        return jax.devices()[0]
+        return _device_of(None)
     if isinstance(device, jax.Device):
         return device
     if isinstance(device, int):
-        return jax.devices("gpu")[device]
+        return jax.local_devices(backend="gpu")[device]
     if isinstance(device, str):
         kind, _, index = device.partition(":")
         kind = {"cuda": "gpu"}.get(kind, kind)
-        return jax.devices(kind)[int(index) if index else 0]
+        return jax.local_devices(backend=kind)[int(index) if index else 0]
     raise TypeError(f"mymyr: device must be None, a jax.Device, 'cpu', 'cuda[:i]' or a CUDA index, not {device!r}")
+
+
+def _env_ids(num_envs: Any, first_env: Any) -> tuple[int, Any]:
+    """``num_envs`` as an int and the env ids ``first_env + i`` (uint32 [num_envs]), checked where ``first_env`` is not
+    a JAX array."""
+    if not isinstance(first_env, jax.Array):
+        n, first = _env_range(num_envs, first_env)
+        return n, jnp.arange(first, first + n, dtype=jnp.uint32)
+    if first_env.ndim or not jnp.issubdtype(first_env.dtype, jnp.integer):
+        raise TypeError(f"mymyr: first_env must be an int or an integer scalar, not {first_env.dtype} "
+                        f"{list(first_env.shape)}")
+    n, _ = _env_range(num_envs, 0)
+    return n, first_env.astype(jnp.uint32) + jnp.arange(n, dtype=jnp.uint32)
 
 
 def _actions(action: Any, name: Optional[str] = None) -> Any:
@@ -293,10 +309,12 @@ class Env:
     ``env_ids`` entry and its draw counter only, not on the batch, the device or ``vmap``. Passing the same key to every
     step reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
 
-    ``device``: None (JAX's default device), a ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or a CUDA index; the arrays
-    of a jitted rollout must live there. ``path`` chooses the device path ('auto': the fast path where the table allows
-    it; 'general': the device expansion, which synchronizes on the successor count every step). ``labels=False`` skips
-    the binding labels, and ``final=False`` of a step its final states.
+    ``device``: None (JAX's default device: that of ``jax.default_device``, else the first device of this process), a
+    ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or a CUDA index, which count the devices of this process; the arrays of a
+    jitted rollout must live there, and in ``jax.shard_map`` over several GPUs the environment is used on all of them.
+    ``path`` chooses the device path ('auto': the fast path where the table allows it; 'general': the device expansion,
+    which synchronizes on the successor count every step). ``labels=False`` skips the binding labels, and
+    ``final=False`` of a step its final states.
 
     ``track_visited=H`` enables per-episode visited hashes (H a power of two in [2, 2^20]); True chooses
     the next power of two at least 2 * (max_steps + 1), requiring bounded max_steps. The state carries ``visited``,
@@ -545,6 +563,7 @@ class Env:
 
     # ---------------------------------------------------------------------------------------------- the bank of starts
 
+    @renews_empty_arrays
     def make_starts(self, starts: Optional[Starts] = None, previous: Optional[StartBank] = None,
                     mask: Optional[Any] = None) -> StartBank:
         """A bank of starts (``starts=``): ``previous`` with entry k taken from row k of ``starts`` (a
@@ -642,6 +661,7 @@ class Env:
         arrays = _ffi.env_reset(self.handle, self._arrays(state, _RESET), mask, self._operands(bank), keep_goals)
         return self._updated(state, _RESET, arrays)
 
+    @renews_empty_arrays
     def observation(self, state: EnvState, *, inputs: Optional[Any] = None) -> Observation:
         """The observation of ``state`` (with its encoding, given an observation encoder, and its providers' arrays).
         ``inputs``: the arrays of external inputs ({input handle or name: arrays})."""
@@ -670,6 +690,7 @@ class Env:
             external = external_inputs(self._inputs.attachments, *self._external_keys, inputs)
             return self._inputs.arrays(provided, external, final)
 
+    @renews_empty_arrays
     def encode(self, states: Any, task_ids: Any, goal_pos: Any = None, goal_neg: Any = None,
                inputs: Optional[dict] = None) -> Any:
         """The encoding of rows (uint32 [N, 2 row_words]) of the instances ``task_ids`` with the observation encoders,
@@ -816,7 +837,11 @@ class Env:
 
     def _placed(self, x: Any) -> Any:
         """``x`` as an array on the environment's device (a traced array as it is)."""
-        return x if isinstance(x, jax.core.Tracer) else jax.device_put(x, self.device)
+        if isinstance(x, jax.core.Tracer):
+            return x
+        if not np.size(x) and in_trace():
+            return jnp.zeros(np.shape(x), x.dtype)  # (made in the trace: see mymyr.rl.jax._varying)
+        return jax.device_put(x, self.device)
 
     def _table_of(self, table: Any, name: str) -> Any:
         """A table of instance thresholds, checked."""
@@ -840,12 +865,13 @@ class Env:
 
     # ---------------------------------------------------------------------------------------------- env functions
 
+    @renews_empty_arrays
     def reset(
         self,
         key: Any = None,
         task_ids: Optional[Union[int, Any]] = None,
         *,
-        first_env: int = 0,
+        first_env: Union[int, Any] = 0,
         goal_pos: Optional[Any] = None,
         goal_neg: Optional[Any] = None,
         inputs: Optional[Any] = None,
@@ -853,7 +879,9 @@ class Env:
         starts: Optional[StartBank] = None,
         start_ids: Optional[Any] = None,
     ) -> tuple[EnvState, Observation]:
-        """Environments at initial states, with env ids ``first_env + i`` and zero action draw counters. ``task_ids``:
+        """Environments at initial states, with env ids ``first_env + i`` and zero action draw counters. ``first_env``:
+        an int, or an integer scalar JAX array, which may be traced and whose value is not checked (the ids are taken
+        modulo 2^32). ``task_ids``:
         int32 [N] explicit instances, or an int N (sample N instances with ``key``; None means seed 0); left out: one
         environment. ``sampler=None`` disables sampling and an int N then starts instance 0. ``instance_thresholds``:
         the table that an int N samples from instead of ``sampler`` (:meth:`instance_thresholds`). ``goal_pos`` /
@@ -863,8 +891,14 @@ class Env:
 
         With a bank of starts, ``starts`` is that bank: ``task_ids`` is an int N and the environments begin from N
         drawn entries (``sampler=None``: entry 0), or ``start_ids`` [N] names the entries. Each takes the entry's state,
-        instance, goal and length."""
-        self._reads("Env.reset", key, task_ids, goal_pos, goal_neg, instance_thresholds, starts, start_ids)
+        instance, goal and length.
+
+        In ``jax.shard_map`` every device runs the same calls on arrays of its own: without a ``first_env`` of its own
+        every device makes environments with the env ids 0 .. N - 1, which with the same key have the same instances and
+        draw the same actions, so all shards hold the same rows. Give each device the ids of its rows of the whole
+        batch, ``first_env=jax.lax.axis_index("rows") * N``, or reset the whole batch outside ``shard_map`` and split
+        the state by rows."""
+        self._reads("Env.reset", key, task_ids, first_env, goal_pos, goal_neg, instance_thresholds, starts, start_ids)
         call = "Env.reset"
         bank = self._bank(call, starts)
         count = task_ids is None or isinstance(task_ids, (int, np.integer))
@@ -879,9 +913,8 @@ class Env:
             named, name = start_ids, "start_ids"
         self._one_of(instance_thresholds, named, name)
         if named is None:
-            n, first_env = _env_range(1 if task_ids is None else task_ids, first_env)
             with self._dev():
-                env_ids = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
+                n, env_ids = _env_ids(1 if task_ids is None else task_ids, first_env)
                 seed = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
                 ids = self._drawn(instance_thresholds, seed, env_ids, jnp.zeros(n, jnp.uint32))
                 if ids is None:
@@ -894,11 +927,11 @@ class Env:
         state = self._initial(key, ids, first_env, goal_pos, goal_neg, bank)
         return state, self.observation(state, inputs=inputs)
 
-    def _initial(self, key: Any, ids: Any, first_env: int, goal_pos: Any = None, goal_neg: Any = None,
+    def _initial(self, key: Any, ids: Any, first_env: Any, goal_pos: Any = None, goal_neg: Any = None,
                  bank: Optional[StartBank] = None) -> EnvState:
         """The state of :meth:`reset` into the instances ``ids``, or with ``bank`` into its entries ``ids``."""
-        n, first_env = _env_range(ids.shape[0], first_env)
         with self._dev():
+            n, env_ids = _env_ids(ids.shape[0], first_env)
             ids = jnp.asarray(ids)
             instances = ids if bank is None else jnp.zeros((n,), jnp.int32)  # (the bank's entries give theirs)
             shape = (2 * self.row_words, self.cache_schemas, 2 * self.cache_view_words, self._goal_cols(),
@@ -909,7 +942,6 @@ class Env:
             episode_return, over = jnp.zeros(n, jnp.float32), jnp.zeros(n, jnp.bool_)
             episode_cost = jnp.zeros(n if self.costs else (n, 0), jnp.float32)
             draws = jnp.zeros((n, 2), jnp.uint32)
-            env_ids = jnp.arange(first_env, first_env + n, dtype=jnp.uint32)
             sampling_seeds = jnp.broadcast_to(key_seed(0 if key is None else key), (n, 2))
             reset_counts = jnp.ones(n, jnp.uint32)
             start_length = () if bank is None else jnp.zeros(n, jnp.int32)
@@ -933,8 +965,10 @@ class Env:
         if self._inputs is not None:
             with self._dev():
                 state = state._replace(inputs=self._inputs.init(state.states, state.steps, state.task_ids))
-        return state
+        # in shard_map: every column varies over what any does, so that a loop over steps type checks
+        return varying(state)
 
+    @renews_empty_arrays
     def reset_where(
         self,
         state: EnvState,
@@ -995,8 +1029,10 @@ class Env:
         if self._inputs is not None:
             with self._dev():
                 s = s._replace(inputs=self._inputs.clear(state.inputs, m, s.states, s.steps, s.task_ids))
+        s = varying(s)
         return s, self.observation(s, inputs=inputs)
 
+    @renews_empty_arrays
     def clear_visited(self, state: EnvState, mask: Any = None) -> EnvState:
         """Clears selected histories and inserts their current states, retaining the sticky overflow status.
 
@@ -1011,8 +1047,9 @@ class Env:
             arrays = _ffi.env_reset(self.handle, self._arrays(state, _RESET), m, self._no_bank, True,
                                     clear_visited=True)
         new = dict(zip(_RESET, arrays))
-        return state._replace(**{name: new[name] for name in ("visited", "visited_count", "visited_status")})
+        return varying(state._replace(**{name: new[name] for name in ("visited", "visited_count", "visited_status")}))
 
+    @renews_empty_arrays
     def refresh(self, state: EnvState) -> EnvState:
         """Recomputes the successor counts, the device cache and ``at_goal`` of states, task ids or goal masks the
         caller wrote into ``state``. Goal masks stay in the current instance's slot layout; bits outside its fluent
@@ -1027,8 +1064,9 @@ class Env:
         if self._inputs is not None:
             with self._dev():
                 s = s._replace(inputs=self._inputs.refresh(state.inputs, state.states, state.steps, state.task_ids))
-        return s
+        return varying(s)
 
+    @renews_empty_arrays
     def step(
         self, key: Any, state: EnvState, action: Optional[Any] = None, *, next_task_ids: Optional[Any] = None,
         instance_thresholds: Optional[Any] = None, inputs: Optional[Any] = None, final: bool = True,
@@ -1071,6 +1109,7 @@ class Env:
             named, name = self._named("Env.step", next_task_ids, next_start_ids, "next_task_ids", "next_start_ids")
             return self._step(key, state, action, named, instance_thresholds, inputs, final, bank=bank, name=name)
 
+    @renews_empty_arrays
     def step_path(
         self, state: EnvState, schema: Any, binding: Any, index: Any, length: Any, *, gamma: float = 1.0,
         next_task_ids: Optional[Any] = None, instance_thresholds: Optional[Any] = None, final: bool = False,
@@ -1167,6 +1206,7 @@ class Env:
                                  if self.native.autoreset else obs.encoding)
         return s, obs, reward, terminated, truncated, info
 
+    @renews_empty_arrays
     def rollout(
         self, key: Any, state: EnvState, steps: int, policy: Optional[Callable[[Observation, Any], Any]] = None, *,
         next_task_ids: Optional[Any] = None, instance_thresholds: Optional[Any] = None, inputs: Optional[Any] = None,
@@ -1205,6 +1245,7 @@ class Env:
 
     # ---------------------------------------------------------------------------------------------- saved states
 
+    @renews_empty_arrays
     def restore(self, state: EnvState, source: EnvState, *, index: Optional[Any] = None, mask: Optional[Any] = None,
                 rng: bool = True) -> EnvState:
         """``state`` with environment i continuing from row ``index[i]`` of ``source`` (integers [N]; None: row i),
@@ -1235,12 +1276,14 @@ class Env:
         instance weights are arguments of the calls and not in it."""
         return _state.state_dict(self, state)
 
+    @renews_empty_arrays
     def load_state_dict(self, saved: Mapping[str, Any]) -> EnvState:
         """The state of a :meth:`state_dict` (JAX or NumPy arrays), on this environment's device: it may have been saved
         on another one, of any number of environments. ``layout`` must fit (ValueError that names the difference), and
         the parts left out are computed."""
         return _state.load_state_dict(self, saved)
 
+    @renews_empty_arrays
     def random_actions(self, key: Any, state: EnvState, max_actions: Optional[int] = None) -> Any:
         """The random policy's next choices without stepping (int32 [N]): the successor slots ``step(key, state)``
         would take (Philox of (key_seed(key), env_ids, draws), in jnp), limited to the first
@@ -1267,6 +1310,7 @@ class Env:
 
     # ---------------------------------------------------------------------------------------------- expansions
 
+    @renews_empty_arrays
     def expand(self, states: Any, k: int, task_ids: Optional[Any] = None, derived: bool = False, *,
                hashes: bool = False, noops: bool = False, drop_noops: bool = False,
                capacity: Optional[int] = None) -> PaddedExpansion:
@@ -1294,6 +1338,7 @@ class Env:
                                        jnp.sum(out[10]), status)
             return PaddedExpansion(*out, generated=jnp.sum(out[5]), status=status)
 
+    @renews_empty_arrays
     def expand_flat(
         self, states: Any, capacity: int, task_ids: Optional[Any] = None, derived: bool = False, *,
         hashes: bool = False, noops: bool = False, drop_noops: bool = False

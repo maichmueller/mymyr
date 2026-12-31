@@ -563,6 +563,119 @@ assert int(jax_kept.status[0]) == 0 and int(jax_kept.offsets[-1]) == host_kept.t
 assert np.array_equal(jax_kept.index[: host_kept.total], host_kept.index)
 ```
 
+## Several GPUs in JAX
+
+One program can step environments on all the GPUs of a process: split the rows of a global batch over a mesh and run
+the loop in `jax.shard_map`. `mymyr.rl.jax` works there with JAX's default settings (the default partitioner and
+`check_vma=True`): environments, banks of starts, random walks, encoders and `mymyr.encoding.wl`, the row functions,
+`BatchSearch` and `IwLookahead`. Each device runs the calls on its own rows, so a call's counts are those of one
+device: `env.rollout` over a state of `N / R` rows, a `BatchSearch(searches=B / R)` over its `B / R` tasks. The
+encoders' capacities are per device too.
+
+The loop below gives the same environment states and episode statistics on any number of devices, and the same
+parameters up to the rounding of the gradients' mean. It runs on one device too.
+
+```python needs-jax
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
+
+from mymyr import rl
+import mymyr.rl.jax as rj
+
+mesh_data = Path("tests/data/pddl/blocks")
+mesh_table = rl.TaskTable.from_pddl(mesh_data / "domain.pddl",
+                                    [mesh_data / "probBLOCKS-8-0.pddl", mesh_data / "smedium.pddl"])
+mesh_env = rj.Env(mesh_table, max_steps=10, step_reward=-0.1)
+R, N, K, SLOTS = len(jax.devices()), 16, 8, 32  # devices, environments (a multiple of R), steps, action slots
+mesh = jax.make_mesh((R,), ("rows",))
+
+
+def masked(weights, count):
+    return jnp.where(jnp.arange(SLOTS) < count[..., None], weights, -1e9)
+
+
+def update(weights, state, key):
+    ids = state.env_ids  # the rows' ids in the global batch
+
+    def policy(obs, step_key):
+        logits = masked(weights, obs.count)
+        offsets = jnp.arange(logits.shape[0] + 1) * SLOTS
+        action = rl.segment_sample(logits.reshape(-1), offsets, seed=step_key, env_ids=ids,
+                                   draws=jnp.zeros_like(ids))
+        return action.astype(jnp.int32)
+
+    state, out = mesh_env.rollout(key, state, K, policy)
+    seen = out.observed()  # the K * N observations that the policy acted on
+
+    def loss(weights):
+        logp = jax.nn.log_softmax(masked(weights, seen.count))
+        chosen = jnp.take_along_axis(logp, jnp.maximum(out.action.reshape(-1, 1), 0), -1)[:, 0]
+        return jax.lax.pmean(-(chosen * out.reward.reshape(-1)).mean(), "rows")  # the mean over all rows
+
+    weights = weights - 0.1 * jax.grad(loss)(weights)  # equal on every device
+    table = rj.EpisodeStats(mesh_env.num_instances).update(out).sum("rows").table  # of the episodes of all rows
+    return weights, state, table
+
+
+step = jax.jit(jax.shard_map(update, mesh=mesh, in_specs=(P(), P("rows"), P()), out_specs=(P(), P("rows"), P())))
+
+mesh_state, _ = mesh_env.reset(0, N)  # the rows of the global batch
+mesh_state = jax.device_put(mesh_state, NamedSharding(mesh, P("rows")))  # one block of them per device
+weights, episodes = jnp.zeros(SLOTS), 0
+for it in range(3):
+    weights, mesh_state, table = step(weights, mesh_state, jax.random.key(it))
+    episodes = episodes + np.asarray(table).view(np.int64)[..., 0]  # [instances, ends, columns]
+assert mesh_state.env_ids.shape == (N,) and episodes[..., 0].sum() > 0
+```
+
+**The rows.** Reset the global batch outside `shard_map` and split it, as above, or reset inside with each device's
+rows: `env.reset(key, N // R, first_env=jax.lax.axis_index("rows") * (N // R))`. Without a `first_env` of its own every
+device resets the same environments. `env_ids` travel in the state, so the random policy, `Env`'s instance draws and
+`rl.segment_sample` with those ids give each row what it gets on one device. What is drawn by the row of a call differs:
+`rj.RandomWalks` and `rj.her_relabel` number the rows of their own call, so give each device a key of its own
+(`jax.random.fold_in(key, jax.lax.axis_index("rows"))`).
+
+**What devices exchange** is what the program says. In the loop, the loss is the mean over all rows, and `jax.grad` of
+it with respect to parameters that are equal on every device is the whole gradient: with JAX's type check (the default)
+`jax.grad` sums over the devices itself, so a `jax.lax.pmean` of the gradient of a device's own loss would give the sum,
+not the mean. Rows are exchanged with `jax.lax.all_gather` (a bank of starts that all devices share is
+`env.make_starts` of the gathered walks), and statistics with `EpisodeStats.sum(axis_name)`,
+which adds the tables exactly (their sums are pairs of uint32, which a plain `psum` would add without the carry). An
+`EpisodeStats` carried through a loop inside `shard_map` starts from zeros that the type check wants marked as differing
+between devices: `jax.tree.map(lambda x: jax.lax.pcast(x, "rows", to="varying"), rj.EpisodeStats(n))`. A call's
+`status` words and counts are per device; `env.check_errors()` covers all devices.
+
+**Arrays without elements.** XLA's compiler crashes (a segmentation fault, also in programs without mymyr) when an
+input of `shard_map` without elements reaches a result, or the carry of a loop, as it is. `EnvState` has such columns
+(`goal_pos` without `goals=True`, `costs`, visit tables and so on). The states that `mymyr.rl.jax` returns hold new
+arrays, so the loop above needs nothing. A function of your own that carries or returns a state it was given, without a
+mymyr call in between, makes those columns anew first:
+
+```python needs-jax
+def anew(tree):
+    return jax.tree.map(lambda x: x if x.size else jnp.zeros_like(x), tree)
+
+
+def steps(state):
+    return jax.lax.scan(lambda s, _: (mesh_env.step(0, s)[0], None), anew(state), None, length=4)[0]
+
+
+mesh_state = jax.jit(jax.shard_map(steps, mesh=mesh, in_specs=P("rows"), out_specs=P("rows")))(mesh_state)
+```
+
+**Several processes.** With `jax.distributed.initialize`, each process makes its `Env` on one of its own devices (the
+default: JAX's default device), resets its rows with `first_env=` its first row, and joins them into the global state
+with `jax.make_array_from_process_local_data(NamedSharding(mesh, P("rows")), np.asarray(x))` for each array `x` of the
+state. The mesh is over the devices of all processes, and the program is the one above.
+
+**Tested** with several CPU devices and two processes of them, and with one GPU; a sharded rollout compiles for two
+GPUs. Not supported: GPUs of different models in one program.
+
 ## Transition ownership and replay
 
 Environment and HER defaults use a sparse reach-goal objective: `step_reward=0`, `goal_reward=1`,

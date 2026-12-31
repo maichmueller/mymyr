@@ -19,6 +19,7 @@ from mymyr.rl._search import BatchPaths, BatchSearchResult, SearchBatch, _error,
 
 from . import _ffi
 from ._expand import _cuda_index, _device_of
+from ._varying import in_trace, renews_empty_arrays, varying
 
 __all__ = ["BatchSearch", "SearchState"]
 
@@ -253,6 +254,8 @@ class BatchSearch(base.BatchSearch):
             return x if x.devices() == {self.device} else jax.device_put(x, self.device)
         if isinstance(x, np.ndarray) and x.dtype == np.uint64:
             x = np.ascontiguousarray(x).view(np.uint32).reshape(*x.shape, 2)
+        if not np.size(x) and in_trace():
+            return jnp.zeros(np.shape(x), x.dtype)  # (made in the trace: see mymyr.rl.jax._varying)
         if self.device == _device_of(None):
             with jax.default_device(self.device):
                 return jnp.asarray(x)
@@ -288,6 +291,7 @@ class BatchSearch(base.BatchSearch):
     def reset(self, *args: Any, **kwargs: Any) -> None:
         raise _error("a JAX search holds no searches: use state = search.init(task_ids, ...)")
 
+    @renews_empty_arrays
     def init(self, task_ids: Any = None, states: Any = None, goals: Any = None) -> SearchState:
         """The state of B started searches: search i on instance ``task_ids[i]`` (int [B]; None for a table of one
         instance), from ``states[i]`` (uint32 halves [B, 2 W], NumPy uint64 rows [B, W] or B States; default: the
@@ -381,8 +385,9 @@ class BatchSearch(base.BatchSearch):
             scratch = tuple(own["scratch", name] for name, _, _ in self._layout["scratch"])
             sizes.append(self._placed(np.zeros((len(base._size_names(self._domains[d].encoder)), 2), np.uint32)))
         places = np.argsort(order, kind="stable")
-        return SearchState(tuple(trees), tuple(sets), scratch, tuple(sizes), self._placed(order.astype(np.int32)),
-                           self._placed(places.astype(np.int32)), meta)
+        # in shard_map: every array of the state varies over what any does, so that a loop over steps type checks
+        return varying(SearchState(tuple(trees), tuple(sets), scratch, tuple(sizes),
+                                   self._placed(order.astype(np.int32)), self._placed(places.astype(np.int32)), meta))
 
     # ------------------------------------------------------------------------------------------ calls
 
@@ -468,6 +473,7 @@ class BatchSearch(base.BatchSearch):
         if state.meta.search != self._id:
             raise _error("the state is of another BatchSearch")
 
+    @renews_empty_arrays
     def resume(self, state: SearchState) -> SearchState:
         """``state`` with the searches that halted (an observation did not fit ``obs_capacities``) going on, after
         larger ``obs_capacities`` were set; the next steps take the object's current ``obs_capacities``."""
@@ -477,6 +483,7 @@ class BatchSearch(base.BatchSearch):
         sizes = tuple(jnp.zeros_like(x) for x in state.sizes)
         return state._replace(sets=sets, sizes=sizes, meta=state.meta._replace(capacities=self._version))
 
+    @renews_empty_arrays
     def step(self, state: SearchState, fn: Callable[[SearchBatch], Any]) -> SearchState:
         """``state`` after one step of every running search: expands states, calls ``fn(batch)`` (once per domain of a
         suite, on every step) and takes its values. It raises nothing when an observation does not fit
@@ -619,6 +626,7 @@ class BatchSearch(base.BatchSearch):
             return self._alive(state)
         return self._raise_halted("BatchSearch.running", state)
 
+    @renews_empty_arrays
     def run(self, state: SearchState, fn: Callable[[SearchBatch], Any], max_steps: Optional[int] = None) -> SearchState:
         """``state`` after ``step(fn)`` until no search runs (a ``lax.while_loop``), or with ``max_steps`` after that
         many steps (a ``lax.scan``, whose steps after the last search ended change no result). Outside of traced
@@ -638,13 +646,14 @@ class BatchSearch(base.BatchSearch):
             # compiled for this call and gone with it: JAX keeps the program of an eager lax loop, and with it the
             # engines of the searches and their device memory
             loop = jax.jit(loop)
-        out = loop(state)
+        out = loop(varying(state))
         if not _traced(out.sets) and any(part.encoder is not None for part in self._domains):
             self._raise_halted("BatchSearch.run", out)
         return out
 
     # ------------------------------------------------------------------------------------------ results
 
+    @renews_empty_arrays
     def result(self, state: SearchState) -> "BatchSearchResult":
         """The results of ``state`` (searches that still run have status RUNNING): JAX arrays, without a wait. ``cost``
         is float32, with the exact float64 bits in ``cost_bits`` (uint32 [B, 2], low word first)."""

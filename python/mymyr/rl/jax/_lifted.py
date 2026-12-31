@@ -107,7 +107,7 @@ def _threads(call: str, threads: int) -> int:
 
 def _call(target: str, results: list, operands: tuple, attributes: dict) -> Any:
     """The FFI call with contiguous row-major buffers (major-to-minor axis orders)."""
-    return jax.ffi.ffi_call(target, results, input_layouts=[tuple(range(a.ndim)) for a in operands],
+    return _ffi.ffi_call(target, results, input_layouts=[tuple(range(a.ndim)) for a in operands],
                             output_layouts=[tuple(range(len(r.shape))) for r in results],
                             vmap_method="sequential")(*operands, **attributes)
 

@@ -9,6 +9,8 @@ composed from 16-bit halves.
 import jax
 import jax.numpy as jnp
 
+from ._varying import varying
+
 __all__ = ["mulhilo32", "philox", "block", "bits64", "below", "successor_index", "PURPOSE_SUCCESSOR", "PURPOSE_HER",
            "PURPOSE_POLICY"]
 
@@ -40,6 +42,7 @@ def philox(c0, c1, c2, c3, k0, k1, *, unroll=False):
     """Philox-4x32-10 of the counter (c0, c1, c2, c3) under the key (k0, k1): four uint32 arrays (broadcast).
     ``unroll``: the ten rounds as one computation, several times faster on a GPU and slow to compile on the CPU."""
     c = jnp.broadcast_arrays(*(jnp.asarray(x, jnp.uint32) for x in (c0, c1, c2, c3, k0, k1)))
+    c = varying(tuple(c))  # (the rounds mix the words, so each varies over what any of them does)
 
     def round_(_, v):
         c0, c1, c2, c3, k0, k1 = v

@@ -41,17 +41,30 @@ def _negated_where(negative: jax.Array, low: jax.Array, high: jax.Array) -> tupl
     return jnp.where(negative, other, low), jnp.where(negative, ~high + (other == 0).astype(jnp.uint32), high)
 
 
-def _add(table: jax.Array, at: tuple[jax.Array, jax.Array], low: jax.Array, high: jax.Array) -> jax.Array:
-    """The int64 of ``table`` [I, 3, 4, 2] plus the rows (low, high) [..., 4] at the entries ``at`` (instances and
-    ends [...]): sums of bytes, which 32 bits hold, and then the carries."""
+def _bytes(low: jax.Array, high: jax.Array) -> jax.Array:
+    """The eight bytes of int64 values given as words, uint32 [..., 8], the lowest first: 32 bits hold the sum of up to
+    2^24 of each."""
     u = jnp.uint32
-    parts = jnp.stack([(word >> u(8 * k)) & u(255) for word in (low, high) for k in range(4)], -1)
-    sums = jnp.zeros((*table.shape[:-1], 8), u).at[at].add(parts)
-    carry, words = jnp.zeros(table.shape[:-1], u), [jnp.zeros(table.shape[:-1], u)] * 2
+    return jnp.stack([(word >> u(8 * k)) & u(255) for word in (low, high) for k in range(4)], -1)
+
+
+def _carried(sums: jax.Array) -> list:
+    """The low and high words of the int64 values whose bytes add up to ``sums`` [..., 8]: the carries."""
+    u = jnp.uint32
+    carry = jnp.zeros_like(sums[..., 0])
+    words = [carry, carry]
     for k in range(8):
         total = sums[..., k] + carry
         words[k // 4] |= (total & u(255)) << u(8 * (k % 4))
         carry = total >> u(8)
+    return words
+
+
+def _add(table: jax.Array, at: tuple[jax.Array, jax.Array], low: jax.Array, high: jax.Array) -> jax.Array:
+    """The int64 of ``table`` [I, 3, 4, 2] plus the rows (low, high) [..., 4] at the entries ``at`` (instances and
+    ends [...]): sums of bytes and then the carries."""
+    u = jnp.uint32
+    words = _carried(jnp.zeros((*table.shape[:-1], 8), u).at[at].add(_bytes(low, high)))
     first = table[..., 0] + words[0]
     return jnp.stack([first, table[..., 1] + words[1] + (first < words[0]).astype(u)], -1)
 
@@ -76,9 +89,9 @@ class EpisodeStats:
     ``np.asarray(stats.table).view(np.int64)[..., 0]`` is that table. ``status`` is int32 [1]: bit 0 says that an
     update had an episode of an instance outside the table, which was not counted.
 
-    ``update`` runs in ``jit``, ``vmap`` and ``scan``, and over rows that are sharded among devices along a mesh axis of
-    the type ``jax.sharding.AxisType.Auto`` (JAX has no scatter over explicit axes). Devices that keep a table each (in
-    ``shard_map``) have their totals added up: a sum of the ``table`` arrays has no carries."""
+    ``update`` runs in ``jit``, ``vmap``, ``scan`` and ``shard_map``, and over rows that are sharded among devices along
+    a mesh axis of the type ``jax.sharding.AxisType.Auto`` (JAX has no scatter over explicit axes). Devices that keep a
+    table each (in ``shard_map``) add them up with :meth:`sum`; a sum of the ``table`` arrays has no carries."""
 
     table: jax.Array
     status: jax.Array
@@ -127,6 +140,21 @@ class EpisodeStats:
         at = jnp.where(counted, ids.astype(jnp.int32), 0), jnp.where(counted, end, 0)
         lost = ((outcome != 0) & ~counted).any().astype(jnp.int32)
         return self._of(_add(self.table, at, low, high), self.status | lost)
+
+    @where_its_arrays_are
+    def sum(self, axis_name: Any) -> "EpisodeStats":
+        """The statistics of the episodes of every device along the mesh axis ``axis_name`` of ``jax.shard_map`` (or
+        the axis of ``jax.pmap`` or ``jax.vmap`` of that name), each of which has a table of its own: the exact int64
+        sums, the same on every device, like ``jax.lax.psum``. A tuple of names sums over several axes.
+
+        Sum statistics that hold different episodes on every device, those of one update for example::
+
+            table = EpisodeStats(env.num_instances).update(rollout).sum("rows").table
+
+        A table that the devices hold in copy would be counted once per device."""
+        low, high = self.table[..., 0], self.table[..., 1]
+        words = _carried(jax.lax.psum(_bytes(low, high), axis_name))
+        return self._of(jnp.stack(words, -1), jax.lax.pmax(self.status, axis_name))
 
     @where_its_arrays_are
     def totals(self) -> EpisodeTotals:

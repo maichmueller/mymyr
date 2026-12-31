@@ -17,6 +17,7 @@ from mymyr.rl._ops import HerBatch
 from . import rng
 from ._env import key_seed
 from ._expand import FlatExpansion, PaddedExpansion
+from ._varying import varying
 
 __all__ = ["HerBatch", "her_relabel", "novelty_update", "prefix_masks", "schema_masks", "visited_mask"]
 
@@ -155,10 +156,9 @@ def visited_mask(table: Any, count: Any, succ_hash: Any, parent: Any, *, rows: A
         active &= ~match & ((low != 0) | (high != 0))
         return step + 1, (at + 1) & (h - 1), active, found
 
-    return jax.lax.while_loop(
-        lambda c: (c[0] < h) & jnp.any(c[2]), probe,
-        (jnp.int32(0), at, active, jnp.zeros(parent.shape, jnp.bool_)),
-    )[3]
+    carry = (jnp.int32(0), at, active, jnp.zeros(parent.shape, jnp.bool_))
+    carry = (carry[0], *varying(carry[1:], lo, hi, row, key_lo, key_hi))
+    return jax.lax.while_loop(lambda c: (c[0] < h) & jnp.any(c[2]), probe, carry)[3]
 
 
 # ------------------------------------------------------------------------------------------------ novelty
@@ -310,7 +310,8 @@ def _her(states, done, seed, ids, atoms, prev, strategy, kk, m, step_reward, goa
             bit = jnp.where((total > 0)[..., None], bit, jnp.uint32(0))
             return c & ~bit, g | bit
 
-        _, goal = jax.lax.fori_loop(1, m + 1, pick, (cand, jnp.zeros_like(cand)))
+        start_goals = varying((cand, jnp.zeros_like(cand)), seed, ids, base)
+        _, goal = jax.lax.fori_loop(1, m + 1, pick, start_goals)
     reached = states[:, :, None, :]
     achieved = jnp.all((reached & goal) == goal, axis=-1)
     reward = jnp.float32(step_reward) + jnp.where(achieved, jnp.float32(goal_reward), jnp.float32(0.0))
@@ -319,7 +320,8 @@ def _her(states, done, seed, ids, atoms, prev, strategy, kk, m, step_reward, goa
         h = jnp.all((states[u][None, :, None, :] & goal) == goal, axis=-1)
         return seen | (h & (u >= s0) & (u < tt))
 
-    seen = jax.lax.fori_loop(0, t_len, held, jnp.zeros((t_len, n, kk), jnp.bool_))
+    unseen = varying(jnp.zeros((t_len, n, kk), jnp.bool_), states, goal, s0, tt)
+    seen = jax.lax.fori_loop(0, t_len, held, unseen)
     if prev is not None:
         first = prev[start, jnp.arange(n)[None, :]]  # [T, N, W2]: the first state of each transition's episode
         seen = seen | jnp.all((first[:, :, None, :] & goal) == goal, axis=-1)

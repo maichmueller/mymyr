@@ -11,6 +11,7 @@ import numpy as np
 from mymyr.rl._ops import host_array
 
 from ._expand import where_its_arrays_are
+from ._varying import varying
 
 if TYPE_CHECKING:
     from ._env import Env, EnvState, Observation
@@ -189,6 +190,8 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
         if ids is not None and ids.shape not in ((n,), (steps, n)):
             raise ValueError(f"mymyr: {call}: {name} must have shape [{n}] or [{steps}, {n}], not {list(ids.shape)}")
         policy_key = _policy_key(key) if acting else None
+        # in shard_map: the scan's state varies over all axes that the state or a per-device argument does
+        state = varying(state, key, ids, instance_thresholds, inputs, bank)
         encode = record_obs or acting  # in every step; without either only what bootstrap reads
         first = env._observed(state, inputs, encode)
         ids_of_steps = ids if ids is not None and ids.ndim == 2 else None

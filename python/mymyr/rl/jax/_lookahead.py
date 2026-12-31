@@ -18,6 +18,7 @@ from mymyr.rl._search import BatchPaths, BatchSearchResult
 
 from . import _search
 from ._search import _halves, _traced
+from ._varying import renews_empty_arrays, varying
 
 __all__ = ["IwLookahead", "IwTrees"]
 
@@ -209,6 +210,7 @@ class IwLookahead:
         """The bytes of the arrays of one call (over a suite with searches of one domain)."""
         return self._engine.nbytes
 
+    @renews_empty_arrays
     def __call__(self, states: Any = None, task_ids: Any = None, goals: Any = None, *,
                  steps: Optional[int] = None) -> Any:
         if steps is not None:
@@ -345,7 +347,8 @@ class IwLookahead:
                 return sum(arrays[control][base_search._RUNNING].astype(jnp.int32) for arrays in carry) > 0
 
             def core(*operands: Any) -> tuple:
-                carry = tuple(start(*operands[4 * i:4 * i + 4]) for i, start in enumerate(starts))
+                # in shard_map: the loops' carry varies over all axes that an argument does
+                carry = varying(tuple(start(*operands[4 * i:4 * i + 4]) for i, start in enumerate(starts)), operands)
                 if steps is None:
                     return jax.lax.while_loop(alive, step, carry)
                 return jax.lax.scan(lambda c, _: (step(c), None), carry, None, length=steps)[0]

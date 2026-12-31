@@ -252,7 +252,7 @@ def unregister(encoder: Any) -> None:
 def _check(reg: _Registration) -> None:
     """Raises for a registered encoder whose schema the target does not encode where JAX has a CUDA device (which device
     a traced call runs on is not known here), or whose arrays JAX cannot hold."""
-    if reg.info["device_refusal"] and _cuda_device() is not None:
+    if reg.info["device_refusal"] and _cuda_devices():
         raise ValueError(reg.info["device_refusal"])
     if reg.options["index_dtype"] == "int64" and not jax.config.read("jax_enable_x64"):
         raise _error("index_dtype='int64' needs 64-bit JAX arrays: enable jax_enable_x64")
@@ -264,7 +264,7 @@ def _check(reg: _Registration) -> None:
 def _check_actions(reg: _Registration, instead: str) -> None:
     """Raises for actions with the Simple graph where JAX has a CUDA device: the device encodes actions into the
     relation arrays alone. ``instead``: what the caller can do."""
-    if reg.layout.simple and reg.info["cuda"] and _cuda_device() is not None:
+    if reg.layout.simple and reg.info["cuda"] and _cuda_devices():
         raise _error(f"the device does not encode actions with the Simple graph: {instead}")
 
 
@@ -460,7 +460,7 @@ def _literal_slots(encoder: Any, predicates: Any, objects: Any, task_ids: Any = 
         raise _error("task_ids are required for a table of several instances")
     shapes = [jax.ShapeDtypeStruct((n,), jnp.uint8), jax.ShapeDtypeStruct((n,), jnp.int32),
               jax.ShapeDtypeStruct((2,), jnp.uint32)]
-    kinds, slots, status = jax.ffi.ffi_call(
+    kinds, slots, status = _ffi.ffi_call(
         "mymyr_literal_slots", shapes, vmap_method="sequential",
         input_layouts=[tuple(range(a.ndim)) for a in operands], output_layouts=[(0,)] * 3,
     )(*operands, handle=np.int64(handle))  # fmt: skip
@@ -1118,13 +1118,18 @@ def _history(history: Any, graphs: int, reg: _Registration) -> tuple[Any, ...]:
     return pos, neg, dt, count, *derived, action_schema, action_binding
 
 
-def _cuda_device() -> Optional[Any]:
-    """JAX's first CUDA device, or None when JAX has no CUDA backend."""
+def _cuda_devices() -> list:
+    """One CUDA device of this process per model of GPU, JAX's default device standing for its own; none when JAX has no
+    CUDA backend. A scratch size depends on the model of its device, and a call that ``jax.shard_map`` runs on several
+    takes the largest."""
     try:
-        devices = jax.devices("gpu")
+        devices = jax.local_devices(backend="gpu")
     except RuntimeError:
-        return None
-    return devices[0] if devices else None
+        return []
+    default = jax.config.jax_default_device
+    if default in devices:
+        devices = [default, *devices]
+    return list({d.device_kind: d for d in reversed(devices)}.values())
 
 
 def _ordinal(device: Any) -> int:
@@ -1140,15 +1145,15 @@ def _scratch(reg: _Registration, handle: int, graphs: int, derived: bool, args: 
     target needs none)."""
     if not reg.info["cuda"]:
         return None
-    device = _cuda_device()
-    if device is None:
+    ordinals = tuple(map(_ordinal, _cuda_devices()))
+    if not ordinals:
         return None
-    ordinal = _ordinal(device)
     args = args if reg.layout.simple and not reg.layout.emits_relations else 0
-    key = (graphs, ordinal, derived, args)
+    key = (graphs, ordinals, derived, args)
     n = reg.scratch.get(key)
     if n is None:
-        n = reg.scratch[key] = _encoding_jax.scratch_bytes(handle, graphs, ordinal, derived, args) + 255
+        n = reg.scratch[key] = max(_encoding_jax.scratch_bytes(handle, graphs, ordinal, derived, args)
+                                   for ordinal in ordinals) + 255
     return n
 
 
@@ -1165,7 +1170,7 @@ def _target_call(target: str, rows: tuple, results: tuple, scratch: Optional[int
             shapes.append(jax.ShapeDtypeStruct((size,), jnp.uint8))
         # contiguous row-major buffers in and out (major-to-minor axis orders): the target reads every array at its
         # extents
-        out = jax.ffi.ffi_call(
+        out = _ffi.ffi_call(
             target, shapes, vmap_method="sequential", input_layouts=[tuple(range(a.ndim)) for a in arrays],
             output_layouts=[tuple(range(len(s.shape))) for s in shapes],
         )(*arrays, **{name: np.asarray(value, np.int64) if isinstance(value, tuple) else np.int64(value)
@@ -1252,20 +1257,19 @@ def _call_ints(x: Any, name: str) -> Any:
 
 
 def _call_scratch(reg: _Registration, handle: int, present: tuple, extents: tuple, caps: tuple) -> Optional[int]:
-    """The bytes of a call's scratch result on JAX's CUDA device (plus 255 bytes of alignment slack), or None without
-    a CUDA backend. The key is the whole variant and shape: the presence bitmap, every operand extent and every
-    capacity, on the device."""
+    """The bytes of a call's scratch result on this process's CUDA devices (plus 255 bytes of alignment slack), or None
+    without a CUDA backend. The key is the whole variant and shape: the presence bitmap, every operand extent and every
+    capacity, and the devices."""
     if not reg.info["cuda"]:
         return None
-    device = _cuda_device()
-    if device is None:
+    ordinals = tuple(map(_ordinal, _cuda_devices()))
+    if not ordinals:
         return None
-    ordinal = _ordinal(device)
-    key = (present, extents, caps, ordinal)
+    key = (present, extents, caps, ordinals)
     n = reg.call_scratch.get(key)
     if n is None:
-        n = _encoding_jax.call_scratch_bytes(handle, list(present), [list(e) for e in extents], list(caps),
-                                             ordinal) + 255
+        n = max(_encoding_jax.call_scratch_bytes(handle, list(present), [list(e) for e in extents], list(caps),
+                                                 ordinal) for ordinal in ordinals) + 255
         with _lock:
             reg.call_scratch[key] = n
     return n

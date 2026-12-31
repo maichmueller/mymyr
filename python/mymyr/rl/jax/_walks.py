@@ -14,6 +14,7 @@ from mymyr.rl._walks import check_atom_slots, walk_among, walk_atoms, walk_moves
 from . import rng
 from ._env import Env, key_seed
 from ._ops import her_relabel
+from ._varying import renews_empty_arrays, varying
 
 __all__ = ["RandomWalks"]
 
@@ -67,6 +68,7 @@ class RandomWalks:
         """The device of the walks and of their results."""
         return self.env.device
 
+    @renews_empty_arrays
     def __call__(self, key: Any, task_ids: Any, prefix: Any, length: Any, atoms: Optional[int] = None,
                  among: Optional[Any] = None, new: bool = True, *, call: Any = 0) -> Starts:
         """One walk of every row; see the class."""
@@ -150,6 +152,8 @@ def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, pre
     # every step takes one draw of every row
     high, low = rng.mulhilo32(call, jnp.uint32(max_prefix + max_length))
     state = state._replace(draws=jnp.broadcast_to(jnp.stack([low, high]), (rows, 2)))
+    # in shard_map: the scans' carries vary over all axes that an argument of the walk varies over
+    state, none = varying((state, jnp.zeros(rows, jnp.int32)), seed, ids, prefix, length, among, call)
 
     unroll = env.device.platform in ("gpu", "cuda")  # (a loop of rounds would be most of a step's time there)
 
@@ -166,7 +170,6 @@ def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, pre
         (state, made), _ = jax.lax.scan(body, (state, made), jnp.arange(steps, dtype=jnp.int32))
         return state, made
 
-    none = jnp.zeros(rows, jnp.int32)
     state, _ = scan(state, none, prefix, max_prefix)
     start = state.states
     state, made = scan(state, none, length, max_length)

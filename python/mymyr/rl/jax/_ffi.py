@@ -25,7 +25,7 @@ the start states on the host and waits.
 """
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Optional
 
 import jax
@@ -33,6 +33,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_lifted_jax, _rl_rows_jax, _rl_search_jax
+
+from ._varying import axes_of, cast, in_trace
 
 __all__ = ["register", "registered", "TARGETS"]
 
@@ -113,7 +115,7 @@ def on_cuda() -> bool:
 def _has_cuda() -> bool:
     """Whether JAX has a CUDA backend, its default one or not."""
     try:
-        return bool(jax.devices("gpu"))
+        return bool(jax.local_devices(backend="gpu"))
     except RuntimeError:
         return False
 
@@ -126,6 +128,31 @@ def _traits(cmd_buffer: bool) -> dict:
     from jax._src.lib import xla_client
 
     return {"traits": xla_client.CustomCallTargetTraits.COMMAND_BUFFER_COMPATIBLE}
+
+
+def ffi_call(target_name: str, result_shape_dtypes: Any, **options: Any) -> Callable[..., Any]:
+    """``jax.ffi.ffi_call`` for calls that ``jax.shard_map`` can hold, with JAX's default partitioner and type check:
+    the operands and the results vary over the union of the mesh axes that the operands vary over (JAX's own rule gives
+    the results of an FFI call none, so a loop over them fails to type check), and in a trace an array without elements
+    is made anew, as an operand and as a result (XLA's compiler crashes where such an array of a custom call crosses
+    the boundary of a ``shard_map`` or of a loop)."""
+    function = jax.ffi.ffi_call(target_name, result_shape_dtypes, **options)
+
+    def call(*operands: Any, **attributes: Any) -> Any:
+        if not all(x.size for x in operands) and in_trace(operands):
+            operands = tuple(x if x.size else jnp.zeros(x.shape, x.dtype) for x in operands)
+        axes = axes_of(operands)
+        if axes:
+            operands = tuple(cast(jnp.asarray(x), axes) for x in operands)
+
+        def result(x: Any) -> Any:
+            if not isinstance(x, jax.core.Tracer):
+                return x  # of an eager call, on the call's device
+            return cast(x if x.size else jnp.zeros(x.shape, x.dtype), axes)
+
+        return jax.tree_util.tree_map(result, function(*operands, **attributes))
+
+    return call
 
 
 def _u32(shape: tuple) -> jax.ShapeDtypeStruct:
@@ -154,7 +181,7 @@ def env_init(handle: int, task_ids, rw2: int, c: int, v2: int, g2: int, h: int) 
     """states [n, rw2], steps, count [n], counts [n, c], views [n, v2], goal_pos / goal_neg [n, g2], at_goal [n],
     visited [n, 2h], visited_count, visited_status [n]: every row at the initial state of its instance task_ids[i]."""
     shapes = _env_shapes(tuple(task_ids.shape), rw2, c, v2, g2, h)
-    call = jax.ffi.ffi_call("mymyr_env_init", shapes, vmap_method="broadcast_all")
+    call = ffi_call("mymyr_env_init", shapes, vmap_method="broadcast_all")
     return call(task_ids, handle=np.int64(handle))
 
 
@@ -168,7 +195,7 @@ def env_reset(handle: int, state: tuple, mask, bank: tuple, keep_goals: bool, cl
     steps, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, start_ids,
     start_length (the last two [N, 0] without a bank), all updated in place. ``bank``: the nine arrays of a bank of
     starts (:func:`no_bank` without one), whose entries ``start_ids`` the rows then take."""
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         "mymyr_env_reset",
         tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in state),
         input_output_aliases={i: i for i in range(len(state))},
@@ -196,7 +223,7 @@ def _batched(bank: tuple) -> str:
 def env_make_starts(handle: int, bank: tuple, starts: tuple) -> tuple:
     """The nine arrays of ``bank``, updated in place from ``starts``: states, task_ids, goal_pos, goal_neg, length,
     valid and mask (the last three may be empty)."""
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         # (the columns of the bank's cache say which device path its states are for)
         "mymyr_env_make_starts" if bank[7].shape[-1] else "mymyr_env_make_starts_sync",
         tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in bank),
@@ -214,7 +241,7 @@ def _fast(counts) -> bool:
 def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg) -> tuple[Any, ...]:
     """count, counts, views, at_goal of the states (under the per-env goal masks, or the instances' goals)."""
     n = states.shape[:-1]
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         "mymyr_env_refresh" if _fast(counts) else "mymyr_env_refresh_sync",
         (
             _i32(n), jax.ShapeDtypeStruct(counts.shape, counts.dtype), jax.ShapeDtypeStruct(views.shape, views.dtype),
@@ -273,7 +300,7 @@ def env_step(
     first_operand, first_result = len(state) + len(inputs), len(state) + STEP_OUTPUTS
     aliases = {i: i for i in range(len(state))}
     aliases |= {first_operand + k: first_result + k for k in range(len(provided))}
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         "mymyr_env_step" if _fast(counts) else "mymyr_env_step_sync",
         (*same(state), *outputs, *same(provided), *provided_results),
         input_output_aliases=aliases,
@@ -286,7 +313,7 @@ def env_step(
 def instance_thresholds(handle: int, weights, previous):
     """The sampling table (uint32 [I]) of ``weights`` (float32 or float64 [I]); ``previous`` (uint32 [I]) is updated in
     place, and stays where weights on a CUDA device are not valid."""
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         "mymyr_instance_thresholds",
         jax.ShapeDtypeStruct(previous.shape, previous.dtype),
         input_output_aliases={1: 0},
@@ -299,7 +326,7 @@ def env_restored(handle: int, task_ids, counts, index, mask, source_rows: int) -
     """The ``task_ids`` and the count cache of environments whose rows with mask[i] took row ``index[i]`` (uint32
     [N, 2], the halves of an int64; [0, 2]: each its own) of a state of ``source_rows`` rows: the index is checked, and
     the launch order in the cache made anew."""
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         "mymyr_env_restored",
         tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (task_ids, counts)),
         input_output_aliases={0: 0, 1: 1},
@@ -319,7 +346,7 @@ def expand(handle: int, states, task_ids, k: int, label_width: int, derived_word
             _i32((*n, k) if drop_noops else (0,)),
             _i32(n),  # successors of each state before drop_noops (one per state, so that vmap batches it)
         )
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         "mymyr_expand",
         (
             _u32((*n, k, states.shape[-1])),
@@ -348,7 +375,7 @@ def expand_flat(
     def of(wanted: bool) -> tuple:
         return (capacity,) if wanted else (0,)
 
-    call = jax.ffi.ffi_call(
+    call = ffi_call(
         "mymyr_expand_flat_sync" if waits else "mymyr_expand_flat",
         (
             _u32((*of(rows), states.shape[-1])),
@@ -372,13 +399,13 @@ def expand_flat(
 
 def _aliased(name: str, arrays: tuple, **options: Any) -> Any:
     """A call of the target ``name`` whose first results are ``arrays``, updated in place."""
-    return jax.ffi.ffi_call(name, tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays),
+    return ffi_call(name, tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays),
                             input_output_aliases={i: i for i in range(len(arrays))}, **options)
 
 
 def search_init(shapes: list, attributes: dict, task_ids, states, goal_pos, goal_neg) -> Any:
     """The arrays (of ``shapes``) of started searches. ``attributes``: handle, domain, pad and goals."""
-    return jax.ffi.ffi_call("mymyr_search_init", tuple(shapes))(task_ids, states, goal_pos, goal_neg, **attributes)
+    return ffi_call("mymyr_search_init", tuple(shapes))(task_ids, states, goal_pos, goal_neg, **attributes)
 
 
 def search_advance(attributes: dict, arrays: tuple, waits: bool, whole_step: bool = False) -> Any:
@@ -398,4 +425,4 @@ def search_supply(attributes: dict, arrays: tuple, values, overflow) -> Any:
 def search_paths(attributes: dict, shapes: list, operands: tuple) -> Any:
     """schema, binding, index, length and replaced of the paths to the nodes (the last operand) in the searches' arrays
     (the others)."""
-    return jax.ffi.ffi_call("mymyr_search_paths", tuple(shapes))(*operands, **attributes)
+    return ffi_call("mymyr_search_paths", tuple(shapes))(*operands, **attributes)

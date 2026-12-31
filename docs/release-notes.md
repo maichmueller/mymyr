@@ -92,6 +92,11 @@ the library as it is.
   A successor value that is not an int32 sets status bit 128.
 - Label steps (`actions="label"`) of the torch `BatchedEnv` and the JAX `Env` run on CUDA over numeric tables, with the
   results of the CPU environments, without a wait and in CUDA graphs.
+- [Several GPUs in JAX](rl.md#several-gpus-in-jax): `mymyr.rl.jax` runs inside `jax.shard_map` with JAX's default
+  partitioner and type check (environments, banks of starts, random walks, encoders and `encoding.wl`, the row
+  functions, `BatchSearch` and `IwLookahead`), with the results of one device, and across the processes of
+  `jax.distributed`. `EpisodeStats.sum(axis_name)` adds the statistics of devices, and `reset(first_env=)` takes a
+  scalar array, so that each device's rows get env ids of their own.
 
 ### What is fixed
 
@@ -106,6 +111,11 @@ the library as it is.
   instances run on the host.
 - On CUDA, `max_seconds` of `cuda.astar` and `cuda.gbfs` on numeric tasks holds from the call, the preparation of the
   search included, as on the other tasks and on the CPU.
+- `jax.shard_map` over `mymyr.rl.jax` raised a type error or crashed XLA's compiler.
+- The JAX `Env`, the encoders and their scratch sizes pick devices of this process (JAX's default device without
+  `device=`), where in a process of `jax.distributed` they could name a device of another one.
+- The CUDA targets of JAX set their call's device before every CUDA call, and the initialize stage makes a device's
+  environment, so that no first call on a second GPU makes it inside a command buffer.
 
 ## 0.5.1
 
