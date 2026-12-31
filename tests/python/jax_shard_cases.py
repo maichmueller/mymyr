@@ -318,6 +318,7 @@ def without_jit():
     ids = jnp.arange(8, dtype=jnp.int32) % 2
     calls = (
         ("Env.step", lambda s: env.step(1, s)[0], state),
+        ("Env.step", lambda s: jax.lax.scan(lambda c, _: (env.step(1, c)[0], None), s, None, length=3)[0], state),
         ("Env.refresh", lambda s: env.refresh(s), state),
         ("Env.rollout", lambda s: env.rollout(0, s, 3)[0], state),
         ("Env.load_state_dict", lambda s: env.load_state_dict(env.state_dict(s)), state),
@@ -342,10 +343,15 @@ def without_jit():
         with jax.disable_jit():
             refused(name, jax.jit(wrapped), x)
 
+    # a jit inside the shard_map compiles the call as one program
+    inner = jax.jit(lambda s: env.step(1, s)[0])
+    got = jax.shard_map(inner, mesh=m, in_specs=P("rows"), out_specs=P("rows"))(spread(state, m))
+    assert_equal(got, env.step(1, state)[0], "a jit inside the shard_map")
+
     # XLA's older partitioner compiles those operations: nothing is refused there
     jax.config.update("jax_use_shardy_partitioner", False)
     try:
-        for name, function, x in calls[:3]:
+        for name, function, x in calls[:4]:
             want = jax.jit(function)(x)
             got = jax.shard_map(function, mesh=m, in_specs=P("rows"), out_specs=by_rows(want, N))(spread(x, m))
             assert_equal(got, want, name)

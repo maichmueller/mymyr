@@ -47,16 +47,23 @@ def in_trace() -> bool:
 
 
 def refuse_uncompiled_shard_map(call: str) -> None:
-    """In a trace: ValueError when the operations run one at a time in a ``shard_map``, that is, in one without
-    ``jax.jit`` around it, and XLA compiles them with Shardy (its older partitioner compiles arrays without elements
-    there)."""
+    """In a trace: ValueError in a ``shard_map`` without ``jax.jit`` around it, which runs its operations one at a time,
+    also from the bodies of loops inside it. Only with Shardy: XLA's older partitioner compiles arrays without elements
+    there."""
     if not getattr(jax.config, "jax_use_shardy_partitioner", True):
         return
-    # (a constant is a tracer of the innermost trace that stages or runs operations: of jit, or of the shard_map itself)
-    if type(jnp.zeros((), jnp.uint8)).__name__ == "ShardMapTracer":
-        raise ValueError(f"mymyr: {call}: put jax.jit around the jax.shard_map (jax.jit(jax.shard_map(f, ...))) and "
-                         "leave jax.disable_jit off: XLA's compiler crashes on this call's arrays without elements "
-                         "where shard_map runs one operation at a time")
+    # a constant is a tracer of the innermost trace; the traces around it end with the shard_map that runs operations
+    # itself, unless a jit between the two compiles what is inside it as one program
+    trace = getattr(jnp.zeros((), jnp.uint8), "_trace", None)
+    while trace is not None:
+        if type(trace).__name__ == "ShardMapTrace":
+            raise ValueError(f"mymyr: {call}: put jax.jit around the jax.shard_map (jax.jit(jax.shard_map(f, ...))) "
+                             "and leave jax.disable_jit off: XLA's compiler crashes on arrays without elements where "
+                             "shard_map runs one operation at a time")
+        frame = getattr(trace, "frame", None)
+        if frame is not None and getattr(frame.debug_info, "traced_for", None) == "jit":
+            return
+        trace = getattr(trace, "parent_trace", None)
 
 
 def axes_of(*trees: Any) -> frozenset:
