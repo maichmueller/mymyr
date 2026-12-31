@@ -26,6 +26,7 @@ enum Purpose : u32
     k_her = 1,        // the source step and the goal atoms of a hindsight relabel (rl/her.hpp)
     k_templates = 2,  // the component samples of lifted goal templates (rl/goal_templates.hpp; env = the instance)
     k_policy = 3,     // the entry a policy draws from its scores (mymyr.rl.segment_sample, in Python)
+    k_tree = 4,       // the noise of a tree search's root (rl/tree_search.hpp); the upper 24 bits hold the action
 };
 
 /// The four 32-bit outputs of one Philox block.

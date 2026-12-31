@@ -1306,9 +1306,10 @@ refused). The defaults are `gamma=0.99`, `step_reward=0`, `goal_reward=1`, `dead
 
 **Actions back to a state of the path.** Most actions of a planning task can be undone. With `revisits="mask"`, the
 default, an action whose successor equals a state on the path from the start to its node has probability 0, a no-op
-included: with `step_reward <= 0` and `gamma <= 1` no way to a goal gets better by a loop, and no simulation is spent on
+included: with `step_reward <= 0`, `gamma <= 1` and no negative action costs no way to a goal gets better by a loop, and no simulation is spent on
 walking back. Only where every other way ends in a penalty worse than going round for ever does this hide the loop. A
-positive `step_reward` is refused. `revisits="keep"` searches such successors as new nodes. A state reached on two
+positive `step_reward` is refused, and with a `cost_weight` a search that meets an action whose negative cost makes
+its reward positive is `FAILED`. `revisits="keep"` searches such successors as new nodes. A state reached on two
 different paths has two nodes either way.
 
 **The function** gets an [`rl.SearchBatch`](#searches-in-a-batch) as `rl.BatchSearch` with `scores="policy"` gives it, of
@@ -1346,18 +1347,23 @@ assert (result.simulations == 8).all()
 
 | event | status |
 |---|---|
-| all simulations done, a goal in the tree; or the start is a goal (`action` -1, `value` 0, `policy` 0) | `SOLVED` |
+| all simulations done, a goal in the tree; or the start is a goal (`action` -1, `value` 0, `policy` 0; `max_edges` and `successors` do not apply to it) | `SOLVED` |
 | all simulations done, no goal; or every action of the start has probability 0 (`action` -1) | `EXHAUSTED` |
 | the start has no successor (`action` -1, `value` `dead_end_reward`) | `UNSOLVABLE` |
-| a state's successors do not fit `max_edges`: the result of the `simulations` done, a valid one | `OUT_OF_STATES` |
-| the start's successors do not fit `max_edges`; a state has more than `successors`; a logit of NaN or `+inf`, or a value that is not finite | `FAILED` |
+| a state's successors do not fit `max_edges`: the result of the `simulations` done, fewer than asked (`check()` warns) | `OUT_OF_STATES` |
+| the start's successors do not fit `max_edges`; a state has more than `successors`; a logit of NaN or `+inf`, or a value that is not finite; a negative action cost as above | `FAILED` |
 | a result read while a search runs: that of its simulations so far | `RUNNING` |
 
-`max_edges` (default `max(16 * (simulations + 1), 1024)`) is the number of successors that the expanded states of one
-search have in all. Raise it for tasks with many actions per state. `successors` bounds the rows of one step over all
+`max_edges` is the number of successors that the expanded states of one search have in all (a node of depth
+`max_depth` keeps none). A search never runs out of them if `max_edges >= (simulations + 1) * A`, `A` the most
+successors of a state. The default takes for `A` the successors of the widest initial state of the table's instances,
+and is at least `max(16 * (simulations + 1), 1024)`. Later states, and starts given by `states=`, can be wider than the
+initial ones: a search that runs out is `OUT_OF_STATES` and its policy rests on fewer simulations, down to a sample of
+the function's own policy, so read `status` or `simulations`, or call `check()`, and pass a larger `max_edges`.
+`successors` bounds the rows of one step over all
 searches; what does not fit waits for the next step, so it changes the number of steps and nothing about the results. All
-arrays are allocated by the constructor (`search.nbytes`): per successor about `8` bytes per word of a state row, `4`
-per argument of the longest action, and 29 more.
+arrays are allocated by the constructor (`search.nbytes`): about `searches * max_edges` times `8` bytes per word of a
+state row, `4` per argument of the longest action, and 29 more.
 
 **Steps.** `run` is `reset(task_ids, states, goals, seed=, env_ids=, draws=, noise=)`, `step(fn)` while
 `search.running`, and `result()`; where no search waits for room that is `simulations + 1` steps. `states=` gives the

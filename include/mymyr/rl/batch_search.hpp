@@ -156,6 +156,10 @@ struct BatchSearchStarts
     bool has_goals = false;
 };
 
+/// exp and log as a tree search computes them on every backend (rl/tree_search.hpp), compiled as the engine is.
+[[nodiscard]] f64 tree_exp(f64 x) noexcept;
+[[nodiscard]] f64 tree_log(f64 x) noexcept;
+
 class HostBatchSearch
 {
 public:

@@ -11,7 +11,6 @@
 #include "rl_search.hpp"
 
 #include "mymyr/rl/batch_search.hpp"
-#include "mymyr/rl/tree_search.hpp"
 #if defined(MYMYR_HAS_CUDA)
 #include "cuda_stream.hpp"
 #include "mymyr/cuda/batch_search.hpp"
@@ -734,8 +733,8 @@ void bind_rl_search(nb::module_& parent)
             "task_ids"_a, "states"_a.none(), "goals"_a.none(), "rows"_a,
             "Checks the inputs of init for len(task_ids) searches and writes their start rows to `rows`.");
     // the functions of rl/tree_search.hpp that every backend computes the same, for tests against other libraries
-    m.def("tree_exp", [](double x) { return rl::tree_search::det_exp(x); }, "x"_a);
-    m.def("tree_log", [](double x) { return rl::tree_search::det_log(x); }, "x"_a);
+    m.def("tree_exp", &rl::tree_exp, "x"_a);
+    m.def("tree_log", &rl::tree_log, "x"_a);
 #if defined(MYMYR_HAS_CUDA)
     bind_device(m);
 #endif

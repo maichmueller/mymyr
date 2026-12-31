@@ -71,7 +71,8 @@ enum class Failure : u32
     Value,         // NaN or a negative value (a policy: NaN or a value above 1e-5)
     Successors,    // a state with more than `successors` successors
     Table,         // a state with more successors than the table has room for, which did not fill the store
-    NegativeCost,  // A*: a transition lowered g
+    NegativeCost,  // A*: a transition lowered g; tree search: with masked revisits, a cost made an action's reward
+                   // positive
     Start,         // IW: a start state, task id or goal mask that the instance does not have (inputs read on a device
                    // or under jax.jit, which a call cannot refuse)
     NotInt32,      // a successor's numeric value is not an int32 (i32 storage), found by an expansion that does not

@@ -3,6 +3,7 @@
 
 import math
 import numbers
+import warnings
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -10,8 +11,9 @@ import numpy as np
 
 from mymyr._core import _rl_search
 from mymyr._core._rl import TaskSuite, ThreadPool
-from mymyr.rl._search import (_LEAST_SUCCESSORS, _MOST, _NOT_INT32, _NOT_INT32_MESSAGE, _SUCCESSORS_PER_PARENT,
-                              BatchPaths, BatchSearch, BatchSearchResult, SearchBatch, _Part, _whole)
+from mymyr.rl._search import (_LEAST_SUCCESSORS, _MOST, _NEGATIVE_COST, _NOT_INT32, _NOT_INT32_MESSAGE,
+                              _SUCCESSORS_PER_PARENT, BatchPaths, BatchSearch, BatchSearchResult, SearchBatch, _Part,
+                              _whole)
 
 __all__ = ["TreeSearch", "TreeSearchResult"]
 
@@ -25,6 +27,8 @@ _HALTED, _RUNNING = 0, 1
 # of the half precision types
 _FLAT_EXPONENT = 16
 _HALF_EXPONENTS = {"float16": 10, "bfloat16": 7}
+# the least default max_edges, per simulation and in all, and the initial states expanded at a time to find the widest
+_EDGES_PER_NODE, _LEAST_EDGES, _INITIAL_CHUNK = 16, 1024, 256
 
 
 def _error(message: str) -> ValueError:
@@ -44,6 +48,18 @@ def _real(value: Any, name: str, least: float = -math.inf, most: float = math.in
             f" in [{least:g}, {most:g}]")
         raise _error(f"{name} must be a finite number{bounds}, not {value}")
     return value
+
+
+def _widest_start(table: Any) -> int:
+    """The most successors that an initial state of the table's instances has."""
+    from mymyr import rl
+
+    rows, most = np.asarray(table.initial_states()), 0
+    for begin in range(0, len(rows), _INITIAL_CHUNK):
+        part = rows[begin:begin + _INITIAL_CHUNK]
+        offsets = rl.expand(table, part, np.arange(begin, begin + len(part), dtype=np.int32)).offsets
+        most = max(most, int(np.diff(np.asarray(offsets)).max()))
+    return most
 
 
 class _Engine(BatchSearch):
@@ -77,7 +93,9 @@ class _Engine(BatchSearch):
         if not isinstance(table, (rl.TaskSuite, rl.TaskTable)):
             table = rl.as_table(table)
         if max_edges is None:
-            max_edges = min(max(16 * (simulations + 1), 1024), _MOST_EDGES)
+            nodes = simulations + 1
+            wanted = max(_EDGES_PER_NODE * nodes, _LEAST_EDGES, _widest_start(table) * nodes)
+            max_edges = max(min(wanted, _MOST_EDGES, _MOST // searches), 1)
         else:
             max_edges = _number(max_edges, "max_edges", 1, _MOST_EDGES)
         if searches * max_edges > _MOST:
@@ -144,7 +162,7 @@ class TreeSearchResult:
     - ``status`` uint8 [B], with the constants of :class:`mymyr.rl.BatchSearchResult`: SOLVED (all simulations done and a
       goal in the tree, or the start is one), EXHAUSTED (done, no goal; also a start whose actions all have probability
       0), UNSOLVABLE (the start has no successor), OUT_OF_STATES (a state's successors did not fit ``max_edges``: the
-      result of the simulations done, a valid one), FAILED (:meth:`check`), RUNNING (a result of fewer simulations)."""
+      result of the simulations done; :meth:`check` warns), FAILED (:meth:`check`), RUNNING (a result of fewer simulations)."""
 
     RUNNING = BatchSearchResult.RUNNING
     SOLVED = BatchSearchResult.SOLVED
@@ -170,7 +188,14 @@ class TreeSearchResult:
 
     def check(self) -> None:
         """ValueError for the first search with status ``FAILED``, saying why; OverflowError if a numeric value of a
-        successor was not an int32."""
+        successor was not an int32. A RuntimeWarning if searches are ``OUT_OF_STATES``: they did fewer simulations than
+        asked, and their policy rests on those alone."""
+        short = np.flatnonzero(self.status == self.OUT_OF_STATES)
+        if len(short):
+            warnings.warn(f"mymyr: TreeSearch: {len(short)} of {len(self)} searches ran out of "
+                          f"max_edges={self._engine.max_edges} after as few as {int(self.simulations[short].min())} of "
+                          f"{self._engine.simulations} simulations; pass a larger max_edges=",
+                          RuntimeWarning, stacklevel=2)
         failed = np.flatnonzero(self.status == self.FAILED)
         if not len(failed):
             return
@@ -181,6 +206,9 @@ class TreeSearchResult:
         why = {
             _VALUE: "the function returned a logit of NaN or +inf, or a value that is not finite",
             _SUCCESSORS: f"a state has more than successors={engine.successors} successors; pass a larger successors=",
+            _NEGATIVE_COST: ('an action has a negative cost, which makes its reward positive and a loop pay, so '
+                             'actions back to a state of the path cannot be masked; use revisits="keep" or '
+                             'cost_weight=0'),
             _EDGES: (f"the start has more successors than max_edges={engine.max_edges}; pass a larger max_edges="),
         }[reason]
         raise _error(f"search {i}: {why}")
@@ -215,13 +243,16 @@ class TreeSearch:
     The reward of an action is ``step_reward``, plus ``goal_reward`` into a goal (which ends the path), plus
     ``dead_end_reward`` into a state without successors (which ends it too), minus ``cost_weight`` times the action's
     cost, as the environments give them; returns are discounted by ``gamma``. ``revisits="mask"`` (default) gives an
-    action back to a state of the path probability 0, which needs ``step_reward <= 0``; ``"keep"`` searches such states
-    as new ones. ``visit_offset`` and ``value_scale`` scale the values against the logits as in
+    action back to a state of the path probability 0, which needs ``step_reward <= 0`` and, with a ``cost_weight``, no
+    action whose negative cost makes its reward positive (that fails the search); ``"keep"`` searches such states as new
+    ones. ``visit_offset`` and ``value_scale`` scale the values against the logits as in
     :func:`mymyr.rl.segment_improve`. ``max_depth`` bounds the depth that is searched.
 
     ``table``: a ``TaskTable``, a ``TaskSuite`` or a ``Task``; ``searches``: B. ``observation`` and
-    ``obs_capacities`` as for :class:`mymyr.rl.BatchSearch`. ``max_edges`` (default max(16 * (simulations + 1), 1024))
-    is the most successors that the expanded states of one search have in all, ``successors`` (default max(16 *
+    ``obs_capacities`` as for :class:`mymyr.rl.BatchSearch`. ``max_edges`` is the most successors that the expanded
+    states of one search have in all. A search never runs out of them with ``max_edges >= (simulations + 1) * A``, A the
+    most successors of a state; the default is that for the A of the widest initial state of the table (and at least
+    max(16 * (simulations + 1), 1024)), so check ``status`` where later states are wider. ``successors`` (default max(16 *
     searches, 65536)) the most successor rows of one step, shared by the searches: what does not fit waits for the next
     step. All arrays are allocated here (:attr:`nbytes`). ``pool`` (a ``rl.ThreadPool``) runs the searches of a step in
     parallel. An object is used from one thread at a time."""

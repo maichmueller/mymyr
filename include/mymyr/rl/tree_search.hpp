@@ -97,15 +97,12 @@ inline constexpr f64 k_inverse_ln2 = 1.44269504088896338700e+00;
 
 // ------------------------------------------------------------------------------------------------ draws
 
-/// The purpose word of the Philox counter of a root's noise (rng::Purpose names the others); the action is in the bits
-/// above it, so that every action of every draw has a block of its own.
-inline constexpr u32 k_tree_purpose = 4;
-
 /// The Gumbel(0) noise of action `action` of a root at (seed, env, draw): -log(-log(u)) with u in (0, 1) from the first
-/// 52 bits of the Philox block of counter (draw lo, draw hi, env, k_tree_purpose + 256 * action).
+/// 52 bits of the Philox block of counter (draw lo, draw hi, env, rng::k_tree + 256 * action): every action of every
+/// draw has a block of its own.
 [[nodiscard]] MYMYR_HD f64 gumbel(u64 seed, u64 env, u64 draw, u32 action)
 {
-    const u64 bits = rng::bits64(seed, env, draw, k_tree_purpose + (action << 8));
+    const u64 bits = rng::bits64(seed, env, draw, rng::k_tree + (action << 8));
     const f64 u = (static_cast<f64>(bits >> 12) + 0.5) * 0x1p-52;
     return -det_log(-det_log(u));
 }
@@ -501,40 +498,55 @@ struct Tree
         return false;
     }
 
+    /// A start that satisfies the goal has its answer. It keeps the number of its successors, the actions of the result
+    /// (all 0 there), and stores none of them, so neither `max_edges` nor the rows of a step apply to it.
+    MYMYR_HD void end_goal_start(u32 count) const
+    {
+        a.first_edge[node_at(0)] = 0;
+        a.num_edges[node_at(0)] = static_cast<i32>(count);
+        finish(search::SearchStatus::Solved);
+    }
+
     /// What waits (leaf()), expanded: its `count` successors are the rows [first, first + count) of an expansion, the
     /// function's `logits` of them [first + count) and its `value` of the state. `rows` gives goal(r), whether row r
     /// satisfies the search's goal, and cost(r), the cost of the action of row r (asked for only with a cost weight).
-    /// The root: seed, env and draw give its noise (none without `noise`).
+    /// The root: seed, env and draw give its noise (none without `noise`). A node of depth max_depth is never searched
+    /// below and keeps no edges.
     template<class Rows>
     MYMYR_HD void insert(u32 first, u32 count, const f32* logits, f32 value, const Rows& rows) const
     {
         const i32 waiting = leaf();
         const bool root = waiting == k_root_leaf;
-        const bool goal_start = root && (a.flags[node_at(0)] & k_root_goal);
+        if (root && (a.flags[node_at(0)] & k_root_goal))
+            return end_goal_start(count);
+        const bool cut = !root && static_cast<u32>(a.depth[node_at(word(control::k_leaf_node))]) + 1 >= p.max_depth;
+        const u32 stored = cut ? 0 : count;
         const u32 used = word(control::k_edges);
-        if (count > p.max_edges - used)
+        if (stored > p.max_edges - used)
         {
             if (root)
                 return fail(batch_search::Failure::Edges);
             return finish(search::SearchStatus::OutOfStates);
         }
-        if (!goal_start)
-        {
-            const f32 top = static_cast<f32>(infinity());
-            for (u32 r = first; r < first + count; ++r)
-                if (!(logits[r] < top))  // NaN or +inf
-                    return fail(batch_search::Failure::Value);
-            if (count && !(value - value == 0))
+        const f32 top = static_cast<f32>(infinity());
+        for (u32 r = first; r < first + count; ++r)
+            if (!(logits[r] < top))  // NaN or +inf
                 return fail(batch_search::Failure::Value);
-        }
+        if (count && !(value - value == 0))
+            return fail(batch_search::Failure::Value);
+        // masked revisits rest on no loop paying, which a negative action cost can break
+        if (p.mask_revisits && p.cost_weight != 0)
+            for (u32 r = first; r < first + stored; ++r)
+                if (logits[r] != -top && p.step_reward - p.cost_weight * rows.cost(r) > 0)
+                    return fail(batch_search::Failure::NegativeCost);
         set_leaf(k_no_leaf);
         const u32 node = root ? 0 : add_node(word(control::k_leaf_node), static_cast<u32>(waiting));
         const usize n = node_at(node);
         a.first_edge[n] = static_cast<i32>(used);
-        a.num_edges[n] = static_cast<i32>(count);
-        word(control::k_edges) = used + count;
+        a.num_edges[n] = static_cast<i32>(stored);
+        word(control::k_edges) = used + stored;
         u32 open = 0;
-        for (u32 i = 0; i < count; ++i)
+        for (u32 i = 0; i < stored; ++i)
         {
             const u32 r = first + i, edge = used + i;
             const usize e = edge_at(edge);
@@ -545,7 +557,7 @@ struct Tree
             for (u32 k = 0; k < p.label_width; ++k)
                 a.edge_binding[e * p.label_width + k] = rows.binding(r)[k];
             const bool goal = rows.goal(r);
-            const f32 logit = goal_start ? 0.0f : logits[r];
+            const f32 logit = logits[r];
             const bool masked = logit == -static_cast<f32>(infinity()) ||
                                 (p.mask_revisits && on_path(node, row, batch_search::row_hash(row, p.row_words)));
             a.edge_logit[e] = logit;
@@ -557,13 +569,11 @@ struct Tree
                 a.edge_gumbel[e] = a.noise[b] ? gumbel(a.seeds[b], a.env_ids[b], a.draws[b], i) : 0.0;
             open += !masked;
         }
-        if (goal_start)
-            return finish(search::SearchStatus::Solved);
         const bool dead = count == 0;
         a.raw_value[n] = dead ? 0.0f : value;
         if (dead)
             a.flags[n] = k_dead;
-        else if (!open)
+        else if (!open && !cut)
             a.flags[n] = k_stuck;
         if (root)
         {

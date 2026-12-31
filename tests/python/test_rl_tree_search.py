@@ -143,9 +143,10 @@ class Reference:
 
     def __init__(self, task, seed=0, masks=False, *, simulations, considered=16, gamma=0.99, step_reward=0.0,
                  goal_reward=1.0, dead_end_reward=0.0, revisits="mask", visit_offset=50.0, value_scale=0.1,
-                 max_depth=None, noise=None, start=None):
+                 max_depth=None, noise=None, start=None, cost_weight=0.0, cost=None, constant=None):
         self.atom_words = rl.TaskTable([task]).words
         self.seed, self.masks = seed, masks
+        self.cost_weight, self.cost, self.constant = cost_weight, cost, constant
         self.gamma, self.step_reward, self.goal_reward = gamma, step_reward, goal_reward
         self.dead_end_reward, self.revisits = dead_end_reward, revisits
         self.visit_offset, self.value_scale = visit_offset, value_scale
@@ -187,15 +188,19 @@ class Reference:
     def expand(self, node):
         words = self.words(node["state"])
         for action, successor in ordered_successors(node["state"]):
-            logit = logit_of(self.seed, words, action.schema, tuple(action.binding), self.masks)
+            logit = (self.constant[0] if self.constant else
+                     logit_of(self.seed, words, action.schema, tuple(action.binding), self.masks))
             goal = successor.is_goal()
             masked = logit == -math.inf or (self.revisits == "mask" and self.on_path(node, successor))
+            reward = self.step_reward + (self.goal_reward if goal else 0.0)
+            if self.cost_weight:
+                reward -= self.cost_weight * self.cost(action)
             node["edges"].append({"successor": successor, "logit": logit, "goal": goal, "masked": masked,
-                                  "reward": self.step_reward + (self.goal_reward if goal else 0.0), "child": None})
+                                  "reward": reward, "child": None})
         if not node["edges"]:
             node["leaf"] = 0.0
         else:
-            node["raw"] = value_of(self.seed, words)
+            node["raw"] = self.constant[1] if self.constant else value_of(self.seed, words)
             if all(e["masked"] for e in node["edges"]):
                 node["leaf"] = node["raw"]
 
@@ -307,16 +312,19 @@ def check_tree(search, b, want):
     assert a["visits"][place, :count].tolist() == [n["visits"] for n in want.nodes]
 
 
-def check_against_reference(task, *, seed=0, masks=False, searches=1, noise=True, starts=None, **options):
+def check_against_reference(task, *, seed=0, masks=False, searches=1, noise=True, starts=None, cost=None, fixed=None,
+                            **options):
+    """`cost(action)`: what the reference subtracts per unit of cost_weight; `fixed`: (logit, value) of every action and
+    state in place of the drawn ones."""
     search = rl.TreeSearch(task, searches=searches, max_edges=1 << 16, **options)
     env_ids, draws = np.arange(searches) * 3 + 1, np.arange(searches) + 5
     states = None if starts is None else starts
-    result = search.run(function(task, seed, masks), task_ids=np.zeros(searches, np.int32), states=states, seed=9,
+    result = search.run(constant(*fixed) if fixed else function(task, seed, masks), task_ids=np.zeros(searches, np.int32), states=states, seed=9,
                         env_ids=env_ids, draws=draws, noise=noise)
     result.check()
     for b in range(searches):
         want = Reference(task, seed, masks, noise=(9, int(env_ids[b]), int(draws[b])) if noise else None,
-                         start=None if starts is None else starts[b], **options)
+                         start=None if starts is None else starts[b], cost=cost, constant=fixed, **options)
         action, value, policy, visits, q = want.result()
         span = slice(result.offsets[b], result.offsets[b + 1])
         assert span.stop - span.start == len(policy)
@@ -389,6 +397,29 @@ def test_dead_ends_and_cycles_as_a_python_search(name, revisits):
     for noise in (True, False):
         check_against_reference(graph(GRAPHS[name]), simulations=20, revisits=revisits, dead_end_reward=-0.5,
                                 noise=noise)
+
+
+def test_equal_entries_below_the_start_go_to_the_first():
+    for task in (load("gripper", "p02"), load("blocks", "probBLOCKS-8-0")):
+        for noise in (True, False):
+            check_against_reference(task, fixed=(0.0, 0.5), noise=noise, simulations=48)
+
+
+# (several steps to the goal, and places with actions of both costs)
+TOWNS = [("s", "a"), ("a", "b"), ("b", "c"), ("c", "g"), ("s", "c"), ("a", "s"), ("b", "a"), ("c", "b")]
+
+
+@pytest.mark.parametrize("revisits", ["mask", "keep"])
+def test_costs_at_every_depth_as_a_python_search(revisits):
+    places = sorted({p for edge in TOWNS for p in edge})
+    facts = " ".join(f"(e {a} {b})" for a, b in TOWNS)
+    problem = f"""(define (problem p) (:domain roads) (:objects {' '.join(places)})
+      (:init (at s) (= (total-cost) 0) {facts}) (:goal (at g)) (:metric minimize (total-cost)))"""
+    task = from_strings(ROADS, problem)
+    for noise in (True, False):
+        result = check_against_reference(task, simulations=40, cost_weight=0.1, cost=lambda a: (1, 5)[a.schema],
+                                         revisits=revisits, noise=noise)
+        assert result.goal_node[0] > 0
 
 
 # ------------------------------------------------------------------------------------------------ mctx
@@ -719,11 +750,105 @@ def test_a_state_whose_successors_do_not_fit_the_edges():
     with pytest.raises(ValueError, match="TreeSearch: search 0: the start has more successors than max_edges"):
         result.check()
     small = rl.TreeSearch(task, searches=2, simulations=32, max_edges=3 * degree).run(fn)
-    small.check()
+    with pytest.warns(RuntimeWarning, match=f"2 of 2 searches ran out of max_edges={3 * degree} after as few as"):
+        small.check()
     assert list(small.status) == [small.OUT_OF_STATES] * 2
     done = int(small.simulations[0])
     assert 0 < done < 32 and small.visits[:degree].sum() == done and (small.action >= 0).all()
     assert small.policy[:degree].sum() == pytest.approx(1)
+
+
+def gripper(balls):
+    names = [f"ball{i}" for i in range(balls)]
+    facts = " ".join(f"(ball {b}) (at {b} rooma)" for b in names)
+    problem = f"""(define (problem p) (:domain gripper-strips) (:objects left right {' '.join(names)})
+      (:init (room rooma) (room roomb) (gripper left) (gripper right) (free left) (free right) (at-robby rooma) {facts})
+      (:goal (and {' '.join(f'(at {b} roomb)' for b in names)})))"""
+    return from_strings((PDDL / "gripper/domain.pddl").read_text(), problem)
+
+
+def test_the_default_max_edges_holds_the_simulations_of_a_wide_task():
+    narrow, wide = gripper(2), gripper(100)
+    degree = len(ordered_successors(wide.initial_state))
+    assert degree == 202
+    for table, ids in ((wide, None), (rl.TaskTable([narrow, wide]), [1, 0])):
+        search = rl.TreeSearch(table, searches=2, simulations=32)
+        assert search.max_edges == 33 * degree
+        result = search.run(constant(), task_ids=ids)
+        result.check()
+        assert (result.simulations == 32).all()
+    assert rl.TreeSearch(narrow, searches=2, simulations=32).max_edges == 1024
+    # (searches * max_edges stays an int32)
+    assert rl.TreeSearch(wide, searches=2**16, simulations=2**12, successors=1).max_edges == (2**31 - 1) // 2**16
+
+
+def test_nodes_of_max_depth_keep_no_edges():
+    task = load("gripper", "p02")
+    degree = len(ordered_successors(task.initial_state))
+    search = rl.TreeSearch(task, searches=2, simulations=32, max_depth=1, max_edges=degree)
+    result = search.run(function(task), seed=1)
+    result.check()
+    assert (result.simulations == 32).all()
+    a = search._engine._search_arrays
+    for b in range(2):
+        count = int(a["control"][b, 1])
+        assert count > 1 and a["num_edges"][b, :count].tolist() == [degree, *[0] * (count - 1)]
+
+
+def test_a_start_that_is_a_goal_needs_no_room_and_no_values():
+    task = graph([("s", "a"), ("s", "b"), ("s", "c")], goal="s")
+    for capacities in ({"max_edges": 2}, {"successors": 2}, {}):
+        result = rl.TreeSearch(task, searches=3, simulations=8, **capacities).run(constant(np.nan, np.nan))
+        result.check()
+        assert list(result.status) == [result.SOLVED] * 3 and result.offsets.tolist() == [0, 3, 6, 9]
+        assert (result.action == -1).all() and (result.value == 0).all() and (result.raw_value == 0).all()
+        assert (result.policy == 0).all() and (result.visits == 0).all() and (result.goal_node == 0).all()
+
+
+TOLLS = """(define (domain tolls) (:requirements :strips :action-costs) (:predicates (at ?l) (e ?a ?b))
+  (:functions (total-cost) (toll ?a ?b))
+  (:action go :parameters (?a ?b) :precondition (and (at ?a) (e ?a ?b))
+    :effect (and (not (at ?a)) (at ?b) (increase (total-cost) (toll ?a ?b)))))"""
+
+
+def test_a_negative_cost_that_pays_is_refused_where_revisits_are_masked():
+    problem = """(define (problem p) (:domain tolls) (:objects s a g)
+      (:init (at s) (= (total-cost) 0) (e s a) (= (toll s a) 1) (e a s) (= (toll a s) -9) (e s g) (= (toll s g) 1))
+      (:goal (at g)) (:metric minimize (total-cost)))"""
+    task = from_strings(TOLLS, problem)
+
+    def run(**options):
+        return rl.TreeSearch(task, searches=1, simulations=16, **options).run(constant(value=0.0), noise=False)
+
+    result = run(cost_weight=1.0)
+    assert result.status[0] == result.FAILED and (result.policy == 0).all()
+    with pytest.raises(ValueError, match='TreeSearch: search 0: an action has a negative cost.*revisits="keep"'):
+        result.check()
+    for options in ({"cost_weight": 1.0, "revisits": "keep"}, {"cost_weight": 0.0}):
+        result = run(**options)
+        result.check()
+        assert result.status[0] == result.SOLVED
+    # (a step reward that outweighs the negative cost: no action pays)
+    run(cost_weight=0.1, step_reward=-1.0).check()
+
+
+@pytest.mark.parametrize("name, unit", [("float16", 2.0**-11), ("bfloat16", 2.0**-8)])
+def test_values_that_differ_by_the_last_place_of_half_precision_count_as_equal(name, unit):
+    dtype = np.float16 if name == "float16" else pytest.importorskip("ml_dtypes").bfloat16
+    task = load("gripper", "p02")
+
+    def run(dtype):
+        def fn(batch):
+            values = [0.5 + unit * (digest(*row.tolist()) % 2) for row in batch.states]
+            return np.zeros(len(batch.actions.schema), np.float32), np.array(values, dtype)
+
+        search = rl.TreeSearch(task, searches=1, simulations=32, gamma=1.0, goal_reward=0.0)
+        return search.run(fn, noise=False)
+
+    open_ = np.array([successor != task.initial_state for _, successor in ordered_successors(task.initial_state)])
+    prior = (open_ / open_.sum()).astype(np.float32)
+    np.testing.assert_allclose(run(dtype).policy, prior, atol=1e-6)
+    assert np.abs(run(np.float32).policy - prior).max() > 0.1
 
 
 def test_a_state_with_more_successors_than_a_step_holds():

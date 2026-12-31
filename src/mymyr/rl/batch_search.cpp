@@ -736,8 +736,13 @@ void HostBatchSearch::Impl::advance_tree(const BatchSearchArrays& a)
             continue;
         s.word(k_batch_take) = 0;
         // alone, a state whose successors do not fit never will; else it waits for the next step
-        if (p == 0 && static_cast<u32>(a.offsets[1]) > c.successors)
-            tree_of(a, b).fail(Failure::Successors);
+        if (p != 0 || static_cast<u32>(a.offsets[1]) <= c.successors)
+            continue;
+        const tree_search::Tree t = tree_of(a, b);
+        if (t.leaf() == tree_search::k_root_leaf && (a.flags[t.node_at(0)] & tree_search::k_root_goal))
+            t.end_goal_start(static_cast<u32>(a.offsets[1]));
+        else
+            t.fail(Failure::Successors);
     }
     close_parents(a, used, fit);
 }
@@ -851,6 +856,9 @@ void HostBatchSearch::Impl::cheapest_actions(const Search& s, u32 p, u32 first, 
             a.cheaper[n] = std::min(a.cheaper[n], position == a.index[n] ? 0 : position + 1);
         });
 }
+
+f64 tree_exp(f64 x) noexcept { return tree_search::det_exp(x); }
+f64 tree_log(f64 x) noexcept { return tree_search::det_log(x); }
 
 HostBatchSearch::HostBatchSearch(TaskSuitePtr suite, const BatchSearchConfig& config, std::shared_ptr<ThreadPool> pool)
     : m(std::make_unique<Impl>())
