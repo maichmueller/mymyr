@@ -3239,10 +3239,10 @@ in float32, which is what the normalizing functions return for them.
 equally. Torch gives first derivatives. Masked entries, empty segments and padding have zero gradients, never NaN.
 
 **Devices.** On CUDA no helper waits for the device, forward or backward; arguments that are Python numbers (`k`,
-`width`, `size`, `fill`, `gamma`, `lam`) are therefore refused as arrays. The helpers are compositions of ordinary torch
-operations, so they trace under `torch.compile(fullgraph=True)`, with dynamic numbers of entries and environments too,
-capture with `torch.cuda.graph` and in the policy of a captured rollout, and replay with new contents. In JAX they are
-pure functions for `jit`, `vmap` and `scan`.
+`width`, `size`, `fill`, `gamma`, `lam`, `visit_offset`, `value_scale`) are therefore refused as arrays. The helpers are
+compositions of ordinary torch operations, so they trace under `torch.compile(fullgraph=True)`, with dynamic numbers of
+entries and environments too, capture with `torch.cuda.graph` and in the policy of a captured rollout, and replay with
+new contents. In JAX they are pure functions for `jit`, `vmap` and `scan`.
 
 ### Sampling actions
 
@@ -3353,16 +3353,20 @@ policy of Gumbel MuZero (Danihelka, Guez, Schrittwieser, Silver,
 sets. From the prior policy's `logits` `[T]` and a value `q` `[T]` of every action it returns the log-probabilities
 `[T]` of `softmax(logits + sigma(completed_q))` in each segment:
 
-- `visits` `[T]` (int32 or int64) says how often an action was tried, None once each. With `visits`, `value` `[G]` is
-  the value of each state itself: an action without a visit is completed with the mixed value, `value` and the mean `q`
-  of the visited actions weighted by their prior probabilities, in the ratio 1 to the number of the state's visits
-  (equation 33). Its own `q` is not read.
+- `visits` `[T]` (int32 or int64) says how often an action was tried, None once each; a negative count counts as 0. With
+  `visits`, `value` `[G]` is the value of each state itself: an action without a visit is completed with the mixed
+  value, `value` and the mean `q` of the visited actions weighted by their prior probabilities, in the ratio 1 to the
+  number of the state's visits (equation 33). Its own `q` is not read.
 - The completed values of a state are scaled to [0, 1] by their smallest and largest. Where these differ by at most
-  `2**-16` of the larger magnitude, all count as equal, so that equal values leave the prior as it is.
+  `2**-16` of the larger magnitude, all count as equal, so that equal values leave the prior as it is. Where `q` or
+  `value` is half precision, as networks under autocast return them, the share is one unit in the last place of that
+  type (`2**-10` for float16, `2**-7` for bfloat16); compute them in float32 to keep finer differences.
 - `sigma` multiplies the scaled values by `(visit_offset + the state's largest visit count) * value_scale`. The defaults
-  are those of the paper and of mctx.
+  are those of mctx and of the paper's Atari experiments. For Go and chess the paper uses `value_scale=1.0`, which
+  trusts `q` more against the prior.
 - An entry with a logit of `-inf` stays masked: neither its `q` nor its visits are read. A NaN or an infinity that is
-  read makes its segment NaN, so give a dead end a finite value, not `-inf`.
+  read (a logit of NaN or `+inf`, a `q` or `value` that is not finite) makes its segment NaN, so give the `q` of a
+  dead end a finite value, not `-inf`.
 
 The result is a training target without a gradient, in the widest dtype of `logits`, `q` and `value` (at least float32).
 It takes the arrays of all three frameworks, waits for nothing, captures, compiles and jits like the other helpers.
@@ -3375,9 +3379,21 @@ what an actor-critic update takes, such as the returns of [`gae`](#policy-helper
 network call over all successors of all states is affordable, a graph per successor, and one step of lookahead is
 enough. It sees no further than the successors, so where the value function cannot tell them apart the policy stays
 the prior, and nothing keeps it from walking back and forth: draw actions rather than take the best one, or give
-successors that the episode has [visited](#revisit-avoidance) a logit of `-inf`. With the rewards of the
-environments, `q` is `step_reward + goal_reward` for a successor that is a goal and `step_reward + gamma * value` for
-any other.
+successors that the episode has [visited](#revisit-avoidance) a logit of `-inf`.
+
+With the rewards of the environments, `q` is
+
+- `step_reward + goal_reward` for a successor that is a goal,
+- `step_reward + dead_end_reward` for a dead end, a successor without actions that is no goal, where dead ends end the
+  episode (the default),
+- `step_reward + gamma * value` for any other.
+
+Do not leave a dead end to the value function: the episode ends there, so training never fits its value, and the
+target can then lead the policy into it. [`rl.applicable_schemas`](#action-masks-without-an-expansion) finds them
+without a second expansion: a state has no action when no schema is true. It still matches every schema against every
+successor. A captured or compiled step calls `mymyr.rl.torch.applicable_schemas` or
+`mymyr.rl.jax.applicable_schemas` [on the device](#action-masks-and-label-steps-on-the-device) instead. Where dead ends
+do not end the episode (`dead_end_terminal=False`), add `gamma * value` to their `step_reward + dead_end_reward`.
 
 Here a score by the schema stands for the policy, and `gamma` to the number of unsatisfied goal atoms for the value:
 
@@ -3394,7 +3410,9 @@ one_pool = rl.CpuEnvPool(table, num_envs=4, seed=0, max_steps=20)          # ste
 rows = one_pool.reset()
 for t in range(8):
     x = rl.expand(table, rows.states, rows.task_ids, goal=True)            # every successor of every state
-    q = np.where(x.goal, 1.0, gamma * value_of(x.succ, rows.task_ids[x.parent])).astype(np.float32)
+    task_ids = rows.task_ids[x.parent]
+    dead = ~x.goal & ~rl.applicable_schemas(table, x.succ, task_ids).any(axis=1)
+    q = np.where(x.goal, 1.0, np.where(dead, 0.0, gamma * value_of(x.succ, task_ids))).astype(np.float32)
     target = rl.segment_improve(x.schema.astype(np.float32) / 8, q, x.offsets)
     choice = rl.segment_sample(target, x.offsets, seed=1, env_ids=one_pool.env_ids[rows.env_ids],
                                draws=np.full(4, t))
@@ -3405,6 +3423,8 @@ assert np.array_equal(np.bincount(x.parent, np.exp(target)).round(5), np.ones(4)
 The loss of the policy that is trained towards the target is the cross-entropy `-sum(exp(target) * log_p)` over the
 actions, where `log_p` is `segment_log_softmax` of the policy's current logits (equation 12 is this up to a constant).
 Leave out the masked entries, whose product is `0 * -inf`.
+
+Blocks has no dead ends, so the examples in torch and JAX leave that case out.
 
 In torch the same calls run on the environments' device. A CUDA graph needs arrays of a fixed size:
 `mymyr.rl.torch.expand_flat` with a capacity gives them, and the rows past the successors lie outside every segment, so
