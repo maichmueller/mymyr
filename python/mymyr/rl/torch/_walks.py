@@ -220,9 +220,9 @@ class CapturedWalks:
         self.graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream(device)
         # thread_local: CUDA work of the process's other threads cannot invalidate the capture
-        with torch.no_grad(), torch.cuda.graph(self.graph, pool=pool, stream=stream,
-                                               capture_error_mode="thread_local"):
-            self._result = walks._walk(*args, new)
+        with torch.cuda.device(device), torch.no_grad():  # (torch.cuda.graph synchronizes the current device)
+            with torch.cuda.graph(self.graph, pool=pool, stream=stream, capture_error_mode="thread_local"):
+                self._result = walks._walk(*args, new)
 
     @property
     def result(self) -> Starts:
@@ -230,9 +230,11 @@ class CapturedWalks:
         return self._result
 
     def replay(self) -> Starts:
-        """Walks once, on torch's current stream; returns :attr:`result` (the same tensors every time)."""
+        """Walks once, on torch's current stream of the walks' device; returns :attr:`result` (the same tensors every
+        time)."""
         torch.autograd.graph.increment_version(tuple(self._result))
-        self.graph.replay()
+        with torch.cuda.device(self.walks.env.device):
+            self.graph.replay()
         return self._result
 
     def __repr__(self) -> str:

@@ -9,7 +9,8 @@ nothing is announced.
   through them or follows a ``host_wait``. :func:`as_numpy` and :func:`as_tensor` are their conversions, which copy
   between no memories;
 - :func:`passive_waits` and :func:`first_upload`: the waits of a construction or of a first use, which are counted and
-  neither reported nor refused.
+  neither reported nor refused;
+- :func:`capturing_on`: whether a CUDA graph is being captured, asked of the device that the work goes to.
 """
 
 import contextlib
@@ -26,8 +27,8 @@ try:
 except ImportError:
     _cuda = None
 
-__all__ = ["as_numpy", "as_tensor", "first_upload", "host_wait", "on_device", "passive_waits", "read_scope",
-           "to_device", "to_numpy", "wait_scope"]
+__all__ = ["as_numpy", "as_tensor", "capturing_on", "first_upload", "host_wait", "on_device", "passive_waits",
+           "read_scope", "to_device", "to_numpy", "wait_scope"]
 
 
 def host_wait(call: str, why: str, *arrays: Any) -> None:
@@ -121,6 +122,19 @@ def to_device(call: str, what: str, value: Any, device: Any, dtype: Any = None) 
         if source != target and "cuda" in (source, target):
             host_wait(call, f"{what} in {'device' if source == 'cuda' else 'host'} memory")
     return tensor.to(device=device, dtype=dtype)
+
+
+def capturing_on(device: Any) -> bool:
+    """Whether a CUDA graph capture is underway on the current stream of ``device`` (a torch CUDA device), which need
+    not be torch's current device: the work of an environment or an encoder goes to its own device's stream. Without a
+    device (None, the CPU) and under torch.compile the current device is asked."""
+    import torch
+
+    if (device is None or torch.compiler.is_compiling() or device.type != "cuda" or device.index is None
+            or device.index == torch.cuda.current_device()):
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def first_upload(value: Any, device: Any, dtype: Any = None) -> Any:

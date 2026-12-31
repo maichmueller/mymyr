@@ -6,6 +6,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from mymyr._core import _rl_ops
+from mymyr._waits import capturing_on
 from ._match import DeviceGoalTemplates, _jax_keywords
 from ._ops import _arrays, _framework, tensor_view
 
@@ -79,7 +80,7 @@ def _relabel(states, done, task_ids, templates, prev_states, max_segments, max_g
                 raise ValueError("mymyr: upload templates to the states' device with templates.to(device)")
             current = torch.cuda.current_stream(states.device)
             if current.cuda_stream not in templates._streams:
-                if torch.cuda.is_current_stream_capturing():
+                if capturing_on(states.device):
                     raise ValueError("mymyr: warm relabelling on the capture stream before capture")
                 current.wait_event(templates._ready)
                 templates._streams.add(current.cuda_stream)

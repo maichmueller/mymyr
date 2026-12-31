@@ -6,7 +6,7 @@ import threading
 import weakref
 from typing import Any
 
-from mymyr._waits import first_upload
+from mymyr._waits import capturing_on, first_upload
 from mymyr.encoding import _device as d
 
 _narrowest: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -51,7 +51,7 @@ def action_states(encoder: Any, states: Any, ids: Any) -> Any:
         own = column < _own_words(torch.tensor(table.instance_words), ids, states.shape[0])
         return torch.where(own | (column >= atoms), states, 0)
     stream = torch.cuda.current_stream(device)
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = capturing_on(device)
     with _lock:
         devices = _widths.setdefault(encoder, {})
         if device not in devices:

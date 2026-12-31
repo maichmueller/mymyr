@@ -6,7 +6,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from mymyr._core import _rl_ops
-from mymyr._waits import first_upload
+from mymyr._waits import capturing_on, first_upload
 from ._ops import _arrays, _framework
 
 
@@ -120,7 +120,7 @@ def _match(rows, task_ids, templates, first, derived, capacity, status=None, poo
             stream_obj = torch.cuda.current_stream(rows.device)
             key = stream_obj.cuda_stream
             if key not in templates._streams:
-                if torch.cuda.is_current_stream_capturing():
+                if capturing_on(rows.device):
                     raise ValueError("mymyr: warm matching on the capture stream before capture")
                 stream_obj.wait_event(templates._ready)
                 templates._streams.add(key)

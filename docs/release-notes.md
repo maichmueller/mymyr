@@ -19,6 +19,8 @@ the library as it is.
   `mymyr.rl.jax.RandomWalks` walk from the instances' initial states, on the CPU and on CUDA (eager, one CUDA graph, or
   under `jit`), and give the `Starts` that a bank takes, with the same results bit for bit. `rl.predicate_atoms`
   restricts their goals to the atoms of named predicates.
+- On a machine with several GPUs, CUDA graph captures, their replays and the questions whether a graph is being captured
+  refer to the device of the environments, encoders and searches, not to torch's current device.
 - The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run
   on GPUs of compute capability 8.x, 9.x, 10.x and 12.x, the A100 and Blackwell GPUs included. A wheel holds the device
   code once and is smaller than those of 0.5.1. A context on a GPU without matching code is refused with an error that

@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from mymyr._waits import to_device
+from mymyr._waits import capturing_on, to_device
 from mymyr.encoding import _device as d
 from mymyr.rl import as_table
 from mymyr.rl._ops import require_memory
@@ -34,7 +34,7 @@ def _expansion_type() -> Any:
 def _integer(torch: Any, value: Any, name: str, device: Any, keep: list, ndim: int) -> Any:
     if hasattr(value, "__dlpack_device__") and value.__dlpack_device__()[0] != 2:
         raise d._error(f"'{name}' must be a CUDA array on {device}")
-    if not isinstance(value, torch.Tensor) and torch.cuda.is_current_stream_capturing():
+    if not isinstance(value, torch.Tensor) and capturing_on(device):
         raise d._error(f"'{name}' is not a torch tensor: during CUDA graph capture, the arrays of an encode are torch "
                        "tensors or the columns of an expansion that an encode used before the capture")
     t = d._cuda_tensor(torch, value, name, keep)
@@ -44,10 +44,10 @@ def _integer(torch: Any, value: Any, name: str, device: Any, keep: list, ndim: i
     return t
 
 
-def _expansion_columns(torch: Any, expansion: Any) -> SimpleNamespace:
+def _expansion_columns(torch: Any, expansion: Any, device: Any) -> SimpleNamespace:
     """A device Expansion's columns as torch tensors. Outside capture they are imported (the current stream waits for
-    the expansion) and kept with the expansion; during capture the kept columns serve."""
-    if torch.cuda.is_current_stream_capturing():
+    the expansion) and kept with the expansion; during capture (on ``device``) the kept columns serve."""
+    if capturing_on(device):
         with _imported_lock:
             columns = _imported.get(expansion)
         if columns is None:
@@ -64,7 +64,7 @@ def _expansion_columns(torch: Any, expansion: Any) -> SimpleNamespace:
     return columns
 
 
-def columns_of(torch: Any, actions: Any) -> SimpleNamespace:
+def columns_of(torch: Any, actions: Any, device: Any) -> SimpleNamespace:
     """The columns of a device expansion, its (schema, binding, offsets), the outputs of ``mymyr::expand_flat``
     (the six of succ, parent, schema, binding, goal and offsets, or all eleven: then its canonical ``index`` and
     ``status`` too, and ``succ`` only when the op stored successor rows), or an object that has them by name
@@ -84,13 +84,13 @@ def columns_of(torch: Any, actions: Any) -> SimpleNamespace:
         raise d._error("device actions are an expansion, (schema, binding, offsets), or expand_flat's outputs")
     expansion = _expansion_type()
     if expansion is not None and isinstance(actions, expansion):
-        return _expansion_columns(torch, actions)
+        return _expansion_columns(torch, actions, device)
     return actions
 
 
 def action_arrays(encoder: Any, actions: Any, device: Any, graphs: int, keep: list) -> Any:
     torch = d._torch()
-    actions = columns_of(torch, actions)
+    actions = columns_of(torch, actions, device)
     if getattr(actions, "overflow", False):
         raise d._error("the expansion overflowed")
     if hasattr(actions, "table") and as_table(actions.table).fingerprint != as_table(encoder.table).fingerprint:
@@ -239,7 +239,7 @@ def build_horizon(encoder: Any, parents: Any, task_ids: Any = None, actions: Any
     a = action_arrays(encoder, actions, states.device, rows.graphs, keep)
     if a.succ is None:
         raise d._error("transition actions need successor rows as well as labels and offsets")
-    if not isinstance(a.succ, torch.Tensor) and torch.cuda.is_current_stream_capturing():
+    if not isinstance(a.succ, torch.Tensor) and capturing_on(states.device):
         raise d._error("'actions.succ' is not a torch tensor: during CUDA graph capture, the arrays of an encode are "
                        "torch tensors or the columns of an expansion that an encode used before the capture")
     children = d._words(torch, d._cuda_tensor(torch, a.succ, "actions.succ", keep), "actions.succ")
@@ -302,7 +302,7 @@ def encode_transitions(encoder: Any, states: Any, task_ids: Any, derived: Any, g
     if pool is not None or framework not in (None, "torch", "pytorch"):
         raise d._error("device transitions need torch output and no host thread pool")
     torch = d._torch()
-    if actions is None and torch.cuda.is_current_stream_capturing():
+    if actions is None and capturing_on(states.device if isinstance(states, torch.Tensor) else None):
         raise d._error("transitions expand their successors outside CUDA graph capture: to capture an encode, pass "
                        "actions= (an expansion made before the capture)")
     if actions is None and capacities is not None:
@@ -311,7 +311,7 @@ def encode_transitions(encoder: Any, states: Any, task_ids: Any, derived: Any, g
         import mymyr.rl as rl
         from mymyr.rl.torch._ops import _stream
         actions = rl.expand(encoder.table, states, task_ids, derived=True, framework="torch", stream=_stream(states))
-    actions = columns_of(torch, actions)
+    actions = columns_of(torch, actions, states.device if isinstance(states, torch.Tensor) else None)
     view = build_horizon(encoder, states, task_ids, actions, merge=False)
     node_derived = None
     if derived is not None:

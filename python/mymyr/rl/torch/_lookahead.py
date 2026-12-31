@@ -9,7 +9,7 @@ from torch import Tensor
 from torch.nn import functional
 
 from mymyr._core._rl import TaskSuite, ThreadPool
-from mymyr._waits import host_wait, to_device, to_numpy, wait_scope
+from mymyr._waits import capturing_on, host_wait, to_device, to_numpy, wait_scope
 from mymyr.rl import _lookahead as base
 from mymyr.rl._lookahead import _error, _number
 from mymyr.rl._search import BatchPaths, BatchSearchResult, _Part
@@ -142,7 +142,7 @@ class IwLookahead(base.IwLookahead):
         if steps is not None:
             steps = _number(steps, "steps", 0)
         engine = self._engine
-        capturing = engine._cuda and torch.cuda.is_current_stream_capturing()
+        capturing = engine._cuda and capturing_on(engine.device)
         if capturing and steps is None:
             raise _error("under a CUDA graph capture give steps=: a loop until no tree runs reads the device")
         with engine._exclusive():
@@ -289,7 +289,7 @@ class IwLookahead(base.IwLookahead):
         if not engine._cuda:
             raise _error("capture: CUDA graphs capture lookaheads on a CUDA device, and this one runs on the CPU")
         steps = _number(steps, "steps", 0)
-        if torch.cuda.is_current_stream_capturing():
+        if capturing_on(engine.device):
             raise _error("capture: a graph is being captured already; call the lookahead with steps= in it")
         with engine._exclusive():
             return CapturedIwLookahead(self, states, task_ids, goals, steps)
@@ -360,10 +360,11 @@ class CapturedIwLookahead:
             current.wait_stream(side)
         self.graph = torch.cuda.CUDAGraph()
         # thread_local: CUDA work of the process's other threads cannot invalidate the capture
-        with torch.no_grad(), torch.cuda.graph(self.graph, stream=side, capture_error_mode="thread_local"):
-            self.trees = self._body()
-            for native in self._natives:
-                native.retain(side.cuda_stream)
+        with torch.cuda.device(device), torch.no_grad():  # (torch.cuda.graph synchronizes the current device)
+            with torch.cuda.graph(self.graph, stream=side, capture_error_mode="thread_local"):
+                self.trees = self._body()
+                for native in self._natives:
+                    native.retain(side.cuda_stream)
         each = self.trees if isinstance(self.trees, tuple) else (self.trees,)
         written = [*engine._search_arrays.values(), *engine._scratch.values(), *(x for x in self._inputs
                                                                                 if x is not None)]
@@ -417,7 +418,8 @@ class CapturedIwLookahead:
                     buffer.copy_(value)
             torch.autograd.graph.increment_version(self._written)
             engine._generation += 1
-            self.graph.replay()
+            with torch.cuda.device(engine.device):
+                self.graph.replay()
             for trees in self._trees_each:
                 trees._generation = engine._generation
         return self.trees
