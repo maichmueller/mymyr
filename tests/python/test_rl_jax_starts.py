@@ -3,7 +3,7 @@ visible GPU, on CUDA.
 
 The reference of the environments is the NumPy pool with the same bank and seed, which test_rl_starts.py checks against
 the tasks, and that of the walks the NumPy walks, which test_rl_walks.py checks against breadth-first search; both are
-compared bit for bit.
+compared bit for bit. One test compares both with the torch walks and environments directly.
 
     env CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false \\
         .venv-rl/bin/python -m pytest tests/python/test_rl_jax_starts.py
@@ -244,6 +244,48 @@ def test_the_jax_environments_equal_the_pool(cases, name, dev):  # noqa: F811
         env, pool = pair(case, dev, B, path="general")
         assert not env.fast
         lockstep(env, pool, case, B)
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_the_jax_walks_and_banks_equal_the_torch_ones(cases, dev):  # noqa: F811
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import BatchedEnv, RandomWalks
+
+    gpu(dev)
+    case = cases("blocks")
+    B = 32
+    other = BatchedEnv(case.table, N, device=dev, goals=True, starts=B, seed=SEED, max_steps=4)
+    others = RandomWalks(case.table, B, P, L, seed=SEED, device=dev)
+    env = rj.Env(case.table, goals=True, starts=B, device=dev, max_steps=4)
+    walks = rj.RandomWalks(case.table, P, L, device=dev)
+    bank = env.make_starts()
+    state, _ = env.reset(SEED, N, starts=bank)
+    state, _ = env.reset_where(state, np.ones(N, np.bool_), starts=bank)
+    other.reset()
+
+    def assert_torch(got, want, where):
+        x, y = host(got), want.cpu().numpy()
+        if y.dtype == np.int64 and x.dtype == np.uint64:
+            y = y.view(np.uint64)
+        np.testing.assert_array_equal(x.reshape(y.shape), y, err_msg=where)
+
+    for call in range(3):
+        made, want = walks(SEED, B, 2, L, atoms=2, call=call), others(prefix=2, length=L, atoms=2)
+        for name, x, y in zip(rl.Starts._fields, made, want):
+            assert_torch(x, y, f"{name} of walk {call}")
+        bank = env.make_starts(made, bank)
+        other.set_starts(want)
+        for k in range(6):
+            state, _, reward, terminated, truncated, info = env.step(SEED, state, starts=bank)
+            out = other.step()
+            where = f"of step {k} after walk {call}"
+            for name, x, y in (("reward", reward, out.reward), ("terminated", terminated, out.terminated),
+                               ("truncated", truncated, out.truncated)):
+                assert_torch(x, y, f"{name} {where}")
+            for name in ROWS:
+                assert_torch(getattr(state, name), getattr(other, name), f"{name} {where}")
+    env.check_errors()
+    other.check_errors()
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
