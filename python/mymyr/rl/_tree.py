@@ -187,8 +187,8 @@ class TreeSearchResult:
       logit of -inf, or a state that the path already has) has 0 in all three, and a start that satisfies the goal and a
       failed search have 0 everywhere.
     - ``truncated`` bool [B]: the successors of the start did not fit the rows of ``policy``, ``visits`` and ``q``, which
-      hold 0 for this search (``offsets`` stay exact). Only the results of :class:`mymyr.rl.torch.TreeSearch` have a
-      fixed number of rows (``result_rows``); here it is all False.
+      hold 0 for this search (``offsets`` stay exact). Only the results of :class:`mymyr.rl.torch.TreeSearch` and
+      :class:`mymyr.rl.jax.TreeSearch` have a fixed number of rows (``result_rows``); here it is all False.
     - ``goal_node`` int32 [B]: the node of the first goal in the search's tree (0: the start), -1 without one;
       ``simulations`` int32 [B]: the simulations done.
     - ``status`` uint8 [B], with the constants of :class:`mymyr.rl.BatchSearchResult`: SOLVED (all simulations done and a
@@ -289,7 +289,8 @@ class TreeSearch:
     max(16 * (simulations + 1), 1024)), so check ``status`` where later states are wider. ``successors`` (default max(16 *
     searches, 65536)) the most successor rows of one step, shared by the searches: what does not fit waits for the next
     step. All arrays are allocated here (:attr:`nbytes`). ``result_rows`` is the number of rows of ``policy``,
-    ``visits`` and ``q`` of the results of :class:`mymyr.rl.torch.TreeSearch`, which waits for nothing to learn it; the
+    ``visits`` and ``q`` of the results of :class:`mymyr.rl.torch.TreeSearch` and :class:`mymyr.rl.jax.TreeSearch`,
+    which wait for nothing to learn it; the
     results here have exactly ``offsets[-1]`` rows. ``pool`` (a ``rl.ThreadPool``) runs the searches of a step in
     parallel. An object is used from one thread at a time."""
 

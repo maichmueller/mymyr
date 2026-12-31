@@ -520,7 +520,8 @@ disables dead-end termination. With an observation encoder and `obs_actions=True
 encoding and the action rows of every node; `encoding.target_of_action(obs.encoding, actions)` with the actions
 `0..num_actions-1` of each row brings the scores of the action targets into the order of the slots.
 
-Two things differ from a search over the states' own action sets:
+[`mymyr.rl.jax.TreeSearch`](search.md#tree-searches-with-jax) searches the states' own action sets without mctx
+([which to use](search.md#treesearch-or-mctx)). Two things differ from it:
 
 - **Padding.** mctx sees K actions in every node. A slot past the state's successors has no prior probability to speak
   of and is never tried, but mctx's completed Q values give it the mixed value of the node and include it in the
@@ -3493,8 +3494,8 @@ for t in range(4):
 ```
 
 For a search over several steps there are [`rl.TreeSearch`](search.md#tree-searches-with-a-network) on the host,
-[`mymyr.rl.torch.TreeSearch`](search.md#tree-searches-with-torch) on the CPU and CUDA and,
-in JAX, the [mctx adapter](#the-mctx-adapter).
+[`mymyr.rl.torch.TreeSearch`](search.md#tree-searches-with-torch) and
+[`mymyr.rl.jax.TreeSearch`](search.md#tree-searches-with-jax) on the CPU and CUDA.
 
 ### Rectangular batches
 

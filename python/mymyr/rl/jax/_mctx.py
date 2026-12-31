@@ -1,5 +1,8 @@
 """The mctx adapter: batched MCTS whose actions are successor slots.
 
+:class:`mymyr.rl.jax.TreeSearch` searches the states' own action sets without mctx; the adapter is the way to mctx's
+policies.
+
 The action space is the K successor slots of a node's state (the index into its canonical successor order);
 slots at or past the state's successor count are invalid (masked at the root, a -1e9 prior inside the tree). A
 simulation is one environment step with the given action (the device fast path: no host synchronization), so the

@@ -1250,9 +1250,10 @@ improved policy to learn. It is Gumbel MuZero (Danihelka, Guez, Schrittwieser, S
 [Policy improvement by planning with Gumbel](https://openreview.net/forum?id=bERaNdoegnO), ICLR 2022) with the planning
 task itself as the model: the successors of a state, their goal tests and their labels are exact, and a function of
 yours gives a policy and a value. `rl.TreeSearch` runs on the host with NumPy arrays,
-[`mymyr.rl.torch.TreeSearch`](#tree-searches-with-torch) with torch tensors on the CPU or a CUDA device; for a search in
-JAX on a device there is the [mctx adapter](rl.md#the-mctx-adapter), and where one step of lookahead is enough, no tree is needed
-([improved policies](rl.md#improved-policies)).
+[`mymyr.rl.torch.TreeSearch`](#tree-searches-with-torch) with torch tensors and
+[`mymyr.rl.jax.TreeSearch`](#tree-searches-with-jax) with JAX arrays, both on the CPU or a CUDA device. Where one step
+of lookahead is enough, no tree is needed ([improved policies](rl.md#improved-policies)). For JAX there is also the
+[mctx adapter](rl.md#the-mctx-adapter); [how the two differ](#treesearch-or-mctx).
 
 ```python
 import numpy as np
@@ -1345,7 +1346,7 @@ assert (result.simulations == 8).all()
 | `offsets` `[B + 1]`, `policy`, `visits`, `q` `[M]` | over the successors of each start, the rows of `rl.expand` in the same order: the improved policy (probabilities), the visit counts and the completed values |
 | `goal_node` `[B]`, `paths(T)` | the first goal in the tree (-1) and the actions to it, as `rl.BatchPaths` |
 | `status` `[B]`, `simulations` `[B]`, `check()` | see below |
-| `truncated` `[B]` | the search has no rows in `policy`, `visits` and `q`: only in [the torch search](#tree-searches-with-torch), all False here |
+| `truncated` `[B]` | the search has no rows in `policy`, `visits` and `q`: only with [torch](#tree-searches-with-torch) and [JAX](#tree-searches-with-jax), all False here |
 
 | event | status |
 |---|---|
@@ -1539,3 +1540,159 @@ On a CUDA device the same loop runs with the searches captured in one graph:
 ```python skip-if-no-cuda
 train("cuda", captured=True)
 ```
+
+### Tree searches with JAX
+
+`mymyr.rl.jax.TreeSearch` takes the arguments of `rl.TreeSearch` and `device=` (JAX's default device by default), and
+from the same logits and values its searches and results are the same, byte for byte, on every device. It holds no
+searches: `init(task_ids, states, goals, seed=, env_ids=, draws=, noise=)` returns their state, a pytree, and `step`,
+`run`, `running`, `resume` and `result` take it, inside `jax.jit` too, as those of
+[`mymyr.rl.jax.BatchSearch`](#searches-of-a-batch-with-jax). `seed` is an int or a JAX key (the seed of an environment
+with that key), `draws` can be the uint32 halves of an `EnvState`, and all of them can be traced. The function sees an
+`rl.SearchBatch` of JAX arrays, returns `(logits, value)` and is called in every step, once per domain; no gradient
+passes through what it returns.
+
+`run(state, fn, max_steps=search.simulations + 1)` is a whole search as a `lax.scan`, which reads nothing from the
+device; a search that waits for room in `successors` is still `RUNNING` after it. Without `max_steps`, `run` is a
+`lax.while_loop` until no search runs.
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+from mymyr.rl import jax as rj
+
+
+def uniform(batch):
+    """A stand-in for a network: a logit per successor row and a value per state, as JAX arrays."""
+    value = 1 / (1 + (batch.states.sum(1) % 97).astype(jnp.float32))
+    return jnp.zeros(batch.actions.schema.shape[0], jnp.float32), value
+
+
+jax_search = rj.TreeSearch(table, searches=16, simulations=32, device="cpu")
+
+
+@jax.jit
+def plan(state):
+    state = jax_search.run(state, uniform, max_steps=jax_search.simulations + 1)
+    return jax_search.result(state)
+
+
+result = plan(jax_search.init(np.zeros(16, np.int32), seed=3))
+result.check()
+assert (np.asarray(result.simulations) == 32).all()
+```
+
+The result is as [that of torch](#tree-searches-with-torch), of JAX arrays: `policy`, `visits` and `q` have
+`result_rows` rows, those past `offsets[-1]` are 0, `truncated` marks the searches that did not fit, and
+`result.paths(T)` waits for nothing. On a CUDA device `step`, `result` and `paths` wait for nothing, `init` waits (it
+computes the start states on the host), and so does `result.check()`. Call a compiled function whose inputs are not on
+the search's device under `jax.default_device(search.device)`. `jax.vmap` is refused: `searches` is the batch.
+
+**In `jax.shard_map`** every device searches its own rows: make the object with `searches` equal to the rows of one
+device, and pass `env_ids`, whose default counts from 0 on every device. With the `env_ids` of the whole batch, each
+search and its rows of `policy` are those of one device that searches them all; `offsets` count the rows of one device.
+Put `jax.jit` around the `shard_map`.
+
+**Training.** The loop of [the torch search](#tree-searches-with-torch) in JAX: the environments step inside a
+`lax.scan` with the action of a search, and the states, policies and values that they collect are the targets.
+
+```python needs-jax
+import functools
+from mymyr import encoding, rl
+
+encoder = encoding.FlatRelationEncoder(table, targets=("action",))
+caps = encoder.capacity_bounds(table, 8)                     # no observation of 8 states exceeds them
+env = rj.Env(table, max_steps=20)
+search = rj.TreeSearch(table, searches=8, simulations=8, observation=encoder, obs_capacities=caps, successors=1024)
+relations = encoding.jax.encode(encoder, env.reset(0, 8)[0].states, np.zeros(8, np.int32), actions=True,
+                                capacities=caps).relation_counts.shape[1]
+keys = jax.random.split(jax.random.key(0), 6)
+params = dict(zip(("relation", "place", "update", "policy", "value"), (
+    0.1 * jax.random.normal(k, shape) for k, shape in zip(keys, ((relations, 32), (8, 32), (32, 32), (32,), (32,))))))
+
+
+def net(params, obs):
+    """Two rounds of messages between the tuples and the entities of an encoding: a score per target, a value per
+    graph."""
+    columns = encoding.tuple_columns(obs)
+    entities, live = obs.relation_args, columns.live[:, None]
+    graphs = obs.entity_offsets.shape[0] - 1
+    h = jnp.zeros((obs.entity_role.shape[0], 32))
+    for _ in range(2):
+        said = h[entities] + params["place"][columns.position] + params["relation"][columns.relation]
+        tuples = jnp.zeros((entities.shape[0] + graphs * relations, 32))
+        tuples = jax.nn.relu(tuples.at[columns.tuple].add(jnp.where(live, said, 0)) @ params["update"])
+        h = h + jnp.zeros_like(h).at[entities].add(jnp.where(live, tuples[columns.tuple], 0))
+    pooled = jnp.zeros((graphs, 32)).at[encoding.entity_graph(obs)].add(h)
+    return h[obs.target_entity] @ params["policy"], jax.nn.sigmoid(pooled @ params["value"] / 16)
+
+
+def policy_and_value(params, batch):
+    scores, value = net(params, batch.obs)
+    return batch.scores_of_targets(scores), value
+
+
+def act(params, state, key):
+    searched = search.init(state.task_ids, state.states, seed=0, env_ids=state.env_ids, draws=state.draws)
+    searched = search.run(searched, functools.partial(policy_and_value, params), max_steps=search.simulations + 1)
+    r = search.result(searched)
+    stepped = env.step(key, state, r.action)[0]
+    left_out = r.truncated | (r.status == r.FAILED) | (r.status == r.RUNNING)
+    return stepped, (state.states, state.task_ids, r.policy, r.value, left_out)
+
+
+@jax.jit
+def collect(params, state, key):
+    return jax.lax.scan(functools.partial(act, params), state, jax.random.split(key, 4))
+
+
+def loss(params, seen):
+    def one(states, ids, policy, value, left_out):
+        obs = encoding.jax.encode(encoder, states, ids, actions=True, capacities=caps)
+        scores, v = net(params, obs)
+        rows = encoding.action_rows(obs)                     # the successor of each target slot, -1 without one
+        target = jnp.where(rows >= 0, policy[jnp.maximum(rows, 0)], 0.0)
+        log_p = rl.segment_log_softmax(scores, obs.target_offsets)
+        cross_entropy = -jnp.where(target > 0, target * log_p, 0.0).sum() / 8
+        return cross_entropy + jnp.where(left_out, 0.0, jnp.square(v - value)).mean()
+
+    return jax.vmap(one)(*seen).mean()
+
+
+@jax.jit
+def update(params, seen):
+    value, gradient = jax.value_and_grad(loss)(params, seen)
+    return jax.tree_util.tree_map(lambda p, g: p - 0.1 * g, params, gradient), value
+
+
+state, _ = env.reset(0, 8)
+state, seen = collect(params, state, jax.random.key(1))
+assert not np.asarray(seen[4]).any()                         # every search ended and has its rows
+before = loss(params, seen)
+for _ in range(20):
+    params, _ = update(params, seen)
+assert loss(params, seen) < before
+```
+
+### TreeSearch or mctx
+
+In JAX a Gumbel search can also be run with mctx through [the mctx adapter](rl.md#the-mctx-adapter). Use
+`TreeSearch` for a search over the states of a planning task; use mctx for what `TreeSearch` does not offer: PUCT
+(`muzero_policy`) and the other policies of mctx, a `qtransform` or a `recurrent_fn` of your own, such as a learned
+model, or a discount that changes from step to step.
+
+| | `mymyr.rl.jax.TreeSearch` | the mctx adapter |
+|---|---|---|
+| actions of a node | the successors of its state, however many | `num_actions=K` slots: successors past K are not searched |
+| a state's policy | does not depend on a padding size | can depend on whether K exceeds the number of successors |
+| actions back to a state of the path | probability 0 (`revisits="keep"` searches them) | searched as new nodes |
+| goals and dead ends | known when the parent is expanded; goals cost no call of the function | known once the node is stepped to |
+| noise | of `seed`, `env_ids` and `draws`, the same on every device and framework | of the JAX key that the policy gets |
+| equal inputs on other devices | the same bytes | XLA's sums, `exp` and `log` can differ in the last bits |
+| frameworks | NumPy, torch and JAX | JAX |
+| costs of actions, goals per search, paths to a goal | `cost_weight`, `goals=`, `paths` | what you build |
+| out of room | `max_edges` bounds the successors of a search's nodes: `OUT_OF_STATES` | the arrays hold K slots for every node |
+
+With `revisits="keep"` and without noise, both give the same visit counts and actions at the start from the same logits
+and values, where no padding slot takes part.
+
