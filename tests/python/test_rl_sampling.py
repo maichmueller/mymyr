@@ -3,6 +3,7 @@
 import importlib.util
 import itertools
 import math
+import pathlib
 from fractions import Fraction
 
 import numpy as np
@@ -880,3 +881,117 @@ def test_jax_instance_thresholds_refusals(tasks):
             with pytest.raises(Exception, match="instance weights"):
                 environment.check_errors()
             environment.check_errors()
+
+
+# ------------------------------------------------------------------------------------------------ parts of a batch
+
+N_ROWS, BOUNDS = 48, (0, 5, 29, 48)  # the rows of one batch, and where its parts begin and end
+WIDTH = 24  # action slots per environment
+
+
+@pytest.fixture(scope="module")
+def blocks_instances():
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the loki front end")
+    directory = pathlib.Path(__file__).resolve().parents[1] / "data/pddl/blocks"
+    return rl.TaskTable.from_pddl(directory / "domain.pddl",
+                                  [directory / "probBLOCKS-8-0.pddl", directory / "smedium.pddl"])
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda:0"])
+def test_environments_of_parts_of_a_batch_act_as_one(blocks_instances, dev):
+    """Resets, sampled instances, the random policy, segment_sample with env.env_ids, hindsight goals and episode
+    statistics of environments that hold the rows of a batch in parts are those of one batch of all rows."""
+    torch = pytest.importorskip("torch")
+    rt = pytest.importorskip("mymyr.rl.torch")
+    if dev not in _devices():
+        pytest.skip("no visible CUDA device")
+    options = dict(device=dev, seed=2**40 + 9, max_steps=5, sampler=rl.InstanceSampler(2, [3, 1]))
+    spans = list(zip(BOUNDS, BOUNDS[1:]))
+    whole = rt.BatchedEnv(blocks_instances, N_ROWS, **options)
+    parts = [rt.BatchedEnv(blocks_instances, b - a, first_env=a, **options) for a, b in spans]
+    for env, (a, b) in zip([whole, *parts], [(0, N_ROWS), *spans]):
+        assert env.env_ids.dtype == torch.int64 and env.env_ids.device == env.device
+        assert env.env_ids.tolist() == list(range(a, b))
+
+    def sampled(env):
+        offsets = torch.arange(env.num_envs + 1, device=env.device) * WIDTH
+        slot = torch.arange(WIDTH, device=env.device)
+        logits = torch.where(slot < env.count[:, None], (slot % 3).float(), -torch.inf)
+        return rl.segment_sample(logits.flatten(), offsets, seed=env.seed, env_ids=env.env_ids, draws=env.draws)
+
+    stats = [rt.EpisodeStats(2, device=env.device) for env in [whole, *parts]]
+    seen = [[] for _ in [whole, *parts]]
+    for t in range(14):
+        for env, table, rows in zip([whole, *parts], stats, seen):
+            out = env.step(sampled(env) if t % 3 else None)
+            table.update(out)
+            rows.append((env.states.clone(), out.final_states.clone(), out.terminated | out.truncated))
+        for name in ("states", "task_ids", "draws", "reset_counts", "steps"):
+            joined = torch.cat([getattr(env, name) for env in parts])
+            assert torch.equal(getattr(whole, name), joined), (name, t)
+    assert stats[0].totals().episodes.sum() > 0
+    assert torch.equal(stats[0].table, sum(part.table for part in stats[1:]))
+
+    def relabels(rows, **ids):
+        states, final, done = (torch.stack(column) for column in zip(*rows))
+        return rl.her_relabel(final, done, strategy="future", k=3, subset=2, seed=11, **ids)
+
+    want = relabels(seen[0], env_ids=whole.env_ids)
+    for env, rows, (a, b) in zip(parts, seen[1:], spans):
+        for given in (dict(env_ids=env.env_ids), dict(env_ids=env.env_ids.to(torch.int32)), dict(first_env=a)):
+            got = relabels(rows, **given)
+            for x, y in zip(got, want):
+                assert torch.equal(x, y[:, a:b]), given.keys()
+
+
+@pytest.mark.parametrize("framework", ["numpy", "torch", "jax"])
+def test_the_env_ids_of_a_pool(blocks_instances, framework):
+    """pool.env_ids are the ids of the random streams, first_env + e: pools that hold the rows of a batch in parts draw
+    with them what one pool draws, also with 32-bit ids past 2**31."""
+    if framework != "numpy":
+        pytest.importorskip(framework)
+    first, spans = 2**32 - N_ROWS, list(zip(BOUNDS, BOUNDS[1:]))
+    made = [rl.CpuEnvPool(blocks_instances, b - a, seed=3, max_steps=5, framework=framework, first_env=first + a)
+            for a, b in [(0, N_ROWS), *spans]]
+    for pool, (a, b) in zip(made, [(0, N_ROWS), *spans]):
+        ids = np.asarray(pool.env_ids)
+        assert ids.dtype == (np.uint32 if framework == "jax" else np.int64)
+        np.testing.assert_array_equal(ids, np.arange(first + a, first + b, dtype=np.int64))
+    batches = [pool.reset() for pool in made]
+
+    def sampled(pool, batch, t):
+        ids = np.asarray(pool.env_ids)[np.asarray(batch.env_ids)]
+        count = np.asarray(batch.count)
+        logits = np.where(np.arange(WIDTH) < count[:, None], (np.arange(WIDTH) % 3).astype(np.float32), -np.inf)
+        offsets = np.arange(len(count) + 1) * WIDTH
+        return rl.segment_sample(logits.reshape(-1).astype(np.float32), offsets, seed=pool.seed, env_ids=ids,
+                                 draws=np.full(len(count), t))
+
+    def states(batch):
+        words = np.ascontiguousarray(np.asarray(batch.states))
+        return words.reshape(len(words), -1).view(np.uint64) if framework == "jax" else words.astype(np.uint64)
+
+    for t in range(8):
+        batches = [pool.step(actions=sampled(pool, batch, t)) for pool, batch in zip(made, batches)]
+        np.testing.assert_array_equal(states(batches[0]), np.concatenate([states(b) for b in batches[1:]]))
+
+
+def test_the_env_ids_of_a_vector_env(blocks_instances):
+    pytest.importorskip("gymnasium")
+    from mymyr.rl.gym import VectorEnv
+
+    env = VectorEnv(blocks_instances, 4, first_env=2**31, observation="bits")
+    assert env.env_ids.dtype == np.int64 and env.env_ids.tolist() == list(range(2**31, 2**31 + 4))
+    env.env_ids[0] = 0  # a copy
+    assert env.env_ids[0] == 2**31
+
+
+@pytest.mark.needs_gil
+def test_the_env_ids_of_a_planning_env(table):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchrl")
+    rt = pytest.importorskip("mymyr.rl.torch")
+
+    env = rt.PlanningEnv(table, 4, first_env=7)
+    assert torch.equal(env.env_ids, env.batched.env_ids) and env.env_ids.tolist() == [7, 8, 9, 10]

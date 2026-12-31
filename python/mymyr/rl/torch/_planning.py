@@ -161,6 +161,11 @@ class PlanningEnv(EnvBase):
         return self._env
 
     @property
+    def env_ids(self) -> torch.Tensor:
+        """``batched.env_ids``: the ids of the environments' random streams, int64 [N], ``first_env + i``."""
+        return self._env.env_ids
+
+    @property
     def graph(self) -> bool:
         """Whether steps replay a CUDA graph (``graph=True`` on a device environment whose steps can be captured)."""
         return self._graph_on

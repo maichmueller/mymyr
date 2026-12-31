@@ -978,3 +978,32 @@ def test_merge_refuses_what_are_not_the_parts_of_one_evaluation():
 def test_a_part_that_is_none_is_refused(given):
     with pytest.raises(ValueError, match=r"mymyr: evaluate: part must be \(r, R\) with 0 <= r < R"):
         rl.evaluate(walks(), None, max_steps=3, part=given)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("options", [dict(), dict(first_env=100, num_envs=2)])
+def test_the_env_ids_of_a_part(backend, options):
+    """Part r draws with the ids from first_env + r * num_envs, num_envs being that of the largest part: the random
+    policy of a part is that of NumPy's."""
+    table, count, episodes = blocks_table(), 3, 4  # 8 pairs: parts of 3, 3 and 2
+    width = options.get("num_envs", 3)
+    for r in range(count):
+        ids = options.get("first_env", 0) + r * width + np.arange(width)
+        given = dict(options, max_steps=20, episodes=episodes, part=(r, count))
+        reference = rl.evaluate(table, None, **given)
+        evaluate, _, own = backend_of(backend)
+        got = evaluate(table, None, **given, **own)
+        for name in ("outcome", "cost", "steps", "returns"):
+            np.testing.assert_array_equal(getattr(got, name), getattr(reference, name), err_msg=name)
+        if backend.startswith("jax"):
+            continue
+        seen = []
+
+        def policy(env, obs):
+            seen.append(np.asarray(env.env_ids.cpu() if hasattr(env.env_ids, "cpu") else env.env_ids))
+            return obs.count.astype(np.int64) - 1 if backend == "numpy" else obs.count.long() - 1
+
+        evaluate(table, policy, **given, **own)
+        for got in seen:
+            np.testing.assert_array_equal(got, ids)
+        assert seen

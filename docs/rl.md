@@ -3051,7 +3051,8 @@ step = blocks_pool.reset()
 for t in range(8):
     expansion = rl.expand(blocks, step.states)
     scores, offsets = schema_score[expansion.schema], np.asarray(expansion.offsets)
-    action = rl.segment_sample(scores, offsets, seed=0, env_ids=np.arange(4), draws=np.full(4, t))
+    ids = blocks_pool.env_ids[step.env_ids]  # of the batch's rows
+    action = rl.segment_sample(scores, offsets, seed=0, env_ids=ids, draws=np.full(4, t))
     step = blocks_pool.step(step.env_ids, action)
 log_p = rl.segment_log_softmax(scores, offsets)
 print(rl.segment_take(log_p, offsets, action), rl.segment_entropy(scores, offsets), rl.segment_argmax(scores, offsets))
@@ -3094,8 +3095,11 @@ pure functions for `jit`, `vmap` and `scan`.
 `segment_sample` draws with the counter-based generator of the environments (Philox-4x32-10): the random bits of row
 `g` are a function of `seed`, `env_ids[g]` and `draws[g]` alone. So a rollout does not depend on how environments are
 batched or on which device they run, and it can be replayed from any step. Pass the environments' own values:
-`BatchedEnv.seed`, `first_env + i` as the ids and `BatchedEnv.draws` as the counters (JAX: the key, `EnvState.env_ids`
-and `EnvState.draws`). Every step advances the counters, so the next draw is a new one. The draws are for a purpose of
+`BatchedEnv.seed`, `BatchedEnv.env_ids` as the ids (`first_env + i`) and `BatchedEnv.draws` as the counters (JAX: the
+key, `EnvState.env_ids` and `EnvState.draws`). `CpuEnvPool.env_ids` and the gym `VectorEnv.env_ids` are the ids of
+their environments; a batch of a pool holds its environments in the order of `batch.env_ids`, so the ids of its rows
+are `pool.env_ids[batch.env_ids]`. Rows numbered from 0 (`arange(N)`) repeat the draws of other processes that hold
+other rows of the same batch ([Several GPUs](#several-gpus)). Every step advances the counters, so the next draw is a new one. The draws are for a purpose of
 their own: they share no bits with the random policy, relabels or resets of environments with the same seed. Two draws
 at equal counters are equal; a policy that samples twice per step needs a second seed.
 
@@ -3120,7 +3124,7 @@ import torch
 
 from mymyr.rl.torch import BatchedEnv
 
-envs, ids = 16, torch.arange(16)
+envs = 16
 actor_env = BatchedEnv(blocks, envs, seed=0, max_steps=6)
 goal = torch.as_tensor(np.array(rl.goal_masks(blocks)[0]).view(np.int64))
 schema_logit, value_head = torch.nn.Embedding(len(schema_score), 1), torch.nn.Linear(1, 1)
@@ -3135,7 +3139,8 @@ for _ in range(8):
     states = actor_env.states.clone()
     rows = rl.expand(blocks, states)
     logits = schema_logit(rows.schema.long()).squeeze(-1)
-    action = rl.segment_sample(logits, rows.offsets, seed=actor_env.seed, env_ids=ids, draws=actor_env.draws)
+    action = rl.segment_sample(logits, rows.offsets, seed=actor_env.seed, env_ids=actor_env.env_ids,
+                               draws=actor_env.draws)
     taken = rl.segment_take(rl.segment_log_softmax(logits, rows.offsets), rows.offsets, action)
     step = actor_env.step(action)
     record.append((step.reward, state_value(states), step.terminated, step.truncated, state_value(step.final_states),
@@ -3165,7 +3170,7 @@ target_env = BatchedEnv(blocks, 8, seed=0, observation=target_encoder, obs_actio
 arrays = target_env.observation().encoding.as_dict("torch")
 target_offsets, target_entity = arrays["target_offsets"], arrays["target_entity"]
 target_scores = torch.zeros(len(target_entity))                                               # one score per target
-slot = rl.segment_sample(target_scores, target_offsets, seed=target_env.seed, env_ids=torch.arange(8),
+slot = rl.segment_sample(target_scores, target_offsets, seed=target_env.seed, env_ids=target_env.env_ids,
                          draws=target_env.draws)
 entity_action = arrays["entity_ref"][target_entity]                                          # of each target
 step = target_env.step(rl.segment_take(entity_action, target_offsets, slot, fill=-1).long())
