@@ -18,7 +18,8 @@
 // with -ffp-contract=off and CUDA with --fmad=false), and exp and log are the polynomials below. Every sum over the
 // edges of a node is a sum of integers (fixed point), and everything else over them is a minimum, a maximum or an
 // argmax that takes the first of equal entries, so no result depends on the order in which the edges are read: any
-// number of threads may share a node's edges. The sum of the returns of a node is a float sum in the order of the
+// number of threads may share a node's edges, which is what the lanes of select() and insert() do (OneLane on the host,
+// a warp on a device). The sum of the returns of a node is a float sum in the order of the
 // simulations, which one search runs one after the other.
 
 #include "mymyr/core/types.hpp"
@@ -131,6 +132,79 @@ inline constexpr f64 k_inverse_ln2 = 1.44269504088896338700e+00;
         visits += static_cast<u32>(extra);
     }
 }
+
+// ------------------------------------------------------------------------------------------------ lanes
+
+/// The threads that share the edges of one node: lane l reads the edges l, l + width, l + 2 width, ..., reduce() joins
+/// what the lanes hold (the same on every lane afterwards), and sync() waits for all of them. This is one thread.
+struct OneLane
+{
+    [[nodiscard]] MYMYR_HD static constexpr u32 lane() { return 0; }
+    [[nodiscard]] MYMYR_HD static constexpr u32 width() { return 1; }
+    template<class T>
+    [[nodiscard]] MYMYR_HD static T reduce(const T& x)
+    {
+        return x;
+    }
+    MYMYR_HD static void sync() {}
+};
+
+// What a lane holds of the sums, extrema and argmaxes over edges; join() does not depend on the order of its sides.
+
+struct EdgeExtrema
+{
+    f64 least = __builtin_bit_cast(f64, u64{0x7FF0000000000000ull});  // of q over the visited edges
+    f64 most = __builtin_bit_cast(f64, u64{0xFFF0000000000000ull});
+    f64 prior = __builtin_bit_cast(f64, u64{0xFFF0000000000000ull});  // the largest logit of a visited edge
+    f64 top_logit = __builtin_bit_cast(f64, u64{0xFFF0000000000000ull});
+    u32 visits = 0, max_visits = 0, selectable = 0, unvisited = 0;
+
+    [[nodiscard]] MYMYR_HD EdgeExtrema join(const EdgeExtrema& o) const
+    {
+        return {o.least < least ? o.least : least,
+                o.most > most ? o.most : most,
+                o.prior > prior ? o.prior : prior,
+                o.top_logit > top_logit ? o.top_logit : top_logit,
+                visits + o.visits,
+                o.max_visits > max_visits ? o.max_visits : max_visits,
+                selectable + o.selectable,
+                unvisited | o.unvisited};
+    }
+};
+
+struct PriorSums
+{
+    u64 weight = 0, high = 0, low = 0;
+    [[nodiscard]] MYMYR_HD PriorSums join(const PriorSums& o) const
+    {
+        return {weight + o.weight, high + o.high, low + o.low};
+    }
+};
+
+struct Largest
+{
+    f64 value;
+    [[nodiscard]] MYMYR_HD Largest join(const Largest& o) const { return {o.value > value ? o.value : value}; }
+};
+
+struct Sum
+{
+    u64 value;
+    [[nodiscard]] MYMYR_HD Sum join(const Sum& o) const { return {value + o.value}; }
+};
+
+/// The best edge: the matching ones before the others, then the larger score, then the first.
+struct Best
+{
+    f64 score;
+    u32 edge, matched;
+    [[nodiscard]] MYMYR_HD Best join(const Best& o) const
+    {
+        const bool other = o.matched > matched ||
+                           (o.matched == matched && (o.score > score || (o.score == score && o.edge < edge)));
+        return other ? o : *this;
+    }
+};
 
 // ------------------------------------------------------------------------------------------------ the options
 
@@ -250,35 +324,42 @@ struct Tree
         return det_exp(logit(e) + sigma(e, s) - s.top) / (static_cast<f64>(s.terms) / k_term_one);
     }
 
-    [[nodiscard]] MYMYR_HD Stats stats(u32 node) const
+    template<class Lanes = OneLane>
+    [[nodiscard]] MYMYR_HD Stats stats(u32 node, const Lanes& lanes = {}) const
     {
         const usize n = node_at(node);
         const u32 first = static_cast<u32>(a.first_edge[n]), last = first + static_cast<u32>(a.num_edges[n]);
-        Stats s;
-        f64 least = infinity(), most = -infinity(), prior = -infinity();
-        s.top_logit = -infinity();
-        bool unvisited = false;
-        for (u32 e = first; e < last; ++e)
+        const u32 begin = first + lanes.lane(), step = lanes.width();
+        EdgeExtrema x;
+        for (u32 e = begin; e < last; e += step)
         {
             if (!selectable(e))
                 continue;
-            ++s.selectable;
-            if (logit(e) > s.top_logit)
-                s.top_logit = logit(e);
+            ++x.selectable;
+            if (logit(e) > x.top_logit)
+                x.top_logit = logit(e);
             const u32 count = visits(e);
             if (!count)
             {
-                unvisited = true;
+                x.unvisited = 1;
                 continue;
             }
-            s.visits += count;
-            if (count > s.most)
-                s.most = count;
+            x.visits += count;
+            if (count > x.max_visits)
+                x.max_visits = count;
             const f64 value = q(e);
-            least = value < least ? value : least;
-            most = value > most ? value : most;
-            prior = logit(e) > prior ? logit(e) : prior;
+            x.least = value < x.least ? value : x.least;
+            x.most = value > x.most ? value : x.most;
+            x.prior = logit(e) > x.prior ? logit(e) : x.prior;
         }
+        x = lanes.reduce(x);
+        Stats s;
+        s.top_logit = x.top_logit;
+        s.visits = x.visits;
+        s.most = x.max_visits;
+        s.selectable = x.selectable;
+        const f64 least = x.least, most = x.most, prior = x.prior;
+        const bool unvisited = x.unvisited != 0;
         const f64 raw = static_cast<f64>(a.raw_value[n]);
         s.mixed = raw;
         if (s.visits)
@@ -286,20 +367,21 @@ struct Tree
             // the mean q of the visited edges weighted by their priors, as a distance from the smallest; a product of a
             // prior and a share is below 2^64, and its halves are summed apart
             const f64 range = most - least;
-            u64 weight = 0, high = 0, low = 0;
-            for (u32 e = first; e < last; ++e)
+            PriorSums sums;
+            for (u32 e = begin; e < last; e += step)
             {
                 if (!selectable(e) || !visits(e))
                     continue;
                 const u64 w = static_cast<u64>(det_exp(logit(e) - prior) * k_prior_one);
                 const u64 share = range > 0 ? static_cast<u64>((q(e) - least) / range * k_share_one) : 0;
                 const u64 product = w * share;
-                weight += w;
-                high += product >> 32;
-                low += product & 0xFFFFFFFFull;
+                sums.weight += w;
+                sums.high += product >> 32;
+                sums.low += product & 0xFFFFFFFFull;
             }
-            const f64 sum = static_cast<f64>(high) * 0x1p32 + static_cast<f64>(low);
-            const f64 mean = least + sum / static_cast<f64>(weight) / k_share_one * range;
+            sums = lanes.reduce(sums);
+            const f64 sum = static_cast<f64>(sums.high) * 0x1p32 + static_cast<f64>(sums.low);
+            const f64 mean = least + sum / static_cast<f64>(sums.weight) / k_share_one * range;
             const f64 total = static_cast<f64>(s.visits);
             s.mixed = (raw + total * mean) / (1.0 + total);
         }
@@ -317,65 +399,60 @@ struct Tree
         const f64 share = __builtin_bit_cast(f64, u64{1023 - word(control::k_flat)} << 52);  // 2^-exponent
         s.flat = !(s.span > share * (lower > upper ? lower : upper));
         s.scale = (p.visit_offset + static_cast<f64>(s.most)) * p.value_scale;
-        s.top = -infinity();
-        for (u32 e = first; e < last; ++e)
+        Largest top{-infinity()};
+        for (u32 e = begin; e < last; e += step)
         {
             if (!selectable(e))
                 continue;
-            const f64 x = logit(e) + sigma(e, s);
-            s.top = x > s.top ? x : s.top;
+            const f64 y = logit(e) + sigma(e, s);
+            top.value = y > top.value ? y : top.value;
         }
-        for (u32 e = first; e < last; ++e)
+        s.top = lanes.reduce(top).value;
+        Sum terms{0};
+        for (u32 e = begin; e < last; e += step)
             if (selectable(e))
-                s.terms += static_cast<u64>(det_exp(logit(e) + sigma(e, s) - s.top) * k_term_one);
+                terms.value += static_cast<u64>(det_exp(logit(e) + sigma(e, s) - s.top) * k_term_one);
+        s.terms = lanes.reduce(terms).value;
         return s;
     }
 
     /// The root's rule: the edge with the largest g + logit + sigma(completed q) among those with `count` visits
     /// (any with another number of visits if there is none).
-    [[nodiscard]] MYMYR_HD u32 best_root_edge(const Stats& s, u32 count) const
+    template<class Lanes = OneLane>
+    [[nodiscard]] MYMYR_HD u32 best_root_edge(const Stats& s, u32 count, const Lanes& lanes = {}) const
     {
         const u32 first = static_cast<u32>(a.first_edge[node_at(0)]);
         const u32 last = first + static_cast<u32>(a.num_edges[node_at(0)]);
-        u32 best = first;
-        f64 score = -infinity();
-        bool matched = false;
-        for (u32 e = first; e < last; ++e)
+        Best best{-infinity(), first, 0};
+        for (u32 e = first + lanes.lane(); e < last; e += lanes.width())
         {
             if (!selectable(e))
                 continue;
-            const bool match = visits(e) == count;
+            const u32 match = visits(e) == count;
             const f64 x = a.edge_gumbel[edge_at(e)] + (logit(e) - s.top_logit) + sigma(e, s);
-            if (match > matched || (match == matched && x > score))
-            {
-                best = e;
-                score = x;
-                matched = match;
-            }
+            if (match > best.matched || (match == best.matched && x > best.score))
+                best = {x, e, match};
         }
-        return best;
+        return lanes.reduce(best).edge;
     }
 
     /// The choice below the root (equation 14): the largest improved policy minus the share of the visits.
-    [[nodiscard]] MYMYR_HD u32 best_interior_edge(u32 node, const Stats& s) const
+    template<class Lanes = OneLane>
+    [[nodiscard]] MYMYR_HD u32 best_interior_edge(u32 node, const Stats& s, const Lanes& lanes = {}) const
     {
         const usize n = node_at(node);
         const u32 first = static_cast<u32>(a.first_edge[n]), last = first + static_cast<u32>(a.num_edges[n]);
-        u32 best = first;
-        f64 score = -infinity();
+        Best best{-infinity(), first, 0};
         const f64 total = 1.0 + static_cast<f64>(s.visits);
-        for (u32 e = first; e < last; ++e)
+        for (u32 e = first + lanes.lane(); e < last; e += lanes.width())
         {
             if (!selectable(e))
                 continue;
             const f64 x = improved(e, s) - static_cast<f64>(visits(e)) / total;
-            if (x > score)
-            {
-                best = e;
-                score = x;
-            }
+            if (x > best.score)
+                best = {x, e, 0};
         }
-        return best;
+        return lanes.reduce(best).edge;
     }
 
     // ---------------------------------------------------------------------------------------- the steps
@@ -427,20 +504,27 @@ struct Tree
     /// to an edge without a node, which then waits (leaf()), or ends at a leaf of the tree, whose value is backed up: a
     /// goal (a goal successor becomes its node here, without the function), a dead end, a node whose actions all have
     /// probability 0 or one of depth max_depth.
-    MYMYR_HD void select() const
+    template<class Lanes = OneLane>
+    MYMYR_HD void select(const Lanes& lanes = {}) const
     {
         u32 node = 0;
         for (;;)
         {
-            const Stats s = stats(node);
+            const Stats s = stats(node, lanes);
             const u32 edge =
-                node == 0 ? best_root_edge(s, considered_visits(p.considered < s.selectable ? p.considered : s.selectable,
-                                                                p.simulations, word(control::k_simulations)))
-                          : best_interior_edge(node, s);
+                node == 0 ? best_root_edge(s,
+                                           considered_visits(p.considered < s.selectable ? p.considered : s.selectable,
+                                                             p.simulations, word(control::k_simulations)),
+                                           lanes)
+                          : best_interior_edge(node, s, lanes);
             const i32 child = a.edge_child[edge_at(edge)];
             if (child < 0)
             {
-                if (!(a.edge_flags[edge_at(edge)] & k_edge_goal))
+                const bool to_goal = a.edge_flags[edge_at(edge)] & k_edge_goal;
+                lanes.sync();  // the walk has read what it needs: one lane writes its end
+                if (lanes.lane() != 0)
+                    return;
+                if (!to_goal)
                 {
                     word(control::k_leaf_node) = node;
                     set_leaf(static_cast<i32>(edge));
@@ -456,12 +540,13 @@ struct Tree
             node = static_cast<u32>(child);
             const usize n = node_at(node);
             const u8 flags = a.flags[n];
-            if (flags & (k_terminal | k_dead))
-                backup(node, 0.0);
-            else if ((flags & k_stuck) || static_cast<u32>(a.depth[n]) >= p.max_depth)
-                backup(node, static_cast<f64>(a.raw_value[n]));
-            else
+            const bool over = flags & (k_terminal | k_dead);
+            if (!over && !(flags & k_stuck) && static_cast<u32>(a.depth[n]) < p.max_depth)
                 continue;
+            lanes.sync();
+            if (lanes.lane() != 0)
+                return;
+            backup(node, over ? 0.0 : static_cast<f64>(a.raw_value[n]));
             return simulated();
         }
     }
@@ -497,41 +582,67 @@ struct Tree
     /// satisfies the search's goal, and cost(r), the cost of the action of row r (asked for only with a cost weight).
     /// The root: seed, env and draw give its noise (none without `noise`). A node of depth max_depth is never searched
     /// below and keeps no edges.
-    template<class Rows>
-    MYMYR_HD void insert(u32 first, u32 count, const f32* logits, f32 value, const Rows& rows) const
+    template<class Rows, class Lanes = OneLane>
+    MYMYR_HD void insert(u32 first, u32 count, const f32* logits, f32 value, const Rows& rows,
+                         const Lanes& lanes = {}) const
     {
         const i32 waiting = leaf();
         const bool root = waiting == k_root_leaf;
+        const u32 lane = lanes.lane(), width = lanes.width();
         if (root && (a.flags[node_at(0)] & k_root_goal))
-            return end_goal_start(count);
+        {
+            lanes.sync();
+            if (lane == 0)
+                end_goal_start(count);
+            return;
+        }
         const bool cut = !root && static_cast<u32>(a.depth[node_at(word(control::k_leaf_node))]) + 1 >= p.max_depth;
         const u32 stored = cut ? 0 : count;
         const u32 used = word(control::k_edges);
         if (stored > p.max_edges - used)
         {
+            lanes.sync();
+            if (lane != 0)
+                return;
             if (root)
                 return fail(batch_search::Failure::Edges);
             return finish(search::SearchStatus::OutOfStates);
         }
         const f32 top = static_cast<f32>(infinity());
-        for (u32 r = first; r < first + count; ++r)
-            if (!(logits[r] < top))  // NaN or +inf
-                return fail(batch_search::Failure::Value);
-        if (count && !(value - value == 0))
-            return fail(batch_search::Failure::Value);
+        Sum bad{0};
+        for (u32 i = lane; i < count; i += width)
+            bad.value += !(logits[first + i] < top);  // NaN or +inf
+        const bool refused = lanes.reduce(bad).value || (count && !(value - value == 0));
         // masked revisits rest on no loop paying, which a negative action cost can break
-        if (p.mask_revisits && p.cost_weight != 0)
-            for (u32 r = first; r < first + stored; ++r)
-                if (logits[r] != -top && p.step_reward - p.cost_weight * rows.cost(r) > 0)
-                    return fail(batch_search::Failure::NegativeCost);
-        set_leaf(k_no_leaf);
-        const u32 node = root ? 0 : add_node(word(control::k_leaf_node), static_cast<u32>(waiting));
+        Sum paying{0};
+        if (!refused && p.mask_revisits && p.cost_weight != 0)
+            for (u32 i = lane; i < stored; i += width)
+                paying.value += logits[first + i] != -top &&
+                                p.step_reward - p.cost_weight * rows.cost(first + i) > 0;
+        const bool pays = lanes.reduce(paying).value != 0;
+        if (refused || pays)
+        {
+            lanes.sync();
+            if (lane == 0)
+                fail(refused ? batch_search::Failure::Value : batch_search::Failure::NegativeCost);
+            return;
+        }
+        const u32 parent = root ? 0 : word(control::k_leaf_node);
+        const u32 node = root ? 0 : word(batch_search::k_nodes);
         const usize n = node_at(node);
-        a.first_edge[n] = static_cast<i32>(used);
-        a.num_edges[n] = static_cast<i32>(stored);
-        word(control::k_edges) = used + stored;
-        u32 open = 0;
-        for (u32 i = 0; i < stored; ++i)
+        lanes.sync();
+        if (lane == 0)
+        {
+            set_leaf(k_no_leaf);
+            if (!root)
+                static_cast<void>(add_node(parent, static_cast<u32>(waiting)));
+            a.first_edge[n] = static_cast<i32>(used);
+            a.num_edges[n] = static_cast<i32>(stored);
+            word(control::k_edges) = used + stored;
+        }
+        lanes.sync();  // on_path reads the new node
+        Sum open_edges{0};
+        for (u32 i = lane; i < stored; i += width)
         {
             const u32 r = first + i, edge = used + i;
             const usize e = edge_at(edge);
@@ -552,8 +663,12 @@ struct Tree
             a.edge_flags[e] = static_cast<u8>((goal ? k_edge_goal : 0) | (masked ? k_edge_masked : 0));
             if (root)
                 a.edge_gumbel[e] = a.noise[b] ? gumbel(a.seeds[b], a.env_ids[b], a.draws[b], i) : 0.0;
-            open += !masked;
+            open_edges.value += !masked;
         }
+        const u64 open = lanes.reduce(open_edges).value;
+        lanes.sync();
+        if (lane != 0)
+            return;
         const bool dead = count == 0;
         a.raw_value[n] = dead ? 0.0f : value;
         if (dead)

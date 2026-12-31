@@ -12,7 +12,7 @@ from conftest import no_host_waits
 from test_rl_batch_search import past_int32
 from test_rl_batch_search_torch import deep_condition, assert_scratch, assert_searches, device_of, mixed, on_host, snapshot
 from test_rl_table import gpu_device
-from test_rl_tree_search import ROADS, TASKS, TOLLS, TOWNS, from_strings, graph, load
+from test_rl_tree_search import ROADS, TASKS, TOLLS, TOWNS, from_strings, graph, gripper, load
 import numeric_levels_task
 
 torch = pytest.importorskip("torch")
@@ -478,3 +478,18 @@ def test_searches_go_between_inference_mode_and_outside_it(device):
     for name in FIELDS + ROW_FIELDS:
         for got in (inside, after, made.result()):
             assert torch.equal(getattr(want, name), getattr(got, name)), name
+
+
+def level(batch):
+    """The same logit for every action and the same value for every state: every choice is between equal entries."""
+    return (torch.zeros(len(batch.actions.schema), device=batch.states.device),
+            torch.full((len(batch.states),), 0.5, device=batch.states.device))
+
+
+@pytest.mark.parametrize("fn", [hashed, level])
+@pytest.mark.parametrize("noise", [True, False])
+def test_states_with_hundreds_of_successors_as_in_the_numpy_search(fn, noise):
+    # (more successors than a warp has lanes, which share them on a device)
+    table = rl.TaskTable([gripper(70)])
+    lockstep(table, gpu_device(), dict(searches=5, simulations=24, considered=8), fn=fn,
+             start={"seed": 11, "noise": noise})

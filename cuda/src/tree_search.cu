@@ -1,6 +1,6 @@
 // The device kernels of the tree searches of a batch (include/mymyr/cuda/tree_search_kernels.hpp): the parts of
-// HostBatchSearch that are a tree search's, with the steps of rl/tree_search.hpp on one thread per search. Compiled by
-// nvcc as C++23 without fused multiply-add.
+// HostBatchSearch that are a tree search's, with the steps of rl/tree_search.hpp on a warp per search, whose lanes share
+// the edges of a node. Compiled by nvcc as C++23 without fused multiply-add.
 
 #include "mymyr/cuda/tree_search_kernels.hpp"
 #include "mymyr/rl/tree_search.hpp"
@@ -27,6 +27,57 @@ unsigned grid_for(u64 n)
     for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < static_cast<u64>(n); i += u64{gridDim.x} * blockDim.x)
 
 __device__ __forceinline__ bool halted(const Args& x) { return x.a.batch_control[bs::k_halted] != 0; }
+
+constexpr u32 k_warps = k_block / 32;
+
+/// The 32 threads of a warp as the lanes of rl::tree_search (ts::OneLane).
+struct Warp
+{
+    [[nodiscard]] __host__ __device__ static u32 lane()
+    {
+#ifdef __CUDA_ARCH__
+        return threadIdx.x % 32;
+#else
+        return 0;
+#endif
+    }
+    [[nodiscard]] __host__ __device__ static constexpr u32 width() { return 32; }
+    template<class T>
+    [[nodiscard]] __host__ __device__ static T reduce(T x)
+    {
+#ifdef __CUDA_ARCH__
+        static_assert(sizeof(T) % sizeof(u32) == 0);
+        for (u32 other = 16; other != 0; other /= 2)
+        {
+            u32 words[sizeof(T) / sizeof(u32)];
+            __builtin_memcpy(words, &x, sizeof(T));
+            for (u32& w : words)
+                w = __shfl_xor_sync(0xFFFFFFFFu, w, other);
+            T y = x;
+            __builtin_memcpy(&y, words, sizeof(T));
+            x = x.join(y);
+        }
+#endif
+        return x;
+    }
+    __host__ __device__ static void sync()
+    {
+#ifdef __CUDA_ARCH__
+        __syncwarp();
+#endif
+    }
+};
+
+/// The searches of this warp.
+#define MYMYR_FOR_SEARCHES(b, n)                                                                   \
+    for (u64 b = u64{blockIdx.x} * (blockDim.x / 32) + threadIdx.x / 32; b < static_cast<u64>(n); \
+         b += u64{gridDim.x} * (blockDim.x / 32))
+
+unsigned warp_grid_for(u64 searches)
+{
+    const u64 g = (searches + k_warps - 1) / k_warps;
+    return static_cast<unsigned>(g == 0 ? 1 : (g < 32768 ? g : 32768));
+}
 
 /// HostBatchSearch::Impl::init_tree, one block per search.
 __global__ void k_tree_init(Args x, Starts from, u32 max_edges)
@@ -105,11 +156,13 @@ __global__ void k_tree_select(Args x, ts::Params p)
 {
     if (halted(x))
         return;
-    MYMYR_FOR_ITEMS(b, x.a.searches)
+    MYMYR_FOR_SEARCHES(b, x.a.searches)
     {
         const ts::Tree t{p, x.a, static_cast<u32>(b)};
-        if (t.running() && t.leaf() == ts::k_no_leaf)
-            t.select();
+        const bool walks = t.running() && t.leaf() == ts::k_no_leaf;
+        __syncwarp();  // lane 0 writes these words at the end of the walk
+        if (walks)
+            t.select(Warp{});
     }
 }
 
@@ -263,18 +316,27 @@ __global__ void k_tree_insert(Args x, ts::Params p, const f32* logits, const f32
 {
     if (halted(x))
         return;
-    MYMYR_FOR_ITEMS(b, x.a.searches)
+    MYMYR_FOR_SEARCHES(b, x.a.searches)
     {
         const ts::Tree t{p, x.a, static_cast<u32>(b)};
         const u32 take = t.word(bs::k_batch_take), at = t.word(bs::k_batch_begin);
-        t.word(bs::k_batch_take) = 0;
-        if (!take || !t.running())
+        const bool taken = take && t.running();
+        __syncwarp();
+        if (Warp::lane() == 0)
+        {
+            t.word(bs::k_batch_take) = 0;
+            if (taken)
+            {
+                u32& flat = t.word(ts::control::k_flat);
+                flat = flat < flat_exponent ? flat : flat_exponent;
+            }
+        }
+        __syncwarp();
+        if (!taken)
             continue;
-        u32& flat = t.word(ts::control::k_flat);
-        flat = flat < flat_exponent ? flat : flat_exponent;
         const u32 first = offset_of(x.a.offsets, at);
         const u32 count = offset_of(x.a.offsets, u64{at} + 1) - first;
-        t.insert(first, count, logits, values[at], Rows{x, static_cast<u32>(b)});
+        t.insert(first, count, logits, values[at], Rows{x, static_cast<u32>(b)}, Warp{});
     }
 }
 
@@ -301,6 +363,7 @@ __global__ void k_tree_result(Args x, ts::Params p, TreeOutputs out)
     }
 }
 
+#undef MYMYR_FOR_SEARCHES
 #undef MYMYR_FOR_ITEMS
 }  // namespace
 
@@ -321,7 +384,7 @@ cudaError_t launch_tree_init(const Args& x, const Starts& from, u32 max_edges, c
 
 cudaError_t launch_tree_select(const Args& x, const rl::tree_search::Params& p, cudaStream_t s)
 {
-    MYMYR_LAUNCH(k_tree_select<<<grid_for(x.a.searches), k_block, 0, s>>>(x, p));
+    MYMYR_LAUNCH(k_tree_select<<<warp_grid_for(x.a.searches), k_block, 0, s>>>(x, p));
     return cudaSuccess;
 }
 
@@ -354,7 +417,7 @@ cudaError_t launch_tree_accept(const Args& x, const rl::tree_search::Params& p, 
 cudaError_t launch_tree_insert(const Args& x, const rl::tree_search::Params& p, const f32* logits, const f32* values,
                                u32 flat_exponent, cudaStream_t s)
 {
-    MYMYR_LAUNCH(k_tree_insert<<<grid_for(x.a.searches), k_block, 0, s>>>(x, p, logits, values, flat_exponent));
+    MYMYR_LAUNCH(k_tree_insert<<<warp_grid_for(x.a.searches), k_block, 0, s>>>(x, p, logits, values, flat_exponent));
     return cudaSuccess;
 }
 
