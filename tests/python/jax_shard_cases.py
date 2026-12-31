@@ -6,6 +6,7 @@ one device, JAX's default one (a GPU, where the environment shows one).
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python tests/python/jax_shard_cases.py CASE...
 """
 
+import importlib.util
 import os
 import pathlib
 import sys
@@ -247,6 +248,146 @@ def env_labels():
         return state, out.reward, out.extras
 
     same(run, (state,), what="rollout with labels")
+
+
+@case
+def handed_on():
+    """Calls that hand arrays of their arguments on, empty ones too: their results may leave a shard_map as they are."""
+    table = table_of_blocks()
+    env = rj.Env(table, max_steps=5)
+    state, _ = env.reset(0, N)
+    obs = env.observation(state)
+    assert not obs.goal_pos.size, "the case needs empty columns"
+
+    def columns(s):
+        saved = env.state_dict(s)
+        del saved["layout"]
+        return saved
+
+    same(columns, (state,), what="state_dict")
+
+    # each shard's K * rows observations are in step order
+    steps, rows = 3, N // SHARDS
+    out = env.rollout(0, state, steps)[1]
+    m = mesh()
+    specs = by_rows(out, N)
+    placed = jax.tree_util.tree_map(lambda x, p: jax.device_put(x, NamedSharding(m, p)), out, specs)
+    got = jax.jit(jax.shard_map(lambda o: o.observed(), mesh=m, in_specs=(specs,), out_specs=P("rows")))(placed)
+    got = jax.tree_util.tree_map(
+        lambda x: np.asarray(x).reshape(SHARDS, steps, rows, *x.shape[1:]).swapaxes(0, 1).reshape(x.shape), got)
+    assert_equal(got, jax.tree_util.tree_map(np.asarray, out.observed()), "observed")
+
+    stepped = env.step(0, state)[1:]
+
+    def item(o, rest):
+        return rj.transition_item(o, None, (None, *rest), goal_pos=o.goal_pos, goal_neg=o.goal_neg)
+
+    same(item, (obs, stepped), what="transition_item")
+
+    if importlib.util.find_spec("mctx") is None:
+        return
+    tree_env = rj.Env(table, autoreset=False)
+    start, _ = tree_env.reset(0, N)
+    value = rj.goal_count_value(table)
+
+    def root(s):
+        out, invalid = rj.mctx_root(tree_env, s, value, num_actions=8)
+        return out.embedding, out.prior_logits, out.value, invalid
+
+    same(root, (start,), what="mctx_root")
+    recurrent = rj.mctx_recurrent_fn(tree_env, value, num_actions=8)
+
+    def simulate(s):
+        out, reached = recurrent(None, None, jnp.zeros(s.task_ids.shape[0], jnp.int32), s)
+        return reached, out.reward, out.discount
+
+    same(simulate, (start,), what="mctx recurrent_fn")
+
+
+@case
+def without_jit():
+    """In a shard_map without jax.jit around it, and under jax.disable_jit, a call that XLA cannot compile there
+    raises."""
+    table = table_of_blocks()
+    env = rj.Env(table, max_steps=5)
+    state, _ = env.reset(0, N)
+    obs = env.observation(state)
+    search = rj.BatchSearch(table, "gbfs", searches=8 // SHARDS, max_states=100)
+    look = rj.IwLookahead(table, searches=N // SHARDS, max_nodes=40)
+    walker = rj.RandomWalks(table, max_prefix=4, max_length=4)
+    ids = jnp.arange(8, dtype=jnp.int32) % 2
+    calls = (
+        ("Env.step", lambda s: env.step(1, s)[0], state),
+        ("Env.refresh", lambda s: env.refresh(s), state),
+        ("Env.rollout", lambda s: env.rollout(0, s, 3)[0], state),
+        ("Env.load_state_dict", lambda s: env.load_state_dict(env.state_dict(s)), state),
+        ("BatchSearch.init", lambda i: search.result(search.run(search.init(i), value, max_steps=3)).status, ids),
+        ("IwLookahead", lambda o: look(o.states, o.task_ids).count, obs),
+        ("RandomWalks", lambda i: walker(3, i, prefix=3, length=2).states, ids),
+        ("mymyr_expand_flat", lambda o: rj.expand_flat(table, o.states, o.task_ids, capacity=64).succ, obs),
+    )
+    m = mesh()
+
+    def refused(name, run, x):
+        try:
+            run(spread(x, m))
+        except ValueError as error:
+            assert str(error).startswith(f"mymyr: {name}: put jax.jit around the jax.shard_map"), error
+        else:
+            raise AssertionError(f"{name} ran")
+
+    for name, function, x in calls:
+        wrapped = jax.shard_map(function, mesh=m, in_specs=P("rows"), out_specs=P("rows"))
+        refused(name, wrapped, x)
+        with jax.disable_jit():
+            refused(name, jax.jit(wrapped), x)
+
+    # XLA's older partitioner compiles those operations: nothing is refused there
+    jax.config.update("jax_use_shardy_partitioner", False)
+    try:
+        for name, function, x in calls[:3]:
+            want = jax.jit(function)(x)
+            got = jax.shard_map(function, mesh=m, in_specs=P("rows"), out_specs=by_rows(want, N))(spread(x, m))
+            assert_equal(got, want, name)
+    finally:
+        jax.config.update("jax_use_shardy_partitioner", True)
+
+    # the functions of rows are jitted themselves
+    wrapped = jax.shard_map(lambda o: rl.is_goal(table, o.states, o.task_ids), mesh=m, in_specs=P("rows"),
+                            out_specs=P("rows"))
+    assert_equal(wrapped(spread(obs, m)), rl.is_goal(table, obs.states, obs.task_ids), "is_goal")
+
+
+@case
+def own_policy():
+    """A state that is equal on all devices under a policy, or a value, that is not: marked as docs/rl.md says."""
+    table = table_of_blocks()
+    env = rj.Env(table, max_steps=5)
+    rows = N // SHARDS
+    state, _ = env.reset(0, rows)
+    search = rj.BatchSearch(table, "beam", width=4, searches=8, max_states=300)
+    searches = search.init(jnp.arange(8, dtype=jnp.int32) % 2)
+
+    def marked(tree):
+        return jax.tree_util.tree_map(lambda x: jax.lax.pcast(x, "rows", to="varying"), tree)
+
+    def rolled(s, shift):
+        return env.rollout(0, s, 4, lambda obs, key: (obs.count * 0 + shift) % 3)[0]
+
+    def searched(s, shift):
+        def valued(batch):
+            return value(batch) * (1 - 2 * (shift % 2))
+
+        return search.result(search.run(s, valued, max_steps=6)).expanded
+
+    m = mesh()
+    for function, x in ((rolled, state), (searched, searches)):
+        got = jax.jit(jax.shard_map(lambda s: function(marked(s), jax.lax.axis_index("rows")), mesh=m, in_specs=P(),
+                                    out_specs=P("rows")))(spread(x, m, P()))
+        for k in range(SHARDS):
+            want = function(x, k)
+            size = jax.tree_util.tree_leaves(want)[0].shape[0]
+            assert_equal(shard_of(got, k, size), shard_of(want, 0, size), function.__name__)
 
 
 # ------------------------------------------------------------------------------------------------ starts and walks
@@ -692,19 +833,36 @@ def one_process_training():
 
 
 def gpu_compile():
-    """Compiles, without running, the loop for two GPUs that XLA only pretends to have."""
+    """Compiles, without running, loops for two GPUs that XLA only pretends to have: rollouts without and with an
+    encoder, and searches."""
     jax.config.update("jax_mock_gpu_topology", "1x2x1")
     assert len(jax.devices()) == 2, jax.devices()
     table = table_of_blocks()
-    env = rj.Env(table, device="cuda", max_steps=5)
     mesh = jax.make_mesh((2,), ("rows",))
     rows = NamedSharding(mesh, P("rows"))
-    shapes = jax.tree_util.tree_map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=rows),
-                                    jax.eval_shape(lambda: env.reset(0, N)[0]))
-    rollout = jax.jit(jax.shard_map(lambda s: env.rollout(0, s, 8)[0], mesh=mesh, in_specs=P("rows"),
-                                    out_specs=P("rows")))
-    text = rollout.lower(shapes).compile().as_text()
-    assert "mymyr_env_step" in text, text
+
+    def compiled(function, shapes, call):
+        wrapped = jax.jit(jax.shard_map(function, mesh=mesh, in_specs=P("rows"), out_specs=P("rows")))
+        shapes = jax.tree_util.tree_map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=rows), shapes)
+        text = wrapped.lower(shapes).compile().as_text()
+        assert call in text, (call, text)
+
+    encoder = encoding.FlatRelationEncoder(table)
+    for options in ({}, dict(observation=encoder, obs_capacities=dict(entities=1 << 11, args=1 << 13))):
+        env = rj.Env(table, device="cuda", max_steps=5, **options)
+
+        def stepped(s):
+            state, out = env.rollout(0, s, 8)
+            return state, () if out.obs is None else out.obs.device_sizes
+
+        compiled(stepped, jax.eval_shape(lambda: env.reset(0, N)[0]), "mymyr_env_step")
+
+    search = rj.BatchSearch(table, "gbfs", device="cuda", searches=4, max_states=100)
+
+    def searched(ids):
+        return search.result(search.run(search.init(ids), value, max_steps=4)).status
+
+    compiled(searched, jax.ShapeDtypeStruct((8,), jnp.int32), "mymyr_search_advance")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 
 from ._env import Env, EnvState, Observation
+from ._varying import renews_empty_results
 
 __all__ = ["mctx_recurrent_fn", "mctx_root"]
 
@@ -47,6 +48,7 @@ def _logits(prior_fn: Optional[Callable], params: Any, obs: Observation, k: int)
     return jnp.where(jnp.arange(k) < obs.count[..., None], logits, NEG)
 
 
+@renews_empty_results
 def mctx_root(
     env: Env,
     state: EnvState,
@@ -89,6 +91,7 @@ def mctx_recurrent_fn(
     _check(env)
     k = int(num_actions)
 
+    @renews_empty_results
     def recurrent_fn(params: Any, rng_key: Any, action: Any, embedding: EnvState) -> tuple[Any, EnvState]:
         del rng_key  # the dynamics are deterministic: the action is given
         state, obs, reward, terminated, truncated, info = env.step(0, embedding, action, final=False)

@@ -34,7 +34,7 @@ import numpy as np
 
 from mymyr._core import _encoding_jax, _encoding_wl, _rl_jax, _rl_lifted_jax, _rl_rows_jax, _rl_search_jax
 
-from ._varying import axes_of, cast, in_trace
+from ._varying import axes_of, cast, in_trace, refuse_uncompiled_shard_map
 
 __all__ = ["register", "registered", "TARGETS"]
 
@@ -135,11 +135,15 @@ def ffi_call(target_name: str, result_shape_dtypes: Any, **options: Any) -> Call
     the operands and the results vary over the union of the mesh axes that the operands vary over (JAX's own rule gives
     the results of an FFI call none, so a loop over them fails to type check), and in a trace an array without elements
     is made anew, as an operand and as a result (XLA's compiler crashes where such an array of a custom call crosses
-    the boundary of a ``shard_map`` or of a loop)."""
+    the boundary of a ``shard_map`` or of a loop). A call with such an operand raises ValueError in a ``shard_map``
+    without ``jax.jit`` around it, where every operation is a program of its own."""
     function = jax.ffi.ffi_call(target_name, result_shape_dtypes, **options)
 
     def call(*operands: Any, **attributes: Any) -> Any:
-        if not all(x.size for x in operands) and in_trace(operands):
+        if not in_trace():
+            return function(*operands, **attributes)
+        if not all(x.size for x in operands):
+            refuse_uncompiled_shard_map(target_name)
             operands = tuple(x if x.size else jnp.zeros(x.shape, x.dtype) for x in operands)
         axes = axes_of(operands)
         if axes:
@@ -147,7 +151,7 @@ def ffi_call(target_name: str, result_shape_dtypes: Any, **options: Any) -> Call
 
         def result(x: Any) -> Any:
             if not isinstance(x, jax.core.Tracer):
-                return x  # of an eager call, on the call's device
+                return x  # (made without the trace's arrays, under jax.ensure_compile_time_eval)
             return cast(x if x.size else jnp.zeros(x.shape, x.dtype), axes)
 
         return jax.tree_util.tree_map(result, function(*operands, **attributes))

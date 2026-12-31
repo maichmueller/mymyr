@@ -7,8 +7,11 @@ over that axis, so a loop whose carry begins with constants must cast them first
 
 XLA's compiler crashes when an array without elements (the goal columns of an environment without goals, say) enters or
 leaves a ``shard_map`` or a loop of a program with FFI calls, so the calls of this package make such arrays anew: the
-traced program computes them from nothing instead of passing them on."""
+traced program computes them from nothing instead of passing them on. That takes one program around the whole
+``shard_map``: without ``jax.jit`` around it JAX compiles the operations of the mapped function one at a time, and the
+arrays cross the boundary of each. The calls refuse to run there."""
 
+import dataclasses
 import functools
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any, TypeVar
@@ -16,10 +19,15 @@ from typing import cast as typed
 
 import jax
 import jax.numpy as jnp
+from jax.extend.core import get_opaque_trace_state
 
-__all__ = ["axes_of", "cast", "in_trace", "renewed", "renews_empty_arrays", "varying"]
+__all__ = ["axes_of", "cast", "in_trace", "refuse_uncompiled_shard_map", "renewed", "renews_empty_arrays",
+           "renews_empty_results", "varying"]
 
 _Function = TypeVar("_Function", bound=Callable[..., Any])
+
+with jax.core.eval_context():  # (this module may be imported inside a trace)
+    _NO_TRACE = get_opaque_trace_state()
 
 
 def _leaves(tree: Any) -> Iterator[Any]:
@@ -32,18 +40,32 @@ def _leaves(tree: Any) -> Iterator[Any]:
         yield from jax.tree_util.tree_leaves(tree)
 
 
-def in_trace(*trees: Any) -> bool:
-    """Whether a call with the pytrees ``trees`` is part of a trace."""
-    # (a trace over none of the arrays: a constant made now is its tracer)
-    return (any(isinstance(x, jax.core.Tracer) for x in _leaves(trees))
-            or isinstance(jnp.zeros((), jnp.uint8), jax.core.Tracer))
+def in_trace() -> bool:
+    """Whether this code runs as part of a trace (``jit``, ``vmap``, ``grad``, ``shard_map``, the body of a loop). Makes
+    no array: a call outside a trace must not move anything to a device to find out."""
+    return get_opaque_trace_state() != _NO_TRACE
+
+
+def refuse_uncompiled_shard_map(call: str) -> None:
+    """In a trace: ValueError when the operations run one at a time in a ``shard_map``, that is, in one without
+    ``jax.jit`` around it, and XLA compiles them with Shardy (its older partitioner compiles arrays without elements
+    there)."""
+    if not getattr(jax.config, "jax_use_shardy_partitioner", True):
+        return
+    # (a constant is a tracer of the innermost trace that stages or runs operations: of jit, or of the shard_map itself)
+    if type(jnp.zeros((), jnp.uint8)).__name__ == "ShardMapTracer":
+        raise ValueError(f"mymyr: {call}: put jax.jit around the jax.shard_map (jax.jit(jax.shard_map(f, ...))) and "
+                         "leave jax.disable_jit off: XLA's compiler crashes on this call's arrays without elements "
+                         "where shard_map runs one operation at a time")
 
 
 def axes_of(*trees: Any) -> frozenset:
     """The axes that any array of the pytrees ``trees`` varies over."""
     axes: frozenset = frozenset()
+    if not in_trace():  # (only an array of a trace varies over an axis; a call outside one has nothing to walk)
+        return axes
     for x in _leaves(trees):
-        if isinstance(x, jax.core.Tracer):  # (only an array of a trace varies over an axis)
+        if isinstance(x, jax.core.Tracer):
             axes |= jax.typeof(x).mat.varying
     return axes
 
@@ -64,7 +86,7 @@ def varying(tree: Any, *others: Any) -> Any:
 def renewed(tree: Any, axes: frozenset = frozenset()) -> Any:
     """``tree`` with every array without elements made anew, as one that varies over ``axes``. Dicts keep their keys
     and order."""
-    if isinstance(tree, Mapping):
+    if isinstance(tree, Mapping) and not dataclasses.is_dataclass(tree):  # (mctx's pytrees are mappings too)
         return {key: renewed(x, axes) for key, x in tree.items()}
     if type(tree) in (tuple, list):
         return type(tree)(renewed(x, axes) for x in tree)
@@ -76,13 +98,30 @@ def renewed(tree: Any, axes: frozenset = frozenset()) -> Any:
     return jax.tree_util.tree_map(anew, tree)
 
 
-def renews_empty_arrays(function: _Function) -> _Function:
-    """``function``, which in a trace takes and gives its arrays without elements as new ones."""
+def renews_empty_results(function: _Function) -> _Function:
+    """``function``, which in a trace gives its arrays without elements as new ones: for a function of JAX operations
+    that may hand an array of its arguments on."""
 
     @functools.wraps(function)
     def call(*arguments: Any, **options: Any) -> Any:
-        if not in_trace(arguments, options):
+        result = function(*arguments, **options)
+        if not in_trace():
+            return result
+        return renewed(result, axes_of(arguments, options, result))
+
+    return typed(_Function, call)
+
+
+def renews_empty_arrays(function: _Function) -> _Function:
+    """``function``, a call with FFI calls, which in a trace takes and gives its arrays without elements as new ones; in
+    a ``shard_map`` without ``jax.jit`` around it it raises ValueError."""
+    name = function.__qualname__.removesuffix(".__call__")
+
+    @functools.wraps(function)
+    def call(*arguments: Any, **options: Any) -> Any:
+        if not in_trace():
             return function(*arguments, **options)
+        refuse_uncompiled_shard_map(name)
         axes = axes_of(arguments, options)
         arguments, options = renewed((arguments, options), axes)
         result = function(*arguments, **options)

@@ -24,7 +24,7 @@ from ._expand import FlatExpansion, PaddedExpansion, _arrays_in, _device_of, exp
 from ._paths import step_path
 from ._rollout import Rollout, rollout
 from ._starts import StartBank, bank_shapes, checked_bank, flag_field, integer_field, length_field, word_field
-from ._varying import in_trace, renews_empty_arrays, varying
+from ._varying import in_trace, renews_empty_arrays, renews_empty_results, varying
 
 __all__ = ["Env", "EnvState", "Observation", "SuiteObservation", "key_seed"]
 
@@ -1269,6 +1269,7 @@ class Env:
         self._reads("Env.restore", state, source, index, mask)
         return _state.restore(self, state, source, index, mask, bool(rng))
 
+    @renews_empty_results
     def state_dict(self, state: EnvState) -> dict[str, Any]:
         """``state`` to save: its arrays by column name (those of the input providers as ``inputs.<...>``), without the
         parts that follow from the others (``count``, ``at_goal``, ``counts``, ``views``), and ``layout``, a dict of

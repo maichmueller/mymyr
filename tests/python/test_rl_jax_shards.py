@@ -1,8 +1,8 @@
 """mymyr.rl.jax on several devices, with the programs of jax_shard_cases.py in child processes: in ``jax.shard_map``
 over four CPU devices, with JAX's default partitioner and type check, the environments, encoders, walks, searches and
 row functions give the arrays of one device bit for bit; two processes joined by ``jax.distributed`` train as one
-device does. With a visible GPU the programs also run in a ``shard_map`` over it, and XLA compiles a sharded rollout
-for two GPUs.
+device does. With a visible GPU the programs also run in a ``shard_map`` over it, and XLA compiles sharded rollouts
+and searches for two GPUs.
 """
 
 import concurrent.futures
@@ -26,7 +26,7 @@ if not hasattr(mymyr, "Domain"):
 CASES = ROOT / "tests/python/jax_shard_cases.py"
 GROUPS = {
     "env": ("env_steps", "env_reset", "env_rollout", "env_visited_costs_goals", "env_numeric",
-            "env_paths_and_expansions", "env_labels", "devices"),
+            "env_paths_and_expansions", "env_labels", "handed_on", "without_jit", "own_policy", "devices"),
     "starts": ("bank_and_walks", "walks"),
     "encoders": ("encoder_relations", "encoder_actions", "encoder_graphs", "encoder_call", "wl"),
     "rows": ("rows", "relabelling", "lifted"),
@@ -81,7 +81,7 @@ def gpu(**set_):
     return environment(JAX_PLATFORMS="cuda,cpu", XLA_PYTHON_CLIENT_PREALLOCATE="false", **set_)
 
 
-@pytest.mark.parametrize("group", [group for group in GROUPS if group != "training"])
+@pytest.mark.parametrize("group", GROUPS)
 def test_shard_map_on_a_gpu(group):
     need_gpu()
     # one GPU: the calls of a shard_map over it, on CUDA
@@ -91,7 +91,7 @@ def test_shard_map_on_a_gpu(group):
     assert [line.split()[1] for line in out.splitlines() if line.startswith("passed ")] == names
 
 
-def test_a_sharded_rollout_compiles_for_two_gpus():
+def test_sharded_loops_compile_for_two_gpus():
     need_gpu()
     # (without the flag XLA's compiler waits for the second GPU that it was told of)
     env = gpu(XLA_FLAGS="--xla_gpu_shard_autotuning=false")

@@ -11,7 +11,7 @@ import numpy as np
 from mymyr.rl._ops import host_array
 
 from ._expand import where_its_arrays_are
-from ._varying import varying
+from ._varying import renews_empty_results, varying
 
 if TYPE_CHECKING:
     from ._env import Env, EnvState, Observation
@@ -80,6 +80,7 @@ class Rollout(NamedTuple):
     final_start_ids: Any = None  # int32 [K, N]: the bank entry each step's episode began from (starts=, else None)
     final_start_length: Any = None  # int32 [K, N]: that entry's length (likewise)
 
+    @renews_empty_results
     @where_its_arrays_are
     def observed(self, rows: Any = None) -> "Observation":
         """The K observations that the policy acted on (``initial``, then those after steps 0 .. K - 2) as one
