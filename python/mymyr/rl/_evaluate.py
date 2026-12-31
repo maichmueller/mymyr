@@ -1,9 +1,10 @@
 """Evaluating a policy on a set of instances: the record :class:`Evaluation`, the queue of (instance, episode) pairs
 that every framework's loop works through, and the NumPy loop over a ``CpuEnvPool``."""
 
+import copy
 import operator
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NamedTuple, Optional
 
 import numpy as np
@@ -19,6 +20,10 @@ DEFAULT_ENVS = 1024  # num_envs=None: one environment per pair, at most these
 PAIR, OUTCOME, SCHEMA, STEPS, RETURN, COST, OVERFLOW = range(7)
 COLUMNS = 7
 _RESERVED = ("autoreset", "sampler", "task_ids")
+# the environment options that decide what episodes do, with the environments' defaults: parts that differ in one of
+# them are parts of different evaluations
+_SETTINGS = {"actions": "index", "step_reward": 0.0, "goal_reward": 1.0, "dead_end": "no_successors",
+             "dead_end_reward": 0.0, "dead_end_terminal": True, "canonical_order": True, "witness_pruning": False}
 
 
 class PoolObservation(NamedTuple):
@@ -49,12 +54,21 @@ class Evaluation:
     metric or of ``total-cost``; 0 without one): it is ``initial_cost[i] + cost[i, e]``, with ``initial_cost`` float64
     ``[instances]`` (NaN with ``costs=False``). A solved pair's ``outcome`` is ``Outcome.GOAL``;
     ``steps`` counts the steps of the episode, those of actions that did not move included (:meth:`plan` holds the
-    moves). ``seconds`` is the wall time of the evaluation and ``env_steps`` the steps of all episodes together."""
+    moves). ``seconds`` is the wall time of the evaluation and ``env_steps`` the steps of all episodes together.
+
+    The result of one part of an evaluation (``part=(r, R)``) has ``part == (r, R)`` and ran the pairs whose number
+    ``instance * episodes + episode`` is ``r`` modulo ``R``. Its arrays have the same shapes, and the pairs of other
+    parts hold the outcome ``Outcome.ONGOING``, no steps, no return and the cost NaN. ``coverage``, ``score`` and
+    :meth:`as_dict` count its own pairs only, and :meth:`merge` joins the parts to the result of the whole evaluation,
+    whose ``part`` is ``(0, 1)``. An Evaluation pickles, with its ``table``; :meth:`without_table` gives it without."""
 
     def __init__(self, table: Any, outcome: np.ndarray, steps: np.ndarray, returns: np.ndarray, cost: np.ndarray,
                  initial_cost: np.ndarray, magnitude: np.ndarray, offsets: np.ndarray, schema: np.ndarray,
-                 binding: np.ndarray, seconds: float) -> None:
+                 binding: np.ndarray, seconds: float, part: tuple[int, int], settings: dict[str, Any]) -> None:
         self.table = table
+        self._fingerprint: Optional[int] = None  # the table's, where table is None (without_table)
+        self.part = part
+        self._settings = settings  # what merge() compares: max_steps, costs, seed and the _SETTINGS
         self.outcome, self.steps, self.returns, self.cost = outcome, steps, returns, cost
         self.initial_cost = initial_cost
         self._magnitude = magnitude  # [instances, episodes]: the sum of the absolute step costs
@@ -74,9 +88,16 @@ class Evaluation:
         return int(self.steps.sum(dtype=np.int64))
 
     @property
+    def _own(self) -> np.ndarray:
+        """bool [instances, episodes]: the pairs of this part."""
+        r, parts = self.part
+        return (np.arange(self.outcome.size) % parts == r).reshape(self.outcome.shape)
+
+    @property
     def coverage(self) -> float:
-        """The fraction of the pairs that ended in a goal."""
-        return float((self.outcome == Outcome.GOAL).mean())
+        """The fraction of the pairs that ended in a goal; of one part of its pairs (NaN for a part without pairs)."""
+        solved = (self.outcome == Outcome.GOAL)[self._own]
+        return float(solved.mean()) if solved.size else float("nan")
 
     @property
     def solved(self) -> np.ndarray:
@@ -90,6 +111,11 @@ class Evaluation:
             raise IndexError(f"mymyr: Evaluation.plan: pair ({i}, {e}) is outside [{self.num_instances}, "
                              f"{self.episodes}]")
         pair = i * self.episodes + e
+        r, parts = self.part
+        if pair % parts != r:
+            raise ValueError(f"mymyr: Evaluation.plan: pair ({i}, {e}) is not of part {r} of {parts}; merge the parts "
+                             "with Evaluation.merge")
+        self._need_table("plan")
         task = self.table.tasks[i]
         return [task.action(int(self._schema[m]), [int(o) for o in self._binding[m] if o >= 0])
                 for m in range(int(self._offsets[pair]), int(self._offsets[pair + 1]))]
@@ -99,6 +125,7 @@ class Evaluation:
         or costs something else than ``initial_cost`` and ``cost`` say (to float32 precision)."""
         from mymyr import search
 
+        self._need_table("validate")
         for i, e in np.argwhere(self.outcome == Outcome.GOAL):
             check = search.validate_plan(self.table.tasks[int(i)], self.plan(i, e))
             if not check:
@@ -119,7 +146,11 @@ class Evaluation:
         instance is the smallest of the reference and of the solved episodes. A solved episode scores the best cost
         divided by its own (1 if its cost is no larger to float32 precision, so also if both are 0), an unsolved one 0,
         and an instance the mean over its episodes. ValueError for negative plan costs, for a reference of another shape
-        and where a solved episode has no cost (``costs=False``, or a metric without a value)."""
+        and where a solved episode has no cost (``costs=False``, or a metric without a value).
+
+        Of one part, an instance's score is the mean over its episodes of this part, with the best cost of the
+        reference and of this part's episodes, and NaN for an instance without one. The scores of the whole evaluation
+        are those of :meth:`merge`'s result."""
         reference = np.asarray(reference, np.float64)
         if reference.shape != (self.num_instances,):
             raise ValueError(f"mymyr: Evaluation.score: reference must have shape [{self.num_instances}], not "
@@ -134,7 +165,12 @@ class Evaluation:
         best = np.fmin(np.where(np.isnan(reference), np.inf, reference), cost.min(1))[:, None]
         with np.errstate(invalid="ignore", divide="ignore"):
             share = np.where(cost.astype(np.float32) <= best.astype(np.float32), 1.0, best / cost)
-        return np.where(solved, share, 0.0).mean(1)
+        scores = np.where(solved, share, 0.0)
+        if self.part[1] == 1:
+            return scores.mean(1)
+        own = self._own  # (the other pairs are unsolved: they score 0)
+        with np.errstate(invalid="ignore"):
+            return scores.sum(1) / own.sum(1)
 
     def as_dict(self) -> dict[str, Any]:
         """The summary for logging, plain Python numbers; means over solved pairs are NaN when none is solved."""
@@ -143,35 +179,142 @@ class Evaluation:
         def mean(x: np.ndarray) -> float:
             return float(x[solved].mean(dtype=np.float64)) if solved.any() else float("nan")
 
+        returns = self.returns[self._own]
+
         return {
             "instances": self.num_instances, "episodes": self.episodes, "solved_pairs": int(solved.sum()),
             "coverage": self.coverage, "solved_instances": int(self.solved.sum()),
             "dead_ends": int((self.outcome == Outcome.DEAD_END).sum()),
             "step_limits": int((self.outcome == Outcome.STEP_LIMIT).sum()),
             "mean_steps_solved": mean(self.steps), "mean_cost_solved": mean(self.cost),
-            "mean_return": float(self.returns.mean(dtype=np.float64)), "env_steps": self.env_steps,
+            "mean_return": float(returns.mean(dtype=np.float64)) if returns.size else float("nan"),
+            "env_steps": self.env_steps,
             "seconds": self.seconds,
         }
 
+    def without_table(self) -> "Evaluation":
+        """The same result without its table (``table`` is None), for sending to another process: it keeps the arrays
+        and the table's fingerprint, and pickles in a small part of the size, as the table of a large suite pickles to
+        hundreds of megabytes. ``coverage``, ``score`` and :meth:`as_dict` work as before; :meth:`plan` and
+        :meth:`validate` need the table and raise ValueError until :meth:`merge` with ``table=`` has put it back."""
+        out = copy.copy(self)
+        out.table, out._fingerprint = None, self._table_fingerprint
+        return out
+
+    @property
+    def _table_fingerprint(self) -> int:
+        return self._fingerprint if self.table is None else self.table.fingerprint
+
+    def _need_table(self, call: str) -> None:
+        if self.table is None:
+            raise ValueError(f"mymyr: Evaluation.{call}: this result holds no table (without_table()); put it back "
+                             "with Evaluation.merge(parts, table=table)")
+
+    @classmethod
+    def merge(cls, parts: Iterable["Evaluation"], *, table: Any = None) -> "Evaluation":
+        """The result of a whole evaluation from the results of its ``R`` parts (``part=(r, R)``), in any order: every
+        pair from the part that ran it, and ``seconds`` the largest of the parts'. For a policy without randomness it
+        equals the result of one evaluation of all pairs, of any backend. ``table`` is the Task, TaskTable or TaskSuite
+        that was evaluated, needed where no part holds one (:meth:`without_table`).
+
+        ValueError for parts that are not the parts of one evaluation: a part missing or given twice, another number
+        of parts, another table, or other ``episodes``, ``max_steps``, ``costs``, ``seed`` or options of the episodes
+        (``actions``, the rewards, ``dead_end`` and its options, ``canonical_order``, ``witness_pruning``)."""
+        given = list(parts)
+        call = "mymyr: Evaluation.merge"
+        if not given:
+            raise ValueError(f"{call}: there are no parts")
+        other = next((p for p in given if not isinstance(p, Evaluation)), None)
+        if other is not None:
+            raise TypeError(f"{call}: the parts are Evaluations, not {type(other).__name__}")
+        first = given[0]
+        count = first.part[1]
+        counts = sorted({p.part[1] for p in given})
+        if len(counts) > 1:
+            raise ValueError(f"{call}: parts of evaluations split into {counts} parts")
+        numbers = [p.part[0] for p in given]
+        repeated = sorted({r for r in numbers if numbers.count(r) > 1})
+        if repeated:
+            raise ValueError(f"{call}: part {repeated[0]} of {count} is given more than once")
+        if len(numbers) != count:
+            missing = sorted(set(range(count)) - set(numbers))
+            raise ValueError(f"{call}: {len(missing)} of the {count} parts are missing, part {missing[0]} among them")
+        fingerprint = first._table_fingerprint
+        for p in given[1:]:
+            if p._table_fingerprint != fingerprint or p.num_instances != first.num_instances:
+                raise ValueError(f"{call}: the parts are of different tables")
+            if p.episodes != first.episodes:
+                raise ValueError(f"{call}: the parts have {first.episodes} and {p.episodes} episodes")
+            for name, value in first._settings.items():
+                if not np.array_equal(value, p._settings[name]):
+                    raise ValueError(f"{call}: the parts differ in {name}")
+        if table is None:
+            table = next((p.table for p in given if p.table is not None), None)
+            if table is None:
+                raise ValueError(f"{call}: the parts hold no table (without_table()); pass the evaluated one as table=")
+        else:
+            from mymyr.rl import TaskSuite, TaskTable, as_table
+
+            table = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)
+            if table.fingerprint != fingerprint:
+                raise ValueError(f"{call}: table= is not the table that the parts are of")
+
+        def joined(name: str) -> np.ndarray:
+            out = getattr(first, name).copy()
+            for p in given:
+                out[p._own] = getattr(p, name)[p._own]
+            return out
+
+        total = first.outcome.size
+        pairs = np.concatenate([np.repeat(np.arange(total), np.diff(p._offsets)) for p in given])
+        order = np.argsort(pairs, kind="stable")  # keeps the step order within a pair
+        offsets = np.zeros(total + 1, np.int64)
+        np.cumsum(np.bincount(pairs, minlength=total), out=offsets[1:])
+        return cls(table, joined("outcome"), joined("steps"), joined("returns"), joined("cost"),
+                   first.initial_cost.copy(), joined("_magnitude"), offsets,
+                   np.concatenate([p._schema for p in given])[order],
+                   np.concatenate([p._binding for p in given])[order], max(p.seconds for p in given), (0, 1),
+                   first._settings)
+
     def __str__(self) -> str:
         d = self.as_dict()
+        r, parts = self.part
+        pairs = int(self._own.sum())
+        part = "" if parts == 1 else f"  part {r} of {parts}: {pairs} of {d['instances'] * d['episodes']} pairs\n"
         return (f"Evaluation of {d['instances']} instances, {d['episodes']} episodes each\n"
-                f"  coverage {d['coverage']:.3f} ({d['solved_pairs']} of {d['instances'] * d['episodes']} solved, "
+                f"{part}"
+                f"  coverage {d['coverage']:.3f} ({d['solved_pairs']} of {pairs} solved, "
                 f"{d['dead_ends']} dead ends, {d['step_limits']} at the step limit)\n"
                 f"  solved: {d['mean_steps_solved']:.1f} steps, cost {d['mean_cost_solved']:.1f} on average\n"
                 f"  {d['env_steps']} environment steps in {d['seconds']:.2f} s")
 
     def __repr__(self) -> str:
-        return (f"Evaluation(instances={self.num_instances}, episodes={self.episodes}, "
+        part = "" if self.part[1] == 1 else f"part={self.part}, "
+        return (f"Evaluation(instances={self.num_instances}, episodes={self.episodes}, {part}"
                 f"coverage={self.coverage:.3f})")
 
 
+def _checked_part(part: Any) -> tuple[int, int]:
+    """``part=`` of an evaluation as ints (r, R); None is (0, 1), all pairs."""
+    if part is None:
+        return 0, 1
+    try:
+        r, parts = (operator.index(x) for x in part)
+    except (TypeError, ValueError):
+        r, parts = 0, 0
+    if not 0 <= r < parts:
+        raise ValueError(f"mymyr: evaluate: part must be (r, R) with 0 <= r < R, not {part!r}")
+    return r, parts
+
+
 class Pairs:
-    """The pairs (instance, episode) of an evaluation, numbered ``instance * episodes + episode`` and started in that
-    order, and the records that the loop brings back to the host."""
+    """The pairs (instance, episode) of an evaluation or of one of its parts, numbered
+    ``instance * episodes + episode``, and the records that the loop brings back to the host. The pairs of part (r, R),
+    those numbered r modulo R, have the numbers 0 .. count - 1 in the loop, in the same order, and are started in that
+    order."""
 
     def __init__(self, table: Any, episodes: int, max_steps: Any, num_envs: Optional[int], costs: bool,
-                 options: Mapping[str, Any]) -> None:
+                 options: Mapping[str, Any], part: Any = None) -> None:
         from mymyr.rl import TaskSuite, TaskTable, as_table
 
         self.start = time.perf_counter()
@@ -190,15 +333,27 @@ class Pairs:
         if limits is None or limits.dtype.kind not in "iu" or (limits.size and limits.min() < 1):
             raise ValueError("mymyr: evaluate: max_steps must be a positive int, or one per instance: every episode "
                              "has to end")
-        self.count = self.instances * self.episodes
-        self.num_envs = min(self.count, DEFAULT_ENVS) if num_envs is None else operator.index(num_envs)
+        self.part = _checked_part(part)
+        r, parts = self.part
+        self.total = self.instances * self.episodes
+        # the numbers of this part's pairs among all
+        self.numbers = np.arange(r, self.total, parts, dtype=np.int64)
+        self.count = len(self.numbers)
+        # as many environments on every part, those for the largest, so that the parts' env ids do not overlap
+        largest = -(-self.total // parts)
+        self.num_envs = min(largest, DEFAULT_ENVS) if num_envs is None else operator.index(num_envs)
         if self.num_envs < 1:
             raise ValueError(f"mymyr: evaluate: num_envs must be at least 1, not {self.num_envs}")
+        self.first_env = operator.index(options.get("first_env", 0)) + r * self.num_envs
         self.costs = bool(costs)
-        self.instance_of = (np.arange(self.count, dtype=np.int64) // self.episodes).astype(np.int32)
-        # the pair of each environment at the start (-1: none) and its instance
+        self.settings = {"max_steps": np.broadcast_to(limits, (self.instances,)).copy()
+                         if limits.shape in ((), (self.instances,)) else limits, "costs": self.costs}
+        self.settings.update((name, options.get(name, value)) for name, value in _SETTINGS.items())
+        self.instance_of = (self.numbers // self.episodes).astype(np.int32)
+        # the pair of each environment at the start (-1: none) and its instance (0 without a pair)
         self.first = np.where(np.arange(self.num_envs) < self.count, np.arange(self.num_envs), -1).astype(np.int64)
-        self.first_ids = self.instance_of[np.maximum(self.first, 0)]
+        self.first_ids = np.zeros(self.num_envs, np.int32)
+        self.first_ids[: self.count] = self.instance_of[: self.num_envs]
         self.outcome = np.zeros(self.count, np.uint8)
         self.steps = np.zeros(self.count, np.int32)
         self.returns = np.zeros(self.count, np.float32)
@@ -232,25 +387,33 @@ class Pairs:
             np.add.at(self.magnitude, rows[:, PAIR], np.abs(step_cost))
         self.finished += len(ended)
 
-    def result(self, label_width: int) -> Evaluation:
+    def result(self, label_width: int, seed: int) -> Evaluation:
         pairs = np.concatenate([m[0] for m in self._moves]) if self._moves else np.zeros(0, np.int32)
         schema = np.concatenate([m[1] for m in self._moves]) if self._moves else np.zeros(0, np.int32)
         binding = (np.concatenate([m[2] for m in self._moves]) if self._moves
                    else np.zeros((0, label_width), np.int32))
         order = np.argsort(pairs, kind="stable")  # keeps the step order within a pair
-        offsets = np.zeros(self.count + 1, np.int64)
-        np.cumsum(np.bincount(pairs, minlength=self.count), out=offsets[1:])
-        shape = (self.instances, self.episodes)
+        moves = np.zeros(self.total, np.int64)
+        moves[self.numbers] = np.bincount(pairs, minlength=self.count)
+        offsets = np.zeros(self.total + 1, np.int64)
+        np.cumsum(moves, out=offsets[1:])
+
+        def placed(values: np.ndarray, other: Any) -> np.ndarray:
+            """[instances, episodes]: the values of this part's pairs, ``other`` at the rest."""
+            out = np.full(self.total, other, values.dtype)
+            out[self.numbers] = values
+            return out.reshape(self.instances, self.episodes)
+
         initial = np.full(self.instances, np.nan)
         if self.costs:
             from mymyr import search
 
             # the empty plan's cost is the objective's value in the initial state
             initial[:] = [search.validate_plan(task, []).cost for task in self.table.tasks]
-        return Evaluation(self.table, self.outcome.reshape(shape), self.steps.reshape(shape),
-                          self.returns.reshape(shape), self.cost.reshape(shape).astype(np.float32), initial,
-                          self.magnitude.reshape(shape), offsets, schema[order], binding[order],
-                          time.perf_counter() - self.start)
+        return Evaluation(self.table, placed(self.outcome, 0), placed(self.steps, 0), placed(self.returns, 0),
+                          placed(self.cost.astype(np.float32), np.nan), initial, placed(self.magnitude, 0), offsets,
+                          schema[order], binding[order], time.perf_counter() - self.start, self.part,
+                          {**self.settings, "seed": int(seed)})
 
 
 def _actions(acted: Any, n: int) -> np.ndarray:
@@ -335,7 +498,7 @@ def _targets_visited(batch: Any, rows: Any, tables: Any, owner: Optional[np.ndar
 def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation], Any]], *, episodes: int = 1,
              max_steps: Any, num_envs: Optional[int] = None, seed: int = 0, observation: Any = None,
              costs: bool = True, obs_actions: bool = False, obs_drop_noops: bool = False, obs_inputs: Any = None,
-             **options: Any) -> Evaluation:
+             part: Optional[tuple[int, int]] = None, **options: Any) -> Evaluation:
     """Runs ``policy`` on every instance of ``table`` (a Task, TaskTable or TaskSuite) ``episodes`` times, each pair
     exactly once, in ``num_envs`` environments of a :class:`~mymyr.rl.CpuEnvPool`; pairs wait for a free environment.
     Pairs that start in a goal are solved with an empty plan.
@@ -353,7 +516,14 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
     ``costs=False`` records no costs, for objectives that environments refuse. Further ``options`` are those of
     ``CpuEnvPool``.
 
-    The results do not depend on ``num_envs`` for a policy without randomness. See
+    ``part=(r, R)`` runs one of ``R`` parts of the evaluation, in this or another process: the pairs whose number
+    ``instance * episodes + episode`` is ``r`` modulo ``R`` (none for some parts if ``R`` is more than the pairs);
+    :meth:`Evaluation.merge` joins the results of all parts. A part takes the environments for the largest part
+    (``num_envs=None``), and its environment ids begin at ``first_env + r * num_envs``. The ids of the parts are
+    disjoint if every part has the same ``num_envs`` and ``first_env``; a policy that draws needs that, or two parts
+    can repeat each other's episodes, which :meth:`Evaluation.merge` does not notice.
+
+    The results do not depend on ``num_envs``, nor on the parts, for a policy without randomness. See
     ``docs/rl.md``, "Evaluating a policy"."""
     from mymyr import rl
 
@@ -361,8 +531,9 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
         if name in options:
             raise ValueError(f"mymyr: evaluate: the NumPy loop does not take {name}; mymyr.rl.torch.evaluate takes the "
                              "options of a BatchedEnv")
-    pairs = Pairs(table, episodes, max_steps, num_envs, costs, options)
+    pairs = Pairs(table, episodes, max_steps, num_envs, costs, options, part)
     table, n = pairs.table, pairs.num_envs
+    options = {**options, "first_env": pairs.first_env}
     encoders = None
     if observation is not None:
         if isinstance(observation, (list, tuple)):
@@ -462,4 +633,4 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
                 provided.reset(batch)
             for name in columns:
                 current[name][fresh] = getattr(batch, name)
-    return pairs.result(pool.label_width)
+    return pairs.result(pool.label_width, seed)

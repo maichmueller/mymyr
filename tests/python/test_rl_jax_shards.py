@@ -1,8 +1,8 @@
 """mymyr.rl.jax on several devices, with the programs of jax_shard_cases.py in child processes: in ``jax.shard_map``
 over four CPU devices, with JAX's default partitioner and type check, the environments, encoders, walks, searches and
 row functions give the arrays of one device bit for bit; two processes joined by ``jax.distributed`` train as one
-device does. With a visible GPU the programs also run in a ``shard_map`` over it, and XLA compiles sharded rollouts
-and searches for two GPUs.
+device does. With visible GPUs the programs also run in a ``shard_map`` over one and over two of them, and with one XLA
+compiles sharded rollouts and searches for two.
 """
 
 import concurrent.futures
@@ -81,13 +81,15 @@ def gpu(**set_):
     return environment(JAX_PLATFORMS="cuda,cpu", XLA_PYTHON_CLIENT_PREALLOCATE="false", **set_)
 
 
+@pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("group", GROUPS)
-def test_shard_map_on_a_gpu(group):
+def test_shard_map_on_gpus(group, count):
     need_gpu()
-    # one GPU: the calls of a shard_map over it, on CUDA
     names = [name for name in GROUPS[group] if name != "devices"]
-    visible = os.environ["CUDA_VISIBLE_DEVICES"].split(",")[0]
-    out = child(*names, env=gpu(MYMYR_TEST_SHARDS="1", CUDA_VISIBLE_DEVICES=visible))
+    visible = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+    if len(visible) < count:
+        pytest.skip("fewer than two visible GPUs")
+    out = child(*names, env=gpu(MYMYR_TEST_SHARDS=str(count), CUDA_VISIBLE_DEVICES=",".join(visible[:count])))
     assert [line.split()[1] for line in out.splitlines() if line.startswith("passed ")] == names
 
 

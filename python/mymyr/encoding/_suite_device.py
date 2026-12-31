@@ -7,7 +7,7 @@ import weakref
 from collections.abc import Mapping
 from typing import Any
 
-from mymyr._waits import first_upload, host_wait
+from mymyr._waits import capturing_on, first_upload, host_wait
 from mymyr.encoding import _device as d
 from mymyr.encoding._device_actions import action_states, actions_bound, bounded_actions
 
@@ -18,7 +18,7 @@ _lock = threading.Lock()
 def _catalog(encoder: Any, device: Any) -> tuple:
     torch = d._torch()
     stream = torch.cuda.current_stream(device)
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = capturing_on(device)
     with _lock:
         devices = _metadata.setdefault(encoder, {})
         if device not in devices:
@@ -228,7 +228,7 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
     if set(given) - set(range(suite.num_domains)):
         raise d._error("actions name a domain outside the suite")
     if capacities is None:
-        if torch.cuda.is_current_stream_capturing():
+        if capturing_on(device):
             raise d._error("device suite encoding under CUDA graph capture needs capacities")
         # Only a multi-domain batch's counts cross the device boundary; the permutation and row data stay resident.
         if suite.num_domains == 1:

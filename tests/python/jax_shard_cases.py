@@ -1,7 +1,7 @@
 """The programs of test_rl_jax_shards.py, which runs them in child processes with four CPU devices: each case computes
 a function once in ``jax.shard_map`` over a mesh of those devices (JAX's default partitioner and type check) and once
-under ``jax.jit`` on one device, and asserts that the results are bit-equal. With ``MYMYR_TEST_SHARDS=1`` the mesh has
-one device, JAX's default one (a GPU, where the environment shows one).
+under ``jax.jit`` on one device, and asserts that the results are bit-equal. ``MYMYR_TEST_SHARDS`` is the number of
+devices of the mesh, all that JAX shows by default (GPUs, where the environment shows some).
 
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python tests/python/jax_shard_cases.py CASE...
 """
@@ -427,13 +427,22 @@ def walks():
     ids = jnp.arange(8, dtype=jnp.int32) % 2
     rows = 8 // SHARDS
     got = on_shards(lambda i: walker(3, i, prefix=3, length=2, atoms=2), (ids,))
-    # the walks of a call depend on the row in the call: each shard's are those of a batch of its own rows
+    # without first_row the walks of a call depend on the row in the call: each shard's are those of a batch of its own
     for k in range(SHARDS):
         part = walker(3, ids[k * rows:(k + 1) * rows], prefix=3, length=2, atoms=2)
         assert_equal(shard_of(got, k, rows), shard_of(part, 0, rows), "walks")
 
     def keyed(i):
         return walker(jax.random.fold_in(jax.random.key(3), jax.lax.axis_index("rows")), i, prefix=3, length=2)
+
+    # with it the shards together walk what one call over all rows walks
+    def placed(i):
+        first = jax.lax.axis_index("rows") * rows
+        return walker(3, i, prefix=3, length=2, atoms=2, call=1, first_row=first, total_rows=8)
+
+    want = walker(3, ids, prefix=3, length=2, atoms=2, call=1)
+    assert_equal(on_shards(placed, (ids,), out=by_rows(want, 8)), want, "walks of the parts of a batch")
+    assert_equal(on_shards(lambda i: placed(rows), (ids,), out=by_rows(want, 8)), want, "walks by their number")
 
     states = np.asarray(on_shards(keyed, (ids,)).states).reshape(SHARDS, rows, -1)
     assert SHARDS == 1 or any(not np.array_equal(states[0], states[k]) for k in range(1, SHARDS))

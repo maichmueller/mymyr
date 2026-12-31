@@ -510,7 +510,9 @@ class CapturedRollout:
             try:
                 # thread_local: CUDA work that the process's other threads (a JAX runtime, a data loader) do meanwhile
                 # on their own streams cannot invalidate the capture; this thread's calls are still checked
-                with torch.cuda.graph(self.graph, pool=pool, stream=side, capture_error_mode="thread_local"):
+                # (dev is made current: torch.cuda.graph synchronizes the current device)
+                with torch.cuda.device(dev), torch.cuda.graph(self.graph, pool=pool, stream=side,
+                                                              capture_error_mode="thread_local"):
                     self._result, env_written = _run(env, steps, calls, next_ids, self.final, self.record_obs,
                                                      bootstrap)
             finally:
@@ -525,11 +527,12 @@ class CapturedRollout:
         return self._result
 
     def replay(self) -> Rollout:
-        """Runs the K captured steps on torch's current stream; returns :attr:`result` (the same tensors every time).
-        Like the eager steps, it gives the tensors it writes in place (the environments' and the result's) new
-        autograd versions, so a backward through one of them saved before the replay raises."""
+        """Runs the K captured steps on torch's current stream of the environments' device; returns :attr:`result`
+        (the same tensors every time). Like the eager steps, it gives the tensors it writes in place (the environments'
+        and the result's) new autograd versions, so a backward through one of them saved before the replay raises."""
         torch.autograd.graph.increment_version(self._written)
-        self.graph.replay()
+        with torch.cuda.device(self.env.device):
+            self.graph.replay()
         return self._result
 
     def __repr__(self) -> str:

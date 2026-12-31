@@ -6,7 +6,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from mymyr._waits import first_upload
+from mymyr._waits import capturing_on, first_upload
 
 __all__ = ["device_tables"]
 
@@ -28,7 +28,7 @@ def device_tables(source: Any, call: str, make: Callable[[], tuple], like: Any) 
     with _lock:
         tables = _uploaded.setdefault(source, {}).get(key)
     if tables is None:
-        if torch.cuda.is_current_stream_capturing():
+        if capturing_on(device):
             raise ValueError(f"mymyr: {call}: the first call on a device uploads tables: make one before the CUDA "
                              "graph capture")
         tables = tuple(first_upload(a, device) for a in make())

@@ -211,6 +211,12 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         return len(self._problems)
 
     @property
+    def env_ids(self) -> np.ndarray:
+        """The ids of the envs' random streams, int64 [N] (a copy): ``first_env + i``, what
+        :func:`mymyr.rl.segment_sample` takes for draws per env."""
+        return self._draws.env_ids.astype(np.int64)
+
+    @property
     def sampler(self) -> Optional[InstanceSampler]:
         """The distribution of the instances that episodes start in (None: no sampling, or one instance). Read-only:
         :meth:`set_instance_weights` changes it."""

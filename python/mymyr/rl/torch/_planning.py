@@ -9,7 +9,7 @@ from tensordict import TensorDict, TensorDictBase
 from torchrl.data import Categorical, Composite, Unbounded
 from torchrl.envs import EnvBase
 
-from mymyr._waits import host_wait, to_device, wait_scope
+from mymyr._waits import capturing_on, host_wait, to_device, wait_scope
 
 from . import _ops, _state
 from ._batched import BatchedEnv
@@ -161,6 +161,11 @@ class PlanningEnv(EnvBase):
         return self._env
 
     @property
+    def env_ids(self) -> torch.Tensor:
+        """``batched.env_ids``: the ids of the environments' random streams, int64 [N], ``first_env + i``."""
+        return self._env.env_ids
+
+    @property
     def graph(self) -> bool:
         """Whether steps replay a CUDA graph (``graph=True`` on a device environment whose steps can be captured)."""
         return self._graph_on
@@ -208,8 +213,10 @@ class PlanningEnv(EnvBase):
         self._action = torch.zeros(e.num_envs, dtype=torch.int64, device=e.device)
         self._graph = torch.cuda.CUDAGraph()
         # thread_local: CUDA work that the process's other threads (a JAX runtime, a data loader) do meanwhile on
-        # their own streams cannot invalidate the capture; this thread's calls are still checked
-        with torch.cuda.graph(self._graph, capture_error_mode="thread_local"):
+        # their own streams cannot invalidate the capture; this thread's calls are still checked. The device of the
+        # environments is made current, which torch.cuda.graph synchronizes, and the capture's stream is one of it
+        with torch.cuda.device(e.device), torch.cuda.graph(self._graph, stream=torch.cuda.Stream(e.device),
+                                                           capture_error_mode="thread_local"):
             self._static = self._outputs(self._action, copy=False)
 
     def _reset(self, tensordict: Optional[TensorDictBase] = None, **kwargs: Any) -> TensorDictBase:
@@ -257,12 +264,13 @@ class PlanningEnv(EnvBase):
 
     def _step(self, tensordict: TensorDictBase) -> TensorDictBase:
         action = tensordict.get("action")
-        if self._graph_on and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+        if self._graph_on and not torch.compiler.is_compiling() and not capturing_on(self._env.device):
             if self._graph is None:
                 self._capture()
             self._action.copy_(to_device("PlanningEnv.step", "actions", action.reshape(self._env.num_envs),
                                          self._env.device))
-            self._graph.replay()
+            with torch.cuda.device(self._env.device):  # a replay runs on the current stream of the current device
+                self._graph.replay()
             out = {k: v.clone() for k, v in self._static.items()}
         else:
             out = self._outputs(action)

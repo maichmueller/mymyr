@@ -548,7 +548,9 @@ class CapturedBatchSearch:
             torch.clear_autocast_cache()
             try:
                 # thread_local: CUDA work of the process's other threads cannot invalidate the capture
-                with torch.no_grad(), torch.cuda.graph(self.graph, stream=side, capture_error_mode="thread_local"):
+                # (the searches' device is made current: torch.cuda.graph synchronizes the current device)
+                with torch.cuda.device(search.device), torch.no_grad(), torch.cuda.graph(
+                        self.graph, stream=side, capture_error_mode="thread_local"):
                     for _ in range(steps):
                         for part, arrays in zip(parts, bound):
                             search._step_part(part, fn, arrays)
@@ -569,12 +571,13 @@ class CapturedBatchSearch:
                          "given, or obs_capacities): capture again")
 
     def replay(self) -> None:
-        """Runs the captured steps on torch's current stream."""
+        """Runs the captured steps on torch's current stream of the searches' device."""
         with self.search._exclusive():
             self.search._started()
             self._current()
             torch.autograd.graph.increment_version(self._written)
-            self.graph.replay()
+            with torch.cuda.device(self.search.device):
+                self.graph.replay()
 
     def run(self, task_ids: Any = None, states: Any = None, goals: Any = None,
             check_every: Optional[int] = None) -> BatchSearchResult:

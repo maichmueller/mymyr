@@ -28,8 +28,8 @@ class Evaluator:
                 print(evaluator(params).coverage)
 
     ``policy(params, obs, key)`` gets the pytree ``params`` of the call, the :class:`Observation` and the key of the
-    step, and returns what the policy of :func:`evaluate` returns; ``None`` is the random policy, which reads no
-    parameters. The other arguments are those of :func:`evaluate`.
+    step (that of :func:`evaluate`), and returns what the policy of :func:`evaluate` returns; ``None`` is the random
+    policy, which reads no parameters. The other arguments are those of :func:`evaluate`.
 
     ``evaluator(params, *, seed=0, inputs=None)`` runs every pair (instance, episode) once and returns their
     :class:`mymyr.rl.Evaluation`: the result of ``evaluate`` with that ``seed``, ``inputs`` and a policy
@@ -43,23 +43,24 @@ class Evaluator:
 
     def __init__(self, table: Any, policy: Optional[Callable[[Any, Observation, Any], Any]], *, episodes: int = 1,
                  max_steps: Any, num_envs: Optional[int] = None, observation: Any = None, chunk: int = 32,
-                 costs: bool = True, **options: Any) -> None:
+                 costs: bool = True, part: Optional[tuple[int, int]] = None, **options: Any) -> None:
         chunk = int(chunk)
         if chunk < 1:
             raise ValueError(f"mymyr: evaluate: chunk must be at least 1, not {chunk}")
         if "labels" in options:
             raise ValueError("mymyr: evaluate: the result records the labels of the actions and takes no labels=; "
                              "leave it out")
-        first_env = options.pop("first_env", 0)
-        pairs = core.Pairs(table, episodes, max_steps, num_envs, costs, options)
+        pairs = core.Pairs(table, episodes, max_steps, num_envs, costs, options, part)
         n, count = pairs.num_envs, pairs.count
+        r, parts = pairs.part
+        options.pop("first_env", None)  # an argument of the reset
         env = Env(pairs.table, sampler=None, autoreset=False, max_steps=max_steps, observation=observation,
                   costs=costs, **options)
         if env.observation_encoders is not None and env.obs_capacities is None:
             raise ValueError("mymyr: evaluate: encoded observations need obs_capacities (the steps are compiled)")
-        self._env, self._first_env, self._chunk = env, first_env, chunk
+        self._env, self._first_env, self._chunk = env, pairs.first_env, chunk
         # the records of one call
-        self._pairs = functools.partial(core.Pairs, pairs.table, episodes, max_steps, n, costs, options)
+        self._pairs = functools.partial(core.Pairs, pairs.table, episodes, max_steps, n, costs, options, part)
         with env._dev():
             instance_of = jax.device_put(pairs.instance_of, env.device)
 
@@ -70,7 +71,10 @@ class Evaluator:
                 overflow = jnp.stack([words[5, 0] != 0 for words in _sizes(obs.encoding)]).any().astype(jnp.int32)
             action = None
             if policy is not None:
-                action = _acted(env, policy(params, obs, jax.random.fold_in(key, t)), n, "evaluate")[0]
+                noise = jax.random.fold_in(key, t)
+                if parts > 1:  # the observations have no environment ids: the key is what keeps the parts' draws apart
+                    noise = jax.random.fold_in(noise, r)
+                action = _acted(env, policy(params, obs, noise), n, "evaluate")[0]
             state, _, _, _, _, info = env._step(key, state, action, None, None, given, False, False, False)
             record = jnp.stack([
                 pair, info["outcome"].astype(jnp.int32), info["schema"], info["final_steps"],
@@ -122,7 +126,7 @@ class Evaluator:
                 # what the steps on a device only mark, a numeric value that is not an int32 among it; read by the call
                 # that met it, also one that raises, as the environments keep it until it is read
                 env.check_errors()
-        return pairs.result(env.label_width)
+        return pairs.result(env.label_width, seed)
 
 
 def evaluate(table: Any, policy: Optional[Callable[[Observation, Any], Any]], *, episodes: int = 1,
@@ -133,14 +137,17 @@ def evaluate(table: Any, policy: Optional[Callable[[Observation, Any], Any]], *,
 
     ``policy(obs, key)`` is that of :meth:`Env.rollout`: it returns the actions, with ``actions="label"`` the labels
     (schema, binding), with or without extras (ignored); ``None`` is the random policy (not with labels). The key of
-    step t is ``fold_in(key(seed), t)``. ``observation``, ``obs_capacities`` (required with an observation: the steps
-    are compiled), ``obs_actions`` and the other ``options`` are those of :class:`Env`, and ``first_env`` that of
-    :meth:`Env.reset`. ``inputs`` holds the arrays of external inputs, those of :meth:`Env.rollout`: the same in every
-    step, row ``i`` for environment ``i`` whatever pair it runs. ``chunk`` steps are one compiled function, and the loop
-    reads the device once after it, to see whether all pairs have ended; up to ``chunk - 1`` steps run past the last
-    end. At the end it reads the environments' errors (:meth:`Env.check_errors`), so that it raises OverflowError for a
-    numeric value that is not an int32 on a CUDA device (JAX's own error type on the CPU). An observation that exceeds
-    ``obs_capacities`` raises ValueError.
+    step t is ``fold_in(key(seed), t)``, and in part r of R > 1 parts ``fold_in(fold_in(key(seed), t), r)``, so that
+    a policy that draws from it draws differently in every part. ``observation``, ``obs_capacities`` (required with an
+    observation: the steps are compiled), ``obs_actions`` and the other ``options`` are those of :class:`Env`, and
+    ``first_env`` that of :meth:`Env.reset`. ``inputs`` holds the arrays of external inputs, those of
+    :meth:`Env.rollout`: the same in every step, row ``i`` for environment ``i`` whatever pair it runs. ``chunk`` steps
+    are one compiled function, and the loop reads the device once after it, to see whether all pairs have ended; up to
+    ``chunk - 1`` steps run past the last end. At the end it reads the environments' errors
+    (:meth:`Env.check_errors`), so that it raises OverflowError for a numeric value that is not an int32 on a CUDA
+    device (JAX's own error type on the CPU). An observation that exceeds ``obs_capacities`` raises ValueError.
+    ``part=(r, R)`` runs one part of the evaluation, as in :func:`mymyr.rl.evaluate`, and
+    :meth:`mymyr.rl.Evaluation.merge` joins the parts.
 
     Every call compiles its steps: :class:`Evaluator` compiles them once, for a policy that takes its parameters as an
     argument.

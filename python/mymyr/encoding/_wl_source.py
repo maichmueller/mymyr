@@ -13,7 +13,7 @@ import numpy as np
 
 from mymyr._core import _encoding
 from mymyr._core import _encoding_wl as _core
-from mymyr._waits import read_scope
+from mymyr._waits import capturing_on, read_scope
 from mymyr.encoding import _wl_call
 from mymyr.encoding._device import DeviceFlatBatch
 from mymyr.rl._ops import require_memory
@@ -75,10 +75,10 @@ def refuse_traced(call: str, *arrays: Any) -> None:
     tensors of a graph capture, and on the arrays of a function that JAX transforms."""
     torch, jax = sys.modules.get("torch"), sys.modules.get("jax")
     where = None
+    on_cuda = [] if torch is None else [a for a in arrays if isinstance(a, torch.Tensor) and a.is_cuda]
     if torch is not None and torch.compiler.is_compiling():
         where = "a function that torch.compile traces"
-    elif torch is not None and any(isinstance(a, torch.Tensor) and a.is_cuda for a in arrays) and (
-            torch.cuda.is_current_stream_capturing()):
+    elif on_cuda and any(capturing_on(a.device) for a in on_cuda):
         where = "a CUDA graph capture"
     elif jax is not None and any(isinstance(a, jax.core.Tracer) for a in arrays):
         where = "a function that JAX transforms (jax.jit, lax.scan, jax.vmap)"

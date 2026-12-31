@@ -15,7 +15,7 @@ import torch
 from torch import Tensor
 
 from mymyr._core import _encoding_wl as _core
-from mymyr._waits import host_wait, to_device
+from mymyr._waits import capturing_on, host_wait, to_device
 from mymyr.encoding import _wl_call
 from mymyr.encoding._device import DeviceFlatBatch
 from mymyr.encoding._wl_call import Call, Rule, entities_of
@@ -176,7 +176,7 @@ def _refuse_large(batch: DeviceFlatBatch, status: Tensor, call: Call, entities: 
     if type(status) is not Tensor or unwrapped(status) is not status:  # of a trace, without memory to read
         return
     if not _wl_call.may_be_too_large(call, entities) or (
-            status.is_cuda and torch.cuda.is_current_stream_capturing()):
+            status.is_cuda and capturing_on(status.device)):
         return
     host_wait(f"encoding.wl.{'stable' if call.stable else 'refine'}",
               "whether max_entities admits the graphs of an exact batch", status)

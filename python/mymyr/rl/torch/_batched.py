@@ -196,6 +196,11 @@ class BatchedEnv:
     ``torch.compile``. Writing ``states``, ``task_ids`` or the goal masks directly needs :meth:`refresh`; the seed is
     written by :meth:`set_seed` only.
 
+    ``env_ids`` [N] int64 are the ids of the environments' random streams, ``first_env + i``: a policy that draws per
+    environment passes them to :func:`mymyr.rl.segment_sample` and hindsight relabels to
+    :func:`mymyr.rl.her_relabel`, so that environments of one batch that are held by several ``BatchedEnv``, each with
+    its own ``first_env``, draw what one holding all of them draws. They do not change and are not to be written.
+
     ``starts=B`` (with ``goals=True``) gives the environments a bank of B starts, each a state with its instance and
     goal (:class:`mymyr.rl.Starts`), which :meth:`set_starts` replaces while they run; it begins as the instances' own
     problems (entry k: instance ``k % num_instances``). Resets and autoresets then draw entries of the bank, not
@@ -373,6 +378,7 @@ class BatchedEnv:
         self.visited = torch.zeros((n, H), dtype=torch.int64, device=d) if H else None
         self.visited_count = torch.zeros(n, dtype=torch.int32, device=d) if H else None
         self.visited_status = torch.zeros(n, dtype=torch.int32, device=d) if H else None
+        self.env_ids = torch.arange(self.first_env, self.first_env + n, dtype=torch.int64, device=d)
         self.steps = torch.zeros(n, dtype=torch.int32, device=d)
         self.episode_return = torch.zeros(n, dtype=torch.float32, device=d)
         self.episode_cost = torch.zeros(n, dtype=torch.float32, device=d) if costs else None
@@ -407,7 +413,7 @@ class BatchedEnv:
             self._inputs = TorchInputs(attachments, n, self.core.words, self.core.label_width, d, self.handle,
                                        self.core.row_words, self._autoreset)
         if index is not None:  # CUDA graphs: the tensors that change in place at fixed addresses
-            for t in (*self._tensors(), self.seed):
+            for t in (*self._tensors(), self.seed, self.env_ids):
                 _mark_static(t)
         self._layout, self._cache_layout = _state.layout(self), _state.cache_layout(self)
         with passive_waits():

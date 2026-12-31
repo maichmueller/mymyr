@@ -45,7 +45,7 @@ import numpy as np
 
 from mymyr._core._encoding import FlatBatch, definition_index
 from mymyr._tables import device_tables
-from mymyr._waits import as_tensor, first_upload, host_wait, to_device
+from mymyr._waits import as_tensor, capturing_on, first_upload, host_wait, to_device
 from mymyr.rl._ops import require_memory
 
 __all__ = ["DeviceFlatBatch"]
@@ -434,7 +434,7 @@ def _constant_tensor(torch: Any, constants: Any, name: str, device: Any) -> Any:
         return c
     if c.device.type != "cpu":
         raise _error(f"'{name}' is on {c.device}, the states on {device}")
-    if torch.cuda.is_current_stream_capturing():
+    if capturing_on(device):
         raise _error(f"'{name}' is a host array: give CUDA constant literals under capture")
     return to_device("encode", f"'{name}'", c, device)
 
@@ -1283,7 +1283,7 @@ def _retain(torch: Any, keep: list, device: Any) -> None:
     """Keeps the wrappers of foreign arrays alive until the work enqueued so far has completed (their owners free the
     memory when the wrappers go). During capture, torch owns temporary allocations through the graph, and callers
     keep external input owners alive across every replay."""
-    if torch.cuda.is_current_stream_capturing():
+    if capturing_on(device):
         return
     event = torch.cuda.Event()
     event.record(torch.cuda.current_stream(device))
@@ -2103,7 +2103,7 @@ class DeviceFlatStream:
         self.device = torch.device("cuda", _device_index(torch, device))
         self._stream = torch.cuda.current_stream(self.device)
         self._stream_ptr = _stream(self.device)
-        if torch.cuda.is_current_stream_capturing():
+        if capturing_on(self.device):
             raise _error("construct the device stream outside capture")
         table = rl.as_table(encoder.table)
         _native().check_stream_schema(encoder)
@@ -2347,7 +2347,7 @@ class DeviceCollator:
                 raise _error("collate received mixed schemas")
             if batch._table_fingerprint != first._table_fingerprint:
                 raise _error("collate received batches of different tables: their task ids name different instances")
-        if torch.cuda.is_current_stream_capturing():
+        if capturing_on(first.device):
             raise _error("prepare a DeviceCollator outside capture for captured collation")
         from mymyr._core._encoding import DeviceCollator as NativeCollator
         from mymyr.rl.torch._ops import _stream

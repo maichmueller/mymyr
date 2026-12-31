@@ -868,3 +868,206 @@ def test_actions_that_do_not_move(backend):
     assert list(result.steps[:, 0]) == [0, 0, 5, 5, 5]
     assert all(result.plan(i) == [] for i in range(5))
     assert list(result.cost[:, 0]) == [0] * 5
+
+
+# ----------------------------------------------------------------------------------------------- parts of an evaluation
+
+LIMITS = [3, 3, 9, 5, 30, 12, 12]  # of the seven instances of suite()
+
+
+def in_parts(backend, table, count, **options):
+    """The results of the parts 0 .. count - 1 of an evaluation."""
+    return [run(backend, table, part=(r, count), **options) for r in range(count)]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_parts_merge_to_the_evaluation_of_all_pairs(backend, count):
+    table, episodes = suite(), 3
+    whole = run(backend, table, max_steps=LIMITS, episodes=episodes)
+    parts = in_parts(backend, table, count, max_steps=LIMITS, episodes=episodes)
+    numbers = np.arange(len(table) * episodes).reshape(len(table), episodes)
+    for r, part in enumerate(parts):
+        own = numbers % count == r
+        assert part.part == (r, count) and part.outcome.shape == whole.outcome.shape
+        for name in ("outcome", "steps", "returns"):
+            np.testing.assert_array_equal(getattr(part, name)[own], getattr(whole, name)[own], err_msg=name)
+            assert not getattr(part, name)[~own].any(), name
+        np.testing.assert_array_equal(part.cost[own], whole.cost[own])
+        assert np.isnan(part.cost[~own]).all()
+        assert part.env_steps == whole.steps[own].sum()
+        assert part.coverage == (whole.outcome[own] == rl.Outcome.GOAL).mean()
+        assert part.as_dict()["solved_pairs"] == (whole.outcome[own] == rl.Outcome.GOAL).sum()
+        assert part.as_dict()["mean_return"] == whole.returns[own].mean(dtype=np.float64)
+        part.validate()
+    # what one process per part exchanges: the parts pickled, in any order
+    merged = rl.Evaluation.merge([pickle.loads(pickle.dumps(part)) for part in parts[::-1]])
+    assert merged.part == (0, 1) and merged.seconds == max(part.seconds for part in parts)
+    check(merged, merged.table, LIMITS, episodes)
+    same(merged, whole)
+    for name in ("initial_cost",):
+        np.testing.assert_array_equal(getattr(merged, name), getattr(whole, name))
+    assert merged.coverage == whole.coverage
+    assert {k: v for k, v in merged.as_dict().items() if k != "seconds"} == {
+        k: v for k, v in whole.as_dict().items() if k != "seconds"}
+    reference = np.full(len(table), np.nan)
+    np.testing.assert_array_equal(merged.score(reference), whole.score(reference))
+    same(rl.Evaluation.merge([merged]), whole)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_more_parts_than_pairs(backend):
+    table, limits = walks(), [3, 3, 9, 5, 30]
+    count = len(table) + 2
+    parts = in_parts(backend, table, count, max_steps=limits)
+    check(rl.Evaluation.merge(parts), table, limits, 1)
+    for part in parts[len(table):]:  # empty parts
+        assert not part.outcome.any() and not part.steps.any() and part.env_steps == 0
+        assert np.isnan(part.coverage) and np.isnan(part.as_dict()["mean_return"])
+        assert part.as_dict()["solved_pairs"] == 0 and np.isnan(part.score(np.full(len(table), np.nan))).all()
+        assert "of 0 solved" in str(part) and "part=(" in repr(part)
+
+
+def test_the_score_of_a_part():
+    table = walks()
+    whole = run("numpy", table, max_steps=30, episodes=2)
+    part = run("numpy", table, max_steps=30, episodes=2, part=(1, 4))  # the pairs 1, 5 and 9
+    reference = np.full(len(table), np.nan)
+    score = part.score(reference)
+    np.testing.assert_array_equal(np.isnan(score), [False, True, False, True, False])
+    np.testing.assert_array_equal(score[[0, 2, 4]], whole.score(reference)[[0, 2, 4]])
+    assert part.plan(0, 1) == whole.plan(0, 1) and part.plan(2, 1) == whole.plan(2, 1)
+    with pytest.raises(ValueError, match=r"mymyr: Evaluation.plan: pair \(0, 0\) is not of part 1 of 4"):
+        part.plan(0, 0)
+    assert "part 1 of 4: 3 of 10 pairs" in str(part)
+
+
+def test_merge_refuses_what_are_not_the_parts_of_one_evaluation():
+    table = walks()
+
+    def part(r, count=2, table=table, **options):
+        return run("numpy", table, part=(r, count), **dict(dict(max_steps=8, episodes=2), **options))
+
+    first, second = part(0), part(1)
+    with pytest.raises(ValueError, match="mymyr: Evaluation.merge: there are no parts"):
+        rl.Evaluation.merge([])
+    with pytest.raises(TypeError, match="the parts are Evaluations, not int"):
+        rl.Evaluation.merge([first, 1])
+    with pytest.raises(ValueError, match="1 of the 2 parts are missing, part 1 among them"):
+        rl.Evaluation.merge([first])
+    with pytest.raises(ValueError, match="part 0 of 2 is given more than once"):
+        rl.Evaluation.merge([first, first])
+    with pytest.raises(ValueError, match=r"split into \[2, 3\] parts"):
+        rl.Evaluation.merge([first, part(1, 3)])
+    with pytest.raises(ValueError, match="the parts are of different tables"):
+        rl.Evaluation.merge([first, part(1, table=rl.TaskTable(table.tasks[::-1]))])
+    with pytest.raises(ValueError, match="the parts have 2 and 3 episodes"):
+        rl.Evaluation.merge([first, part(1, episodes=3)])
+    for name, options in [("max_steps", dict(max_steps=9)), ("max_steps", dict(max_steps=[8, 8, 8, 8, 9])),
+                          ("costs", dict(costs=False)), ("seed", dict(seed=1)), ("step_reward", dict(step_reward=-1.0)),
+                          ("goal_reward", dict(goal_reward=2.0)), ("dead_end", dict(dead_end="none")),
+                          ("canonical_order", dict(canonical_order=False))]:
+        with pytest.raises(ValueError, match=f"the parts differ in {name}$"):
+            rl.Evaluation.merge([first, part(1, **options)])
+    # what does not change the episodes may differ: one limit or one per instance, the environments
+    rl.Evaluation.merge([first, part(1, max_steps=[8] * 5, num_envs=1, threads=2)])
+    rl.Evaluation.merge([second, first])
+
+
+@pytest.mark.parametrize("given", [(2, 2), (-1, 2), (0, 0), 1, (0,), (0, 1, 2), (0.0, 2), "ab"])
+def test_a_part_that_is_none_is_refused(given):
+    with pytest.raises(ValueError, match=r"mymyr: evaluate: part must be \(r, R\) with 0 <= r < R"):
+        rl.evaluate(walks(), None, max_steps=3, part=given)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("options", [dict(), dict(first_env=100, num_envs=2)])
+def test_the_env_ids_of_a_part(backend, options):
+    """Part r draws with the ids from first_env + r * num_envs, num_envs being that of the largest part: the random
+    policy of a part is that of NumPy's."""
+    table, count, episodes = blocks_table(), 3, 4  # 8 pairs: parts of 3, 3 and 2
+    width = options.get("num_envs", 3)
+    for r in range(count):
+        ids = options.get("first_env", 0) + r * width + np.arange(width)
+        given = dict(options, max_steps=20, episodes=episodes, part=(r, count))
+        reference = rl.evaluate(table, None, **given)
+        evaluate, _, own = backend_of(backend)
+        got = evaluate(table, None, **given, **own)
+        for name in ("outcome", "cost", "steps", "returns"):
+            np.testing.assert_array_equal(getattr(got, name), getattr(reference, name), err_msg=name)
+        if backend.startswith("jax"):
+            continue
+        seen = []
+
+        def policy(env, obs):
+            seen.append(np.asarray(env.env_ids.cpu() if hasattr(env.env_ids, "cpu") else env.env_ids))
+            return obs.count.astype(np.int64) - 1 if backend == "numpy" else obs.count.long() - 1
+
+        evaluate(table, policy, **given, **own)
+        for got in seen:
+            np.testing.assert_array_equal(got, ids)
+        assert seen
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_parts_without_their_table(backend):
+    table, episodes = suite(), 2
+    whole = run(backend, table, max_steps=LIMITS, episodes=episodes)
+    parts = in_parts(backend, table, 3, max_steps=LIMITS, episodes=episodes)
+    light = [part.without_table() for part in parts]
+    for part, small in zip(parts, light):
+        assert small.table is None and part.table is not None and small.part == part.part
+        assert len(pickle.dumps(small)) < len(pickle.dumps(part)) - len(pickle.dumps(table)) // 2
+        assert small.coverage == part.coverage and str(small) == str(part) and repr(small) == repr(part)
+        np.testing.assert_array_equal(small.score(np.full(len(table), np.nan)), part.score(np.full(len(table), np.nan)))
+        with pytest.raises(ValueError, match=r"mymyr: Evaluation.plan: this result holds no table"):
+            small.plan(*divmod(part.part[0], episodes))  # the part's first pair
+        with pytest.raises(ValueError, match=r"mymyr: Evaluation.validate: this result holds no table"):
+            small.validate()
+    sent = [pickle.loads(pickle.dumps(part)) for part in light]
+    merged = rl.Evaluation.merge(sent, table=table)
+    assert merged.table is table
+    merged.validate()
+    same(merged, whole)
+    # one part with its table is enough, and a merged result can go without it in turn
+    same(rl.Evaluation.merge([sent[0], parts[1], sent[2]]), whole)
+    again = merged.without_table().without_table()
+    same(rl.Evaluation.merge([again], table=table), whole)
+    with pytest.raises(ValueError, match="mymyr: Evaluation.merge: the parts hold no table"):
+        rl.Evaluation.merge(sent)
+    other = rl.TaskSuite([blocks_table(), walks()])  # the same instances in another order
+    with pytest.raises(ValueError, match="mymyr: Evaluation.merge: table= is not the table that the parts are of"):
+        rl.Evaluation.merge(sent, table=other)
+    with pytest.raises(ValueError, match="mymyr: Evaluation.merge: table= is not the table"):
+        rl.Evaluation.merge(parts, table=other)
+    foreign = run(backend, other, max_steps=LIMITS[::-1], episodes=episodes, part=(1, 3)).without_table()
+    with pytest.raises(ValueError, match="the parts are of different tables"):
+        rl.Evaluation.merge([sent[0], foreign, sent[2]], table=table)
+
+
+def test_a_task_as_the_table_of_parts_without_one():
+    task = walks().tasks[2]
+    parts = [rl.evaluate(task, None, max_steps=20, episodes=4, part=(r, 2)).without_table() for r in range(2)]
+    merged = rl.Evaluation.merge(parts, table=task)
+    assert merged.outcome.shape == (1, 4)
+    merged.validate()
+
+
+@pytest.mark.parametrize("backend", ["jax-cpu", "jax-cuda"])
+def test_a_jax_policy_that_draws_draws_differently_in_every_part(backend):
+    """The observations have no environment ids, so the parts differ by the key: the episodes of one instance that fall
+    into different parts are not copies of each other. One part draws with the keys of the whole evaluation."""
+    evaluate, _, own = backend_of(backend)
+    import jax
+    import jax.numpy as jnp
+
+    def drawing(obs, key):
+        return (jax.random.uniform(key, obs.count.shape) * obs.count).astype(jnp.int32)
+
+    table = rl.TaskTable(blocks_table().tasks[1:])
+    options = dict(max_steps=30, episodes=8, seed=3, **own)
+    whole = evaluate(table, drawing, **options)
+    merged = rl.Evaluation.merge([evaluate(table, drawing, part=(r, 4), **options) for r in range(4)])
+    for result in (whole, merged):
+        assert len({str(result.plan(0, e)) for e in range(8)}) == 8
+    same(evaluate(table, drawing, part=(0, 1), **options), whole)

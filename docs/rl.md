@@ -640,9 +640,11 @@ assert mesh_state.env_ids.shape == (N,) and episodes[..., 0].sum() > 0
 **The rows.** Reset the global batch outside `shard_map` and split it, as above, or reset inside with each device's
 rows: `env.reset(key, N // R, first_env=jax.lax.axis_index("rows") * (N // R))`. Without a `first_env` of its own every
 device resets the same environments. `env_ids` travel in the state, so the random policy, `Env`'s instance draws and
-`rl.segment_sample` with those ids give each row what it gets on one device. What is drawn by the row of a call differs:
-`rj.RandomWalks` and `rj.her_relabel` number the rows of their own call, so give each device a key of its own
-(`jax.random.fold_in(key, jax.lax.axis_index("rows"))`).
+`rl.segment_sample` with those ids give each row what it gets on one device. `rj.her_relabel` does with
+`env_ids=state.env_ids`, and `rj.RandomWalks` with the place of a device's rows among all `N` walks,
+`first_row=jax.lax.axis_index("rows") * (N // R), total_rows=N`; without them both number the rows of their own call,
+and every device draws the same. The key that a policy gets from `env.rollout` is the same on every device as well: draw
+with the ids, as above, or make it the device's own (`jax.random.fold_in(key, jax.lax.axis_index("rows"))`).
 
 **What devices exchange** is what the program says. In the loop, the loss is the mean over all rows, and `jax.grad` of
 it with respect to parameters that are equal on every device is the whole gradient: with JAX's type check (the default)
@@ -900,7 +902,9 @@ of `td["next"]`: `stats.update({"outcome": td["next", "outcome"], "final_task_id
   NaN as 0. Integer sums do not depend on the order, so every backend and every way to update give the same table.
   (JAX has it as pairs of uint32, low word first, because it has no int64 by default; `totals()` then gives int32,
   at most 2^31 - 1, and float32.)
-- Tables of several processes add up, `torch.distributed.all_reduce(stats.table)` included. The statistics of the last
+- Tables of several processes add up, `torch.distributed.all_reduce` included: reduce a clone of `stats.table`, since a
+  table that is reduced in place and goes on being updated counts the episodes twice at the next exchange
+  ([Several GPUs](#several-gpus)). The statistics of the last
   iterations are the difference to a copy that was made before them: `stats.table - before`.
 - On a CUDA device nothing waits, and an update may be part of a captured graph or of a compiled function. An update is
   a few dozen array operations, whatever the number of rows: one eager update for all steps of a rollout costs much less
@@ -1808,6 +1812,10 @@ differ between instances, so over several instances give it the rows' `task_ids`
   closely.
 - **Draws.** The moves and the atoms are draws of `seed`, the row and the number of the call: two walkers with the same
   arguments give the same results call by call, on every backend.
+- **Parts of a batch.** `first_row=a, total_rows=N` make a walker of `rows` rows the rows `a .. a + rows - 1` of a
+  batch of `N`: it walks what these rows of one walker over all `N` rows walk, call by call, so the walkers of several
+  processes walk one batch together ([Several GPUs](#several-gpus)). Without `task_ids` row `r` walks in instance
+  `(a + r) % num_instances`, and arrays of arguments hold the walker's own rows. `first_row` needs `total_rows`.
 - **Tasks.** Numeric tasks, axioms, conditional effects and suites walk as they step. Goals are atoms, so an instance
   without fluent atoms is refused.
 
@@ -1840,10 +1848,11 @@ The torch walks do not trace under `torch.compile`.
 ### Walks in JAX
 
 `mymyr.rl.jax.RandomWalks(table, max_prefix=32, max_length=16, device=None)` is a pure function of its arguments:
-`walks(key, task_ids, prefix, length, atoms=None, among=None, new=True, call=0)`. `task_ids` is int32 `[rows]` or the
-number of rows, and `key` says which walks: give every filling a key of its own. `call` numbers further walks of one
-key, and call `c` with the seed `s` is the `c + 1`-th call of an `rl.RandomWalks` with `seed=s`. `prefix`, `length`,
-`among` and `call` may be traced:
+`walks(key, task_ids, prefix, length, atoms=None, among=None, new=True, call=0, first_row=None, total_rows=None)`.
+`task_ids` is int32 `[rows]` or the number of rows, and `key` says which walks: give every filling a key of its own.
+`call` numbers further walks of one key, and call `c` with the seed `s` is the `c + 1`-th call of an `rl.RandomWalks`
+with `seed=s`. `first_row` and `total_rows` are those of [`rl.RandomWalks`](#random-walks), given per call. `prefix`,
+`length`, `among`, `call`, `first_row` and `total_rows` may be traced:
 
 ```python needs-jax
 import jax
@@ -2914,6 +2923,34 @@ step limit `max_steps`, one or one per instance, end an episode as in the [episo
 - `seconds`, `env_steps` (the steps of all episodes together), `str(result)` for a summary, `as_dict()` for logging;
   the result pickles.
 
+**Parts.** `part=(r, R)`, which all three take (`Evaluator` too), runs one of `R` parts of the evaluation, for example
+one in each of `R` processes: the pairs whose number `instance * episodes + episode` is `r` modulo `R`. The parts are
+interleaved because instances are often sorted by size. `rl.Evaluation.merge(parts)` joins the results of all parts to
+the result of one evaluation:
+
+```python
+parts = [rl.evaluate(test_table, last_action, max_steps=50, episodes=2, part=(r, 3)) for r in range(3)]
+merged = rl.Evaluation.merge(parts)
+assert np.array_equal(merged.outcome, report.outcome) and merged.plan(0) == report.plan(0)
+```
+
+- A policy without randomness gets the same result in parts as at once, on any backend.
+- The random policy of part `r` draws with the env ids from `first_env + r * num_envs`, and so does a NumPy or torch
+  policy that draws with `env.env_ids`. Every part takes as many environments as the largest (`num_envs=None`), so that
+  the ids of the parts do not overlap. If you give `num_envs` or `first_env` for a policy that draws, give every part
+  the same: with others the ids of two parts can overlap, their episodes repeat each other, and `merge` does not notice.
+- A JAX policy draws from the key that it gets. The key of step `t` is `fold_in(key(seed), t)`, and in part `r` of
+  `R > 1` parts `fold_in(fold_in(key(seed), t), r)`, so that no two parts draw the same noise.
+- The result of a part has the arrays of all pairs, with `Outcome.ONGOING`, no steps and the cost NaN for the pairs of
+  other parts, and `part == (r, R)`. Its `coverage`, `score` and `as_dict()` count its own pairs only: the coverage of
+  a part without pairs is NaN, and so is the score of an instance without a pair in the part. A part's score takes the
+  best cost from its own episodes, so merge before you score.
+- With more parts than pairs some parts are empty, which is no error.
+- A result holds its table and pickles it, which for a large suite is hundreds of megabytes. `part.without_table()` is
+  the part without it, to send to another process; `rl.Evaluation.merge(parts, table=test_table)` puts the table back.
+- `merge` raises ValueError for a missing or repeated part, for parts of different tables, `episodes`, `max_steps`,
+  `costs`, `seed` or environment options, and for a `table=` that is not theirs.
+
 **Waits.** `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` take `chunk` steps at a time (32) without a
 [host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
 pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, which every call
@@ -3146,7 +3183,8 @@ step = blocks_pool.reset()
 for t in range(8):
     expansion = rl.expand(blocks, step.states)
     scores, offsets = schema_score[expansion.schema], np.asarray(expansion.offsets)
-    action = rl.segment_sample(scores, offsets, seed=0, env_ids=np.arange(4), draws=np.full(4, t))
+    ids = blocks_pool.env_ids[step.env_ids]  # of the batch's rows
+    action = rl.segment_sample(scores, offsets, seed=0, env_ids=ids, draws=np.full(4, t))
     step = blocks_pool.step(step.env_ids, action)
 log_p = rl.segment_log_softmax(scores, offsets)
 print(rl.segment_take(log_p, offsets, action), rl.segment_entropy(scores, offsets), rl.segment_argmax(scores, offsets))
@@ -3189,10 +3227,14 @@ pure functions for `jit`, `vmap` and `scan`.
 `segment_sample` draws with the counter-based generator of the environments (Philox-4x32-10): the random bits of row
 `g` are a function of `seed`, `env_ids[g]` and `draws[g]` alone. So a rollout does not depend on how environments are
 batched or on which device they run, and it can be replayed from any step. Pass the environments' own values:
-`BatchedEnv.seed`, `first_env + i` as the ids and `BatchedEnv.draws` as the counters (JAX: the key, `EnvState.env_ids`
-and `EnvState.draws`). Every step advances the counters, so the next draw is a new one. The draws are for a purpose of
-their own: they share no bits with the random policy, relabels or resets of environments with the same seed. Two draws
-at equal counters are equal; a policy that samples twice per step needs a second seed.
+`BatchedEnv.seed`, `BatchedEnv.env_ids` as the ids (`first_env + i`) and `BatchedEnv.draws` as the counters (JAX: the
+key, `EnvState.env_ids` and `EnvState.draws`). `CpuEnvPool.env_ids` and the gym `VectorEnv.env_ids` are the ids of
+their environments; a batch of a pool holds its environments in the order of `batch.env_ids`, so the ids of its rows
+are `pool.env_ids[batch.env_ids]`. Rows numbered from 0 (`arange(N)`) repeat the draws of other processes that hold
+other rows of the same batch ([Several GPUs](#several-gpus)). Every step advances the counters, so the next draw is a
+new one. The draws are for a purpose of their own: they share no bits with the random policy, relabels or resets of
+environments with the same seed. Two draws at equal counters are equal; a policy that samples twice per step needs a
+second seed.
 
 The seed is an int or, in torch, an int64 tensor `[]` on the device of the logits. A captured rollout and a compiled
 function keep an int as it was when they were made. They read a tensor on every run, without waiting for it.
@@ -3215,7 +3257,7 @@ import torch
 
 from mymyr.rl.torch import BatchedEnv
 
-envs, ids = 16, torch.arange(16)
+envs = 16
 actor_env = BatchedEnv(blocks, envs, seed=0, max_steps=6)
 goal = torch.as_tensor(np.array(rl.goal_masks(blocks)[0]).view(np.int64))
 schema_logit, value_head = torch.nn.Embedding(len(schema_score), 1), torch.nn.Linear(1, 1)
@@ -3230,7 +3272,8 @@ for _ in range(8):
     states = actor_env.states.clone()
     rows = rl.expand(blocks, states)
     logits = schema_logit(rows.schema.long()).squeeze(-1)
-    action = rl.segment_sample(logits, rows.offsets, seed=actor_env.seed, env_ids=ids, draws=actor_env.draws)
+    action = rl.segment_sample(logits, rows.offsets, seed=actor_env.seed, env_ids=actor_env.env_ids,
+                               draws=actor_env.draws)
     taken = rl.segment_take(rl.segment_log_softmax(logits, rows.offsets), rows.offsets, action)
     step = actor_env.step(action)
     record.append((step.reward, state_value(states), step.terminated, step.truncated, state_value(step.final_states),
@@ -3260,7 +3303,7 @@ target_env = BatchedEnv(blocks, 8, seed=0, observation=target_encoder, obs_actio
 arrays = target_env.observation().encoding.as_dict("torch")
 target_offsets, target_entity = arrays["target_offsets"], arrays["target_entity"]
 target_scores = torch.zeros(len(target_entity))                                               # one score per target
-slot = rl.segment_sample(target_scores, target_offsets, seed=target_env.seed, env_ids=torch.arange(8),
+slot = rl.segment_sample(target_scores, target_offsets, seed=target_env.seed, env_ids=target_env.env_ids,
                          draws=target_env.draws)
 entity_action = arrays["entity_ref"][target_entity]                                          # of each target
 step = target_env.step(rl.segment_take(entity_action, target_offsets, slot, fill=-1).long())
@@ -3529,6 +3572,159 @@ observed = progress.encode(reached.reshape(12, -1), task_ids.reshape(12), previo
                            goals=(goals, np.zeros_like(goals)))
 assert observed.relation("[+]at[g][sat+]").counts().reshape(3, 4)[-1].tolist() == [1, 1, 1, 1]
 ```
+
+## Several GPUs
+
+mymyr starts no processes and exchanges nothing between them. To train on several GPUs with torch, run one process per
+GPU (`torchrun`), give each process its rows of one global batch, and add up what the processes share with torch's
+collectives. This is tested with several processes on the CPU and with several environments on one GPU, not on two
+GPUs.
+
+### Rows of one batch
+
+Of `N` environments, process `r` of `R` holds the rows `a = r * N // R` up to `b = (r + 1) * N // R`. The random numbers
+are functions of the seed, a draw counter and the row's id, so a process draws what one process with all rows draws for
+these rows, if each passes where its rows are:
+
+| Draws | What process `r` passes |
+|---|---|
+| resets, sampled instances, the random policy | `first_env=a` to `BatchedEnv`, `CpuEnvPool` or the gym `VectorEnv` |
+| a policy's draws ([`segment_sample`](#sampling-actions)) | `env_ids=env.env_ids` |
+| hindsight goals (`rl.her_relabel`) | `env_ids=env.env_ids`, or `first_env=a` |
+| [random walks](#random-walks) | `first_row=a, total_rows=N` |
+| your own noise (`torch.rand`, dropout) | a different torch seed in each process |
+
+Searches and lookaheads draw nothing: give each process its roots. A [bank of starts](#a-bank-of-starts) is drawn from
+as a whole, so every process holds all of it: walk the rows `a .. b - 1` of the entries, gather the `Starts` of all
+processes, and `set_starts` them everywhere.
+
+**What does not depend on `R`.** For a fixed `N`, seed and policy outputs, the rows' states, instances, draws, walks
+and episode statistics are the same whatever the number of processes, and so is the [evaluation](#evaluating-a-policy)
+of a policy without randomness. Network weights are not: gradients are added in another order, so weights differ by
+rounding, and once a rounding changes a sampled action, the runs part ways.
+
+### A training loop with torch
+
+`torchrun --nproc-per-node=R train.py` runs this on `R` GPUs, and `python train.py` in one process:
+
+```python needs-torch
+import os
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv, EpisodeStats, evaluate
+
+cuda = torch.cuda.is_available()
+if dist.is_torchelastic_launched():  # by torchrun
+    dist.init_process_group("nccl" if cuda else "gloo")
+else:
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+rank, R = dist.get_rank(), dist.get_world_size()
+if cuda:
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))  # before the first call of mymyr
+device = "cuda" if cuda else "cpu"
+
+N, K, ACTIONS = 32, 8, 64  # environments of all processes, steps per update, successors that get a score
+assert N % R == 0  # else the mean of the processes' mean losses is not the mean over N environments
+a, b = rank * N // R, (rank + 1) * N // R
+data = Path("tests/data/pddl/blocks")
+table = rl.TaskTable.from_pddl(data / "domain.pddl", [data / "probBLOCKS-8-0.pddl", data / "smedium.pddl"],
+                               threads=max(1, os.cpu_count() // R))
+env = BatchedEnv(table, b - a, first_env=a, seed=0, device=device, max_steps=20)
+
+torch.manual_seed(0)
+net = torch.nn.Linear(64 * env.words, ACTIONS).to(device)
+model = DistributedDataParallel(net)
+optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+stats = EpisodeStats(env.num_instances, device=env.device)
+
+
+def scores(network, states, count):
+    bits = (states[:, :, None] >> torch.arange(64, device=states.device)) & 1
+    missing = torch.arange(ACTIONS, device=states.device) >= count[:, None]
+    return network(bits.flatten(1).float()).masked_fill(missing, -1e9)
+
+
+def policy(env, obs):
+    logits = scores(net, obs.states, obs.count)  # the network itself: its forward exchanges nothing
+    offsets = torch.arange(env.num_envs + 1, device=env.device) * ACTIONS
+    return rl.segment_sample(logits.flatten(), offsets, seed=env.seed, env_ids=env.env_ids, draws=env.draws)
+
+
+for update in range(3):
+    out = env.rollout(K, policy)
+    env.check_errors()
+    stats.update(out)
+    total = stats.table.clone()  # the process's own table stays what it counted
+    dist.all_reduce(total)
+    episodes = total[:, :, 0].double()  # [instances, outcomes] of all processes, the goals first
+    env.set_instance_weights(1.1 - (episodes[:, 0] + 1) / (episodes.sum(1) + 2))  # the same in every process
+
+    seen = out.observed()  # the K * (b - a) states that the policy acted on
+    log_probability = scores(model, seen.states, seen.count).log_softmax(1)
+    taken = log_probability.gather(1, out.action.flatten().clamp(min=0)[:, None])[:, 0]
+    loss = -(taken * out.reward.flatten()).mean()
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+
+def greedy(env, obs):
+    return scores(net, obs.states, obs.count).argmax(1)
+
+
+part = evaluate(table, greedy, max_steps=20, device=device, part=(rank, R))
+parts = [None] * R
+dist.all_gather_object(parts, part.without_table())  # every process has the table
+result = rl.Evaluation.merge(parts, table=table)
+assert result.outcome.shape == (2, 1)
+dist.destroy_process_group()
+```
+
+### What the processes exchange
+
+Every exchange is a sum or a concatenation of arrays that mymyr hands out, with the collectives of torch:
+
+| What | Exchange |
+|---|---|
+| [`EpisodeStats`](#statistics-per-instance) | `all_reduce` of a clone of `stats.table`: int64 sums, exact. A table reduced in place counts its episodes again at the next exchange |
+| instance weights, curricula | none, if every process computes them from the summed table |
+| [evaluation](#evaluating-a-policy) | `evaluate(..., part=(r, R))`, `all_gather_object` of `part.without_table()`, `rl.Evaluation.merge(parts, table=table)` |
+| teacher labels, searches over many roots | concatenate the rows |
+| datasets of rows (`datasets.StateRows`) | torch's `DistributedSampler`, or a permutation from a common seed cut into `R` parts |
+| novelty and visited tables | none: each belongs to one environment |
+
+**Parts without their table.** A part of an evaluation pickles its table with it, hundreds of megabytes for a large
+suite, and each of the `R` processes would load all `R` copies. Every process has the table: exchange the results only.
+
+**Loading.** Every process parses and grounds its tasks, which `from_pddl(..., threads=)` does on several threads
+(default: one). State spaces can be expensive: generate them in one process, save them with `datasets.save` and load
+them in the others.
+
+### Failures and hangs
+
+mymyr adds no timeouts and no collectives, so a process that leaves the others waiting is up to your program:
+
+- An error of the device work surfaces at `env.check_errors()`, in its process only. Call it before an exchange. An
+  exception that ends the process makes `torchrun` stop the others. If you catch it instead, `all_reduce` an error flag
+  and stop in every process, or the others wait at their next collective.
+- Rollouts cannot give uneven batches: finished environments restart, so every process has `K * (b - a)` rows.
+  Choose `N` divisible by `R`. Data loaders of uneven length need `drop_last=True` or DDP's `join()`.
+- A process that finishes its part of an evaluation early waits in the gather, which is right. A policy that calls the
+  `DistributedDataParallel` wrapper can hang there, as the parts take different numbers of steps: call the network
+  itself.
+
+### NumPy and C++
+
+With NumPy, each process (of `multiprocessing` or MPI, say) makes its own
+`rl.CpuEnvPool(table, b - a, first_env=a, seed=0, threads=...)`, and the processes add their
+`rl.EpisodeStats` tables; `rl.evaluate(..., part=(r, R))` and `rl.Evaluation.merge` work as above. In one process,
+`threads=` of one pool does the same work without any of this. In C++, give each GPU a thread with its own context and
+`cuda::DeviceEnv`, whose `rl::EnvConfig::first_env` is `a`, and sum what the GPUs share in your program.
 
 ## A learning smoke example
 

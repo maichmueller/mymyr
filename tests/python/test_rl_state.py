@@ -343,7 +343,7 @@ def test_a_snapshot_holds_every_tensor_of_the_environments(case, backend):
     """A tensor that an environment gets is a column of its snapshots or one of these."""
     env = open_env(backend, case).env
     torch = pytest.importorskip("torch")
-    kept = {id(t) for t in (env.seed, env._thresholds, env._no_goals)}
+    kept = {id(t) for t in (env.seed, env.env_ids, env._thresholds, env._no_goals)}  # what no step changes
     columns = env.snapshot().tensors
     owned = {name: t for name, t in vars(env).items() if isinstance(t, torch.Tensor)}
     if env._inputs is not None:
