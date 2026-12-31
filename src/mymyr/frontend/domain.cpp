@@ -1,4 +1,5 @@
 #include "mymyr/frontend/domain.hpp"
+#include "mymyr/frontend/problem.hpp"
 
 #include "diagnose.hpp"
 #include "init_reader.hpp"
@@ -22,10 +23,10 @@ namespace mymyr::frontend
 {
 namespace
 {
-/// Runs `f`, which reads `text` (the PDDL of `path`), and turns its errors into PddlError (diagnose.hpp). Allocation
-/// failures and unreadable files propagate as they are.
+/// Runs `f`, which reads `text` (the PDDL of `path`), and turns its errors into PddlError (diagnose.hpp; `domain`
+/// is the domain's PDDL when `text` is a problem). Allocation failures and unreadable files propagate as they are.
 template<class F>
-auto reading(std::string_view text, const std::filesystem::path& path, F&& f)
+auto reading(std::string_view text, const std::filesystem::path& path, std::string_view domain, F&& f)
 {
     try
     {
@@ -41,7 +42,7 @@ auto reading(std::string_view text, const std::filesystem::path& path, F&& f)
     }
     catch (const std::exception& e)
     {
-        throw detail::diagnose(e, text, path.string());
+        throw detail::diagnose(e, text, path.string(), domain);
     }
 }
 }  // namespace
@@ -49,6 +50,7 @@ auto reading(std::string_view text, const std::filesystem::path& path, F&& f)
 struct Domain::Impl
 {
     std::filesystem::path path;
+    std::string text;  // the domain's PDDL as loki got it (for error messages about problems)
     std::unique_ptr<loki::Parser> parser;  // parse_problem mutates it: guarded by parse_mutex
     std::unique_ptr<loki::DomainTranslationResult> translation;
     std::unique_ptr<detail::DomainState> state;
@@ -58,9 +60,10 @@ struct Domain::Impl
     detail::PredicateOrigin origin;  // declared: the predicates of the parsed domain (the others are loki's)
     mutable std::mutex parse_mutex;
 
-    Impl(std::string text, std::filesystem::path p, DomainOptions o) : path(std::move(p)), options(std::move(o))
+    Impl(std::string pddl, std::filesystem::path p, DomainOptions o)
+        : path(std::move(p)), text(std::move(pddl)), options(std::move(o))
     {
-        reading(text, path, [&] {
+        reading(text, path, {}, [&] {
             detail::reject_dropped_constructs(text, path.string());
             parser = std::make_unique<loki::Parser>(text, path, loki::ParserOptions());
             translation = std::make_unique<loki::DomainTranslationResult>(detail::translate_loki_domain(parser->get_domain()));
@@ -75,11 +78,12 @@ struct Domain::Impl
         });
     }
 
-    TaskPtr instantiate(const std::string& text, const std::filesystem::path& problem_path, const InstantiateOptions& options) const
+    TaskPtr instantiate(const std::string& problem, const std::filesystem::path& problem_path,
+                        const InstantiateOptions& options) const
     {
-        return reading(text, problem_path, [&] {
-            detail::reject_dropped_constructs(text, problem_path.string());
-            return instantiate_unchecked(text, problem_path, options);
+        return reading(problem, problem_path, text, [&] {
+            detail::reject_dropped_constructs(problem, problem_path.string());
+            return instantiate_unchecked(problem, problem_path, options);
         });
     }
 
@@ -157,6 +161,16 @@ TaskPtr Domain::instantiate_file(const std::filesystem::path& problem_path, cons
 TaskPtr Domain::instantiate_string(std::string_view text, const std::filesystem::path& path, const InstantiateOptions& options) const
 {
     return m_impl->instantiate(detail::preprocess_pddl(text), path, options);
+}
+
+TaskPtr Domain::instantiate(const ProblemSpec& spec, const InstantiateOptions& options) const
+{
+    return instantiate_string(problem_text(*this, spec), "", options);
+}
+
+bool Domain::declares_predicate(std::string_view name) const
+{
+    return m_impl->origin.declared.contains(std::string(name));
 }
 
 const formalism::TaskData& Domain::domain_data() const { return m_impl->view ? *m_impl->view : m_impl->state->data; }

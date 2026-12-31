@@ -7,6 +7,9 @@ the library as it is.
 
 ### What is new
 
+- [`Task.from_problem`](parsing-and-tasks.md#problems-from-values) builds a task from objects, initial atoms, numeric
+  values and a goal given as Python values, and `task.variant` gives the same task with another goal, initial state or
+  set of objects. In C++ this is `frontend::ProblemSpec` and `Domain::instantiate`.
 - The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run
   on GPUs of compute capability 8.x, 9.x, 10.x and 12.x, the A100 and Blackwell GPUs included. A wheel holds the device
   code once and is smaller than those of 0.5.1. A context on a GPU without matching code is refused with an error that
@@ -83,6 +86,8 @@ the library as it is.
 
 ### What is fixed
 
+- PDDL with a goal atom or a constant in an action of a wrong type raised `vector::_M_range_check`; the
+  `PddlError` now names the object, the predicate and the line.
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path
   lengths in them; steps flagged such indices `invalid`.
 - `rl.jax.expand` and `expand_flat` take task ids in unsigned NumPy arrays, which raised an `OverflowError`.

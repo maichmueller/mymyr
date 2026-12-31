@@ -44,6 +44,22 @@ The package's C++ headers and static libraries are a source-level interface. Bui
 Clang 22 with libc++) and the standard library used to build the package, then rebuild them when mymyr changes. The
 plain-C interface in [`mymyr/ext.h`](../include/mymyr/ext.h) provides the stable binary interface.
 
+`mymyr::frontend` reads PDDL with `frontend::Domain` ([`mymyr/frontend/domain.hpp`](../include/mymyr/frontend/domain.hpp))
+and takes problems as values with `frontend::ProblemSpec`
+([`mymyr/frontend/problem.hpp`](../include/mymyr/frontend/problem.hpp)): `domain->instantiate(spec)` gives the task of
+the objects, initial atoms, numeric values and goal, `frontend::problem_text` their PDDL, and `frontend::problem_spec`
+the spec of an instantiated task, to change it and instantiate it again. This is
+[`Task.from_problem` and `Task.variant`](parsing-and-tasks.md#problems-from-values) of Python.
+
+```cpp
+const auto domain = mymyr::frontend::Domain::from_file("blocks/domain.pddl");
+mymyr::frontend::ProblemSpec p;
+p.objects = {{"a", {}}, {"b", {}}};
+p.init = {{"on", {"a", "b"}}, {"ontable", {"b"}}, {"clear", {"a"}}, {"handempty", {}}};
+p.goal = {{"on", {"b", "a"}}};
+const std::shared_ptr<const mymyr::formalism::TaskData> task = domain->instantiate(p);
+```
+
 The `mymyr::cuda` component is built with `-DMYMYR_CUDA=ON`, which needs CUDA 13.4 or newer and CMake 4.4 or newer: its
 device code is C++23 (nvcc with the project's GCC 16 as host compiler), while the headers a consumer includes stay
 C++26. Its binaries run on NVIDIA drivers 580 or newer; see the [CUDA page](cuda.md).

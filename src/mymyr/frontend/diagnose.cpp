@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <map>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -195,6 +198,148 @@ std::optional<Finding> unsupported_construct(std::string_view text)
         }
     }
     return flag;
+}
+
+/// A word, or a parenthesized list of nodes, at byte offset `pos`.
+struct Node
+{
+    std::string_view word;  // empty for a list
+    size_t pos = 0;
+    std::vector<Node> list;
+    [[nodiscard]] std::string_view head() const { return list.empty() ? std::string_view{} : list.front().word; }
+};
+
+/// The nodes of the tokens from `i` up to the closing parenthesis of the list they are in.
+std::vector<Node> nodes(const std::vector<Token>& tk, size_t& i, u32 depth)
+{
+    std::vector<Node> out;
+    while (i < tk.size())
+    {
+        const Token& t = tk[i++];
+        if (t.text == ")")
+            return out;
+        if (t.text != "(")
+            out.push_back({t.text, t.pos, {}});
+        else if (depth < 1000)  // loki accepts nothing nested this deeply
+            out.push_back({{}, t.pos, nodes(tk, i, depth + 1)});
+    }
+    return out;
+}
+
+using TypedNames = std::vector<std::pair<std::string_view, std::vector<std::string_view>>>;
+
+/// A typed list "a b - t c - (either t u) d" from `list[from]` on: every name with its types (none for untyped ones).
+TypedNames typed_list(const std::vector<Node>& list, size_t from)
+{
+    TypedNames out;
+    size_t pending = 0;  // names that wait for their type
+    for (size_t i = from; i < list.size(); ++i)
+    {
+        if (list[i].word != "-")
+        {
+            out.push_back({list[i].word, {}});
+            ++pending;
+            continue;
+        }
+        if (++i >= list.size())
+            break;
+        std::vector<std::string_view> types;
+        if (list[i].list.empty())
+            types.push_back(list[i].word);
+        else
+            for (size_t k = 1; k < list[i].list.size(); ++k)  // (either t u ...)
+                types.push_back(list[i].list[k].word);
+        for (size_t k = out.size() - pending; k < out.size(); ++k)
+            out[k].second = types;
+        pending = 0;
+    }
+    return out;
+}
+
+/// The names and types that decide whether an atom's arguments have the types of its predicate's parameters.
+struct Signature
+{
+    std::map<std::string_view, std::vector<std::string_view>> bases, objects;  // types; declared objects
+    std::map<std::string_view, std::vector<std::vector<std::string_view>>> predicates;
+
+    void declare(const std::vector<Node>& top)
+    {
+        for (const Node& define : top)
+            for (const Node& section : define.list)
+            {
+                const std::string_view head = section.head();
+                if (head == ":types")
+                    for (auto& [name, types] : typed_list(section.list, 1))
+                        bases[name] = types;
+                else if (head == ":constants" || head == ":objects")
+                    for (auto& [name, types] : typed_list(section.list, 1))
+                        objects[name] = types;
+                else if (head == ":predicates")
+                    for (size_t i = 1; i < section.list.size(); ++i)
+                    {
+                        const Node& p = section.list[i];
+                        std::vector<std::vector<std::string_view>> params;
+                        for (auto& [name, types] : typed_list(p.list, 1))
+                            params.push_back(types);
+                        predicates[p.head()] = std::move(params);
+                    }
+            }
+    }
+
+    /// Whether an object of the types `of` is of one of the types `among`.
+    [[nodiscard]] bool compatible(std::vector<std::string_view> of, const std::vector<std::string_view>& among) const
+    {
+        if (among.empty())
+            return true;
+        of.push_back("object");
+        std::set<std::string_view> seen;
+        while (!of.empty())
+        {
+            const std::string_view t = of.back();
+            of.pop_back();
+            if (std::ranges::find(among, t) != among.end())
+                return true;
+            if (seen.insert(t).second)
+                if (const auto it = bases.find(t); it != bases.end())
+                    of.insert(of.end(), it->second.begin(), it->second.end());
+        }
+        return false;
+    }
+
+    /// The first atom in `node` with an object argument of a wrong type: its message and position.
+    [[nodiscard]] std::optional<Finding> ill_typed(const Node& node) const
+    {
+        const std::string_view head = node.head();
+        if (head == ":types" || head == ":constants" || head == ":objects" || head == ":predicates" ||
+            head == ":functions" || head == ":init")
+            return std::nullopt;
+        if (const auto p = predicates.find(head); p != predicates.end() && p->second.size() + 1 == node.list.size())
+            for (size_t i = 0; i < p->second.size(); ++i)
+                if (const auto o = objects.find(node.list[i + 1].word);
+                    o != objects.end() && !compatible(o->second, p->second[i]))
+                    return Finding{"object '" + std::string(o->first) + "' has a type incompatible with parameter " +
+                                       std::to_string(i) + " of '" + std::string(head) + "'",
+                                   node.pos};
+        for (const Node& child : node.list)
+            if (std::optional<Finding> f = ill_typed(child))
+                return f;
+        return std::nullopt;
+    }
+};
+
+/// The first ill-typed atom of `text`, which is the domain's PDDL itself or a problem of `domain`.
+std::optional<Finding> ill_typed_atom(std::string_view text, std::string_view domain)
+{
+    const std::vector<Token> tk = tokenize(text), dtk = tokenize(domain);
+    size_t i = 0, k = 0;
+    const std::vector<Node> top = nodes(tk, i, 0), declared = nodes(dtk, k, 0);
+    Signature s;
+    s.declare(declared);
+    s.declare(top);
+    for (const Node& n : top)
+        if (std::optional<Finding> f = s.ill_typed(n))
+            return f;
+    return std::nullopt;
 }
 
 /// The parts of a loki error message: "<head>\nIn file <path>, line <n>:\n[Error! Expecting: <x> here:]\n<source
@@ -418,10 +563,15 @@ std::string action_at(std::string_view text, size_t pos)
     return std::string(name);
 }
 
-PddlError diagnose(const std::exception& e, std::string_view text, const std::string& path)
+PddlError diagnose(const std::exception& e, std::string_view text, const std::string& path, std::string_view domain)
 {
     if (const auto* p = dynamic_cast<const PddlError*>(&e))
         return *p;
+    // loki, reporting a goal or precondition atom with an argument of a wrong type, asks for the position of a term it
+    // recorded none for, and fails with std::out_of_range
+    if (dynamic_cast<const std::out_of_range*>(&e))
+        if (std::optional<Finding> f = ill_typed_atom(text, domain.empty() ? text : domain))
+            return PddlError(std::move(f->message), path, line_of(text, f->pos), action_at(text, f->pos));
     const std::string_view what = e.what();
     if (const std::optional<LokiMessage> m = parse_loki(what); m && m->line != 0)
     {

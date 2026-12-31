@@ -244,10 +244,21 @@ void adopt_lazy_slots(const Task& task, std::span<const u64> slots, const char* 
         FloatArg numeric_quantum, bool numeric_tolerant, IntArg reachability_budget
 #define MYMYR_TASK_OPTION_VALUES                                                                                       \
     atoms, matching, fc_free_params, numeric_storage, numeric_quantum, numeric_tolerant, reachability_budget
-#define MYMYR_TASK_OPTION_ARGS                                                                                         \
-    nb::kw_only(), "atoms"_a = "auto", "matching"_a = "auto", "fc_free_params"_a = 4, "numeric_storage"_a = "auto",     \
+#define MYMYR_TASK_OPTION_KEYWORDS                                                                                     \
+    "atoms"_a = "auto", "matching"_a = "auto", "fc_free_params"_a = 4, "numeric_storage"_a = "auto",                    \
         "numeric_quantum"_a = 0.0, "numeric_tolerant"_a = false,                                                        \
         "reachability_budget"_a.none() = ::mymyr::TaskOptions::k_reachability_budget
+#define MYMYR_TASK_OPTION_ARGS nb::kw_only(), MYMYR_TASK_OPTION_KEYWORDS
+
+/// A new core of a task compiled from `data` (releases the GIL while it compiles).
+[[nodiscard]] CorePtr build_core(std::shared_ptr<const formalism::TaskData> data,
+                                 std::shared_ptr<const TaskSource> source, const TaskOptions& options);
+/// The lower-case words of "(name a b)"; ValueError for unbalanced parentheses.
+[[nodiscard]] std::vector<std::string> tokens(std::string_view s);
+#if defined(MYMYR_HAS_FRONTEND)
+/// Task.from_problem and Task.variant (problem_bindings.cpp).
+void bind_problems(nb::class_<PyTask>& task);
+#endif
 
 void bind_task(nb::module_& m);
 void bind_rl(nb::module_& m);

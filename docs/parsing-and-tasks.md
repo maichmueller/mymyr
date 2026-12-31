@@ -1,6 +1,7 @@
 # Parsing and tasks
 
 `Task.from_pddl(domain, problem)` parses PDDL when mymyr is built with the loki front end (enabled by default).
+[`Task.from_problem`](#problems-from-values) takes the parts of a problem as Python values.
 `Task.from_text(path)` reads a normalized task file. `mymyr.formalism.read_task_text(path)` exposes the normalized
 formalism without compiling a search task. Option names and defaults follow the [API conventions](conventions.md).
 
@@ -228,6 +229,97 @@ lights_full = mymyr.Task(lights.instantiate_string(lights_problem, collapse_unus
 assert len(lights_full.applicable_actions(lights_full.initial_state)) == 6
 assert lights_full.fingerprint != lit.fingerprint
 ```
+
+## Problems from values
+
+`Task.from_problem` builds a task from objects, atoms, numeric values and a goal given as Python values, without a
+problem file, and `first.variant` changes some of them in an existing task. A generator of blocks problems:
+
+```python
+import random
+
+import mymyr
+from mymyr import rl, search
+
+blocks = mymyr.Domain.from_file("tests/data/pddl/blocks/domain.pddl")
+
+
+def towers(names, rng):
+    """The "on" and "ontable" atoms of random towers over the blocks."""
+    order = rng.sample(names, len(names))
+    atoms = [("ontable", order[0])]
+    for below, block in zip(order, order[1:]):
+        atoms.append(("ontable", block) if rng.random() < 0.3 else ("on", block, below))
+    return atoms
+
+
+def blocks_problem(n, seed):
+    rng = random.Random(seed)
+    names = [f"b{i}" for i in range(n)]
+    start = towers(names, rng)
+    covered = {atom[2] for atom in start if atom[0] == "on"}
+    init = start + [("clear", b) for b in names if b not in covered] + [("handempty",)]
+    goal = [atom for atom in towers(names, rng) if atom[0] == "on"]
+    return mymyr.Task.from_problem(blocks, objects=names, init=init, goal=goal, name=f"blocks-{n}-{seed}")
+
+
+generated = [blocks_problem(4 + seed % 3, seed) for seed in range(6)]
+assert all(search.astar(t, heuristic="max").solved for t in generated)
+pool = rl.CpuEnvPool(rl.TaskTable(generated), num_envs=6, seed=0, max_steps=40)
+pool.reset()
+pool.step()
+
+first = generated[0]
+# another goal
+other = first.variant(goal=["(ontable b0)", "(not (ontable b1))"])
+# another initial state: here the one after a step
+later = first.variant(init=first.apply(first.initial_state, first.applicable_actions(first.initial_state)[0]))
+# one block more, and a goal formula of PDDL
+bigger = first.variant(
+    add_objects=["extra"],
+    init=[*first.initial_state.atoms(), ("ontable", "extra"), ("clear", "extra")],
+    goal="(exists (?x) (on extra ?x))",
+)
+assert len(bigger.formalism.objects) == len(first.formalism.objects) + 1
+assert search.astar(bigger).cost == 2
+```
+
+The values are written as a PDDL problem that the front end reads, so the task is the one the parser makes of that
+problem, with the same fingerprints, and it pickles as every task does. One `Domain` can be used from several threads.
+
+`from_problem(domain, ...)` takes a `Domain` or the path of a domain file, the options of `from_pddl`, and:
+
+- `objects`: a dict from names to types, or a list of names. A type is a name, a list of names (for `either`) or `None`
+  (no type). The constants of the domain are objects of every problem and are not listed.
+- `init`: the initial atoms, static ones included: `"(on a b)"`, `("on", "a", "b")`, `("on", ["a", "b"])` or a
+  `GroundAtom`.
+- `values`: the initial values of numeric fluents, e.g. `{"(fuel truck1)": 10, "(total-cost)": 0}`; a fluent without
+  a value is undefined.
+- `goal` (required): a list of ground literals, such as `["(on a b)", "(not (clear b))"]` (`[]` holds in every state),
+  or a str with a PDDL goal formula, which may use quantifiers, disjunctions and comparisons.
+- `metric`: e.g. `"minimize (total-cost)"`.
+- `name`: the problem's name.
+
+`variant` takes `add_objects`, `remove_objects`, `init`, `values`, `goal`, `metric` and `name`, and keeps what is not
+given, the task's options included:
+
+- `remove_objects` drops the initial atoms and values that name a removed object, those of a `State` given as `init`
+  included. A goal or metric that names one is refused; give another one.
+- `init` is a `State` of the task, with its numeric values, or a list of atoms. It replaces the fluent atoms; the static
+  atoms of the task stay, and a list may add some, such as those of added objects.
+- `values` replaces the values of the ground functions it names.
+- Without `goal`, the goal is the `:goal` section of the problem that the task was read from. A task that was not read
+  from PDDL ([the text format](#the-text-format)) has no such section and needs `goal`; its domain is the one
+  `to_pddl()` writes.
+- A list of literals as `goal` may also name the derived predicates that the problem of the task declares itself.
+
+PDDL reads names without regard to case, and so do both calls. A name must be a PDDL name (a letter, then letters,
+digits, `-` and `_`), so no entry can change the structure of the problem. An unknown name, a wrong number or type of
+arguments, a derived predicate or negative literal in `init` and an object given twice raise a `ValueError` that names
+the entry, e.g. `mymyr: init[3] '(on a zz)': there is no object 'zz'`; so does an entry that is not an atom
+(`mymyr: init[3]: unbalanced parentheses in '(on a b'`), and a value of a wrong Python type raises a `TypeError`. What
+only reading the problem shows, an error inside a goal formula or a metric, raises [`mymyr.PddlError`](#errors). Its
+message names `goal` or `metric` and quotes the line of the written problem; it has no path or line number.
 
 ## The text format
 
