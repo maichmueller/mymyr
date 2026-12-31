@@ -11,6 +11,7 @@
 #include "mymyr/cuda/batch_search.hpp"
 #include "mymyr/cuda/runtime.hpp"
 #include "mymyr/rl/task_suite.hpp"
+#include "mymyr/rl/tree_search.hpp"
 #include "mymyr/task/task.hpp"
 
 #include <gtest/gtest.h>
@@ -168,7 +169,7 @@ public:
                 const u32* c_b = m_a.control + usize{b} * bs::k_control_words;
                 ++seen.status[c_b[bs::k_status]];
                 ++seen.reason[c_b[bs::k_reason]];
-                seen.simulations += c_b[bs::k_expanded];
+                seen.simulations += c_b[rl::tree_search::control::k_simulations];
                 seen.goals += static_cast<i32>(c_b[bs::k_goal_node]) >= 0;
             }
             ASSERT_NO_FATAL_FAILURE(compare_results(what, 0, seen));
