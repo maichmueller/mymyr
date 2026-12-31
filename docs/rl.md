@@ -3742,6 +3742,25 @@ With NumPy, each process (of `multiprocessing` or MPI, say) makes its own
 `threads=` of one pool does the same work without any of this. In C++, give each GPU a thread with its own context and
 `cuda::DeviceEnv`, whose `rl::EnvConfig::first_env` is `a`, and sum what the GPUs share in your program.
 
+## A training run on the GPU
+
+[`examples/rl_training_cuda.py`](../examples/rl_training_cuda.py) puts the pieces of this page together: a relational
+network learns to solve blocks problems with 4 to 6 blocks and is tested on others with 7 to 10. Everything runs on the
+device: [random walks](#random-walks) of growing length make the problems, a [captured rollout](#rollouts-with-a-policy)
+steps the environments, encodes their states with an entity per action and runs the network, and the updates encode
+minibatches of the recorded rows again. Host memory is read every ten updates, for the report and the length of the
+walks. `torchrun --nproc-per-node=2` runs it on two GPUs.
+
+With 1024 environments an NVIDIA L4 trains at about 39 thousand steps per second. After 100 updates, 1.6 million steps in
+some 40 seconds, the greedy policy solves nearly all test problems; the untrained network and the random policy solve
+none. The network takes most of the time, not the environments, so two choices decide the speed:
+
+- **Capacities.** A network computes on all entries of a batch, used or not. `encoder.capacity_bounds` never overflow, but
+  here they are 18 times the arguments that the states have. The example measures batches of a random rollout, takes
+  twice their size, and checks the overflow status that rollouts and encodings report.
+- **Small tables.** Read parameters with a few rows, such as one per argument position, with `index_select` and not by
+  indexing: [the backward pass](encoding.md#the-batch) of the latter is many times slower.
+
 ## A learning smoke example
 
 Run `python examples/rl_learning.py` for a NumPy REINFORCE successor scorer. It scores each applicable action by an

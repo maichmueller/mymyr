@@ -362,9 +362,12 @@ class RelationalLayer(torch.nn.Module):
 
     def forward(self, entities, args, columns, tuples):
         used = columns.live[:, None]
-        read = torch.where(used, entities[args] * self.read[columns.position] + self.relation(columns.relation), 0)
+        given = entities.index_select(0, args) * self.read.index_select(0, columns.position)
+        given = given + self.relation(columns.relation)
+        read = torch.where(used, given, 0)
         messages = self.combine(read.new_zeros((tuples, read.shape[1])).index_add(0, columns.tuple, read))
-        answer = torch.where(used, messages[columns.tuple] * self.write[columns.position], 0)
+        answer = messages.index_select(0, columns.tuple) * self.write.index_select(0, columns.position)
+        answer = torch.where(used, answer, 0)
         return entities + torch.zeros_like(entities).index_add(0, args, answer)
 
 
@@ -901,6 +904,9 @@ expansion = rl.expand(gripper, here)
 rows = encoding.action_rows(batch, expansion)[batch.target_offsets[:-1] + slots]
 assert np.array_equal(rows, expansion.offsets[:-1] + taken)
 ```
+
+Read the few rows of such tables with `index_select` (or `Embedding`): the backward pass of `self.read[position]` adds
+every tuple's gradient into the same rows one by one, which on a GPU takes longer than the rest of the network.
 
 A policy over the action targets of device rows, in a step that can be captured: a score per target, a categorical
 sample per graph by the Gumbel trick, and the action the environment takes with its log-probability:
