@@ -286,7 +286,8 @@ def segment_unique(keys: Any, offsets: Any) -> UniqueEntries:
 
     ``keys`` are integers [T], or [T, K] for keys of K words: the colours of :mod:`mymyr.encoding.wl`, successor rows,
     labels. With the colours of the actions, ``mask`` keeps one of the actions that the refinement does not tell
-    apart, and ``segment_take(index, offsets, action)`` is the one that stands for an action."""
+    apart, and ``segment_take(index, offsets, at)`` is the one that stands for the entry at position ``at`` of a
+    segment of ``keys`` (over the targets of an encoding a target slot, not the index that ``step`` takes)."""
     fw = _framework(keys)
     _same_framework("segment_unique", fw, "keys", keys, offsets=offsets)
     _typed("segment_unique", "keys", keys, _WORDS, keys.ndim == 1 or (keys.ndim == 2 and keys.shape[1] >= 1),

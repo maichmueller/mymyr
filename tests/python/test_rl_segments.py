@@ -1078,7 +1078,7 @@ def test_gae_promotes_and_differentiates(other):
     assert half[1].dtype == torch.float32
 
 
-# ------------------------------------------------------------------------------------------------ popcount
+# ------------------------------------------------------------------------------------------------ repeated entries
 
 
 def first_of_key(keys, offsets):
@@ -1105,6 +1105,8 @@ def test_unique_entries_equal_a_loop_over_the_segments(backend, dtype):
             got = rl.segment_unique(backend.to(keys), backend.to(offsets))
             for a, b in zip(got, first_of_key(keys, offsets), strict=True):
                 np.testing.assert_array_equal(backend.back(a), b)
+            index = "int32" if backend.name.startswith("jax") else "int64"
+            assert [str(a.dtype).removeprefix("torch.") for a in got] == [index, "bool"]
 
 
 def test_unique_entries_at_the_edges(backend):
@@ -1187,6 +1189,9 @@ def test_merged_actions_shrink_a_search():
 
     (length, states), (merged_length, merged_states) = run(False), run(True)
     assert merged_length == length and merged_states < states
+
+
+# ------------------------------------------------------------------------------------------------ popcount
 
 
 @pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"])
