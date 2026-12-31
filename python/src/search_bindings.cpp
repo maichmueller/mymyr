@@ -15,6 +15,7 @@
 #include "py_datasets.hpp"
 #include "py_evaluator.hpp"
 #include "py_formula.hpp"
+#include "py_cancel.hpp"
 #include "py_landmarks.hpp"
 #include "py_task.hpp"
 #include "py_search_tree.hpp"
@@ -164,13 +165,6 @@ heuristics::Evaluation parse_evaluation(nb::handle h)
         return heuristics::Evaluation::Lifted;
     throw nb::value_error("mymyr: evaluation must be 'auto', 'grounded' or 'lifted'");
 }
-
-// ------------------------------------------------------------------------------------------------ cancellation
-
-struct PyCancelToken
-{
-    search::CancelToken token;
-};
 
 // ------------------------------------------------------------------------------------------------ callbacks
 
@@ -529,11 +523,7 @@ void fill_control(ControlScope& cs, const Owner& o, nb::handle max_states, nb::h
     if (auto v = opt_int_arg<u64>(max_bytes, "max_bytes", 0))
         c.budget.max_bytes = *v;
     if (!cancel.is_none())
-    {
-        if (!nb::isinstance<PyCancelToken>(cancel))
-            throw nb::type_error("mymyr: cancel must be a mymyr.search.CancelToken");
-        c.cancel = nb::inst_ptr<PyCancelToken>(cancel)->token;
-    }
+        c.cancel = cancel_token(cancel);
     cs.errors->cancel = c.cancel;
     c.goal = parse_goal(o, goal, *cs.errors);
     if (!blocked_states.is_none())

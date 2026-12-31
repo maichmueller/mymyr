@@ -52,6 +52,7 @@ class RandomWalks:
     :meth:`capture` makes one call into a graph of its own. It does not trace under ``torch.compile``. ``path``,
     ``threads`` and ``ctx`` are those of :class:`BatchedEnv`, which the walks step."""
 
+    @torch.inference_mode(False)  # what is made here is written in place, inside inference mode and outside it
     def __init__(
         self,
         table: Any,

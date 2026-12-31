@@ -189,6 +189,21 @@ def test_start_and_budgets(ctx):
     assert mc.astar(task, ctx=ctx, max_seconds=0).status == mymyr.search.Status.OUT_OF_TIME
 
 
+@pytest.mark.parametrize("name", ["astar", "gbfs", "anytime_astar", "ehc"])
+def test_cancellation(ctx, name):
+    run = getattr(mc, name)
+    numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
+    for task in (text_task("blocks__probBLOCKS-8-0"), numeric):
+        token = mymyr.search.CancelToken()
+        limited = run(task, ctx=ctx, heuristic="max", cancel=token, max_expanded=10)
+        assert limited.status != mymyr.search.Status.CANCELLED and limited.stats.expanded > 0
+        token.request()
+        r = run(task, ctx=ctx, heuristic="max", cancel=token)
+        assert r.status == mymyr.search.Status.CANCELLED and r.stats.expanded == 0
+        with pytest.raises(TypeError, match="CancelToken"):
+            run(task, ctx=ctx, cancel=1)
+
+
 def test_errors(ctx):
     numeric = mymyr.Task.from_text(str(ROOT / "tests/data/numeric_tasks/cs-counters.txt"))
     assert mc.astar(numeric, ctx=ctx, max_expanded=10).status == mymyr.search.astar(numeric, heuristic="max", max_expanded=10).status

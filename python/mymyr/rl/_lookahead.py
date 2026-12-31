@@ -158,7 +158,8 @@ class IwTrees:
             L = self.binding.shape[2]
             schema, index = np.zeros((B, steps), np.int32), np.zeros((B, steps), np.int32)
             binding, length = np.zeros((B, steps, L), np.int32), np.zeros(B, np.int32)
-            engine._engine.paths(self._part.arrays, np.array(node, np.int32), schema, binding, index, length, steps)
+            nodes = np.ascontiguousarray(np.clip(node, -1, 0x7FFFFFFF), np.int32)
+            engine._engine.paths(self._part.arrays, nodes, schema, binding, index, length, steps)
         return BatchPaths(schema, binding, index, length)
 
     def horizon(self) -> Any:

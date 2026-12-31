@@ -129,7 +129,7 @@ class IwTrees:
         if node.shape != (B,) or not jnp.issubdtype(node.dtype, jnp.integer):
             raise _error(f"node must be integers [{B}], one per tree, not {node.dtype} {list(node.shape)}")
         run = self._look._engine._paths_call(self.domain, B, steps)
-        schema, binding, index, length, _ = run(*self._arrays, node.astype(jnp.int32))
+        schema, binding, index, length, _ = run(*self._arrays, jnp.clip(node, -1, 0x7FFFFFFF).astype(jnp.int32))
         return BatchPaths(schema, binding, index, length)
 
     def tree(self, most: Optional[int] = None) -> dict:

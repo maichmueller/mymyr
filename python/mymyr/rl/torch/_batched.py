@@ -137,6 +137,8 @@ def _task_ids(core: Any, call: str, ids: Any, mask: Optional[Tensor], n: int, de
             what, of = ("start id", f"bank's {instances} entries") if starts else (
                 "task id", f"{noun}'s {instances} instances")
             raise ValueError(f"mymyr: {name}: {what} {int(flat[r])} of row {r} is outside the {of}")
+    elif t.dtype in (torch.int64, torch.uint32, torch.uint64):  # an id that int32 cannot hold stays outside them
+        t = t.to(torch.int64).clamp(-1, instances)
     return to_device(call, "start ids" if starts else "task ids", t.reshape(n), device, torch.int32).contiguous()
 
 
@@ -293,6 +295,7 @@ class BatchedEnv:
     the ``cudagraph_unsafe`` ops ``mymyr::step_sync`` / ``refresh_sync``, which torch.compile leaves out of its graphs.
     """
 
+    @torch.inference_mode(False)  # what is made here is written in place, inside inference mode and outside it
     def __init__(
         self,
         table: Any,

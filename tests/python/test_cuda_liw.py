@@ -51,6 +51,14 @@ def test_liw_shared_and_per_search_graphs(ctx, name, grouping, width):
                 assert_equal(batch, i, expected)
 
 
+def test_landmarks_of_a_wrong_type(ctx):
+    task = text_task(SMALL_TASKS[0])
+    starts, graph = [task.initial_state], graphs_of(task)[1]
+    for landmarks in (7, {graph}, {0: graph}, [3], ["graph"]):
+        with pytest.raises(TypeError, match="mymyr: landmarks must"):
+            mc.liw(task, starts, ctx=ctx, landmarks=landmarks)
+
+
 @pytest.mark.parametrize("budget", [{}, {"max_states": 1}, {"max_states": 8}, {"max_expanded": 2},
                                    {"max_depth": 1}, {"max_seconds": 0}, {"max_states": 30},
                                    {"max_expanded": 12}, {"max_expanded_local": 6}])

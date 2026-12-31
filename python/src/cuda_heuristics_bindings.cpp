@@ -3,6 +3,7 @@
 // DeviceSearchResult, DeviceAnytimeResult and DeviceEhcResult. Registered by bind_cuda (cuda_bindings.cpp), which
 // passes the lookup of a task's device context.
 
+#include "py_cancel.hpp"
 #include "py_task.hpp"
 
 #include "mymyr/cuda/anytime.hpp"
@@ -99,6 +100,7 @@ using ContextArg = Arg<ann::CudaContext>;
 using KindArg = Arg<ann::DeviceKind>;
 using CostsArg = Arg<ann::HeuristicCosts>;
 using VariantArg = Arg<ann::HeuristicVariant>;
+using CancelArg = Arg<PyCancelToken>;
 using StateArg = Arg<PyState>;
 using WeightsArg = Arg<nb::typed<nb::sequence, double>>;
 using HelpfulArg = Arg<ann::DeviceHelpfulActions>;
@@ -202,7 +204,7 @@ struct SearchArgs
     nb::handle heuristic, costs, ctx, start;
     u32 batch = 0;
     bool single_bucket = true, reopen = true, witness_pruning = false, canonical_order = true;
-    nb::handle max_states, max_expanded, max_depth, max_seconds, chunk_states, variant;
+    nb::handle max_states, max_expanded, max_depth, max_seconds, chunk_states, variant, cancel;
 };
 
 /// The device options of `a` for the task of `o`.
@@ -225,6 +227,8 @@ cuda::DeviceBestFirstOptions options_of(const Owner& o, const SearchArgs& a)
         so.control.budget.max_depth = int_arg<u32>(a.max_depth, "max_depth");
     if (const auto s = opt_float_arg(a.max_seconds, "max_seconds", 0))
         so.control.budget.max_seconds = *s;
+    if (!a.cancel.is_none())
+        so.control.cancel = cancel_token(a.cancel);
     if (a.batch == 0)
         throw nb::value_error("mymyr: batch must be positive");
     opts.batch = a.batch;
@@ -483,16 +487,16 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
     "costs"_a = "auto", "ctx"_a = nb::none(), "start"_a = nb::none(), "batch"_a = 10000, "single_bucket"_a = true,     \
         "reopen"_a = true, "witness_pruning"_a = false, "canonical_order"_a = true, "max_states"_a = nb::none(),       \
         "max_expanded"_a = nb::none(), "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(),                       \
-        "chunk_states"_a = nb::none(), "variant"_a = "auto"
+        "chunk_states"_a = nb::none(), "variant"_a = "auto", "cancel"_a = nb::none()
 #define MYMYR_DEVICE_SEARCH_PARAMS                                                                                     \
     CostsArg costs, ContextArg ctx, StateArg start, IntArg batch, bool single_bucket, bool reopen,                     \
         bool witness_pruning, bool canonical_order, IntArg max_states, IntArg max_expanded, IntArg max_depth,          \
-        FloatArg max_seconds, IntArg chunk_states, VariantArg variant
+        FloatArg max_seconds, IntArg chunk_states, VariantArg variant, CancelArg cancel
 #define MYMYR_DEVICE_SEARCH_VALUES                                                                                     \
     SearchArgs                                                                                                         \
     {                                                                                                                  \
         heuristic, costs, ctx, start, int_arg<u32>(batch, "batch", 1), single_bucket, reopen, witness_pruning,         \
-            canonical_order, max_states, max_expanded, max_depth, max_seconds, chunk_states, variant                   \
+            canonical_order, max_states, max_expanded, max_depth, max_seconds, chunk_states, variant, cancel           \
     }
 
     m.def(
@@ -512,7 +516,9 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
         "weight: weighted A*, f = g + weight * h (finite, >= 1), in mymyr.search.astar's order; with reopen=True "
         "and an admissible heuristic the plan costs at most weight times the optimum, with every batch.\n\n"
         "cost_bound: plans cost less than it; states with g >= cost_bound, and with an admissible heuristic those "
-        "with g + h >= cost_bound, are not opened, and the search ends EXHAUSTED when nothing is cheaper.");
+        "with g + h >= cost_bound, are not opened, and the search ends EXHAUSTED when nothing is cheaper.\n\n"
+        "cancel: a mymyr.search.CancelToken, checked between the steps of the search on the device; a cancelled search "
+        "ends with Status.CANCELLED.");
 
     m.def(
         "gbfs",
@@ -546,18 +552,19 @@ void bind_cuda_heuristics(nb::module_& m, ContextLookup lookup)
         "ehc",
         [](TaskArg task, KindArg heuristic, HelpfulArg helpful_actions, FallbackArg fallback, CostsArg costs,
            ContextArg ctx, StateArg start, IntArg batch, bool witness_pruning, bool canonical_order, IntArg max_states,
-           IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, VariantArg variant) {
+           IntArg max_expanded, IntArg max_depth, FloatArg max_seconds, VariantArg variant, CancelArg cancel) {
             const nb::object none = nb::none();
             const SearchArgs a{
                 heuristic,  costs,           ctx,             start,      int_arg<u32>(batch, "batch", 1), true,
                 true,       witness_pruning, canonical_order, max_states, max_expanded,                    max_depth,
-                max_seconds, none,           variant};
+                max_seconds, none,           variant,         cancel};
             return run_ehc(task, a, helpful_actions, fallback);
         },
         "task"_a, nb::kw_only(), "heuristic"_a = "ff", "helpful_actions"_a = "auto", "fallback"_a = "gbfs",
         "costs"_a = "auto", "ctx"_a = nb::none(), "start"_a = nb::none(), "batch"_a = 1000, "witness_pruning"_a = false,
         "canonical_order"_a = true, "max_states"_a = nb::none(), "max_expanded"_a = nb::none(),
         "max_depth"_a = nb::none(), "max_seconds"_a = nb::none(), "variant"_a = "auto",
+        "cancel"_a = nb::none(),
         "Enforced hill-climbing on the device: mymyr.search.ehc with its lookaheads expanded and evaluated in "
         "batches of up to `batch` states. The committed states, the plan, the counts in ehc, stats, evaluations and "
         "dead_ends are mymyr.search.ehc's whatever the batch (they count what the search did; counters say what the "

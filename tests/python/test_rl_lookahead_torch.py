@@ -86,6 +86,8 @@ def test_trees_paths_and_horizons_as_numpy(device, domain, problem, root_success
             node = np.minimum(want.count - 1, [0, 3, 1000, 7, 1]).astype(np.int32)
             node[2] = -1
             equal_paths(got.paths(tensor(node, device), 6), want.paths(node, 6))
+            wide = np.where(node < 0, node, node.astype(np.int64) + 2**32)  # outside the trees, not the nodes of their low 32 bits
+            equal_paths(got.paths(tensor(wide, device), 6), want.paths(wide, 6))
         for steps in (0, 2, 7):
             equal_trees(look(tensor(starts, device), steps=steps), reference(starts, steps=steps))
 

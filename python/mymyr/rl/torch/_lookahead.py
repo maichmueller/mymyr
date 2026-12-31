@@ -58,6 +58,7 @@ class IwTrees(base.IwTrees):
                 or node.is_floating_point() or node.is_complex() or node.dtype == torch.bool:
             raise _error(f"node must be a tensor of integers [{B}] on {device}, one per tree")
         L = self.binding.shape[2]
+        nodes = (node.clamp(-1, 0x7FFFFFFF) if node.dtype == torch.int64 else node).to(torch.int32)
         engine = self._look._engine
         with engine._exclusive():
             schema = torch.zeros((B, steps), dtype=torch.int32, device=device)
@@ -66,7 +67,7 @@ class IwTrees(base.IwTrees):
             binding = torch.zeros((B, steps, L), dtype=torch.int32, device=device)
             length = torch.zeros(B, dtype=torch.int32, device=device)
             handle, tensors = self._part.arrays
-            _search_ops.batch_search_paths(handle, tensors, node.to(torch.int32).contiguous(), schema, binding, index,
+            _search_ops.batch_search_paths(handle, tensors, nodes.contiguous(), schema, binding, index,
                                            length, replaced)
         return BatchPaths(schema, binding, index, length)
 

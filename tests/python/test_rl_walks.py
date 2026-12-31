@@ -608,3 +608,32 @@ def test_torch_walks_refuse_what_does_not_fit(cases, dev):  # noqa: F811
         with pytest.raises(ValueError, match="mymyr: capture: CUDA graphs capture device walks"):
             walks.capture(P, L)
     assert_walks(walks(P, L), rl.RandomWalks(table, N, P, L)(P, L))
+
+
+@pytest.mark.needs_gil  # (a custom op under inference mode loads torch._dynamo)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_torch_objects_go_between_inference_mode_and_outside_it(device):
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import BatchedEnv, EpisodeStats, RandomWalks
+
+    d = "cpu" if device == "cpu" else gpu_device()
+    table = rl.as_table(chain())
+
+    def made():
+        return RandomWalks(table, N, P, L, device=d), BatchedEnv(table, N, device=d, seed=SEED, max_steps=3), \
+            EpisodeStats(1, device=d)
+
+    def used(walks, env, stats):
+        out = env.rollout(5)
+        stats.update(out)
+        return [x.cpu().numpy() for x in (*walks(P, L), env.states, env.episode_return, out.outcome, stats.table)]
+
+    first = made()
+    want = [used(*first), used(*first)]
+    with torch.inference_mode():
+        inside = made()
+        got = [used(*inside)]
+    got.append(used(*inside))  # outside of the mode that they were made in
+    for a, b in zip(got, want):
+        for x, y in zip(a, b):
+            np.testing.assert_array_equal(x, y)

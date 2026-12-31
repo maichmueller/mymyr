@@ -101,7 +101,9 @@ std::vector<search::LandmarkNovelty> landmark_options(const PyIwBatch& x, nb::ha
     nb::sequence sequence;
     if (!shared)
     {
-        sequence = nb::cast<nb::sequence>(graphs);
+        if (!nb::isinstance<nb::sequence>(graphs))
+            throw nb::type_error("mymyr: landmarks must be a FactLandmarkGraph, a sequence with one per search, or None");
+        sequence = nb::borrow<nb::sequence>(graphs);
         if (nb::len(sequence) != count)
             throw nb::value_error("mymyr: landmarks must be one graph or one per search");
     }
@@ -116,10 +118,12 @@ std::vector<search::LandmarkNovelty> landmark_options(const PyIwBatch& x, nb::ha
         search::LandmarkNovelty lm;
         lm.disjunctive = disjunctive;
         lm.all_private = all_private;
-        const nb::handle graph = shared ? graphs : sequence[i];
+        const nb::object graph = shared ? nb::borrow(graphs) : nb::object(sequence[i]);
         if (!graph.is_none())
         {
-            const auto& g = nb::cast<const PyFactLandmarkGraph&>(graph);
+            if (!nb::isinstance<PyFactLandmarkGraph>(graph))
+                throw nb::type_error("mymyr: landmarks must hold a FactLandmarkGraph or None for each search");
+            const auto& g = *nb::inst_ptr<PyFactLandmarkGraph>(graph);
             same_task(owner, g.o, "the landmark graph");
             lm.graph = g.g;
         }

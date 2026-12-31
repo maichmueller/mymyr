@@ -270,7 +270,8 @@ def test_paths():
             reached = replay(table, trees.states[b, 0], 0, own, steps)
             if steps == path.length[b]:
                 np.testing.assert_array_equal(reached, trees.states[b, v])
-    assert (trees.paths(np.full(4, 10**6), 4).length == 0).all()
+    for node in (10**6, 2**32 + 1, np.uint64(2**64 - 1)):  # outside the trees, also past the range of int32
+        assert (trees.paths(np.full(4, node), 4).length == 0).all()
 
 
 @pytest.mark.parametrize("mode", ["full", "action"])

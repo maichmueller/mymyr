@@ -39,7 +39,8 @@ the library as it is.
 - [`search.liw`](search.md) runs tasks with numeric fluents, as IW does: novelty counts atoms only.
 - [`cuda.astar`](cuda.md#device-searches) takes `weight=` (weighted A*) and `cost_bound=`, and the CUDA backend has
   the [anytime search](cuda.md#device-searches) (`cuda.anytime_astar`) and
-  [enforced hill-climbing](cuda.md#device-searches) (`cuda.ehc`) of `mymyr.search`.
+  [enforced hill-climbing](cuda.md#device-searches) (`cuda.ehc`) of `mymyr.search`. The four device searches take
+  `cancel=`, a `search.CancelToken`.
 - [`rl.BatchSearch`](search.md#searches-in-a-batch): many beam, greedy best-first and weighted A* searches at once,
   with one call of your function per step for the values of all of them (heuristic values of states, action values or a
   policy), over the instances of a table or suite, with NumPy arrays on the host.
@@ -126,6 +127,12 @@ the library as it is.
 - The CUDA targets of JAX set their call's device before every CUDA call, and the initialize stage makes a device's
   environment, so that no first call on a second GPU makes it inside a command buffer.
 - Torch tensors on a GPU other than torch's current device raised a `BufferError`; the calls take them on any GPU.
+- `BatchedEnv`, `RandomWalks` and `EpisodeStats` of `mymyr.rl.torch` made under `torch.inference_mode()` run outside of
+  it as well.
+- `landmarks=` of a wrong type in `cuda.liw` and `cuda.rollouts` raises a `TypeError` that names what it takes
+  (`std::bad_cast` before), and `IwTrees.paths` takes a node past the range of int32 as one outside the tree.
+- The torch `BatchedEnv` reports task ids in 64-bit device tensors that int32 cannot hold as ids outside the table; it
+  reset such rows into the instance of the low 32 bits.
 
 ## 0.5.1
 

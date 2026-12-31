@@ -440,8 +440,8 @@ ctx.synchronize()
 ## Device searches
 
 `cuda.astar`, `cuda.gbfs`, `cuda.anytime_astar` and `cuda.ehc` take the task's goal, a start state, budgets
-(`max_states`, `max_expanded`, `max_depth`, `max_seconds`; in C++ also cancellation), unit and integral
-state-independent action costs, numeric tasks, conditional effects and axioms. Other goals, blocked states, observers,
+(`max_states`, `max_expanded`, `max_depth`, `max_seconds`), a `cancel=` token, unit and integral state-independent
+action costs, numeric tasks, conditional effects and axioms. Other goals, blocked states, observers,
 a heuristic written by the caller and a memory budget (`max_bytes`) are searches of `mymyr.search`; the device searches
 refuse them with a `ValueError` that names what they do not support.
 

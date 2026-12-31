@@ -36,6 +36,7 @@ class EpisodeStats:
 
     ``device``: None is torch's default device."""
 
+    @torch.inference_mode(False)  # what is made here is written in place, inside inference mode and outside it
     def __init__(self, num_instances: int, *, device: Union[str, torch.device, None] = None) -> None:
         self.table = torch.zeros((instances(num_instances), ENDS, 4), dtype=torch.int64, device=device)
         self.status = torch.zeros(1, dtype=torch.int32, device=device)

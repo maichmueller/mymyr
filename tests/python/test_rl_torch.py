@@ -688,6 +688,11 @@ def test_device_task_ids_outside_the_table_raise():
     env.reset(task_ids=torch.tensor([0, 1, 0, 99], dtype=torch.int32, device=dev))  # device ids: check_errors reports
     with pytest.raises(ValueError, match="a task id outside the table's 2 instances"):
         env.check_errors()
+    for dtype in (torch.int64, torch.uint32, torch.uint64):  # not the instance of the low 32 bits
+        wide = 2**32 - 1 if dtype == torch.uint32 else 2**32 + 1
+        env.reset(task_ids=torch.tensor([0, 1, 0, wide], dtype=dtype, device=dev))
+        with pytest.raises(ValueError, match="a task id outside the table's 2 instances"):
+            env.check_errors()
     env.reset(task_ids=torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=dev))
     env.check_errors()
     pytest.importorskip("torchrl")
