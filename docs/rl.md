@@ -1686,6 +1686,10 @@ differ between instances, so over several instances give it the rows' `task_ids`
   closely.
 - **Draws.** The moves and the atoms are draws of `seed`, the row and the number of the call: two walkers with the same
   arguments give the same results call by call, on every backend.
+- **Parts of a batch.** `first_row=a, total_rows=N` make a walker of `rows` rows the rows `a .. a + rows - 1` of a
+  batch of `N`: it walks what these rows of one walker over all `N` rows walk, call by call, so the walkers of several
+  processes walk one batch together ([Several GPUs](#several-gpus)). Without `task_ids` row `r` walks in instance
+  `(a + r) % num_instances`, and arrays of arguments hold the walker's own rows. `first_row` needs `total_rows`.
 - **Tasks.** Numeric tasks, axioms, conditional effects and suites walk as they step. Goals are atoms, so an instance
   without fluent atoms is refused.
 
@@ -1718,10 +1722,11 @@ The torch walks do not trace under `torch.compile`.
 ### Walks in JAX
 
 `mymyr.rl.jax.RandomWalks(table, max_prefix=32, max_length=16, device=None)` is a pure function of its arguments:
-`walks(key, task_ids, prefix, length, atoms=None, among=None, new=True, call=0)`. `task_ids` is int32 `[rows]` or the
-number of rows, and `key` says which walks: give every filling a key of its own. `call` numbers further walks of one
-key, and call `c` with the seed `s` is the `c + 1`-th call of an `rl.RandomWalks` with `seed=s`. `prefix`, `length`,
-`among` and `call` may be traced:
+`walks(key, task_ids, prefix, length, atoms=None, among=None, new=True, call=0, first_row=None, total_rows=None)`.
+`task_ids` is int32 `[rows]` or the number of rows, and `key` says which walks: give every filling a key of its own.
+`call` numbers further walks of one key, and call `c` with the seed `s` is the `c + 1`-th call of an `rl.RandomWalks`
+with `seed=s`. `first_row` and `total_rows` are those of [`rl.RandomWalks`](#random-walks), given per call. `prefix`,
+`length`, `among`, `call`, `first_row` and `total_rows` may be traced:
 
 ```python needs-jax
 import jax

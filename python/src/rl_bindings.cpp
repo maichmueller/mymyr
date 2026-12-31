@@ -2746,17 +2746,18 @@ void bind_rl(nb::module_& parent)
 
     m.def("_random_successors", [](std::uint64_t seed, std::uint64_t draw,
                                    nb::ndarray<const i32, nb::ndim<1>, nb::c_contig, nb::device::cpu> counts,
-                                   nb::ndarray<i64, nb::ndim<1>, nb::c_contig, nb::device::cpu> out) {
+                                   nb::ndarray<i64, nb::ndim<1>, nb::c_contig, nb::device::cpu> out,
+                                   std::uint64_t first_env) {
         if (out.shape(0) != counts.shape(0))
             throw nb::value_error("mymyr: the successor indices need one entry per count");
         for (std::size_t i = 0; i < counts.shape(0); ++i)
         {
             const i32 c = counts.data()[i];
-            out.data()[i] = c > 0 ? rl::rng::successor_index(seed, i, draw, static_cast<u32>(c)) : -1;
+            out.data()[i] = c > 0 ? rl::rng::successor_index(seed, first_env + i, draw, static_cast<u32>(c)) : -1;
         }
-    }, "seed"_a, "draw"_a, "counts"_a, "out"_a.noconvert(),
-       "The successor a random policy takes in row i among counts[i] at its draw `draw` (-1: no successor), written "
-       "into out [N].");
+    }, "seed"_a, "draw"_a, "counts"_a, "out"_a.noconvert(), "first_env"_a = 0,
+       "The successor a random policy takes in row i, the env first_env + i, among counts[i] at its draw `draw` (-1: "
+       "no successor), written into out [N].");
 
     m.def("_instance_thresholds", [](IntArg instances_in, ArrayArg weights) {
         const u32 instances = int_arg<u32>(instances_in, "num_instances", 1, 0x7FFFFFFF);

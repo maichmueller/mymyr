@@ -98,6 +98,21 @@ def walk_sizes(rows: Any, max_prefix: Any, max_length: Any) -> tuple[int, int, i
     return rows, max_prefix, max_length
 
 
+def walk_part(first_row: Any, total_rows: Any, rows: int) -> tuple[int, int]:
+    """``first_row`` and ``total_rows`` of walks of ``rows`` rows as ints, checked: the rows ``first_row ..
+    first_row + rows - 1`` of the ``total_rows`` rows of one walker (None and None: its only part)."""
+    if total_rows is None:
+        if first_row is not None:
+            raise ValueError("mymyr: RandomWalks: first_row= needs total_rows=, the rows of all parts together")
+        return 0, rows
+    first, total = 0 if first_row is None else operator.index(first_row), operator.index(total_rows)
+    if not (0 <= first <= total - rows and total <= 2**32):
+        raise ValueError(f"mymyr: RandomWalks: the rows [first_row, first_row + {rows}) must lie in "
+                         f"[0, total_rows), with total_rows at most 2**32, not first_row={first}, "
+                         f"total_rows={total}")
+    return first, total
+
+
 def walk_atoms(atoms: Any) -> Optional[int]:
     """The argument ``atoms`` of a walk: None (all atoms of the reached state) or at least 1."""
     if atoms is None:
@@ -165,12 +180,19 @@ class RandomWalks:
 
     The moves and the choice of atoms are draws of ``seed``, the row and the number of the call, so two walkers with the
     same arguments give the same results call by call, on every backend. One walker is for one thread.
+
+    A walker of the rows ``a .. a + rows - 1`` of a larger batch, ``first_row=a, total_rows=N``, walks what these rows
+    of one walker over all ``N`` rows walk, call by call: ``rows`` is its own number, row r of it is row ``a + r`` of the
+    batch (so the default instance is ``(a + r) % len(table)``), and arrays of arguments hold its rows. So processes with
+    one part each, on several GPUs for example, walk together as one walker does. ``first_row`` needs ``total_rows``;
+    without them a walker is the only part of its rows.
     """
 
     def __init__(self, table: Any, rows: int, max_prefix: int, max_length: int, seed: int = 7, *,
-                 threads: int = 1) -> None:
+                 threads: int = 1, first_row: Optional[int] = None, total_rows: Optional[int] = None) -> None:
         self.table = walk_table(table)
         self.rows, self.max_prefix, self.max_length = walk_sizes(rows, max_prefix, max_length)
+        self.first_row, self.total_rows = walk_part(first_row, total_rows, self.rows)
         self.seed = operator.index(seed)
         self._calls = 0  # the calls made, which number the draws of the next one
         check_atom_slots(self.table)
@@ -191,7 +213,8 @@ class RandomWalks:
         if among is not None:
             among = walk_among(among, rows, words)
         instances = len(self.table)
-        ids = (np.arange(rows) % instances if task_ids is None else
+        first, total = self.first_row, self.total_rows
+        ids = (np.arange(first, first + rows) % instances if task_ids is None else
                _instance_ids("RandomWalks", task_ids, instances, rows)).astype(np.int32)
         batch = pool.reset(task_ids=ids, goal_pos=self._never, goal_neg=self._never)
         made = np.zeros(rows, np.int32)
@@ -202,7 +225,7 @@ class RandomWalks:
                 start = np.array(batch.states)
             walking = s >= self.max_prefix
             moving = (s - self.max_prefix < length) if walking else (s < prefix)
-            _random_successors(self.seed, self._calls * steps + s, np.asarray(batch.count), actions)
+            _random_successors(self.seed, self._calls * steps + s, np.asarray(batch.count), actions, first)
             actions[~np.broadcast_to(moving, rows)] = -1
             batch = pool.step(actions=actions)
             if walking:
@@ -212,7 +235,9 @@ class RandomWalks:
             goal_atoms = ~start[:, :words] if among is None else among & ~start[:, :words]
         elif among is not None:
             goal_atoms = np.ascontiguousarray(among)
-        row_ids = ((self._calls * rows + np.arange(rows, dtype=np.uint64)) & 0xFFFFFFFF).astype(np.uint32)
+        # the ids of the rows' draws of atoms: row r of all parts together has id calls * total_rows + r, mod 2**32
+        offset = (self._calls * total + first) & 0xFFFFFFFF
+        row_ids = ((offset + np.arange(rows, dtype=np.uint64)) & 0xFFFFFFFF).astype(np.uint32)
         her = her_relabel(np.array(batch.states)[None], np.ones((1, rows), bool), prev_states=start[None],
                           strategy="final", k=1, subset=atoms, seed=self.seed, goal_atoms=goal_atoms, env_ids=row_ids,
                           words=words)
@@ -222,4 +247,9 @@ class RandomWalks:
 
     def __repr__(self) -> str:
         return (f"RandomWalks(rows={self.rows}, max_prefix={self.max_prefix}, max_length={self.max_length}, "
-                f"seed={self.seed})")
+                f"seed={self.seed}{part_repr(self.first_row, self.total_rows, self.rows)})")
+
+
+def part_repr(first_row: int, total_rows: int, rows: int) -> str:
+    """The part of a larger batch in the repr of walks (nothing for walks that are no part)."""
+    return "" if total_rows == rows else f", first_row={first_row}, total_rows={total_rows}"

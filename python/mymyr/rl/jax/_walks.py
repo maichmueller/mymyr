@@ -9,7 +9,15 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr.rl._starts import Starts
-from mymyr.rl._walks import check_atom_slots, walk_among, walk_atoms, walk_moves, walk_sizes, walk_table
+from mymyr.rl._walks import (
+    check_atom_slots,
+    walk_among,
+    walk_atoms,
+    walk_moves,
+    walk_part,
+    walk_sizes,
+    walk_table,
+)
 
 from . import rng
 from ._env import Env, key_seed
@@ -30,7 +38,8 @@ class RandomWalks:
         def refill(key, bank, length):
             return env.make_starts(walks(key, 8192, prefix=8, length=length, atoms=2), bank)
 
-    ``walks(key, task_ids, prefix, length, atoms=None, among=None, new=True, call=0)``:
+    ``walks(key, task_ids, prefix, length, atoms=None, among=None, new=True, call=0, first_row=None,
+    total_rows=None)``:
 
     ``key`` is a JAX key, raw key data or an integer seed (:func:`key_seed`); the same key and ``call`` give the same
     walks, so a loop gives every iteration a key of its own. ``task_ids`` is int32 [rows], the instance of each walking
@@ -42,6 +51,11 @@ class RandomWalks:
     id outside the table is an error of the call on the CPU and one that :meth:`check_errors` reports on a CUDA device
     (a table of one instance reads no task ids of a JAX array: every row walks in instance 0, and the result says so).
     ``atoms`` and ``new`` are Python values, static under ``jit``.
+
+    ``first_row=a, total_rows=N`` make the rows of the call the rows ``a .. a + rows - 1`` of a batch of ``N``, as for
+    :class:`mymyr.rl.RandomWalks`: the parts of a batch together walk what one call over all ``N`` rows walks, and an int
+    ``task_ids`` puts row r into instance ``(a + r) % len(table)``. Both may be JAX arrays, and traced; values in a JAX
+    array are not checked.
 
     The result is a :class:`~mymyr.rl.Starts` of JAX arrays: ``states`` uint32 [rows, 2 row_words], ``task_ids`` and
     ``length`` int32, ``goal_pos`` and ``goal_neg`` uint32 [rows, 2 words], ``valid`` bool.
@@ -60,7 +74,7 @@ class RandomWalks:
                        path=path, ctx=ctx)
         # (of the environments and the sizes only: a jitted method would keep the walker alive in a reference cycle)
         self._walk = jax.jit(functools.partial(_walked, self.env, self.max_prefix, self.max_length),
-                             static_argnums=(6, 7))
+                             static_argnums=(8, 9))
 
     @property
     def device(self) -> jax.Device:
@@ -68,18 +82,25 @@ class RandomWalks:
         return self.env.device
 
     def __call__(self, key: Any, task_ids: Any, prefix: Any, length: Any, atoms: Optional[int] = None,
-                 among: Optional[Any] = None, new: bool = True, *, call: Any = 0) -> Starts:
+                 among: Optional[Any] = None, new: bool = True, *, call: Any = 0, first_row: Any = None,
+                 total_rows: Any = None) -> Starts:
         """One walk of every row; see the class."""
         env = self.env
-        with env._reading("RandomWalks", key, task_ids, prefix, length, among, call), env._dev():
+        with env._reading("RandomWalks", key, task_ids, prefix, length, among, call, first_row, total_rows), env._dev():
             seed = key_seed(key)
             if seed.shape != (2,):
                 raise ValueError(f"mymyr: RandomWalks: a walk takes one key, not keys of shape {list(seed.shape[:-1])}")
-            ids = self._ids(task_ids)
-            rows = ids.shape[0]
+            numbered = isinstance(task_ids, (int, np.integer))  # the number of rows
+            ids = None if numbered else self._ids(task_ids)
+            rows = operator.index(task_ids) if numbered else ids.shape[0]
+            if rows < 1:
+                raise ValueError(f"mymyr: RandomWalks: task_ids must name at least one row, not {rows}")
+            first, total = self._part(first_row, total_rows, rows)
+            if ids is None:  # row r walks in instance (first_row + r) % len(table)
+                ids = ((jnp.arange(rows, dtype=jnp.uint32) + first) % len(self.table)).astype(jnp.int32)
             arguments = (seed, ids, self._moves("prefix", prefix, rows, self.max_prefix),
                          self._moves("length", length, rows, self.max_length), self._among(among, rows),
-                         self._call(call))
+                         self._call(call), first, total)
             placed = (None if x is None else env._placed(x) for x in arguments)
             return self._walk(*placed, walk_atoms(atoms), bool(new))
 
@@ -88,13 +109,32 @@ class RandomWalks:
         it (:meth:`Env.check_errors`)."""
         self.env.check_errors()
 
+    def _part(self, first_row: Any, total_rows: Any, rows: int) -> tuple[jax.Array, jax.Array]:
+        """``first_row`` and ``total_rows`` as uint32 scalars (of 2**32 rows in all, total_rows wraps to 0, as the ids
+        it multiplies do); host values are checked."""
+        given = {"first_row": first_row, "total_rows": total_rows}
+        arrays = {name: x for name, x in given.items() if isinstance(x, jax.Array)}
+        if not arrays or total_rows is None:
+            first, total = walk_part(first_row, total_rows, rows)
+            return jnp.uint32(first), jnp.uint32(total & 0xFFFFFFFF)
+        out = []
+        for name, value in given.items():
+            if name in arrays:
+                if not jnp.issubdtype(value.dtype, jnp.integer) or value.shape:
+                    raise ValueError(f"mymyr: RandomWalks: {name} must be one integer, not {value.dtype} "
+                                     f"{list(value.shape)}")
+                out.append(value.astype(jnp.uint32))
+                continue
+            value = 0 if value is None else operator.index(value)
+            low, high = (0, 2**32 - rows) if name == "first_row" else (rows, 2**32)
+            if not low <= value <= high:
+                raise ValueError(f"mymyr: RandomWalks: {name} must be in [{low}, {high}] for walks of {rows} rows, not "
+                                 f"{value}")
+            out.append(jnp.uint32(value & 0xFFFFFFFF))
+        return out[0], out[1]
+
     def _ids(self, task_ids: Any) -> jax.Array:
         """``task_ids`` as int32 [rows]; host values are checked."""
-        if isinstance(task_ids, (int, np.integer)):
-            rows = operator.index(task_ids)
-            if rows < 1:
-                raise ValueError(f"mymyr: RandomWalks: task_ids must name at least one row, not {rows}")
-            return jnp.arange(rows, dtype=jnp.int32) % len(self.table)
         ids = self.env._checked(task_ids, "task_ids")
         if ids.ndim != 1 or not ids.shape[0]:
             raise ValueError(f"mymyr: RandomWalks: task_ids must be int32 [rows], not of shape {list(ids.shape)}")
@@ -141,7 +181,7 @@ class RandomWalks:
 
 
 def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, prefix: Any, length: Any, among: Any,
-            call: Any, atoms: Optional[int], new: bool) -> Starts:
+            call: Any, first: Any, total: Any, atoms: Optional[int], new: bool) -> Starts:
     """One walk in the environments ``env``, of the arguments as :meth:`RandomWalks.__call__` gives them."""
     rows, words = ids.shape[0], env.words
     never = jnp.zeros((rows, 2 * words), jnp.uint32).at[:, 0].set(1)
@@ -149,7 +189,8 @@ def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, pre
     # walker r's s-th step is draw call * (max_prefix + max_length) + s of the environments' random policy, and
     # every step takes one draw of every row
     high, low = rng.mulhilo32(call, jnp.uint32(max_prefix + max_length))
-    state = state._replace(draws=jnp.broadcast_to(jnp.stack([low, high]), (rows, 2)))
+    state = state._replace(draws=jnp.broadcast_to(jnp.stack([low, high]), (rows, 2)),
+                           env_ids=first + jnp.arange(rows, dtype=jnp.uint32))
 
     unroll = env.device.platform in ("gpu", "cuda")  # (a loop of rounds would be most of a step's time there)
 
@@ -176,7 +217,7 @@ def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, pre
         goal_atoms = ~begun if among is None else among & ~begun
     relabelled = her_relabel(state.states[None], jnp.ones((1, rows), jnp.bool_), seed[::-1],
                              prev_states=start[None], strategy="final", k=1, subset=atoms, goal_atoms=goal_atoms,
-                             env_ids=call * jnp.uint32(rows) + jnp.arange(rows, dtype=jnp.uint32), words=words)
+                             env_ids=call * total + state.env_ids, words=words)
     goal = relabelled.goal[0, :, 0]
     # a table of one reads no task ids, so an array of the caller's may hold any: the rows walked in instance 0
     made_in = state.task_ids if env.num_instances > 1 else jnp.zeros_like(state.task_ids)

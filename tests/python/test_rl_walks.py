@@ -277,6 +277,68 @@ def test_the_entries_of_walks_go_into_a_bank(cases):  # noqa: F811
     assert not np.asarray(batch.goal).any()
 
 
+# ------------------------------------------------------------------------------------------------ parts of a batch
+
+# rows [a, b) of N held by walkers of their own: parts of one row, of many and of equal size
+PARTS = [[(0, 1), (1, 9), (9, N)], [(0, 8), (8, 16), (16, N)]]
+
+
+def part_of(given, a, b):
+    """The arguments of the rows a .. b - 1 of a call over N rows."""
+    return {key: v[a:b] if isinstance(v, np.ndarray) and (key in ("prefix", "length", "task_ids") or v.ndim == 2) else v
+            for key, v in given.items()}
+
+
+def joined(parts):
+    """The Starts of the parts, one after the other, in host arrays."""
+    return rl.Starts(*(np.concatenate([host(x) for x in column]) for column in zip(*parts)))
+
+
+@pytest.mark.parametrize("bounds", PARTS)
+@pytest.mark.parametrize("name", CASES)
+def test_the_parts_of_a_batch_walk_as_one_walker(cases, name, bounds):  # noqa: F811
+    table = cases(name).table
+    whole = rl.RandomWalks(table, N, P, L, seed=SEED)
+    parts = [(a, b, rl.RandomWalks(table, b - a, P, L, seed=SEED, first_row=a, total_rows=N)) for a, b in bounds]
+    for k, given in enumerate([*arguments(table, np.random.default_rng(5)), dict(prefix=P, length=L)]):
+        assert_walks(joined([walks(**part_of(given, a, b)) for a, b, walks in parts]), whole(**given), k)
+    # one part of all rows is the walker without first_row and total_rows
+    alone = rl.RandomWalks(table, N, P, L, seed=SEED, first_row=0, total_rows=N)
+    assert_walks(alone(P, L, atoms=2), rl.RandomWalks(table, N, P, L, seed=SEED)(P, L, atoms=2))
+
+
+def test_a_part_of_a_batch_walks_with_the_env_ids_of_its_rows(cases):  # noqa: F811
+    """A part moves as a pool's environments with the same first_env, also the last rows that 32-bit ids have."""
+    table = cases("logistics").table
+    first = 2**32 - N
+    pool = rl.CpuEnvPool(table, N, goals=True, seed=SEED, words=table.words, autoreset=False, dead_end="none",
+                         sampler=None, first_env=first)
+    never = np.zeros((N, table.words), np.uint64)
+    never[:, 0] = 1
+    walks = rl.RandomWalks(table, N, P, L, seed=SEED, first_row=first, total_rows=2**32)
+    ids = (np.arange(first, 2**32) % len(table)).astype(np.int32)
+    for _ in range(2):
+        got = walks(P, L, atoms=2)
+        start, reached, made = reference_walk(pool, never, ids)
+        np.testing.assert_array_equal(got.task_ids, ids)
+        np.testing.assert_array_equal(got.states, start)
+        np.testing.assert_array_equal(got.length, made)
+        assert not (got.goal_pos & ~(reached & ~start)).any() and got.valid.any()
+
+
+def test_walks_refuse_a_part_that_is_none(cases):  # noqa: F811
+    table = cases("blocks").table
+    for first in (0, 3):
+        with pytest.raises(ValueError, match="mymyr: RandomWalks: first_row= needs total_rows="):
+            rl.RandomWalks(table, N, P, L, first_row=first)
+    for first, total in [(-1, 2 * N), (N + 1, 2 * N), (0, N - 1), (0, 2**32 + 1)]:
+        with pytest.raises(ValueError, match=r"mymyr: RandomWalks: the rows \[first_row, first_row \+ 24\) must lie"):
+            rl.RandomWalks(table, N, P, L, first_row=first, total_rows=total)
+    walks = rl.RandomWalks(table, N, P, L, first_row=N, total_rows=2 * N)
+    assert (walks.first_row, walks.total_rows) == (N, 2 * N) and "first_row=24, total_rows=48" in repr(walks)
+    assert "first_row" not in repr(rl.RandomWalks(table, N, P, L))
+
+
 # ------------------------------------------------------------------------------------------------ torch
 
 
@@ -345,6 +407,52 @@ def test_the_device_walks_equal_the_numpy_walks(cases, name):  # noqa: F811
         with pytest.raises(ValueError, match="task id"):  # (the general path's steps wait, and raise at once)
             walks(P, L, task_ids=torch.full((N,), len(table), dtype=torch.int32, device=device))
             walks.check_errors()
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+@pytest.mark.parametrize("name", CASES)
+def test_the_torch_parts_of_a_batch_walk_as_one_walker(cases, name, dev):  # noqa: F811
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import RandomWalks
+
+    device = gpu_device() if dev == "cuda" else torch.device("cpu")
+    table = cases(name).table
+    whole = rl.RandomWalks(table, N, P, L, seed=SEED)
+    parts = [(a, b, RandomWalks(table, b - a, P, L, seed=SEED, device=device, first_row=a, total_rows=N))
+             for a, b in PARTS[0]]
+
+    def on_device(given):
+        return {key: torch.from_numpy(np.ascontiguousarray(v).view(np.int64) if key == "among" else
+                                      np.ascontiguousarray(v)).to(device) if isinstance(v, np.ndarray) else v
+                for key, v in given.items()}
+
+    for k, given in enumerate([*arguments(table, np.random.default_rng(5)), dict(prefix=P, length=L)]):
+        got = [walks(**on_device(part_of(given, a, b))) for a, b, walks in parts]
+        assert_walks(joined(got), whole(**given), k)
+    if dev == "cpu" or not parts[0][2].env.capturable:
+        return
+    captured = [walks.capture(P, L, atoms=2) for _, _, walks in parts]
+    for k in range(3):  # the graph numbers its own calls, after the eager ones
+        with no_host_waits():
+            got = [graph.replay() for graph in captured]
+        assert_walks(joined(got), whole(P, L, atoms=2), f"replay {k}")
+    for _, _, walks in parts:
+        walks.check_errors()
+
+
+def test_torch_walks_of_the_last_rows_of_32_bit_ids(cases):  # noqa: F811
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import RandomWalks
+
+    table = cases("logistics").table
+    first = 2**32 - N
+    reference = rl.RandomWalks(table, N, P, L, seed=SEED, first_row=first, total_rows=2**32)
+    devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+    walkers = [RandomWalks(table, N, P, L, seed=SEED, device=d, first_row=first, total_rows=2**32) for d in devices]
+    for k in range(2):
+        want = reference(P, L, atoms=2)
+        for walks in walkers:
+            assert_walks(walks(P, L, atoms=2), want, (walks.device, k))
 
 
 @pytest.mark.parametrize("name", ["logistics", "suite", "numeric", "axioms", "conditional"])

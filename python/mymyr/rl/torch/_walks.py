@@ -12,9 +12,11 @@ from mymyr.rl._starts import Starts
 from mymyr.rl._walks import (
     _instance_ids,
     check_atom_slots,
+    part_repr,
     walk_among,
     walk_atoms,
     walk_moves,
+    walk_part,
     walk_sizes,
     walk_table,
 )
@@ -32,6 +34,9 @@ class RandomWalks:
         walks = mymyr.rl.torch.RandomWalks(table, 8192, max_prefix=32, max_length=16, seed=7, device="cuda")
         length = torch.full((8192,), 2, dtype=torch.int32, device="cuda")
         env.set_starts(walks(prefix=8, length=length, atoms=2))
+
+    ``first_row`` and ``total_rows`` make it the walks of a part of a larger batch, as for
+    :class:`mymyr.rl.RandomWalks`.
 
     A call takes the arguments of :meth:`mymyr.rl.RandomWalks.__call__`. ``prefix``, ``length``, ``among`` and
     ``task_ids`` may be tensors on the walks' device; their values are then not read on the host (a number of moves
@@ -59,25 +64,32 @@ class RandomWalks:
         path: str = "auto",
         threads: int = 1,
         ctx: Any = None,
+        first_row: Optional[int] = None,
+        total_rows: Optional[int] = None,
     ) -> None:
         self.table = walk_table(table)
         self.rows, self.max_prefix, self.max_length = walk_sizes(rows, max_prefix, max_length)
+        self.first_row, self.total_rows = walk_part(first_row, total_rows, self.rows)
         self.seed = operator.index(seed)
         check_atom_slots(self.table)
         # no episode of the walkers ends: no autoreset, a dead end is only a state without moves, and the goal (the same
         # bit set in both masks) holds nowhere
         self.env = BatchedEnv(self.table, self.rows, device=device, goals=True, seed=self.seed, autoreset=False,
-                              dead_end="none", sampler=None, path=path, threads=threads, ctx=ctx)
+                              dead_end="none", sampler=None, path=path, threads=threads, ctx=ctx,
+                              first_env=self.first_row)
         d = self.env.device
         with passive_waits():
             instances = len(self.table)
-            self._default_ids = (torch.arange(self.rows, dtype=torch.int32, device=d) % instances).contiguous()
+            rows = torch.arange(self.first_row, self.first_row + self.rows, dtype=torch.int64, device=d)
+            self._default_ids = (rows % instances).to(torch.int32)
             self._never = torch.zeros((self.rows, self.env.words), dtype=torch.int64, device=d)
             self._never[:, 0] = 1
         self._stay = torch.full((self.rows,), -1, dtype=torch.int64, device=d)
         self._done = torch.ones((1, self.rows), dtype=torch.bool, device=d)
-        # the id of each row's draws of atoms in the next call, rows * calls + r as uint32 bits
-        self._row_ids = torch.arange(self.rows, dtype=torch.int32, device=d)
+        # the id of each row's draws of atoms in the next call, total_rows * calls + first_row + r as uint32 bits
+        with passive_waits():
+            self._row_ids = rows.to(torch.int32)
+        self._row_stride = (self.total_rows + 2**31) % 2**32 - 2**31  # total_rows as int32 bits
 
     @property
     def device(self) -> torch.device:
@@ -182,7 +194,7 @@ class RandomWalks:
             goal_atoms = goal_atoms.contiguous()
         her = her_relabel(env.states[None], self._done, prev_states=start[None], strategy="final", k=1, subset=atoms,
                           seed=self.seed, goal_atoms=goal_atoms, env_ids=self._row_ids, words=words)
-        self._row_ids += rows  # after the draws, in stream order
+        self._row_ids += self._row_stride  # after the draws, in stream order
         goal = her.goal[0, :, 0]
         # a table of one reads no task ids, so a tensor of the caller's may hold any: the rows walked in instance 0
         made_in = env.task_ids.clone() if env.multi else torch.zeros_like(env.task_ids)
@@ -190,7 +202,8 @@ class RandomWalks:
 
     def __repr__(self) -> str:
         return (f"RandomWalks(rows={self.rows}, max_prefix={self.max_prefix}, max_length={self.max_length}, "
-                f"seed={self.seed}, device='{self.env.device}')")
+                f"seed={self.seed}, device='{self.env.device}'"
+                f"{part_repr(self.first_row, self.total_rows, self.rows)})")
 
 
 class CapturedWalks:

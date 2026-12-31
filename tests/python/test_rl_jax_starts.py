@@ -19,7 +19,7 @@ from mymyr import rl
 from conftest import assert_same, no_garbage_collection, no_host_waits
 from test_rl_starts import CASES, RESULTS, Bank, banks, cases, make_starts, pool_weights  # noqa: F401
 from test_rl_table import sets  # noqa: F401
-from test_rl_walks import arguments, chain
+from test_rl_walks import PARTS, arguments, chain, part_of
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
@@ -131,6 +131,68 @@ def test_the_jax_walks_equal_the_numpy_walks(cases, name, dev):  # noqa: F811
     outside = (jnp.full((N,), n, jnp.int32) for n in (-5, L + 90))
     assert_walks(walks(SEED, N, *outside), reference(0, L))
     walks.check_errors()
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+@pytest.mark.parametrize("name", CASES)
+def test_the_jax_parts_of_a_batch_walk_as_one_walker(cases, name, dev):  # noqa: F811
+    gpu(dev)
+    table = cases(name).table
+    reference = rl.RandomWalks(table, N, P, L, seed=SEED)
+    walks = rj.RandomWalks(table, P, L, device=dev)
+    waits = dev == "cpu" or not walks.env.fast
+    third = N // 3
+
+    @jax.jit
+    def walk(first, total, call):
+        return walks(SEED, third, P, L, atoms=2, call=call, first_row=first, total_rows=total)
+
+    def joined(parts):
+        return rl.Starts(*(np.concatenate([np.asarray(x) for x in column]) for column in zip(*parts)))
+
+    for call in range(2):  # parts of one size: one function, the first row traced
+        with no_host_waits(not waits and call > 0):
+            got = [walk(jnp.int32(a), jnp.uint32(N), jnp.uint32(call)) for a in range(0, N, third)]
+        assert_walks(joined(got), reference(P, L, atoms=2), call)
+    assert walk._cache_size() == 1
+    # parts of other sizes, with arguments of each row, the part in host values
+    reference = rl.RandomWalks(table, N, P, L, seed=SEED)
+    for k, given in enumerate(arguments(table, np.random.default_rng(5))):
+        got = []
+        for a, b in PARTS[0]:
+            own = part_of(given, a, b)
+            ids = own.pop("task_ids", None)
+            got.append(walks(SEED, b - a if ids is None else ids, call=k, first_row=a, total_rows=N, **own))
+        assert_walks(joined(got), reference(**given), k)
+    walks.check_errors()
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_jax_walks_of_the_last_rows_of_32_bit_ids(cases, dev):  # noqa: F811
+    table = cases("logistics").table
+    walks = rj.RandomWalks(table, P, L, device=gpu(dev))
+    first = 2**32 - N
+    reference = rl.RandomWalks(table, N, P, L, seed=SEED, first_row=first, total_rows=2**32)
+    for call in range(2):
+        want = reference(P, L, atoms=2)
+        assert_walks(walks(SEED, N, P, L, atoms=2, call=call, first_row=first, total_rows=2**32), want, call)
+    assert_walks(walks(SEED, N, P, L, atoms=2, call=0, first_row=jnp.uint32(first), total_rows=2**32),
+                 rl.RandomWalks(table, N, P, L, seed=SEED, first_row=first, total_rows=2**32)(P, L, atoms=2))
+    walks.check_errors()
+
+
+def test_jax_walks_refuse_a_part_that_is_none(cases):  # noqa: F811
+    walks = rj.RandomWalks(cases("blocks").table, P, L, device="cpu")
+    for first in (0, 3, jnp.int32(3)):
+        with pytest.raises(ValueError, match="mymyr: RandomWalks: first_row= needs total_rows="):
+            walks(0, N, P, L, first_row=first)
+    for first, total in [(-1, 2 * N), (N + 1, 2 * N), (0, N - 1)]:
+        with pytest.raises(ValueError, match="mymyr: RandomWalks: the rows"):
+            walks(0, N, P, L, first_row=first, total_rows=total)
+    with pytest.raises(ValueError, match=r"first_row must be one integer"):
+        walks(0, N, P, L, first_row=jnp.zeros(2, jnp.int32), total_rows=2 * N)
+    with pytest.raises(ValueError, match=r"total_rows must be in \[24, "):
+        walks(0, N, P, L, first_row=jnp.int32(0), total_rows=N - 1)
 
 
 @pytest.mark.parametrize("dev", ["cpu", "cuda"])
