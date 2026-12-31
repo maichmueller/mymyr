@@ -173,6 +173,9 @@ Lookaheads in a batch: :class:`IwLookahead` builds the IW(1) trees of many state
 :func:`mymyr.search.iw`, for a network to choose a node in each; ``trees.horizon()`` encodes them and
 ``trees.paths(node, max_length)`` gives the actions to the chosen nodes.
 
+Tree searches in a batch: :class:`TreeSearch` runs a Monte Carlo tree search (Gumbel MuZero) from each of many states
+at once, with a policy and values of a function of yours, and gives the action to take and the improved policy to learn.
+
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
 :func:`initial_states`, ``task.device_arrays()``, :func:`decode` (table rows to States) and
@@ -241,6 +244,7 @@ from mymyr.rl._starts import Starts
 from mymyr.rl._state import EnvSnapshot
 from mymyr.rl._walks import RandomWalks, predicate_atoms
 from mymyr.rl._lookahead import IwLookahead, IwTrees
+from mymyr.rl._tree import TreeSearch, TreeSearchResult
 from mymyr.rl._segments import (
     PaddedSegments,
     gae,
@@ -294,6 +298,8 @@ __all__ = [
     "TaskSuite",
     "TaskTable",
     "ThreadPool",
+    "TreeSearch",
+    "TreeSearchResult",
     "applicable_objects",
     "action_costs",
     "applicable_schemas",

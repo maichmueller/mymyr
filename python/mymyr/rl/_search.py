@@ -283,6 +283,7 @@ class BatchSearch:
     parallel. An object is used from one thread at a time."""
 
     _error = staticmethod(_error)  # the ValueError of this class
+    _values_actions = property(lambda self: f"scores={self.scores!r}")  # what needs an encoder of actions
 
     def __init__(self, table: Any, algorithm: str, *, searches: int = 1024, width: int = 64, max_states: int = 32768,
                  scores: str = "state", weight: float = 1.0, reopen: bool = True, max_expanded: Optional[int] = None,
@@ -411,14 +412,14 @@ class BatchSearch:
                 continue
             signature = encoder.signature
             if signature["inputs"]:
-                raise _error("the encoder takes inputs beside the states, which a search does not have; use an encoder "
+                raise self._error("the encoder takes inputs beside the states, which a search does not have; use an encoder "
                              "of the states, their goals and their actions")
             if encoder.reads_previous:
-                raise _error("the encoder reads the state before each state, which a search does not give")
+                raise self._error("the encoder reads the state before each state, which a search does not give")
             if self.scores != "state":
                 if not encoder.reads_actions:
-                    raise _error(f"scores={self.scores!r} values actions, so the observation needs an encoder that "
-                                 "reads them (include_actions=True)")
+                    raise self._error(f"{self._values_actions} values actions, so the observation needs an encoder "
+                                      "that reads them (include_actions=True)")
                 part.reads_after = any(o["name"] == "action_succ" for o in signature["operands"])
         return parts
 
@@ -639,8 +640,8 @@ class BatchSearch:
                 if isinstance(part.capacities.get(key), int) and sizes[key] > part.capacities[key]]
         what = ", ".join(over) if over else f"more than obs_capacities allows (sizes {dict(sizes)})"
         where = f" of domain {part.domain}" if len(self._domains) > 1 else ""
-        return (f"mymyr: BatchSearch: an observation{where} needs {what}; set search.obs_capacities to larger ones and "
-                "call step again")
+        return str(self._error(f"an observation{where} needs {what}; set search.obs_capacities to larger ones and call "
+                               "step again"))
 
     def run(self, fn: Callable[[SearchBatch], Any], task_ids: Any = None, states: Any = None, goals: Any = None,
             check_every: int = 8) -> BatchSearchResult:
