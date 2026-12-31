@@ -684,8 +684,13 @@ default: JAX's default device), resets its rows with `first_env=` its first row,
 with `jax.make_array_from_process_local_data(NamedSharding(mesh, P("rows")), np.asarray(x))` for each array `x` of the
 state. The mesh is over the devices of all processes, and the program is the one above.
 
-**Tested** with several CPU devices and two processes of them, and with one GPU; sharded rollouts and searches compile
-for two GPUs. Not supported: GPUs of different models in one program.
+**Copies between GPUs.** `jax.device_put` of an array of one GPU onto the mesh copies it from GPU to GPU, and so do
+operations on sharded arrays outside of `jax.jit`. Where a machine's IOMMU gets such copies wrong
+([Failures and hangs](#failures-and-hangs)), place host arrays: `jax.device_put(jax.tree.map(np.asarray, state), ...)`.
+A device that runs out of memory leaves the others waiting for it.
+
+**Tested** with several CPU devices and two processes of them, and with one and two GPUs. Not supported: GPUs of
+different models in one program.
 
 ## Transition ownership and replay
 
@@ -3577,8 +3582,13 @@ assert observed.relation("[+]at[g][sat+]").counts().reshape(3, 4)[-1].tolist() =
 
 mymyr starts no processes and exchanges nothing between them. To train on several GPUs with torch, run one process per
 GPU (`torchrun`), give each process its rows of one global batch, and add up what the processes share with torch's
-collectives. This is tested with several processes on the CPU and with several environments on one GPU, not on two
-GPUs.
+collectives. This is tested with several processes on the CPU and with two GPUs. One process can also drive the GPUs of
+a machine with [JAX's `shard_map`](#several-gpus-in-jax).
+
+Give every GPU enough environments. The steps of a batch are submitted to the GPU one after another, and below some ten
+thousand environments of a small task that takes longer than the steps themselves: `N` environments on two GPUs then
+step as fast as on one, and `2 * N` twice as fast. A network's forward and backward passes usually dominate a training
+loop, and those split well at smaller sizes.
 
 ### Rows of one batch
 
@@ -3717,6 +3727,12 @@ mymyr adds no timeouts and no collectives, so a process that leaves the others w
 - A process that finishes its part of an evaluation early waits in the gather, which is right. A policy that calls the
   `DistributedDataParallel` wrapper can hang there, as the parts take different numbers of steps: call the network
   itself.
+- On a machine whose IOMMU translates addresses, direct copies between GPUs over PCIe can give wrong bytes without an
+  error, in every framework, and collectives can hang: NVIDIA does not support them there. Check a machine once with
+  `x = torch.arange(1 << 20, device="cuda:0"); assert (x.to("cuda:1").cpu() == x.cpu()).all()`, and the other way
+  round. If it fails, the machine needs its IOMMU off or in pass-through mode (`iommu=pt`). Until then
+  `NCCL_P2P_DISABLE=1` keeps NCCL off that path, and copies of your own (`.to("cuda:1")`, `jax.device_put` of an array
+  on another GPU) must go through host memory.
 
 ### NumPy and C++
 

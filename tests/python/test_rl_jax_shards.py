@@ -96,5 +96,6 @@ def test_shard_map_on_gpus(group, count):
 def test_sharded_loops_compile_for_two_gpus():
     need_gpu()
     # (without the flag XLA's compiler waits for the second GPU that it was told of)
-    env = gpu(XLA_FLAGS="--xla_gpu_shard_autotuning=false")
+    env = gpu(XLA_FLAGS="--xla_gpu_shard_autotuning=false",
+              CUDA_VISIBLE_DEVICES=os.environ["CUDA_VISIBLE_DEVICES"].split(",")[0])
     assert "passed gpu_compile" in child("gpu_compile", env=env, timeout=300)

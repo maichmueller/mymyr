@@ -6,6 +6,7 @@
 #include "py_task.hpp"
 
 #if defined(MYMYR_HAS_CUDA)
+#include "mymyr/cuda/runtime.hpp"
 #include "mymyr/cuda/waits.hpp"
 
 #include <cuda_runtime_api.h>
@@ -19,6 +20,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -464,6 +466,13 @@ Imported import_dlpack(nb::handle obj, std::intptr_t stream)
     nb::object f = nb::getattr(obj, "__dlpack__", nb::none());
     if (f.is_none())
         throw nb::type_error("mymyr: expected an array that speaks DLPack (__dlpack__)");
+#if defined(MYMYR_HAS_CUDA)
+    // torch exports a tensor of the current device only, and hands over that device's current stream
+    std::optional<cuda::DeviceGuard> guard;
+    if (stream != k_stream_default)
+        if (const Device d = dlpack_device(obj); d.device_type == k_cuda)
+            guard.emplace(d.device_id);
+#endif
     nb::object cap;
     const nb::object st = stream == k_stream_default ? nb::none() : nb::object(nb::int_(stream));
     try

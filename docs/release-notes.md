@@ -125,6 +125,7 @@ the library as it is.
   `device=`), where in a process of `jax.distributed` they could name a device of another one.
 - The CUDA targets of JAX set their call's device before every CUDA call, and the initialize stage makes a device's
   environment, so that no first call on a second GPU makes it inside a command buffer.
+- Torch tensors on a GPU other than torch's current device raised a `BufferError`; the calls take them on any GPU.
 
 ## 0.5.1
 

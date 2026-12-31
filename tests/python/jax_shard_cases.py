@@ -36,7 +36,18 @@ def table_of_blocks():
     return rl.TaskTable.from_pddl(BLOCKS / "domain.pddl", [BLOCKS / "probBLOCKS-8-0.pddl", BLOCKS / "smedium.pddl"])
 
 
+def without_order(tree):
+    """``tree`` without the launch order of the states in it, the last two columns of a device's cache over a table of
+    several instances: positions in the batch, which a step on other rows checks and does not use."""
+    def of(x):
+        return x._replace(counts=np.asarray(x.counts)[:, :-2]) if isinstance(x, rj.EnvState) else x
+
+    return jax.tree_util.tree_map(of, tree, is_leaf=lambda x: isinstance(x, rj.EnvState))
+
+
 def assert_equal(got, want, what=""):
+    if SHARDS > 1:
+        got, want = without_order(got), without_order(want)
     got_leaves, got_tree = jax.tree_util.tree_flatten(got)
     want_leaves, want_tree = jax.tree_util.tree_flatten(want)
     assert got_tree == want_tree, (what, got_tree, want_tree)
@@ -60,6 +71,8 @@ def mesh():
 
 
 def spread(tree, m, spec=P("rows")):
+    # (from host memory: where an IOMMU translates, copies between two GPUs give other bytes, docs/rl.md)
+    tree = jax.tree_util.tree_map(np.asarray, tree)
     return jax.device_put(tree, jax.tree_util.tree_map(lambda x: NamedSharding(m, spec), tree))
 
 
@@ -135,11 +148,11 @@ def env_reset():
         return env.reset(key, N // SHARDS, first_env=first)[0]
 
     m = mesh()
-    got = jax.jit(jax.shard_map(part, mesh=m, in_specs=P(), out_specs=P("rows")))(spread(jax.random.key(3), m, P()))
+    got = jax.jit(jax.shard_map(part, mesh=m, in_specs=P(), out_specs=P("rows")))(spread(jax.random.key_data(jax.random.key(3)), m, P()))
     assert_equal(got, want, "reset with the shard's first_env")
     # without first_env every shard holds the first N / SHARDS environments
     plain = jax.jit(jax.shard_map(lambda key: env.reset(key, N // SHARDS)[0], mesh=m, in_specs=P(),
-                                  out_specs=P("rows")))(spread(jax.random.key(3), m, P()))
+                                  out_specs=P("rows")))(spread(jax.random.key_data(jax.random.key(3)), m, P()))
     assert np.asarray(plain.env_ids).tolist() == list(range(N // SHARDS)) * SHARDS
     assert_equal(env.reset(3, N, first_env=jnp.asarray(7))[0], env.reset(3, N, first_env=7)[0], "a traced first_env")
     for wrong in (jnp.asarray(1.5), jnp.asarray([1, 2])):
@@ -271,7 +284,7 @@ def handed_on():
     out = env.rollout(0, state, steps)[1]
     m = mesh()
     specs = by_rows(out, N)
-    placed = jax.tree_util.tree_map(lambda x, p: jax.device_put(x, NamedSharding(m, p)), out, specs)
+    placed = jax.tree_util.tree_map(lambda x, p: jax.device_put(np.asarray(x), NamedSharding(m, p)), out, specs)
     got = jax.jit(jax.shard_map(lambda o: o.observed(), mesh=m, in_specs=(specs,), out_specs=P("rows")))(placed)
     got = jax.tree_util.tree_map(
         lambda x: np.asarray(x).reshape(SHARDS, steps, rows, *x.shape[1:]).swapaxes(0, 1).reshape(x.shape), got)
@@ -838,7 +851,7 @@ def one_process_training():
     env = rj.Env(table_of_blocks(), max_steps=5, step_reward=-0.1)
     state, _ = env.reset(0, N)
     m = mesh()
-    params, final, table = training(env, m)(jnp.zeros((), jnp.float32), spread(state, m))
+    params, final, table = training(env, m)(spread(jnp.zeros((), jnp.float32), m, P()), spread(state, m))
     alone = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("rows",))
     want_params, want_final, want_table = training(env, alone)(jnp.zeros((), jnp.float32), state)
     assert_equal((final, table), (want_final, want_table), "training")
