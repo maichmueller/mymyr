@@ -524,7 +524,12 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_her_relabel_lifted_cpu, relabel_cpu,
 template<class Call>
 ffi::Error lifted_initialize(i32 ordinal, Call* call, ffi::Dictionary, ffi::RemainingArgs, ffi::RemainingRets)
 {
-    return guarded([&] { (void)call->entry->device(ordinal, true); });
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            (void)call->entry->device(ordinal, true);
+        });
 }
 
 /// The templates of a call on stream `s`, which XLA may be capturing.
@@ -557,10 +562,10 @@ ffi::Error match_cuda(cudaStream_t s, i32 ordinal, CudaMatchCall* call, ffi::Dic
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("rl.match_first");
             LiftedEntry& e = *call->entry;
             const rl::MatchBatch b = match_arrays(e, call->first, call->max_steps, ops, rets);
-            const cuda::DeviceGuard guard(ordinal);
             const OnStream on(e, "match_first", s, ordinal);
             const EndOfCall<const cuda::DeviceBuffer> end{on.used(), s};
             cuda::check(cuda::launch_match_first(on.view, b, s), "match_first");
@@ -573,10 +578,10 @@ ffi::Error relabel_cuda(cudaStream_t s, i32 ordinal, CudaRelabelCall* call, ffi:
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("rl.her_relabel_lifted");
             LiftedEntry& e = *call->entry;
             const RelabelArrays a = relabel_arrays(e, call->config, ops, rets);
-            const cuda::DeviceGuard guard(ordinal);
             const OnStream on(e, "her_relabel_lifted", s, ordinal);
             const EndOfCall<const cuda::DeviceBuffer> end{on.used(), s};
             cuda::check(cuda::launch_her_relabel_lifted(on.view, a.batch, a.config, s), "her_relabel_lifted");

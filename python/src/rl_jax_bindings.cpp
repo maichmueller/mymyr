@@ -2046,6 +2046,7 @@ ffi::Error env_init_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBuffe
                          ffi::Result<ffi::AnyBuffer> visited_count, ffi::Result<ffi::AnyBuffer> visited_status)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("Env.reset");
         EntryPtr e = entry(handle);
         ffi::Result<ffi::AnyBuffer> res[] = {states, steps, count, counts, views, goal_pos, goal_neg, at_goal,
@@ -2076,6 +2077,7 @@ ffi::Error env_reset_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool keep_go
                           ffi::RemainingArgs args, ffi::RemainingRets rets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("Env.reset");
         EntryPtr e = entry(handle);
         const ResetCall c = reset_call(*e, clear_visited, args, rets, OnStream{st});
@@ -2098,6 +2100,7 @@ ffi::Error env_make_starts_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::R
                                 ffi::RemainingRets rets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("Env.make_starts");
         EntryPtr e = entry(handle);
         const MakeStartsCall c = make_starts_call(*e, args, rets, OnStream{st});
@@ -2117,6 +2120,7 @@ ffi::Error env_refresh_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBu
                             ffi::Result<ffi::AnyBuffer> at_goal)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("Env.refresh");
         EntryPtr e = entry(handle);
         const StateBufs s = refresh_bufs(*e, states, goal_pos, goal_neg, count, counts, views, at_goal);
@@ -2137,6 +2141,7 @@ ffi::Error instance_thresholds_cuda(cudaStream_t st, i32 ordinal, i64 handle, ff
                                     ffi::AnyBuffer previous, ffi::Result<ffi::AnyBuffer> thresholds)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("Env.instance_thresholds");
         const EntryPtr e = entry(handle);
         const ThresholdBufs t = threshold_bufs(*e, weights, previous, thresholds);
@@ -2156,6 +2161,7 @@ ffi::Error env_restored_cuda(cudaStream_t st, i32 ordinal, i64 handle, i64 sourc
                              ffi::Result<ffi::AnyBuffer> task_ids, ffi::Result<ffi::AnyBuffer> counts)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("Env.restore");
         const EntryPtr e = entry(handle);
         const RestoredBufs r = restored_bufs(task_ids_in, counts_in, index, mask, task_ids, counts, OnStream{st});
@@ -2176,6 +2182,7 @@ ffi::Error env_step_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::Span<con
                          ffi::RemainingArgs args, ffi::RemainingRets rets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("Env.step");
         EntryPtr e = entry(handle);
         const StepCall c = step_call(*e, capacities, args, rets, OnStream{st});
@@ -2240,6 +2247,7 @@ ffi::Error expand_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool hashes, bo
                        ffi::Result<ffi::AnyBuffer> mask, ffi::Result<ffi::AnyBuffer> count, ffi::RemainingRets rest)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         EntryPtr e = entry(handle);
         const View sv = view(states, "states", ffi::DataType::U32, false, 2 * e->row_words());
         const i32* ids = task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), sv.rows);
@@ -2335,12 +2343,12 @@ ffi::Error expand_flat_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* state
                             ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const cuda::CallScope scope("expand_flat");
         Successors& e = *state->entry;
         const FlatBufs f = flat_bufs(e, state->options, ops, rets);
         ++e.cuda_calls;
         const auto d = e.device(ordinal);
-        const cuda::DeviceGuard guard(ordinal);
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         cuda::check(cudaStreamIsCapturing(st, &capture), "cudaStreamIsCapturing");
         if (capture == cudaStreamCaptureStatusNone)
@@ -2370,6 +2378,7 @@ ffi::Error expand_flat_initialize_cuda(i32 ordinal, CudaExpandState* state, ffi:
                                        ffi::RemainingRets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         state->entry->device(ordinal)->prepare();
     });
 }
@@ -2379,6 +2388,7 @@ ffi::Error expand_flat_sync_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* 
                                  ffi::RemainingArgs ops, ffi::RemainingRets rets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         Successors& e = *state->entry;
         const FlatBufs f = flat_bufs(e, state->options, ops, rets);
         ++e.cuda_calls;
@@ -2386,7 +2396,6 @@ ffi::Error expand_flat_sync_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* 
         if (f.N)
             scope.emplace("expand_flat", "the number of successors");
         const auto d = e.device(ordinal);
-        const cuda::DeviceGuard guard(ordinal);
         const Successors::Lease x(*d, st);
         rl::StateBatchView in = f.batch();
         if (f.live && f.N)
@@ -2433,11 +2442,13 @@ ffi::Error expand_flat_sync_cuda(cudaStream_t st, i32 ordinal, CudaExpandState* 
 }
 
 /// The initialize stage of the environment calls (before XLA runs a call, or traces it into a command buffer by
-/// stream capture): sizes the fast path's scratch for the call's rows, so that the execute stage allocates nothing.
+/// stream capture): makes the device's environment (the first call on a device uploads the tables) and sizes the fast
+/// path's scratch for the call's rows, so that the execute stage does neither.
 /// `first` is the call's first operand: the states [..., 2 RW], or (vector) the task ids of mymyr_env_init.
 ffi::Error env_initialize_cuda(i32 ordinal, const ffi::Dictionary& attrs, const ffi::AnyBuffer& first, bool vector)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const auto handle = attrs.get<i64>("handle");
         if (!handle.has_value())
             fail("an environment call without its 'handle' attribute");
@@ -2452,6 +2463,7 @@ ffi::Error env_initialize_cuda(i32 ordinal, const ffi::Dictionary& attrs, const 
         }
         auto d = e->device(ordinal);
         std::lock_guard lock(d->mutex);
+        (void)some_env(*e, *d);
         if (d->fast)
             d->fast->reserve(rows);
     });
@@ -2471,6 +2483,7 @@ ffi::Error instance_thresholds_initialize_cuda(i32 ordinal, ffi::Dictionary attr
                                                ffi::RemainingRets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const auto handle = attrs.get<i64>("handle");
         if (!handle.has_value())
             fail("an environment call without its 'handle' attribute");
@@ -2485,6 +2498,7 @@ ffi::Error env_restored_initialize_cuda(i32 ordinal, ffi::Dictionary attrs, ffi:
                                         ffi::AnyBuffer counts, ffi::RemainingArgs, ffi::RemainingRets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const auto handle = attrs.get<i64>("handle");
         if (!handle.has_value())
             fail("an environment call without its 'handle' attribute");

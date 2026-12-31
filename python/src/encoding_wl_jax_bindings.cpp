@@ -298,6 +298,7 @@ ffi::Error wl_cuda(cudaStream_t stream, i32 ordinal, WlState<1>* state, i64 enti
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope(Stable ? "encoding.wl.stable" : "encoding.wl.refine");
             WlEntry& entry = entry_of(state);
             const Attributes attributes{Stable,    entities, entity_capacity, k,     max_entities,
@@ -309,7 +310,6 @@ ffi::Error wl_cuda(cudaStream_t stream, i32 ordinal, WlState<1>* state, i64 enti
             if (!b.scratch || b.scratch_bytes < pad)
                 fail("the scratch has " + std::to_string(b.scratch_bytes) + " bytes");
             {
-                const cuda::DeviceGuard guard(ordinal);
                 cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
                 cuda::check(cudaStreamIsCapturing(stream, &capture), "cudaStreamIsCapturing");
                 ++(capture == cudaStreamCaptureStatusNone ? entry.cuda_calls : entry.captured_calls);
@@ -321,7 +321,12 @@ ffi::Error wl_cuda(cudaStream_t stream, i32 ordinal, WlState<1>* state, i64 enti
 
 ffi::Error wl_initialize(i32 ordinal, WlState<1>* state, ffi::Dictionary, ffi::RemainingArgs, ffi::RemainingRets)
 {
-    return guarded([&] { wl_device_upload(entry_of(state).rule, ordinal); });
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            wl_device_upload(entry_of(state).rule, ordinal);
+        });
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_wl_instantiate_cuda, wl_instantiate<1>, ffi::Ffi::BindInstantiate().Attrs());
