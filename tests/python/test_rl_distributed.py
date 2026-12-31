@@ -101,8 +101,9 @@ mine = dict(states=gathered(env.states), task_ids=gathered(env.task_ids), draws=
             walk_states=gathered(walked.states), walk_goals=gathered(walked.goal_pos),
             relabeled=gathered(torch.stack(relabeled), 2))
 parts = [None] * R
-dist.all_gather_object(parts, part)
-merged = rl.Evaluation.merge(parts)
+dist.all_gather_object(parts, part.without_table())
+merged = rl.Evaluation.merge(parts, table=table)
+merged.validate()
 if rank == 0:
     for name in ("outcome", "cost", "steps", "returns"):
         mine[name] = torch.from_numpy(getattr(merged, name).copy())

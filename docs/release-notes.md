@@ -22,8 +22,9 @@ the library as it is.
 - [Several GPUs](rl.md#several-gpus) with one process each: a guide to training one global batch with torch, and what it
   needs. `RandomWalks` takes `first_row=` and `total_rows=`, so that the walkers of several processes walk one batch.
   `evaluate(..., part=(r, R))` runs one part of an evaluation on every backend, and `rl.Evaluation.merge` joins the
-  results. `env.env_ids` on the torch environments, `CpuEnvPool` and the gym `VectorEnv` gives the ids of the random
-  streams, for `segment_sample` and hindsight goals; `rl.her_relabel` takes them.
+  results; `Evaluation.without_table()` gives a part that is small to send, and `merge(parts, table=table)` takes it.
+  `env.env_ids` on the torch environments, `CpuEnvPool` and the gym `VectorEnv` gives the ids of the random streams, for
+  `segment_sample` and hindsight goals; `rl.her_relabel` takes them.
 - On a machine with several GPUs, CUDA graph captures, their replays and the questions whether a graph is being captured
   refer to the device of the environments, encoders and searches, not to torch's current device.
 - The [CUDA wheels](cuda.md#installing-a-cuda-wheel) are for CPython 3.14 and 3.15, standard and free-threaded, and run

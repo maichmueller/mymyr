@@ -1,6 +1,7 @@
 """Evaluating a policy on a set of instances: the record :class:`Evaluation`, the queue of (instance, episode) pairs
 that every framework's loop works through, and the NumPy loop over a ``CpuEnvPool``."""
 
+import copy
 import operator
 import time
 from collections.abc import Iterable, Mapping
@@ -59,12 +60,13 @@ class Evaluation:
     ``instance * episodes + episode`` is ``r`` modulo ``R``. Its arrays have the same shapes, and the pairs of other
     parts hold the outcome ``Outcome.ONGOING``, no steps, no return and the cost NaN. ``coverage``, ``score`` and
     :meth:`as_dict` count its own pairs only, and :meth:`merge` joins the parts to the result of the whole evaluation,
-    whose ``part`` is ``(0, 1)``. An Evaluation pickles."""
+    whose ``part`` is ``(0, 1)``. An Evaluation pickles, with its ``table``; :meth:`without_table` gives it without."""
 
     def __init__(self, table: Any, outcome: np.ndarray, steps: np.ndarray, returns: np.ndarray, cost: np.ndarray,
                  initial_cost: np.ndarray, magnitude: np.ndarray, offsets: np.ndarray, schema: np.ndarray,
                  binding: np.ndarray, seconds: float, part: tuple[int, int], settings: dict[str, Any]) -> None:
         self.table = table
+        self._fingerprint: Optional[int] = None  # the table's, where table is None (without_table)
         self.part = part
         self._settings = settings  # what merge() compares: max_steps, costs, seed and the _SETTINGS
         self.outcome, self.steps, self.returns, self.cost = outcome, steps, returns, cost
@@ -113,6 +115,7 @@ class Evaluation:
         if pair % parts != r:
             raise ValueError(f"mymyr: Evaluation.plan: pair ({i}, {e}) is not of part {r} of {parts}; merge the parts "
                              "with Evaluation.merge")
+        self._need_table("plan")
         task = self.table.tasks[i]
         return [task.action(int(self._schema[m]), [int(o) for o in self._binding[m] if o >= 0])
                 for m in range(int(self._offsets[pair]), int(self._offsets[pair + 1]))]
@@ -122,6 +125,7 @@ class Evaluation:
         or costs something else than ``initial_cost`` and ``cost`` say (to float32 precision)."""
         from mymyr import search
 
+        self._need_table("validate")
         for i, e in np.argwhere(self.outcome == Outcome.GOAL):
             check = search.validate_plan(self.table.tasks[int(i)], self.plan(i, e))
             if not check:
@@ -188,11 +192,30 @@ class Evaluation:
             "seconds": self.seconds,
         }
 
+    def without_table(self) -> "Evaluation":
+        """The same result without its table (``table`` is None), for sending to another process: it keeps the arrays
+        and the table's fingerprint, and pickles in a small part of the size, as the table of a large suite pickles to
+        hundreds of megabytes. ``coverage``, ``score`` and :meth:`as_dict` work as before; :meth:`plan` and
+        :meth:`validate` need the table and raise ValueError until :meth:`merge` with ``table=`` has put it back."""
+        out = copy.copy(self)
+        out.table, out._fingerprint = None, self._table_fingerprint
+        return out
+
+    @property
+    def _table_fingerprint(self) -> int:
+        return self._fingerprint if self.table is None else self.table.fingerprint
+
+    def _need_table(self, call: str) -> None:
+        if self.table is None:
+            raise ValueError(f"mymyr: Evaluation.{call}: this result holds no table (without_table()); put it back "
+                             "with Evaluation.merge(parts, table=table)")
+
     @classmethod
-    def merge(cls, parts: Iterable["Evaluation"]) -> "Evaluation":
+    def merge(cls, parts: Iterable["Evaluation"], *, table: Any = None) -> "Evaluation":
         """The result of a whole evaluation from the results of its ``R`` parts (``part=(r, R)``), in any order: every
         pair from the part that ran it, and ``seconds`` the largest of the parts'. For a policy without randomness it
-        equals the result of one evaluation of all pairs, of any backend.
+        equals the result of one evaluation of all pairs, of any backend. ``table`` is the Task, TaskTable or TaskSuite
+        that was evaluated, needed where no part holds one (:meth:`without_table`).
 
         ValueError for parts that are not the parts of one evaluation: a part missing or given twice, another number
         of parts, another table, or other ``episodes``, ``max_steps``, ``costs``, ``seed`` or options of the episodes
@@ -216,14 +239,25 @@ class Evaluation:
         if len(numbers) != count:
             missing = sorted(set(range(count)) - set(numbers))
             raise ValueError(f"{call}: {len(missing)} of the {count} parts are missing, part {missing[0]} among them")
+        fingerprint = first._table_fingerprint
         for p in given[1:]:
-            if (p.table.fingerprint != first.table.fingerprint or p.num_instances != first.num_instances):
+            if p._table_fingerprint != fingerprint or p.num_instances != first.num_instances:
                 raise ValueError(f"{call}: the parts are of different tables")
             if p.episodes != first.episodes:
                 raise ValueError(f"{call}: the parts have {first.episodes} and {p.episodes} episodes")
             for name, value in first._settings.items():
                 if not np.array_equal(value, p._settings[name]):
                     raise ValueError(f"{call}: the parts differ in {name}")
+        if table is None:
+            table = next((p.table for p in given if p.table is not None), None)
+            if table is None:
+                raise ValueError(f"{call}: the parts hold no table (without_table()); pass the evaluated one as table=")
+        else:
+            from mymyr.rl import TaskSuite, TaskTable, as_table
+
+            table = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)
+            if table.fingerprint != fingerprint:
+                raise ValueError(f"{call}: table= is not the table that the parts are of")
 
         def joined(name: str) -> np.ndarray:
             out = getattr(first, name).copy()
@@ -236,7 +270,7 @@ class Evaluation:
         order = np.argsort(pairs, kind="stable")  # keeps the step order within a pair
         offsets = np.zeros(total + 1, np.int64)
         np.cumsum(np.bincount(pairs, minlength=total), out=offsets[1:])
-        return cls(first.table, joined("outcome"), joined("steps"), joined("returns"), joined("cost"),
+        return cls(table, joined("outcome"), joined("steps"), joined("returns"), joined("cost"),
                    first.initial_cost.copy(), joined("_magnitude"), offsets,
                    np.concatenate([p._schema for p in given])[order],
                    np.concatenate([p._binding for p in given])[order], max(p.seconds for p in given), (0, 1),
@@ -274,9 +308,10 @@ def _checked_part(part: Any) -> tuple[int, int]:
 
 
 class Pairs:
-    """The pairs (instance, episode) of an evaluation or of one of its parts, numbered ``instance * episodes + episode``,
-    and the records that the loop brings back to the host. The pairs of part (r, R), those numbered r modulo R, have the
-    numbers 0 .. count - 1 in the loop, in the same order, and are started in that order."""
+    """The pairs (instance, episode) of an evaluation or of one of its parts, numbered
+    ``instance * episodes + episode``, and the records that the loop brings back to the host. The pairs of part (r, R),
+    those numbered r modulo R, have the numbers 0 .. count - 1 in the loop, in the same order, and are started in that
+    order."""
 
     def __init__(self, table: Any, episodes: int, max_steps: Any, num_envs: Optional[int], costs: bool,
                  options: Mapping[str, Any], part: Any = None) -> None:
@@ -484,7 +519,9 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
     ``part=(r, R)`` runs one of ``R`` parts of the evaluation, in this or another process: the pairs whose number
     ``instance * episodes + episode`` is ``r`` modulo ``R`` (none for some parts if ``R`` is more than the pairs);
     :meth:`Evaluation.merge` joins the results of all parts. A part takes the environments for the largest part
-    (``num_envs=None``), and its environment ids begin at ``first_env + r * num_envs``.
+    (``num_envs=None``), and its environment ids begin at ``first_env + r * num_envs``. The ids of the parts are
+    disjoint if every part has the same ``num_envs`` and ``first_env``; a policy that draws needs that, or two parts
+    can repeat each other's episodes, which :meth:`Evaluation.merge` does not notice.
 
     The results do not depend on ``num_envs``, nor on the parts, for a policy without randomness. See
     ``docs/rl.md``, "Evaluating a policy"."""

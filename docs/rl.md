@@ -2810,16 +2810,22 @@ merged = rl.Evaluation.merge(parts)
 assert np.array_equal(merged.outcome, report.outcome) and merged.plan(0) == report.plan(0)
 ```
 
-- A policy without randomness gets the same result in parts as at once, on any backend. The random policy of part `r`
-  draws with the env ids from `first_env + r * num_envs`; every part takes as many environments as the largest
-  (`num_envs=None`), so that the ids of the parts do not overlap.
+- A policy without randomness gets the same result in parts as at once, on any backend.
+- The random policy of part `r` draws with the env ids from `first_env + r * num_envs`, and so does a NumPy or torch
+  policy that draws with `env.env_ids`. Every part takes as many environments as the largest (`num_envs=None`), so that
+  the ids of the parts do not overlap. If you give `num_envs` or `first_env` for a policy that draws, give every part
+  the same: with others the ids of two parts can overlap, their episodes repeat each other, and `merge` does not notice.
+- A JAX policy draws from the key that it gets. The key of step `t` is `fold_in(key(seed), t)`, and in part `r` of
+  `R > 1` parts `fold_in(fold_in(key(seed), t), r)`, so that no two parts draw the same noise.
 - The result of a part has the arrays of all pairs, with `Outcome.ONGOING`, no steps and the cost NaN for the pairs of
   other parts, and `part == (r, R)`. Its `coverage`, `score` and `as_dict()` count its own pairs only: the coverage of
   a part without pairs is NaN, and so is the score of an instance without a pair in the part. A part's score takes the
   best cost from its own episodes, so merge before you score.
 - With more parts than pairs some parts are empty, which is no error.
-- `merge` raises ValueError for a missing or repeated part and for parts of different tables, `episodes`, `max_steps`,
-  `costs`, `seed` or environment options.
+- A result holds its table and pickles it, which for a large suite is hundreds of megabytes. `part.without_table()` is
+  the part without it, to send to another process; `rl.Evaluation.merge(parts, table=test_table)` puts the table back.
+- `merge` raises ValueError for a missing or repeated part, for parts of different tables, `episodes`, `max_steps`,
+  `costs`, `seed` or environment options, and for a `table=` that is not theirs.
 
 **Waits.** `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` take `chunk` steps at a time (32) without a
 [host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
@@ -3101,9 +3107,10 @@ batched or on which device they run, and it can be replayed from any step. Pass 
 key, `EnvState.env_ids` and `EnvState.draws`). `CpuEnvPool.env_ids` and the gym `VectorEnv.env_ids` are the ids of
 their environments; a batch of a pool holds its environments in the order of `batch.env_ids`, so the ids of its rows
 are `pool.env_ids[batch.env_ids]`. Rows numbered from 0 (`arange(N)`) repeat the draws of other processes that hold
-other rows of the same batch ([Several GPUs](#several-gpus)). Every step advances the counters, so the next draw is a new one. The draws are for a purpose of
-their own: they share no bits with the random policy, relabels or resets of environments with the same seed. Two draws
-at equal counters are equal; a policy that samples twice per step needs a second seed.
+other rows of the same batch ([Several GPUs](#several-gpus)). Every step advances the counters, so the next draw is a
+new one. The draws are for a purpose of their own: they share no bits with the random policy, relabels or resets of
+environments with the same seed. Two draws at equal counters are equal; a policy that samples twice per step needs a
+second seed.
 
 The seed is an int or, in torch, an int64 tensor `[]` on the device of the logits. A captured rollout and a compiled
 function keep an int as it was when they were made. They read a tensor on every run, without waiting for it.
@@ -3548,8 +3555,8 @@ def greedy(env, obs):
 
 part = evaluate(table, greedy, max_steps=20, device=device, part=(rank, R))
 parts = [None] * R
-dist.all_gather_object(parts, part)
-result = rl.Evaluation.merge(parts)
+dist.all_gather_object(parts, part.without_table())  # every process has the table
+result = rl.Evaluation.merge(parts, table=table)
 assert result.outcome.shape == (2, 1)
 dist.destroy_process_group()
 ```
@@ -3562,10 +3569,13 @@ Every exchange is a sum or a concatenation of arrays that mymyr hands out, with 
 |---|---|
 | [`EpisodeStats`](#statistics-per-instance) | `all_reduce` of a clone of `stats.table`: int64 sums, exact. A table reduced in place counts its episodes again at the next exchange |
 | instance weights, curricula | none, if every process computes them from the summed table |
-| [evaluation](#evaluating-a-policy) | `evaluate(..., part=(r, R))`, `all_gather_object` of the parts, `rl.Evaluation.merge` |
+| [evaluation](#evaluating-a-policy) | `evaluate(..., part=(r, R))`, `all_gather_object` of `part.without_table()`, `rl.Evaluation.merge(parts, table=table)` |
 | teacher labels, searches over many roots | concatenate the rows |
 | datasets of rows (`datasets.StateRows`) | torch's `DistributedSampler`, or a permutation from a common seed cut into `R` parts |
 | novelty and visited tables | none: each belongs to one environment |
+
+**Parts without their table.** A part of an evaluation pickles its table with it, hundreds of megabytes for a large
+suite, and each of the `R` processes would load all `R` copies. Every process has the table: exchange the results only.
 
 **Loading.** Every process parses and grounds its tasks, which `from_pddl(..., threads=)` does on several threads
 (default: one). State spaces can be expensive: generate them in one process, save them with `datasets.save` and load
