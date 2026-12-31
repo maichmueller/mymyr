@@ -27,6 +27,11 @@ of one):
   torch tensors. On a CUDA device a call waits for nothing and, with ``steps=``, captures into CUDA graphs
   (``IwLookahead.capture``, :class:`CapturedIwLookahead`); its starts are ``batch_search_start``.
 
+- :class:`TreeSearch`: the tree searches of :class:`mymyr.rl.TreeSearch` (Gumbel MuZero from many states at once)
+  with torch tensors. On a CUDA device a step and the result wait for nothing, and ``TreeSearch.capture(fn)`` runs the
+  steps as one CUDA graph (:class:`CapturedTreeSearch`); its ops are ``tree_search_supply / tree_search_result``
+  beside the ones of :class:`BatchSearch`.
+
 - :func:`evaluate`: a policy on every instance of a table or suite, each pair (instance, episode) once, in the
   environments of a BatchedEnv (:func:`mymyr.rl.evaluate`).
 

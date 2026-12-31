@@ -1249,8 +1249,9 @@ of more than 512 objects, an instance with
 improved policy to learn. It is Gumbel MuZero (Danihelka, Guez, Schrittwieser, Silver,
 [Policy improvement by planning with Gumbel](https://openreview.net/forum?id=bERaNdoegnO), ICLR 2022) with the planning
 task itself as the model: the successors of a state, their goal tests and their labels are exact, and a function of
-yours gives a policy and a value. It runs on the host with NumPy arrays; for a search in JAX on a device there is the
-[mctx adapter](rl.md#the-mctx-adapter), and where one step of lookahead is enough, no tree is needed
+yours gives a policy and a value. `rl.TreeSearch` runs on the host with NumPy arrays,
+[`mymyr.rl.torch.TreeSearch`](#tree-searches-with-torch) with torch tensors on the CPU or a CUDA device; for a search in
+JAX on a device there is the [mctx adapter](rl.md#the-mctx-adapter), and where one step of lookahead is enough, no tree is needed
 ([improved policies](rl.md#improved-policies)).
 
 ```python
@@ -1376,3 +1377,63 @@ and draw counters. A search's result depends on nothing else in its batch, not o
 number of threads (`pool=`). The search computes with IEEE additions, multiplications and divisions and with its own
 `exp` and `log`, so equal logits and values give equal results byte for byte. A network's last bits can differ between
 batches and machines, as for [the searches in a batch](#searches-in-a-batch).
+
+### Tree searches with torch
+
+`mymyr.rl.torch.TreeSearch` takes the arguments of `rl.TreeSearch` and `device=` (`"cuda"` by default), and from the
+same logits and values its searches and results are the same, byte for byte, on every device. The function sees an
+`rl.SearchBatch` of tensors on the device, runs under `torch.no_grad` and returns `(logits, value)` there; values in
+`float16` or `bfloat16` count as equal within the error of that precision, as in the NumPy search.
+
+```python needs-torch
+import torch
+from mymyr.rl.torch import TreeSearch
+
+
+def two_heads(b):
+    """A stand-in for a network: a logit per successor row and a value per state, as tensors on the device."""
+    logits = torch.zeros(len(b.actions.schema), device=b.states.device)
+    value = 1 / (1 + (b.states.sum(1) % 97).to(torch.float32))
+    return logits, value
+
+
+on_cpu = TreeSearch(table, searches=16, simulations=32, device="cpu")
+result = on_cpu.run(two_heads, task_ids=torch.zeros(16, dtype=torch.int32), seed=3)
+result.check()
+```
+
+On a CUDA device the trees stay on the device, and `step`, `result()` and `result().paths(T)` wait for nothing:
+
+```python skip-if-no-cuda
+on_gpu = TreeSearch(table, searches=16, simulations=32)     # device="cuda"
+there = on_gpu.run(two_heads, seed=3)
+assert torch.equal(there.action.cpu(), result.action)
+
+captured = on_gpu.capture(two_heads)                        # the simulations + 1 steps as one CUDA graph
+again = captured.run(seed=3)                                # a reset, then replays of the graph
+assert torch.equal(again.visits, there.visits)
+```
+
+| Call on a CUDA device | Waits for the device |
+|---|---|
+| `step`, `result()`, `result().paths(T)`, `captured.replay()` | no |
+| `reset` | yes: it checks its inputs on the host (`env_ids` and `draws` tensors on the device are not read) |
+| `running`, and `run` after `simulations + 1` steps | yes: it reads whether searches still run |
+| `result().check()` | yes |
+| `capture` | yes: a CUDA graph capture begins with an idle device |
+| `step` over a table whose expansion needs the host | yes, in every step |
+
+The `result` of a device search differs in one way, because no wait tells it how many successors the starts have:
+`policy`, `visits` and `q` have a fixed number of rows, at least `successors` and `searches` times the most successors
+of an initial state, and the rows past `offsets[-1]` are 0. Should the starts given by `states=` have more successors in
+all than there are rows, the rest is left out, and `result().check()` raises a ValueError that asks for a larger
+`successors`. The CPU torch search does the same, so that code runs on both.
+
+Over a suite of several domains every step calls the function once per domain on a device, also for a domain without a
+row to value (`batch.count` is 0). An observation that does not fit `obs_capacities`, numeric values past int32 and
+tables that need the host behave as in [the batch searches with torch](#searches-of-a-batch-with-torch).
+
+`capture(fn, steps=None)` captures `steps` steps (default `simulations + 1`) into one graph; its `run(task_ids, states,
+goals, seed=, env_ids=, draws=, noise=)` gives what `run` gives, with the conditions on `fn` and the encoder of
+[`BatchSearch.capture`](#searches-of-a-batch-with-torch). Where searches wait for room in `successors`, it replays
+further and reads after each replay whether searches still run.

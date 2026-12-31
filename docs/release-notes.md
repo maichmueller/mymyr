@@ -10,6 +10,8 @@ the library as it is.
 - [`rl.TreeSearch`](search.md#tree-searches-with-a-network): Monte Carlo tree searches (Gumbel MuZero) from many states
   at once on the host, with a policy and values of a function of yours. It returns the action to take, the improved
   policy over the ragged action set of each state, and the path to a goal that the tree holds.
+  [`mymyr.rl.torch.TreeSearch`](search.md#tree-searches-with-torch) runs them on torch tensors on the CPU and on CUDA,
+  also as one CUDA graph, with the same results byte for byte.
 - [`rl.segment_improve`](rl.md#improved-policies): the improved policy of Gumbel MuZero over the ragged action sets of a
   batch, for NumPy, torch and JAX arrays, on the CPU and on CUDA, captured, compiled and jitted. With the successors of
   an expansion and a value of each it is a one-step search that needs no tree. The documentation of the

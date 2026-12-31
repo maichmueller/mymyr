@@ -174,7 +174,8 @@ Lookaheads in a batch: :class:`IwLookahead` builds the IW(1) trees of many state
 ``trees.paths(node, max_length)`` gives the actions to the chosen nodes.
 
 Tree searches in a batch: :class:`TreeSearch` runs a Monte Carlo tree search (Gumbel MuZero) from each of many states
-at once, with a policy and values of a function of yours, and gives the action to take and the improved policy to learn.
+at once, with a policy and values of a function of yours, and gives the action to take and the improved policy to learn
+(with torch tensors on the CPU and CUDA: :class:`mymyr.rl.torch.TreeSearch`).
 
 For custom encoders and environments (see also :mod:`mymyr.encoding`): ``table.atom_metadata()`` (the instances'
 atoms with ``atom_offsets``, table predicate ids), :func:`object_offsets` (PyG ``ptr``), :func:`goal_masks`,
