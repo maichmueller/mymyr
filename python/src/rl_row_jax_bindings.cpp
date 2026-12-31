@@ -835,6 +835,7 @@ ffi::Error action_masks_initialize_cuda(i32 ordinal, CudaMasksCall* call, ffi::D
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             if (call->entry->host.empty())
                 (void)call->entry->device(ordinal, true);
         });
@@ -847,11 +848,11 @@ ffi::Error action_masks_cuda(cudaStream_t s, i32 ordinal, CudaMasksCall* call, f
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             constexpr const char* k_calls[] = {"rl.applicable_schemas", "rl.applicable_objects", "rl.is_applicable"};
             const cuda::CallScope scope(k_calls[static_cast<int>(call->kind)]);
             MasksEntry& e = *call->entry;
             const MasksArrays a = masks_arrays(e, call->kind, ops, rets);
-            const cuda::DeviceGuard guard(ordinal);
             cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
             cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
             const bool capturing = status != cudaStreamCaptureStatusNone;
@@ -901,7 +902,12 @@ ffi::Error action_masks_cuda(cudaStream_t s, i32 ordinal, CudaMasksCall* call, f
 ffi::Error row_goals_initialize_cuda(i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs,
                                      ffi::RemainingRets)
 {
-    return guarded([&] { (void)call->entry->device(ordinal, true); });
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            (void)call->entry->device(ordinal, true);
+        });
 }
 
 /// Both CUDA targets; `on_host`: the values of the goals that the device does not evaluate, for which the host waits.
@@ -911,12 +917,12 @@ ffi::Error row_goals_on_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, const 
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             constexpr const char* k_calls[] = {"rl.is_goal", "rl.num_unsatisfied_goals", "rl.row_status"};
             const char* name = k_calls[static_cast<i64>(call->what)];
             const cuda::CallScope scope(name);
             RowsEntry& e = *call->entry;
             const Arrays a = arrays_of(e, call->what, ops, rets);
-            const cuda::DeviceGuard guard(ordinal);
             cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
             cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
             const bool capturing = status != cudaStreamCaptureStatusNone;
@@ -963,7 +969,12 @@ ffi::Error row_goals_sync_cuda(cudaStream_t s, i32 ordinal, CudaCall* call, ffi:
 ffi::Error action_costs_initialize_cuda(i32 ordinal, CudaCostsCall* call, ffi::Dictionary, ffi::RemainingArgs,
                                         ffi::RemainingRets)
 {
-    return guarded([&] { (void)call->entry->device(ordinal, true); });
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            (void)call->entry->device(ordinal, true);
+        });
 }
 
 ffi::Error action_costs_cuda(cudaStream_t s, i32 ordinal, CudaCostsCall* call, ffi::Dictionary,
@@ -972,10 +983,10 @@ ffi::Error action_costs_cuda(cudaStream_t s, i32 ordinal, CudaCostsCall* call, f
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("rl.action_costs");
             CostsEntry& e = *call->entry;
             const CostsArrays a = costs_arrays(e, ops, rets);
-            const cuda::DeviceGuard guard(ordinal);
             cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
             cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
             const bool capturing = status != cudaStreamCaptureStatusNone;
@@ -995,7 +1006,12 @@ ffi::Error action_costs_cuda(cudaStream_t s, i32 ordinal, CudaCostsCall* call, f
 ffi::Error row_heuristic_initialize_cuda(i32 ordinal, CudaHeuristicCall* call, ffi::Dictionary, ffi::RemainingArgs,
                                          ffi::RemainingRets)
 {
-    return guarded([&] { (void)call->entry->device(ordinal, true); });
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            (void)call->entry->device(ordinal, true);
+        });
 }
 
 ffi::Error row_heuristic_cuda(cudaStream_t s, i32 ordinal, CudaHeuristicCall* call, ffi::Dictionary,
@@ -1004,10 +1020,10 @@ ffi::Error row_heuristic_cuda(cudaStream_t s, i32 ordinal, CudaHeuristicCall* ca
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("RowHeuristic");
             HeuristicEntry& e = *call->entry;
             HeuristicArrays a = heuristic_arrays(*e.heuristic, ops, rets);
-            const cuda::DeviceGuard guard(ordinal);
             cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
             cuda::check(cudaStreamIsCapturing(s, &status), "cudaStreamIsCapturing");
             const bool capturing = status != cudaStreamCaptureStatusNone;

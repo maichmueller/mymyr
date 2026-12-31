@@ -11,6 +11,7 @@ from mymyr.rl._ops import host_array
 from mymyr.rl._paths import PathStep, check_gamma, factor, path_length
 
 from . import _state
+from ._varying import varying
 
 if TYPE_CHECKING:
     from ._env import Env, EnvState
@@ -108,7 +109,8 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
                 new["final_states"] = took("final_states", info["final_states"])
             return (state, new), None
 
-        carry = (state, sums)
+        # in shard_map: the carry varies over all axes that the paths do
+        carry = varying((state, sums), schema, binding, index, length, next_ids, instance_thresholds, bank)
         if traced:
             carry, _ = jax.lax.scan(one, carry, jnp.arange(T))
         else:  # a scan of this function would be compiled anew in every call

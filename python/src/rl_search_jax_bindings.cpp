@@ -581,7 +581,12 @@ DeviceArrays device_arrays(const SearchEntry& e, const SearchEntry::Device& d, c
 ffi::Error search_initialize_cuda(i32 ordinal, CudaSearchCall* call, ffi::Dictionary, ffi::RemainingArgs,
                                   ffi::RemainingRets)
 {
-    return guarded([&] { (void)call->entry->device(ordinal); });
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            (void)call->entry->device(ordinal);
+        });
 }
 
 bool capturing(cudaStream_t s)
@@ -628,10 +633,10 @@ ffi::Error search_advance_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* cal
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("BatchSearch.step");
             SearchEntry& e = *call->entry;
             const auto d = e.device(ordinal);
-            const cuda::DeviceGuard guard(ordinal);
             const DeviceArrays x = device_arrays(e, *d, ops, rets, searches_of(e, ops), call->pad, st);
             const bool captured = capturing(st);
             ++e.cuda_calls;
@@ -669,10 +674,10 @@ ffi::Error search_advance_sync_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("BatchSearch.step");
             SearchEntry& e = *call->entry;
             const auto d = e.device(ordinal);
-            const cuda::DeviceGuard guard(ordinal);
             const DeviceArrays x = device_arrays(e, *d, ops, rets, searches_of(e, ops), call->pad, st);
             std::lock_guard lock(d->mutex);
             ++e.cuda_calls;
@@ -688,10 +693,10 @@ ffi::Error search_supply_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("BatchSearch.step");
             SearchEntry& e = *call->entry;
             const auto d = e.device(ordinal);
-            const cuda::DeviceGuard guard(ordinal);
             const SupplyArgs s = supply_args(e, ops, e.layout.size() + d->scratch.size());
             const DeviceArrays x = device_arrays(e, *d, ops, rets, searches_of(e, ops), call->pad, st);
             ++e.cuda_calls;
@@ -707,10 +712,10 @@ ffi::Error search_paths_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call,
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             const cuda::CallScope scope("BatchSearchResult.paths");
             SearchEntry& e = *call->entry;
             const auto d = e.device(ordinal);
-            const cuda::DeviceGuard guard(ordinal);
             const PathArgs p = path_args(e, ops, rets);
             ++e.cuda_calls;
             Engine& shared = *d->engines.at(call->domain);
@@ -758,12 +763,12 @@ ffi::Error search_init_cuda(cudaStream_t st, i32 ordinal, CudaSearchCall* call, 
     return guarded(
         [&]
         {
+            const cuda::DeviceGuard guard(ordinal);
             SearchEntry& e = *call->entry;
             std::optional<cuda::WaitScope> scope;
             if (!lookahead(e))
                 scope.emplace("BatchSearch.init", "the start states");
             const auto d = e.device(ordinal);
-            const cuda::DeviceGuard guard(ordinal);
             const InitArgs args = init_args(ops);
             const usize host = e.layout.size();
             if (rets.size() != host + d->scratch.size())

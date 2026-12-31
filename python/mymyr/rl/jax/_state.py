@@ -14,6 +14,7 @@ from mymyr.rl._ops import host_array
 from mymyr.rl._state import DERIVED, check_layout, check_rows, layout_of, saved_columns
 
 from . import _ffi
+from ._varying import varying
 
 if TYPE_CHECKING:
     from ._env import Env, EnvState
@@ -90,7 +91,7 @@ def restore(env: "Env", state: "EnvState", source: "EnvState", index: Any, mask:
             return state
         if taken is None:
             new = {name: x if name in kept else saved[name] for name, x in own.items()}
-            return jax.tree_util.tree_unflatten(structure, new.values())
+            return varying(jax.tree_util.tree_unflatten(structure, new.values()))
 
         def row(x: Any, there: Any) -> Any:
             return jnp.where(taken.reshape((n,) + (1,) * (x.ndim - 1)), there if rows is None else there[rows], x)
@@ -101,7 +102,7 @@ def restore(env: "Env", state: "EnvState", source: "EnvState", index: Any, mask:
             new["task_ids"], new["counts"] = _ffi.env_restored(
                 env.handle, new["task_ids"], new["counts"], halves,
                 jnp.ones(n, jnp.bool_) if mask is None else mask, m)
-        return jax.tree_util.tree_unflatten(structure, new.values())
+        return varying(jax.tree_util.tree_unflatten(structure, new.values()))
 
 
 def _layout(env: "Env") -> dict[str, Any]:

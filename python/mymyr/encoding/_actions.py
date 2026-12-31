@@ -180,6 +180,8 @@ def _bisect(owner: Any, value: Any, wanted_owner: Any, wanted: Any) -> Any:
     expression that XLA fuses into its users, and the CPU's compile time grows exponentially with its depth."""
     import jax
 
+    from mymyr.rl.jax._varying import varying
+
     xp, size = jax.numpy, owner.shape[0]
 
     def halve(_: Any, bounds: tuple[Any, Any]) -> tuple[Any, Any]:
@@ -190,7 +192,8 @@ def _bisect(owner: Any, value: Any, wanted_owner: Any, wanted: Any) -> Any:
         return xp.where(below, middle + 1, low), xp.where(below, high, middle)
 
     first = xp.zeros_like(wanted)
-    return jax.lax.fori_loop(0, size.bit_length(), halve, (first, first + size))[0]
+    bounds = varying((first, first + size), owner, value, wanted_owner, wanted)
+    return jax.lax.fori_loop(0, size.bit_length(), halve, bounds)[0]
 
 
 def _find(used: Any, owner: Any, value: Any, valid: Any, wanted_owner: Any, wanted: Any, *, ascending: bool) -> Any:

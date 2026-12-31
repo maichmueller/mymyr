@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mymyr._core import _rl_rows, _rl_rows_jax
-from mymyr.encoding.jax import _cuda_device, _ordinal
+from mymyr.encoding.jax import _cuda_devices, _ordinal
 
 from .._ops import host_array
 from .._rows import COUNT, DOMAINS, GOAL_NEG, GOAL_POS, NUMERIC_SLOTS, STATUS, WORDS, _action_shapes
@@ -183,7 +183,7 @@ def _goal_call(native: Any, what: int, on_host: bool) -> Callable[..., Any]:
         if scratch:
             results.append(jax.ShapeDtypeStruct((scratch,), jnp.uint8))
         # contiguous row-major buffers (major-to-minor axis orders)
-        out = jax.ffi.ffi_call(target, results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
+        out = _ffi.ffi_call(target, results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
                                output_layouts=[(0,)] * len(results))(*arrays, **attributes)
         return out[0], out[1]
 
@@ -281,7 +281,7 @@ def _heuristic_call(native: Any) -> Callable[..., Any]:
         results = [jax.ShapeDtypeStruct((rows,), jnp.float32), jax.ShapeDtypeStruct((rows,), jnp.uint8)]
         if scratch:
             results.append(jax.ShapeDtypeStruct((scratch,), jnp.uint8))
-        out = jax.ffi.ffi_call("mymyr_row_heuristic", results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
+        out = _ffi.ffi_call("mymyr_row_heuristic", results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
                                output_layouts=[(0,)] * len(results))(*arrays, **attributes)
         return out[0], out[1]
 
@@ -290,8 +290,9 @@ def _heuristic_call(native: Any) -> Callable[..., Any]:
         arrays = (states, ids, pos, neg)
         if not _ffi.on_cuda():
             return call(0, *arrays)
-        # for JAX's first GPU, with 255 bytes to spare for the alignment; asking uploads nothing
-        scratch = native.scratch_bytes(states.shape[0], pos.shape[0] != 0, _ordinal(_cuda_device())) + 255
+        # for this process's GPUs, with 255 bytes to spare for the alignment; asking uploads nothing
+        scratch = max(native.scratch_bytes(states.shape[0], pos.shape[0] != 0, _ordinal(d))
+                      for d in _cuda_devices()) + 255
         return jax.lax.platform_dependent(*arrays, cpu=functools.partial(call, 0),
                                           cuda=functools.partial(call, scratch))
 
@@ -357,7 +358,7 @@ def _costs_call(native: Any) -> Callable[..., Any]:
 
     def run(states: Any, ids: Any, schema: Any, binding: Any, parent: Any) -> Any:
         arrays = (states, ids, schema, binding, parent)
-        return jax.ffi.ffi_call(target, [jax.ShapeDtypeStruct((schema.shape[0],), jnp.float32)],
+        return _ffi.ffi_call(target, [jax.ShapeDtypeStruct((schema.shape[0],), jnp.float32)],
                                 input_layouts=[tuple(range(a.ndim)) for a in arrays], output_layouts=[(0,)],
                                 vmap_method="sequential")(*arrays, **attributes)[0]
 

@@ -72,7 +72,7 @@ def _run(rule: Rule, call: Call, batch: Any, entities: bool, tuples: bool, threa
     extents = rule.extents(operands, capacity)
     results = _results(call, (extents[0], extents[1] if entities else 0, extents[2] if tuples else 0))
     scratch = None
-    if _jax._encoding_jax.has_cuda() and _jax._cuda_device() is not None:
+    if _jax._encoding_jax.has_cuda() and _jax._cuda_devices():
         sizes = [(0, operands[i].size) for i in range(len(rule.arrays))]
         scratch = _core.scratch_bytes(rule.native, call.request(tuples), sizes, extents) + 255
     attributes = (("entities", entities), ("entity_capacity", capacity), ("handle", _handle(rule)), ("k", call.k),

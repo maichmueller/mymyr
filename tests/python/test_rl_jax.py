@@ -86,6 +86,18 @@ def need_gpu():
         pytest.skip("mymyr sees no CUDA device")
 
 
+def test_a_call_outside_a_trace_copies_nothing_from_the_host():
+    """Whether a call is part of a trace is not found out by making an array: the calls that only read a state run under
+    jax.transfer_guard("disallow")."""
+    need_gpu()
+    env = rj.Env(text_task("gripper__prob05"), device="cuda", max_steps=8)
+    state, _ = env.reset(None, 4)
+    env.observation(state), env.refresh(state)  # (compiles JAX's own programs)
+    with jax.transfer_guard("disallow"):
+        obs, refreshed = env.observation(state), env.refresh(state)
+    assert np.array_equal(np.asarray(obs.count), np.asarray(refreshed.count))
+
+
 # ------------------------------------------------------------------------------------------------ the reference
 
 

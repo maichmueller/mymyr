@@ -1154,10 +1154,10 @@ RelationScratch relation_scratch(const encoding::FlatEncoder& enc, u64 graphs, u
 void encode_device(cudaStream_t st, i32 ordinal, CudaCall* call, const Attributes& attributes,
                    const ffi::RemainingArgs& ops, const ffi::RemainingRets& rets)
 {
+    const cuda::DeviceGuard guard(ordinal);
     const cuda::CallScope scope("encode");
     EncoderEntry& e = *call->entry;
     const Call c = call_of(e, attributes, ops, rets, true);
-    cuda::DeviceGuard guard(ordinal);
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     cuda::check(cudaStreamIsCapturing(st, &status), "cudaStreamIsCapturing");
     const bool capturing = status != cudaStreamCaptureStatusNone;
@@ -1292,7 +1292,12 @@ ffi::Error encode_blocks_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, i64 
 /// execute stage, which XLA may trace into a command buffer, allocates nothing.
 ffi::Error encode_initialize_cuda(i32 ordinal, CudaCall* call, ffi::Dictionary, ffi::RemainingArgs, ffi::RemainingRets)
 {
-    return guarded([&] { state_of(call)->device(ordinal, true); });
+    return guarded(
+        [&]
+        {
+            const cuda::DeviceGuard guard(ordinal);
+            state_of(call)->device(ordinal, true);
+        });
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_encode_instantiate_cuda, encode_instantiate<CudaCall>,
@@ -1403,9 +1408,9 @@ ffi::Error literals_cuda(cudaStream_t st, i32 ordinal, CudaCall* call, ffi::AnyB
                          ffi::Result<ffi::AnyBuffer> slots, ffi::Result<ffi::AnyBuffer> status, i64 /*handle*/)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         const EncoderEntry& e = *state_of(call)->entry;
         const LiteralCall c = literal_call(e, predicates, objects, task_ids, *kinds, *slots, *status);
-        cuda::DeviceGuard guard(ordinal);
         cudaStreamCaptureStatus mode = cudaStreamCaptureStatusNone;
         cuda::check(cudaStreamIsCapturing(st, &mode), "cudaStreamIsCapturing");
         const bool capturing = mode != cudaStreamCaptureStatusNone;
@@ -1658,10 +1663,10 @@ ffi::Error call_cuda(cudaStream_t st, i32 ordinal, CudaCallState* state, ffi::Sp
                      ffi::RemainingRets rets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         CudaCallState& c = *state_of(state);
         std::vector<const void*> in;
         const auto extents = call_operands(ops, c.signature, in);
-        cuda::DeviceGuard guard(ordinal);
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
         cuda::check(cudaStreamIsCapturing(st, &status), "cudaStreamIsCapturing");
         const bool capturing = status != cudaStreamCaptureStatusNone;
@@ -1709,6 +1714,7 @@ ffi::Error call_initialize_cuda(i32 ordinal, CudaCallState* state, ffi::Dictiona
                                 ffi::RemainingRets)
 {
     return guarded([&] {
+        const cuda::DeviceGuard guard(ordinal);
         CudaCallState& c = *state_of(state);
         std::vector<const void*> in;
         const auto extents = call_operands(ops, c.signature, in);

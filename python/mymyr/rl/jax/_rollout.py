@@ -11,6 +11,7 @@ import numpy as np
 from mymyr.rl._ops import host_array
 
 from ._expand import where_its_arrays_are
+from ._varying import renews_empty_results, varying
 
 if TYPE_CHECKING:
     from ._env import Env, EnvState, Observation
@@ -79,6 +80,7 @@ class Rollout(NamedTuple):
     final_start_ids: Any = None  # int32 [K, N]: the bank entry each step's episode began from (starts=, else None)
     final_start_length: Any = None  # int32 [K, N]: that entry's length (likewise)
 
+    @renews_empty_results
     @where_its_arrays_are
     def observed(self, rows: Any = None) -> "Observation":
         """The K observations that the policy acted on (``initial``, then those after steps 0 .. K - 2) as one
@@ -189,6 +191,8 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
         if ids is not None and ids.shape not in ((n,), (steps, n)):
             raise ValueError(f"mymyr: {call}: {name} must have shape [{n}] or [{steps}, {n}], not {list(ids.shape)}")
         policy_key = _policy_key(key) if acting else None
+        # in shard_map: the scan's state varies over all axes that the state or a per-device argument does
+        state = varying(state, key, ids, instance_thresholds, inputs, bank)
         encode = record_obs or acting  # in every step; without either only what bootstrap reads
         first = env._observed(state, inputs, encode)
         ids_of_steps = ids if ids is not None and ids.ndim == 2 else None

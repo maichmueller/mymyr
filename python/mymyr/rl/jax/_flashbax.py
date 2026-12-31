@@ -39,6 +39,7 @@ import jax.numpy as jnp
 
 from .._labels import is_label_pair
 from ._env import Env, Observation
+from ._varying import renews_empty_results
 
 __all__ = ["transition_spec", "transition_example", "transition_item"]
 
@@ -74,6 +75,7 @@ def transition_example(env: Env, *, labels: bool = True, goals: bool = False) ->
     return {k: jnp.zeros(s.shape, s.dtype) for k, s in transition_spec(env, labels=labels, goals=goals).items()}
 
 
+@renews_empty_results
 def transition_item(
     obs: Observation,
     action: Any,

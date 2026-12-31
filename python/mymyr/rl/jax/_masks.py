@@ -74,7 +74,7 @@ def _mask_call(native: Any, kind: int, depth: int, columns: int) -> Callable[...
         if views:
             results.append(jax.ShapeDtypeStruct((rows, 2 * views), jnp.uint32))
         # contiguous row-major buffers (major-to-minor axis orders)
-        out = jax.ffi.ffi_call(target, results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
+        out = _ffi.ffi_call(target, results, input_layouts=[tuple(range(a.ndim)) for a in arrays],
                                output_layouts=[tuple(range(len(r.shape))) for r in results],
                                vmap_method="sequential")(*arrays, **attributes)
         return out[0], out[1]
