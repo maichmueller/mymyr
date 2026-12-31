@@ -19,7 +19,8 @@ __all__ = ["evaluate"]
 
 def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], Any]], *, episodes: int = 1,
              max_steps: Any, num_envs: Optional[int] = None, seed: int = 0, observation: Any = None,
-             chunk: int = 32, costs: bool = True, **options: Any) -> core.Evaluation:
+             chunk: int = 32, costs: bool = True, part: Optional[tuple[int, int]] = None,
+             **options: Any) -> core.Evaluation:
     """:func:`mymyr.rl.evaluate` in the environments of a :class:`BatchedEnv`, on the CPU or a CUDA device
     (``device=``): every pair (instance, episode) exactly once.
 
@@ -30,13 +31,16 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
     see whether all pairs have ended; up to ``chunk - 1`` steps run past the last end. At the end it reads the
     environments' errors (:meth:`BatchedEnv.check_errors`), so that it raises OverflowError for a numeric value that is
     not an int32 on a device as on the CPU. With encoded observations on a device, ``obs_capacities`` keeps the steps
-    free of waits, and an observation that exceeds them raises ValueError.
+    free of waits, and an observation that exceeds them raises ValueError. ``part=(r, R)`` runs one part of the
+    evaluation, as in :func:`mymyr.rl.evaluate`; with one process per device each passes its own part and
+    :meth:`mymyr.rl.Evaluation.merge` joins the results.
     """
     chunk = int(chunk)
     if chunk < 1:
         raise ValueError(f"mymyr: evaluate: chunk must be at least 1, not {chunk}")
-    pairs = core.Pairs(table, episodes, max_steps, num_envs, costs, options)
+    pairs = core.Pairs(table, episodes, max_steps, num_envs, costs, options, part)
     n = pairs.num_envs
+    options = {**options, "first_env": pairs.first_env}
     env = BatchedEnv(pairs.table, n, task_ids=pairs.first_ids, sampler=None, autoreset=False, max_steps=max_steps,
                      seed=seed, observation=observation, costs=costs, **options)
     device, observer = env.device, env._observer
@@ -80,6 +84,6 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
                     obs = env.observation()
                 pairs.add(to_numpy("rl.torch.evaluate", "whether every episode has ended", records))
             env.check_errors()  # what the steps on a device only mark, a numeric value that is not an int32 among it
-            return pairs.result(env.label_width)
+            return pairs.result(env.label_width, seed)
     finally:
         env.close()

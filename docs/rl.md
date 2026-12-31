@@ -2797,6 +2797,28 @@ step limit `max_steps`, one or one per instance, end an episode as in the [episo
 - `seconds`, `env_steps` (the steps of all episodes together), `str(result)` for a summary, `as_dict()` for logging;
   the result pickles.
 
+**Parts.** `part=(r, R)`, which all three take (`Evaluator` too), runs one of `R` parts of the evaluation, for example
+one in each of `R` processes: the pairs whose number `instance * episodes + episode` is `r` modulo `R`. The parts are
+interleaved because instances are often sorted by size. `rl.Evaluation.merge(parts)` joins the results of all parts to
+the result of one evaluation:
+
+```python
+parts = [rl.evaluate(test_table, last_action, max_steps=50, episodes=2, part=(r, 3)) for r in range(3)]
+merged = rl.Evaluation.merge(parts)
+assert np.array_equal(merged.outcome, report.outcome) and merged.plan(0) == report.plan(0)
+```
+
+- A policy without randomness gets the same result in parts as at once, on any backend. The random policy of part `r`
+  draws with the env ids from `first_env + r * num_envs`; every part takes as many environments as the largest
+  (`num_envs=None`), so that the ids of the parts do not overlap.
+- The result of a part has the arrays of all pairs, with `Outcome.ONGOING`, no steps and the cost NaN for the pairs of
+  other parts, and `part == (r, R)`. Its `coverage`, `score` and `as_dict()` count its own pairs only: the coverage of
+  a part without pairs is NaN, and so is the score of an instance without a pair in the part. A part's score takes the
+  best cost from its own episodes, so merge before you score.
+- With more parts than pairs some parts are empty, which is no error.
+- `merge` raises ValueError for a missing or repeated part and for parts of different tables, `episodes`, `max_steps`,
+  `costs`, `seed` or environment options.
+
 **Waits.** `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` take `chunk` steps at a time (32) without a
 [host wait](cuda.md#host-waits) of their own and then read the device once, to record the steps and see whether all
 pairs have ended; at most `chunk - 1` steps run past the last end. In JAX the chunk is one function, which every call
