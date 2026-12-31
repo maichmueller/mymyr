@@ -292,8 +292,8 @@ def her_relabel(
     the atoms of states[t', i] (restricted to ``goal_atoms`` [W]), or ``subset`` of them drawn without replacement. The
     draws are the counter-based RNG's (seed, env id = env_ids[i] or first_env + i, purpose k_her), so a
     relabel does not depend on the batch or the device. ``env_ids`` [N] are integers, the environments' ``env_ids``;
-    the streams are 32-bit, so of 64-bit integers the low 32 bits count. ``words`` limits the goals to the first W words of a row (the
-    atom words of a numeric task's rows).
+    the streams are 32-bit, so of 64-bit integers the low 32 bits count. ``words`` limits the goals to the first W
+    words of a row (the atom words of a numeric task's rows).
 
     ``valid`` marks the relabels whose transition is part of the episode under
     the relabelled goal: no reached state of the episode's earlier steps in the window holds it, nor, with
@@ -323,8 +323,12 @@ def her_relabel(
     reward = _zeros(fw, states, (t_len, n, kk), "float32")
     valid = _zeros(fw, states, (t_len, n, kk), "bool")
     v = tensor_view
-    if env_ids is not None and str(env_ids.dtype).rsplit(".", 1)[-1] in ("int64", "uint64"):  # as segment_sample takes them
-        env_ids = env_ids.astype(np.uint32) if fw == "numpy" else env_ids.to(sys.modules["torch"].int32)
+    if env_ids is not None and str(env_ids.dtype).rsplit(".", 1)[-1] in ("int64", "uint64"):  # as segment_sample does
+        torch = sys.modules.get("torch")
+        if torch is not None and isinstance(env_ids, torch.Tensor):  # by the ids' own type, not by the states'
+            env_ids = env_ids.to(torch.int32)
+        else:
+            env_ids = np.asarray(env_ids).astype(np.uint32)
     _rl_ops.her_relabel(
         v(states), v(done), v(goal), v(source), v(achieved), v(reward), v(valid), prev_states=v(prev_states),
         strategy=strategy, subset=m, seed=int(seed), first_env=int(first_env), env_ids=v(env_ids),

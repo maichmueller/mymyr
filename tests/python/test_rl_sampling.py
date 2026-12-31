@@ -977,6 +977,28 @@ def test_the_env_ids_of_a_pool(blocks_instances, framework):
         np.testing.assert_array_equal(states(batches[0]), np.concatenate([states(b) for b in batches[1:]]))
 
 
+@pytest.mark.parametrize("framework", ["numpy", "torch"])
+def test_her_relabel_takes_ids_of_either_framework(blocks_instances, framework):
+    """env_ids of 64 bits are converted as what they are, whatever the framework of the states: NumPy ids (those of a
+    CpuEnvPool or a gym VectorEnv) with torch states, and torch ids with NumPy states."""
+    torch = pytest.importorskip("torch")
+    pool = rl.CpuEnvPool(blocks_instances, 6, max_steps=4, seed=1, framework=framework, first_env=2**32 - 6)
+    batch = pool.reset()
+    states, done = [], []
+    for _ in range(6):
+        batch = pool.step(actions=None)
+        states.append(np.asarray(batch.final_states).copy())
+        done.append(np.asarray(batch.terminated) | np.asarray(batch.truncated))
+    states, done = np.stack(states), np.stack(done)
+    if framework == "torch":
+        states, done = torch.from_numpy(states.astype(np.int64)), torch.from_numpy(done)
+    ids = np.arange(2**32 - 6, 2**32, dtype=np.int64)
+    options = dict(strategy="future", k=3, subset=2, seed=5)
+    want = np.asarray(rl.her_relabel(states, done, first_env=2**32 - 6, **options).goal)
+    for given in (ids, ids.astype(np.uint64), torch.from_numpy(ids), torch.from_numpy(ids.astype(np.uint64))):
+        np.testing.assert_array_equal(np.asarray(rl.her_relabel(states, done, env_ids=given, **options).goal), want)
+
+
 def test_the_env_ids_of_a_vector_env(blocks_instances):
     pytest.importorskip("gymnasium")
     from mymyr.rl.gym import VectorEnv
