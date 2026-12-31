@@ -1411,7 +1411,8 @@ public:
             s.owner = std::move(ids);
             return export_array(std::move(s), m_fw, default_words(m_fw));
         };
-        return m_fw == Framework::Jax ? exported.operator()<u32>(rl::DType::U32) : exported.operator()<i64>(rl::DType::I64);
+        return m_fw == Framework::Jax ? exported.operator()<u32>(rl::DType::U32)
+                                      : exported.operator()<i64>(rl::DType::I64);
     }
     /// A copy of the envs' overflow status [num_envs] in the pool's framework.
     [[nodiscard]] nb::object visited_status() const
@@ -3023,9 +3024,9 @@ void bind_rl(nb::module_& parent)
                      "The env id of env 0 (env e draws as env first_env + e).")
         .def_prop_ro("env_ids", [](const PyCpuPool& p) { return ArrayOut(p.env_ids()); },
                      "[num_envs] the ids of the environments' random streams, first_env + e: what segment_sample and "
-                     "her_relabel take as env_ids for draws per environment (int64; uint32 for a JAX pool). The env_ids "
-                     "of the pool's calls and of PoolBatch are not these but the indices 0 .. num_envs - 1, so the ids "
-                     "of the rows of a batch are env_ids[batch.env_ids].")
+                     "her_relabel take as env_ids for draws per environment (int64; uint32 for a JAX pool). The "
+                     "env_ids of the pool's calls and of PoolBatch are not these but the indices 0 .. num_envs - 1, so "
+                     "the ids of the rows of a batch are env_ids[batch.env_ids].")
         .def_prop_ro("threads", [](const PyCpuPool& p) { return p.pool().threads(); },
                      "The worker threads of a step.")
         .def_prop_ro("goals", [](const PyCpuPool& p) { return p.pool().goals(); },

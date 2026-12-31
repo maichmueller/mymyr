@@ -527,9 +527,9 @@ class CapturedRollout:
         return self._result
 
     def replay(self) -> Rollout:
-        """Runs the K captured steps on torch's current stream of the environments' device; returns :attr:`result` (the same tensors every time).
-        Like the eager steps, it gives the tensors it writes in place (the environments' and the result's) new
-        autograd versions, so a backward through one of them saved before the replay raises."""
+        """Runs the K captured steps on torch's current stream of the environments' device; returns :attr:`result`
+        (the same tensors every time). Like the eager steps, it gives the tensors it writes in place (the environments'
+        and the result's) new autograd versions, so a backward through one of them saved before the replay raises."""
         torch.autograd.graph.increment_version(self._written)
         with torch.cuda.device(self.env.device):
             self.graph.replay()

@@ -53,9 +53,9 @@ class RandomWalks:
     ``atoms`` and ``new`` are Python values, static under ``jit``.
 
     ``first_row=a, total_rows=N`` make the rows of the call the rows ``a .. a + rows - 1`` of a batch of ``N``, as for
-    :class:`mymyr.rl.RandomWalks`: the parts of a batch together walk what one call over all ``N`` rows walks, and an int
-    ``task_ids`` puts row r into instance ``(a + r) % len(table)``. Both may be JAX arrays, and traced; values in a JAX
-    array are not checked.
+    :class:`mymyr.rl.RandomWalks`: the parts of a batch together walk what one call over all ``N`` rows walks, and an
+    int ``task_ids`` puts row r into instance ``(a + r) % len(table)``. Both may be JAX arrays, and traced; values in a
+    JAX array are not checked.
 
     The result is a :class:`~mymyr.rl.Starts` of JAX arrays: ``states`` uint32 [rows, 2 row_words], ``task_ids`` and
     ``length`` int32, ``goal_pos`` and ``goal_neg`` uint32 [rows, 2 words], ``valid`` bool.

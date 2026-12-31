@@ -182,10 +182,10 @@ class RandomWalks:
     same arguments give the same results call by call, on every backend. One walker is for one thread.
 
     A walker of the rows ``a .. a + rows - 1`` of a larger batch, ``first_row=a, total_rows=N``, walks what these rows
-    of one walker over all ``N`` rows walk, call by call: ``rows`` is its own number, row r of it is row ``a + r`` of the
-    batch (so the default instance is ``(a + r) % len(table)``), and arrays of arguments hold its rows. So processes with
-    one part each, on several GPUs for example, walk together as one walker does. ``first_row`` needs ``total_rows``;
-    without them a walker is the only part of its rows.
+    of one walker over all ``N`` rows walk, call by call: ``rows`` is its own number, row r of it is row ``a + r`` of
+    the batch (so the default instance is ``(a + r) % len(table)``), and arrays of arguments hold its rows. So processes
+    with one part each, on several GPUs for example, walk together as one walker does. ``first_row`` needs
+    ``total_rows``; without them a walker is the only part of its rows.
     """
 
     def __init__(self, table: Any, rows: int, max_prefix: int, max_length: int, seed: int = 7, *,
