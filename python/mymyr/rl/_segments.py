@@ -1,4 +1,5 @@
-"""Policy helpers over ragged action sets: segment reductions, counter-based sampling, padding, advantages, popcount.
+"""Policy helpers over ragged action sets: segment reductions, improved policies, counter-based sampling, padding,
+advantages, popcount.
 
 The states of a batch have different numbers of actions, so a policy's scores are one flat array ``values`` [T] with
 CSR ``offsets`` [G + 1]: state g owns ``values[offsets[g]:offsets[g + 1]]``. NumPy arrays run here, torch tensors in
@@ -15,8 +16,9 @@ import numpy as np
 
 from mymyr.rl._ops import _framework
 
-__all__ = ["PaddedSegments", "gae", "popcount", "segment_argmax", "segment_entropy", "segment_log_softmax",
-           "segment_logsumexp", "segment_max", "segment_pad", "segment_sample", "segment_take", "segment_topk"]
+__all__ = ["PaddedSegments", "gae", "popcount", "segment_argmax", "segment_entropy", "segment_improve",
+           "segment_log_softmax", "segment_logsumexp", "segment_max", "segment_pad", "segment_sample", "segment_take",
+           "segment_topk"]
 
 _FLOATS = ("float16", "bfloat16", "float32", "float64")
 _OFFSETS = ("int32", "int64")
@@ -286,6 +288,88 @@ def segment_pad(offsets: Any, width: int, *, size: Optional[int] = None) -> Padd
     mask = slots < lengths[:, None]
     listed = np.minimum(lengths, width)
     return PaddedSegments(np.where(mask, cut[:-1, None] + slots, 0), mask, np.diff(offsets.astype(np.int64)) > listed)
+
+
+# ------------------------------------------------------------------------------------------------ improved policies
+
+# Q values of a segment whose range is at most this share of their larger magnitude count as equal: rounding errors
+# must not be scaled up to a preference
+FLAT_RANGE = 2.0**-16
+
+
+def segment_improve(logits: Any, q: Any, offsets: Any, visits: Any = None, value: Any = None, *,
+                    visit_offset: float = 50.0, value_scale: float = 0.1) -> Any:
+    """The improved policy of Gumbel MuZero over each segment, as log-probabilities [T]: the softmax of
+    ``logits + sigma(completed q)`` (Danihelka, Guez, Schrittwieser, Silver: "Policy improvement by planning with
+    Gumbel", ICLR 2022, equations 8, 10, 11 and 33).
+
+    ``logits`` [T] are the prior policy's scores and ``q`` [T] the values of the actions. ``visits`` int [T] (int32 or
+    int64) says how often each action was tried; None means once each, so that ``q`` holds a value for every action.
+    With ``visits`` the float array ``value`` [G], the value of each state itself, is needed, and an action without a
+    visit is completed with the mixed value (``value`` plus the number of the segment's visits times the mean ``q`` of
+    its visited actions, weighted by their prior probabilities), divided by 1 + that number; its own ``q`` is not read.
+    The completed values of a segment are scaled to [0, 1] by their smallest and largest, and count as equal (all 0)
+    when their range is at most 2**-16 of their larger magnitude, so that equal values leave the prior as it is.
+    ``sigma`` multiplies them by ``(visit_offset + the largest visit count of the segment) * value_scale``.
+
+    An entry whose logit is -inf is masked: neither its ``q`` nor its visits are read, and its log-probability is -inf,
+    as is that of every entry outside every segment. A NaN or infinite value that is read (a logit of NaN, a ``q`` or a
+    ``value`` that is not finite) makes its segment NaN. The result is in the widest dtype of ``logits``, ``q`` and
+    ``value`` (at least float32). It is a training target and has no gradient."""
+    function = "segment_improve"
+    fw = _check(function, logits, offsets, "logits")
+    _same_framework(function, fw, "logits", logits, q=q)
+    t, g = logits.shape[0], offsets.shape[0] - 1
+    _typed(function, "q", q, _FLOATS, q.ndim == 1 and q.shape[0] == t, "[{}]", t)
+    if visits is None:
+        if value is not None:
+            raise ValueError(f"mymyr: {function}: 'value' completes the actions without a visit: pass 'visits' too, "
+                             "or leave 'value' out")
+    else:
+        if value is None:
+            raise ValueError(f"mymyr: {function}: pass 'value' with 'visits', the value [G] of each segment's state")
+        _same_framework(function, fw, "logits", logits, visits=visits, value=value)
+        _typed(function, "visits", visits, _OFFSETS, visits.ndim == 1 and visits.shape[0] == t, "[{}]", t)
+        _typed(function, "value", value, _FLOATS, value.ndim == 1 and value.shape[0] == g, "[{}]", g)
+    visit_offset = _number(function, "visit_offset", visit_offset)
+    value_scale = _number(function, "value_scale", value_scale)
+    for name, x in (("visit_offset", visit_offset), ("value_scale", value_scale)):
+        if not 0.0 <= x < math.inf:
+            raise ValueError(f"mymyr: {function}: {name} must be finite and at least 0, not {x}")
+    if fw != "numpy":
+        return _module(fw).segment_improve(logits, q, offsets, visits, value, visit_offset, value_scale)
+    dtype = np.result_type(logits.dtype, q.dtype, np.float32, *([] if value is None else [value.dtype]))
+    cut, lengths = _cut(offsets, t)
+    owner, starts = _owner(lengths), cut - cut[0]
+    held = slice(cut[0], cut[-1])
+    prior, completed = logits[held].astype(dtype), q[held].astype(dtype)
+    live = prior != -math.inf
+    out = np.full(t, -math.inf, dtype)
+
+    def reduce(ufunc: np.ufunc, x: np.ndarray, empty: float) -> np.ndarray:
+        return _reduce(ufunc, x, starts, lengths, empty)
+
+    with np.errstate(all="ignore"):
+        most: Any = 1.0
+        if visits is not None:
+            count = np.where(live, np.maximum(visits[held], 0).astype(dtype), dtype.type(0))
+            seen = count > 0
+            total, most = reduce(np.add, count, 0.0), reduce(np.maximum, count, 0.0)[owner]
+            top = reduce(np.maximum, np.where(seen, prior, -math.inf), -math.inf)
+            weight = np.where(seen, np.exp(prior - top[owner]), dtype.type(0))
+            mean = reduce(np.add, weight * np.where(seen, completed, 0), 0.0) / reduce(np.add, weight, 0.0)
+            value = value.astype(dtype)
+            mixed = np.where(total > 0, (value + total * mean) / (1 + total), value)
+            completed = np.where(seen, completed, mixed[owner])
+        low = reduce(np.minimum, np.where(live, completed, math.inf), math.inf)
+        high = reduce(np.maximum, np.where(live, completed, -math.inf), -math.inf)
+        span = high - low
+        flat = span <= dtype.type(FLAT_RANGE) * np.maximum(np.abs(low), np.abs(high))
+        span, flat, low = span[owner], flat[owner], low[owner]
+        scaled = np.where(span < math.inf, np.where(flat, 0, (completed - low) / span), math.nan)
+        sigma = (dtype.type(visit_offset) + most) * dtype.type(value_scale) * scaled
+        out[held] = np.where(live, prior + sigma, -math.inf)
+    return segment_log_softmax(out, offsets)
 
 
 # ------------------------------------------------------------------------------------------------ sampling

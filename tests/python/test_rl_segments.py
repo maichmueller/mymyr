@@ -7,8 +7,8 @@ import math
 import numpy as np
 import pytest
 
-from mymyr import rl
-from conftest import cuda_graph, no_host_waits, text_task
+from mymyr import datasets, rl
+from conftest import cuda_graph, no_host_waits, text_task, walk
 from test_rl_visited import gpu_device
 
 INF = math.inf
@@ -548,6 +548,251 @@ def test_a_sampled_rollout_does_not_depend_on_the_batch_or_the_device(device):
     assert len(torch.unique(whole[0])) > 1
 
 
+# ------------------------------------------------------------------------------------------------ improved policies
+
+
+def improved(logits, q, offsets, visits=None, value=None, visit_offset=50.0, value_scale=0.1):
+    """segment_improve by equations 8, 10, 11 and 33 of the paper, segment by segment in Python floats."""
+    out = [-INF] * len(logits)
+    for g, (a, b) in enumerate(zip(offsets[:-1], offsets[1:])):
+        held = range(a, max(a, min(b, len(logits))))
+        live = [i for i in held if float(logits[i]) != -INF]
+        if not live:
+            continue
+        n = {i: 1 if visits is None else max(int(visits[i]), 0) for i in live}
+        top = max(float(logits[i]) for i in live)
+        prior = {i: math.exp(float(logits[i]) - top) for i in live}
+        total = sum(n.values())
+        visited = [i for i in live if n[i] > 0]
+        completed = {i: float(q[i]) for i in visited}
+        if len(visited) < len(live):  # equation 33, then 10
+            mixed = float(value[g])
+            if visited:
+                best = max(float(logits[i]) for i in visited)
+                weight = {i: math.exp(float(logits[i]) - best) for i in visited}
+                mean = math.fsum(weight[i] * completed[i] for i in visited) / math.fsum(weight.values())
+                mixed = (mixed + total * mean) / (1 + total)
+            completed.update({i: mixed for i in live if n[i] == 0})
+        low, high = min(completed.values()), max(completed.values())
+        flat = high - low <= 2.0**-16 * max(abs(low), abs(high))
+        factor = (visit_offset + max(n.values())) * value_scale  # equation 8
+        sigma = {i: factor * (0 if flat else (completed[i] - low) / (high - low)) for i in live}
+        x = {i: float(logits[i]) + sigma[i] for i in live}  # equation 11
+        largest = max(x.values())
+        log_mass = largest + math.log(math.fsum(math.exp(v - largest) for v in x.values()))
+        for i in live:
+            out[i] = x[i] - log_mass
+    return np.array(out)
+
+
+def visited_batch(seed, size, offsets, dtype=np.float32):
+    """q, visits and value for a batch: some segments without a visit, some with all, the unread q NaN."""
+    r = np.random.default_rng(seed + 100)
+    g = len(offsets) - 1
+    q = (r.standard_normal(size) * 0.5).astype(dtype)
+    visits = r.integers(0, 4, size).astype(np.int32)
+    for a, b, kind in zip(offsets[:-1], offsets[1:], r.integers(0, 4, g)):
+        if kind == 0:
+            visits[a:b] = 0
+        elif kind == 1:
+            visits[a:b] += 1
+    return q, visits, r.standard_normal(g).astype(dtype)
+
+
+@pytest.mark.parametrize("options", BATCHES, ids=str)
+def test_improved_policies_equal_the_paper(backend, options):
+    for seed in range(4):
+        logits, offsets = random_batch(seed, **options)
+        q, visits, value = visited_batch(seed, len(logits), offsets)
+        outside = np.ones(len(logits), bool)
+        outside[offsets[0] : offsets[-1]] = False
+        q[outside | (logits == -INF)] = NAN  # not read
+        v, o = backend.to(logits), backend.to(offsets)
+        got = backend.back(rl.segment_improve(v, backend.to(q), o))
+        assert got.dtype == np.float32 and got.shape == logits.shape
+        np.testing.assert_allclose(got, improved(logits, q, offsets), rtol=2e-5, atol=2e-5)
+        unread = np.where(visits > 0, q, NAN).astype(np.float32)
+        got = backend.back(rl.segment_improve(v, backend.to(unread), o, backend.to(visits), backend.to(value)))
+        np.testing.assert_allclose(got, improved(logits, q, offsets, visits, value), rtol=2e-5, atol=2e-5)
+        got = backend.back(rl.segment_improve(v, backend.to(q), o, visit_offset=10, value_scale=1.0))
+        np.testing.assert_allclose(got, improved(logits, q, offsets, visit_offset=10, value_scale=1.0), rtol=2e-5,
+                                   atol=2e-5)
+
+
+def test_improved_policies_of_double_precision(backend):
+    if backend.name == "jax":
+        pytest.skip("float64 needs JAX x64")
+    logits, offsets = random_batch(8, minus_inf=0.2, dtype=np.float64)
+    q, visits, value = visited_batch(8, len(logits), offsets, np.float64)
+    args = [backend.to(x) for x in (logits, q, offsets.astype(np.int64), visits.astype(np.int64), value)]
+    got = backend.back(rl.segment_improve(*args))
+    assert got.dtype == np.float64
+    np.testing.assert_allclose(got, improved(logits, q, offsets, visits, value), rtol=1e-13, atol=1e-13)
+    # the widest dtype of the float arguments
+    single = backend.to(logits.astype(np.float32))
+    assert backend.back(rl.segment_improve(single, args[1], args[2])).dtype == np.float64
+    assert backend.back(rl.segment_improve(single, backend.to(q.astype(np.float32)), args[2], args[3],
+                                           args[4])).dtype == np.float64
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_improved_policies_of_half_precision(backend, dtype):
+    logits, offsets = random_batch(3, ties=True, minus_inf=0.2)
+    o = backend.to(offsets)
+    q = np.round(np.nan_to_num(logits[::-1].copy(), nan=0.0, neginf=-1.0))
+    logits, q = np.round(logits), q.astype(np.float32)  # values that half precision holds
+    if backend.name == "numpy":
+        if dtype == "bfloat16":
+            pytest.skip("NumPy has no bfloat16")
+        half = logits.astype(np.float16), q.astype(np.float16)
+    else:
+        lib = backend.jax.numpy if backend.name == "jax" else backend.torch
+        cast = (lambda x, t: x.astype(t)) if backend.name == "jax" else (lambda x, t: x.to(t))
+        half = tuple(cast(backend.to(x), getattr(lib, dtype)) for x in (logits, q))
+    got = backend.back(rl.segment_improve(*half, o))
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got, backend.back(rl.segment_improve(backend.to(logits), backend.to(q), o)))
+
+
+def test_equal_values_leave_the_prior(backend):
+    """Equal q values, also up to rounding, are not scaled up to a preference."""
+    logits, offsets = random_batch(2, minus_inf=0.2, tail=3)
+    v, o = backend.to(logits), backend.to(offsets)
+    want = backend.back(rl.segment_log_softmax(v, o))
+    r = np.random.default_rng(0)
+    for level in (0.0, -3.0, 1e6):
+        q = np.full(len(logits), level, np.float32)
+        near = (q * (1 + r.integers(-20, 20, len(q)).astype(np.float32) * 2.0**-23)).astype(np.float32)
+        for values in (q, near):
+            np.testing.assert_array_equal(backend.back(rl.segment_improve(v, backend.to(values), o)), want)
+        visits, value = backend.to((r.random(len(q)) < 0.5).astype(np.int32)), backend.to(np.full(24, level,
+                                                                                              np.float32))
+        got = rl.segment_improve(v, backend.to(q), o, visits, value)
+        np.testing.assert_array_equal(backend.back(got), want)
+    # a range just past rounding does count
+    offsets, q = np.array([0, 2], np.int32), np.array([1, 1.001], np.float32)
+    got = backend.back(rl.segment_improve(backend.to(np.zeros(2, np.float32)), backend.to(q), backend.to(offsets)))
+    np.testing.assert_allclose(got[1] - got[0], 5.1, rtol=1e-4)
+
+
+def test_improved_policies_of_values_that_are_not_finite(backend):
+    """NaN and infinity that are read make their segment NaN and no other; those not read change nothing."""
+    offsets = backend.to(np.array([0, 2, 4, 6, 8, 9, 9], np.int32))
+    logits = np.array([0, 1, NAN, 0, 0, 0, 0, 0, 2], np.float32)
+    q = np.array([1, 2, 1, 2, INF, 1, -INF, -INF, NAN], np.float32)
+    got = backend.back(rl.segment_improve(backend.to(logits), backend.to(q), offsets))
+    assert np.isfinite(got[:2]).all() and np.isnan(got[2:]).all()
+    visits = np.array([1, 1, 1, 1, 0, 1, 0, 0, 0], np.int32)
+    value = np.array([NAN, 0, 0, 0, INF, NAN], np.float32)
+    logits[2] = -INF
+    got = backend.back(rl.segment_improve(backend.to(logits), backend.to(q), offsets, backend.to(visits),
+                                          backend.to(value)))
+    # segment 0: all visited, the NaN value is not read; 1: the NaN logit's place is masked; 2: the infinite q is not
+    # visited; 3: nothing is visited and the value completes both; 4: an infinite value is read
+    assert np.isfinite(got[[0, 1, 3, 4, 5, 6, 7]]).all() and got[2] == -INF and np.isnan(got[8])
+
+
+def test_improved_policies_without_segments_or_entries(backend):
+    for size, g in ((0, 0), (3, 0), (0, 3), (3, 3)):
+        x = backend.to(np.full(size, NAN, np.float32))
+        o = backend.to(np.zeros(g + 1, np.int32))
+        visits, value = backend.to(np.ones(size, np.int32)), backend.to(np.zeros(g, np.float32))
+        for got in (rl.segment_improve(x, x, o), rl.segment_improve(x, x, o, visits, value)):
+            assert backend.back(got).tolist() == [-INF] * size
+    # offsets past the end are cut to the values
+    logits = backend.to(np.array([1, 3, 2, 5, 4], np.float32))
+    past, cut = (backend.to(np.array(o, np.int32)) for o in ([0, 2, 7, 9], [0, 2, 5, 5]))
+    np.testing.assert_array_equal(backend.back(rl.segment_improve(logits, logits, past)),
+                                  backend.back(rl.segment_improve(logits, logits, cut)))
+
+
+def test_improved_policy_arguments_are_checked(backend):
+    v, o = backend.to(np.zeros(4, np.float32)), backend.to(np.array([0, 1, 4], np.int32))
+    ints, value = backend.to(np.zeros(4, np.int32)), backend.to(np.zeros(2, np.float32))
+    for bad, match in (((ints, v, o), r"'logits' must be .* \[T\], not int32 \[4\]"),
+                       ((v, ints, o), r"'q' must be .* \[4\], not int32 \[4\]"),
+                       ((v, value, o), r"'q' must be .* \[4\], not float32 \[2\]"),
+                       ((v, v, v), r"'offsets' must be int32 / int64 \[G \+ 1\]"),
+                       ((v, v, o, v, value), r"'visits' must be int32 / int64 \[4\], not float32 \[4\]"),
+                       ((v, v, o, o, value), r"'visits' must be int32 / int64 \[4\], not int32 \[3\]"),
+                       ((v, v, o, ints, v), r"'value' must be .* \[2\], not float32 \[4\]"),
+                       ((v, v, o, ints), "pass 'value' with 'visits'"),
+                       ((v, v, o, None, value), "'value' completes the actions without a visit: pass 'visits' too")):
+        with pytest.raises(ValueError, match=f"mymyr: segment_improve: {match}"):
+            rl.segment_improve(*bad)
+    for name, number in (("visit_offset", -1), ("value_scale", NAN), ("value_scale", INF)):
+        with pytest.raises(ValueError, match=f"segment_improve: {name} must be finite and at least 0"):
+            rl.segment_improve(v, v, o, **{name: number})
+    with pytest.raises(TypeError, match="segment_improve: value_scale must be a number"):
+        rl.segment_improve(v, v, o, value_scale=backend.to(np.array(1.0, np.float32)) if backend.name != "numpy"
+                           else "1")
+    if backend.name != "numpy":
+        with pytest.raises(TypeError, match="segment_improve: 'q' must be an array of the framework of 'logits'"):
+            rl.segment_improve(v, np.zeros(4, np.float32), o)
+
+
+def test_improved_policies_have_no_gradient(other):
+    logits, offsets = random_batch(5, tail=0)
+    q = np.linspace(-1, 1, len(logits), dtype=np.float32)
+    x, y, o = other.to(logits), other.to(q), other.to(offsets)
+    if other.name == "jax":
+        def loss(x, y):
+            out = rl.segment_improve(x, y, o)
+            return other.jax.numpy.where(out > -INF, out, 0).sum()
+
+        for got in other.jax.grad(loss, argnums=(0, 1))(x, y):
+            assert not other.back(got).any()
+        return
+    assert not rl.segment_improve(x.requires_grad_(), y.requires_grad_(), o).requires_grad
+
+
+@pytest.mark.parametrize("name", ["gripper__prob05", "blocks__probBLOCKS-8-0", "logistics00__probLOGISTICS-6-1"])
+def test_one_step_with_exact_values_improves_the_policy(name):
+    """With the exact values of a state space the improved policy is at least as good as its prior at every state
+    (appendix C of the paper)."""
+    task = text_task(name)
+    space = datasets.state_space(task)
+    perfect = rl.RowHeuristic.perfect(task, space)
+    states = np.array(task.encode(walk(task, 60, seed=3)))
+    rows = rl.expand(task, states)
+    distance, status = perfect(rows.succ, np.zeros(len(rows.succ), np.int32))
+    assert not status.any()
+    q = np.float32(0.97) ** np.asarray(distance)  # 0 for a successor that no goal is reached from
+    offsets = np.asarray(rows.offsets)
+    r = np.random.default_rng(0)
+    better = 0
+    for scale in (0.0, 1.0, 4.0):
+        logits = (r.standard_normal(len(q)) * scale).astype(np.float32)
+        expected = []
+        for log_p in (rl.segment_log_softmax(logits, offsets), rl.segment_improve(logits, q, offsets)):
+            expected.append(np.add.reduceat(np.exp(log_p.astype(np.float64)) * q, offsets[:-1]))
+        prior, new = expected
+        assert (new >= prior - 1e-6).all()
+        better += int((new > prior + 1e-3).sum())
+    assert better > 30
+
+
+def test_improved_policies_match_mctx():
+    """The completed Q values of mctx, for action sets that fill its slots (there is no padding to enter them)."""
+    jax = pytest.importorskip("jax")
+    mctx = pytest.importorskip("mctx")
+    from types import SimpleNamespace
+
+    jnp = jax.numpy
+    r = np.random.default_rng(1)
+    for k in (2, 7, 16):
+        for trial in range(20):
+            logits, q = ((r.standard_normal(k) * scale).astype(np.float32) for scale in (3.0, 0.5))
+            visits = r.integers(0, 5, k).astype(np.int32) * (trial % 3 > 0)
+            value = np.float32(r.standard_normal())
+            tree = SimpleNamespace(qvalues=lambda node: jnp.asarray(q), children_visits=jnp.asarray(visits)[None],
+                                   raw_values=jnp.asarray(value)[None], children_prior_logits=jnp.asarray(logits)[None])
+            completed = mctx.qtransform_completed_by_mix_value(tree, 0)
+            want = jax.nn.log_softmax(jnp.asarray(logits) + completed)
+            got = rl.segment_improve(logits, q, np.array([0, k]), visits, np.array([value]))
+            np.testing.assert_allclose(got, np.asarray(want), rtol=1e-4, atol=1e-4)
+
+
 # ------------------------------------------------------------------------------------------------ gradients
 
 DIFFERENTIABLE = ["segment_max", "segment_logsumexp", "segment_log_softmax", "segment_entropy"]
@@ -909,7 +1154,9 @@ def everything(rl_logits, offsets, envs, draws, seed=SEED):
     slot = rl.segment_sample(x, offsets, seed=seed, env_ids=envs, draws=draws)
     index, mask, overflow = rl.segment_pad(offsets, 4, size=x.shape[0])
     best, order = rl.segment_topk(x, offsets, 3)
-    return (slot, rl.segment_argmax(x, offsets), best, order, index, mask, overflow,
+    value = rl.segment_entropy(x, offsets)  # the logits serve as q values too
+    return (rl.segment_improve(x, x, offsets), rl.segment_improve(x, x, offsets, (x > 0) * 3, value),
+            slot, rl.segment_argmax(x, offsets), best, order, index, mask, overflow,
             rl.segment_take(x, offsets, slot), rl.segment_take(x, offsets, order, fill=-INF),
             rl.segment_take(x > 0, offsets, slot, fill=1),
             rl.segment_max(x, offsets), rl.segment_logsumexp(x, offsets), rl.segment_log_softmax(x, offsets),

@@ -148,7 +148,8 @@ encodings give them), for NumPy arrays, torch tensors on any device and JAX arra
 :func:`segment_logsumexp`, :func:`segment_log_softmax`, :func:`segment_entropy`, :func:`segment_argmax`,
 :func:`segment_topk`, :func:`segment_sample` (draws of the counter-based RNG, equal in every framework and on every
 device), :func:`segment_take` (the entries that such indices name, for states without one too) and :func:`segment_pad`
-(a rectangular view). :func:`gae` makes the advantages of a rollout, :func:`popcount` counts the bits of state words.
+(a rectangular view). :func:`segment_improve` is the improved policy of Gumbel MuZero from the values of the actions,
+a training target. :func:`gae` makes the advantages of a rollout, :func:`popcount` counts the bits of state words.
 On a device none of them waits; they trace under ``torch.compile`` and ``jax.jit`` and capture into CUDA graphs.
 
 Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its instance, or goal masks of its own),
@@ -246,6 +247,7 @@ from mymyr.rl._segments import (
     popcount,
     segment_argmax,
     segment_entropy,
+    segment_improve,
     segment_log_softmax,
     segment_logsumexp,
     segment_max,
@@ -327,6 +329,7 @@ __all__ = [
     "Starts",
     "segment_argmax",
     "segment_entropy",
+    "segment_improve",
     "segment_log_softmax",
     "segment_logsumexp",
     "segment_max",

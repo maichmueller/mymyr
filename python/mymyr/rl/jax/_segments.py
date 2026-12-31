@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mymyr.rl._segments import CUTOFF, EXP2, FRACTION_BITS, SCALE
+from mymyr.rl._segments import CUTOFF, EXP2, FLAT_RANGE, FRACTION_BITS, SCALE
 
 from . import rng
 from ._env import key_seed
@@ -77,6 +77,41 @@ def segment_entropy(logits: Any, offsets: Any) -> Any:
     log_p = distance - log_mass[owner]
     log_p = jnp.where(log_p == -_INF, 0.0, log_p)
     return _reduce(jax.ops.segment_sum, -log_p * jnp.exp(log_p), owner, offsets.shape[0] + 1)[1:-1]
+
+
+def segment_improve(logits: Any, q: Any, offsets: Any, visits: Any, value: Any, visit_offset: float,
+                    value_scale: float) -> Any:
+    dtype = jnp.result_type(logits, q, jnp.float32, *(() if value is None else (value,)))
+    prior, completed = (jax.lax.stop_gradient(x).astype(dtype) for x in (logits, q))
+    closed, owner = _segments(prior, offsets)
+    segments = closed.shape[0] - 1
+    live = (owner != 0) & (owner != segments - 1) & (prior != -_INF)
+
+    def reduce(how: Any, x: Any) -> Any:
+        return _reduce(how, x, owner, segments)
+
+    most: Any = 1.0
+    if visits is not None:
+        count = jnp.where(live, jnp.maximum(visits, 0).astype(dtype), 0.0)
+        seen = count > 0
+        total = reduce(jax.ops.segment_sum, count)
+        most = jnp.maximum(reduce(jax.ops.segment_max, count), 0.0)[owner]
+        top = reduce(jax.ops.segment_max, jnp.where(seen, prior, -_INF))
+        weight = jnp.where(seen, jnp.exp(prior - top[owner]), 0.0)
+        mean = (reduce(jax.ops.segment_sum, weight * jnp.where(seen, completed, 0.0))
+                / reduce(jax.ops.segment_sum, weight))
+        value = jax.lax.stop_gradient(value).astype(dtype)
+        value = jnp.concatenate((jnp.zeros(1, dtype), value, jnp.zeros(1, dtype)))  # by the segments of _segments
+        mixed = jnp.where(total > 0, (value + total * mean) / (1 + total), value)
+        completed = jnp.where(seen, completed, mixed[owner])
+    low = reduce(jax.ops.segment_min, jnp.where(live, completed, _INF))
+    high = reduce(jax.ops.segment_max, jnp.where(live, completed, -_INF))
+    span = high - low
+    flat = span <= FLAT_RANGE * jnp.maximum(jnp.abs(low), jnp.abs(high))
+    span, flat, low = span[owner], flat[owner], low[owner]
+    scaled = jnp.where(span < _INF, jnp.where(flat, 0.0, (completed - low) / span), math.nan)
+    sigma = (visit_offset + most) * value_scale * scaled
+    return segment_log_softmax(jnp.where(live, prior + sigma, -_INF), offsets)
 
 
 def segment_argmax(values: Any, offsets: Any) -> Any:
