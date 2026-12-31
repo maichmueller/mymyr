@@ -23,6 +23,11 @@
   chose, and sums up its steps (:class:`PathStep`).
   ``restore(state, source, index=...)`` continues environments from rows of another state (branches of one state,
   environments that go back), ``state_dict`` and ``load_state_dict`` save a state and load it on another device.
+  ``Env(starts=B)`` begins episodes from the entries of a bank of B start states with goals, a pytree
+  (:class:`StartBank`) that ``make_starts`` fills from a :class:`mymyr.rl.Starts` and that the calls take as
+  ``starts=``.
+- :class:`RandomWalks`: generated problems for such a bank by random walks (:class:`mymyr.rl.RandomWalks`), under
+  ``jit`` and ``scan``.
 - :class:`BatchSearch`: B beam, greedy best-first or A* searches with a learned function for their values, as functions
   over a pytree of the searches (:class:`SearchState`): ``init``, ``step``, ``run``, ``result``
   (:class:`mymyr.rl.BatchSearch`).
@@ -72,6 +77,8 @@ from ._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_ma
 from ._rollout import Rollout
 from ._lookahead import IwLookahead, IwTrees
 from ._search import BatchSearch, SearchState
+from ._starts import StartBank
+from ._walks import RandomWalks
 from . import rng
 
 __all__ = [
@@ -89,9 +96,11 @@ __all__ = [
     "Observation",
     "PaddedExpansion",
     "PathStep",
+    "RandomWalks",
     "RingState",
     "Rollout",
     "SearchState",
+    "StartBank",
     "SuiteObservation",
     "applicable_objects",
     "applicable_schemas",

@@ -126,7 +126,8 @@ definition and the state before each row, which the environments keep (:class:`P
 :class:`TransitionRecorder`, :class:`ExternalInput`; :class:`HostInputs` for the pool); :func:`encode_inputs` gives the
 keywords with which ``encode`` takes them for stored rows. Made with ``starts=B`` and per-env goals, the NumPy and
 torch environments begin their episodes from the entries of a bank of B start states with goals (:class:`Starts`), which
-starts as the instances' own problems and which ``set_starts`` replaces while they run.
+starts as the instances' own problems and which ``set_starts`` replaces while they run; in ``mymyr.rl.jax`` the bank is
+a value that ``Env.make_starts`` makes and that the calls take.
 
 RL helpers: :func:`prefix_masks` / :func:`schema_masks` (factored action masks from an expansion's labels),
 :func:`novelty_update` (width-1 novelty rewards over per-environment atom tables) and :func:`her_relabel` (hindsight

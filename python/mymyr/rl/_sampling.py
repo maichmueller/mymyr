@@ -141,14 +141,14 @@ def _real(weights: Any) -> Any:
     return weights if weights.dtype in (torch.float32, torch.float64) else weights.to(torch.float64)
 
 
-def _real_jax(weights: Any, num_instances: int) -> Any:
+def _real_jax(weights: Any, num_instances: int, starts: bool = False) -> Any:
     """The JAX array of instance weights as float32 or float64: other dtypes as the widest float that JAX has."""
     import jax
     import jax.numpy as jnp
 
     if jnp.issubdtype(weights.dtype, jnp.complexfloating):
         raise TypeError(f"mymyr: instance weights must be real numbers, not {weights.dtype}")
-    _check_weights(weights.shape, num_instances)
+    _check_weights(weights.shape, num_instances, starts)
     wide = weights.dtype in (jnp.float32, jnp.float64)
     return weights if wide else weights.astype(jax.dtypes.canonicalize_dtype(jnp.float64))
 

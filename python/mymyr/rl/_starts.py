@@ -8,7 +8,8 @@ __all__ = ["Starts"]
 class Starts(NamedTuple):
     """B problems for a bank of starts, what ``set_starts`` of an environment made with ``starts=B`` takes: entry k is a
     start state, its instance and its goal. Arrays of the environments' framework (NumPy arrays for a ``CpuEnvPool``,
-    torch tensors for a ``BatchedEnv``), each with B rows.
+    torch tensors for a ``BatchedEnv``, JAX arrays with states and goals as uint32 halves for ``mymyr.rl.jax``, whose
+    ``Env.make_starts`` takes NumPy arrays too), each with B rows.
 
     A goal is a pair of word masks over the instance's atom slots, the atoms that must hold and those that must not, as
     the per-env goals of ``goals=True``. An entry may be any solvable problem of its instance's slots: from a data set,

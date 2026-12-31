@@ -12,32 +12,44 @@
 // per-env goal masks uint32[2 W] (or [N, 0]: none, the instances' own goal tests). task_ids are int32 [N] (the rows'
 // instances; not read over a table of one). The leading dimensions of every array are the environments (flattened:
 // vmap's broadcast_all batching adds one), the last one the columns.
+//
+// A bank of starts (Env(starts=B)) is the caller's: nine arrays of B entries that the calls take as operands (states
+// [B, 2 RW], task_ids, goal_pos, goal_neg [B, 2 W], length, counts, hashes [B, 2], cache [B, C'], views [B, 2 V']: the
+// device fast path's caches of the states, [B, 0] elsewhere), all empty in environments without one. With a bank the
+// resets and autoresets copy its entries: start_ids [N] names them (where next_task_ids names instances without one),
+// start_length [N] is the entry's length.
+//   mymyr_env_make_starts (bank, states [B, 2 RW], task_ids, goal_pos, goal_neg, length, valid, mask) -> bank: the
+//                      bank with entry b taken from row b of the other arrays where valid[b] and mask[b] (each may be
+//                      empty: all; length empty: 0), and what follows from its state computed. On the general device
+//                      path (mymyr_env_make_starts_sync) it waits for the successor counts
 //   mymyr_env_init     (task_ids) -> states, steps, count, counts, views, goal_pos, goal_neg: every row at the
 //                      initial state of its instance (goal masks: the instance's goal)
-//   mymyr_env_reset    (states, task_ids, steps, count, counts, views, goal_pos, goal_neg, mask; attr keep_goals)
-//                      -> states, steps, count, counts, views, goal_pos, goal_neg: the rows with mask[i] reset into
-//                      instance task_ids[i] (goal masks: the instance's goal unless keep_goals)
+//   mymyr_env_reset    (states, task_ids, steps, count, counts, views, goal_pos, goal_neg, at_goal, visited,
+//                      visited_count, visited_status, start_ids, start_length, mask, bank; attr keep_goals) -> the
+//                      state arrays before mask: the rows with mask[i] reset into instance task_ids[i], or with a bank
+//                      into its entry start_ids[i] (goal masks: the instance's or entry's goal unless keep_goals)
 //   mymyr_env_refresh  (states, task_ids, counts, views) -> count, counts, views: the cache and counts of written
 //                      states
 //   mymyr_env_step     (states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, reset_counts,
-//                      env_id, seed, sampling_seed, action, binding, next_task_ids)
+//                      start_ids, start_length, env_id, seed, sampling_seed, action, binding, next_task_ids, bank)
 //                      -> states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, reset_counts,
-//                         reward, terminated, truncated, goal, invalid, schema, binding, final_states
+//                         start_ids, start_length, reward, terminated, truncated, goal, invalid, schema, binding,
+//                         final_states, ..., final_start_ids, final_start_length (empty without a bank)
 //                      action int32 [N] indexes the canonical successor order; an empty action array is the random
 //                      policy (Philox of (seed[i], env_id[i], draws[i]), rl/rng.hpp). An environment with
 //                      actions="label" takes the labels instead: action holds the schemas, binding int32 [N, L] their
-//                      objects (else it is [0, 0]); next_task_ids int32 [N] (empty:
-//                      none) names the instances autoresetting rows restart in, else they restart in their next
+//                      objects (else it is [0, 0]); next_task_ids int32 [N] (empty: none; with a bank they name
+//                      its entries) names the instances autoresetting rows restart in, else they restart in their next
 //                      sampled instances (the env's sampler: the draw of (sampling_seed[i], env_id[i],
 //                      reset_counts[i]), rl/sampling.hpp); every autoreset advances its row's reset_counts (uint32
 //                      [N]). binding [0, L] and final_states [0, 2 RW] are not written (the caller asked for neither)
 //                      Input providers (mymyr.rl.jax's InputState; attr capacities: the recorders'): their arrays
-//                      follow next_task_ids and alias results after revisited, then final_previous and per recorder
+//                      follow the bank and alias results after final_start_length, then final_previous and per recorder
 //                      final_count, final_head; rl::apply_inputs (CPU) or one kernel after the step (CUDA) updates them
 //   mymyr_instance_thresholds (weights float32 or float64 [I], previous uint32 [I]) -> thresholds [I]: the sampling
-//                      table (rl/sampling.hpp) of weights over the table's instances. previous is the operand of the
-//                      result's buffer: weights that are not valid leave it on CUDA (check_errors tells) and fail the
-//                      call on the CPU
+//                      table (rl/sampling.hpp) of weights over the table's instances (or the bank's entries). previous
+//                      is the operand of the result's buffer: weights that are not valid leave it on CUDA
+//                      (check_errors tells) and fail the call on the CPU
 //   mymyr_env_restored (task_ids, counts, index uint32 [N, 2] or [0, 2], mask; attr source_rows) -> task_ids, counts:
 //                      the rows with mask[i] have taken row index[i] (an int64, low word first) of a state of
 //                      source_rows rows. Checks the index (an error of the call on the CPU, of check_errors on CUDA)
@@ -431,6 +443,9 @@ public:
                 m_fast = true;
                 m_C = d->fast->cache_schemas();
                 m_V = d->fast->cache_view_words();
+                const rl::BankView own = d->fast->bank();  // the widths of a bank's caches
+                m_bank_C = static_cast<u32>(own.cache_words);
+                m_bank_V = own.view_words;
             }
 #else
             (void)ctx;
@@ -459,6 +474,32 @@ public:
     [[nodiscard]] u32 cache_schemas() const noexcept { return m_C; }
     [[nodiscard]] u64 cache_view_words() const noexcept { return m_V; }
     [[nodiscard]] const std::vector<u32>& initial_counts() const noexcept { return m_init_count; }
+    [[nodiscard]] u32 bank_cache_words() const noexcept { return m_bank_C; }
+    [[nodiscard]] u64 bank_view_words() const noexcept { return m_bank_V; }
+
+    /// The entries a bank of starts begins with (the instances' own problems): states [B, 2 row_words], task_ids [B],
+    /// goal_pos and goal_neg [B, 2 words] as row-major uint32 halves (task ids as their bits).
+    [[nodiscard]] auto initial_starts() const
+        -> std::tuple<std::vector<u32>, std::vector<u32>, std::vector<u32>, std::vector<u32>>
+    {
+        std::vector<u32> states, ids, pos, neg;
+        if (const auto& bank = m_entry->host->bank())
+        {
+            auto halves = [](std::vector<u32>& out, const std::vector<u64>& words) {
+                out.reserve(2 * words.size());
+                for (const u64 w : words)
+                {
+                    out.push_back(static_cast<u32>(w));
+                    out.push_back(static_cast<u32>(w >> 32));
+                }
+            };
+            halves(states, bank->states);
+            halves(pos, bank->goal_pos);
+            halves(neg, bank->goal_neg);
+            ids.assign(bank->task_ids.begin(), bank->task_ids.end());
+        }
+        return {std::move(states), std::move(ids), std::move(pos), std::move(neg)};
+    }
 
     /// The instances' initial states as uint32 halves [I, 2 row_words] (low word first), row-major.
     [[nodiscard]] std::vector<u32> initial_states() const
@@ -534,8 +575,8 @@ private:
     i64 m_handle = 0;
     int m_device = -1;
     bool m_fast = false;
-    u32 m_C = 0;
-    u64 m_V = 0;
+    u32 m_C = 0, m_bank_C = 0;
+    u64 m_V = 0, m_bank_V = 0;
     std::vector<u32> m_init_count;
 };
 
@@ -653,14 +694,15 @@ struct StateBufs
 {
     View states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, at_goal;
     View visited, visited_count, visited_status, reset_counts, episode_return, episode_cost, episode_over;
+    View start_ids, start_length;  // [N] with a bank of starts, else empty
 };
 
 /// Which in-place arrays a call has, in this order: states, [task_ids], [steps], [draws], count, counts, views,
 /// goal_pos, goal_neg, at_goal, visited, visited_count, visited_status, [reset_counts, episode_return, episode_cost,
-/// episode_over].
+/// episode_over], [start_ids, start_length].
 struct Fields
 {
-    bool task_ids = false, steps = true, draws = false, step = false;
+    bool task_ids = false, steps = true, draws = false, step = false, starts = false;
 };
 
 rl::EnvBatch make_batch(const Entry& e, const StateBufs& s, u64 N, i32* task_ids)
@@ -686,6 +728,8 @@ rl::EnvBatch make_batch(const Entry& e, const StateBufs& s, u64 N, i32* task_ids
     b.episode_return = s.episode_return.as<f32>();
     b.episode_cost = s.episode_cost.as<f32>();
     b.episode_over = s.episode_over.as<u8>();
+    b.start_ids = s.start_ids.as<i32>();
+    b.start_length = s.start_length.as<i32>();
     return b;
 }
 
@@ -732,7 +776,17 @@ StateBufs state_results(const Entry& e, ffi::Result<ffi::AnyBuffer>* res, const 
         s.episode_cost = next("episode_cost", ffi::DataType::F32, true, -1);
         s.episode_over = next("episode_over", ffi::DataType::PRED, true, -1);
     }
+    if (f.starts)
+    {
+        s.start_ids = next("start_ids", ffi::DataType::S32, true, -1);
+        s.start_length = next("start_length", ffi::DataType::S32, true, -1);
+    }
     const u64 N = s.states.rows;
+    if (f.starts)
+    {
+        expect_rows(s.start_ids, e.cfg.starts ? N : 0, "start_ids");
+        expect_rows(s.start_length, e.cfg.starts ? N : 0, "start_length");
+    }
     if (f.step)
     {
         expect_rows(s.reset_counts, N, "reset_counts");
@@ -769,6 +823,159 @@ StateBufs state_results(const Entry& e, ffi::Result<ffi::AnyBuffer>* res, const 
     return s;
 }
 
+/// The first `n` buffers of a call's operands or results.
+template<class Buffer, class Remaining>
+std::vector<Buffer> leading_buffers(const Remaining& from, usize n, const char* what)
+{
+    if (from.size() < n)
+        fail("an environment call takes " + std::to_string(n) + " " + what + " or more, not " +
+             std::to_string(from.size()));
+    std::vector<Buffer> out;
+    out.reserve(n);
+    for (usize k = 0; k < n; ++k)
+    {
+        auto b = from.template get<ffi::AnyBuffer>(k);
+        if (!b.has_value())
+            fail("each of an environment call's " + std::string(what) + " must be a buffer");
+        out.push_back(*b);
+    }
+    return out;
+}
+
+/// The arrays of a bank of starts as a call's operands, in this order: states, task_ids, goal_pos, goal_neg, length,
+/// counts, hashes, cache, views; all empty in a call without one.
+constexpr usize k_bank = 9;
+
+rl::BankOut bank_arrays(const Entry& e, const ffi::AnyBuffer* args)
+{
+    const i64 W2 = 2 * static_cast<i64>(e.W);
+    const u64 B = e.cfg.starts;
+    usize k = 0;
+    auto next = [&](const char* name, ffi::DataType t, bool vec, i64 cols) -> View {
+        const View v = view(args[k++], name, t, vec, cols);
+        if (v.count && v.rows != B)
+            fail(std::string("'") + name + "' has " + std::to_string(v.rows) + " entries; the environment's bank has " +
+                 std::to_string(B));
+        return v;
+    };
+    const View states = next("bank.states", ffi::DataType::U32, false, 2 * static_cast<i64>(e.row_words()));
+    const View ids = next("bank.task_ids", ffi::DataType::S32, true, -1);
+    const View pos = next("bank.goal_pos", ffi::DataType::U32, false, W2);
+    const View neg = next("bank.goal_neg", ffi::DataType::U32, false, W2);
+    const View length = next("bank.length", ffi::DataType::S32, true, -1);
+    const View counts = next("bank.counts", ffi::DataType::U32, true, -1);
+    const View hashes = next("bank.hashes", ffi::DataType::U32, false, 2);
+    const View cache = next("bank.cache", ffi::DataType::U32, false, -1);
+    const View views = next("bank.views", ffi::DataType::U32, false, -1);
+    rl::BankOut bank;
+    if (!states.count)
+        return bank;
+    if (!B)
+        fail("a bank of starts for an environment made without one (starts=None)");
+    if (!ids.count || !pos.count || !neg.count || !length.count || !counts.count || !hashes.count)
+        fail("a bank of starts is incomplete");
+    bank.entries = B;
+    bank.words = e.W;
+    bank.numeric_words = e.NN;
+    bank.states = states.as<u64>();
+    bank.task_ids = ids.as<i32>();
+    bank.goal_pos = pos.as<u64>();
+    bank.goal_neg = neg.as<u64>();
+    bank.length = length.as<i32>();
+    bank.counts = counts.as<u32>();
+    bank.hashes = hashes.as<u64>();
+    bank.cache_words = cache.cols;
+    bank.cache = cache.cols ? cache.as<u32>() : nullptr;
+    bank.view_words = views.cols / 2;
+    bank.views = views.cols ? views.as<u64>() : nullptr;
+    return bank;
+}
+
+/// The operands of mymyr_env_reset: its state arrays (the results, updated in place), the mask and the bank.
+constexpr usize k_reset_state = 14;
+
+struct ResetCall
+{
+    StateBufs s;
+    View mask;
+    rl::BankOut bank;
+};
+
+template<class Copy>
+ResetCall reset_call(const Entry& e, bool clear_visited, const ffi::RemainingArgs& args, const ffi::RemainingRets& rets,
+                     Copy copy)
+{
+    const auto in = leading_buffers<ffi::AnyBuffer>(args, k_reset_state + 1 + k_bank, "operands");
+    auto out = leading_buffers<ffi::Result<ffi::AnyBuffer>>(rets, k_reset_state, "results");
+    ResetCall c;
+    c.s = state_results(e, out.data(), in.data(), Fields{true, true, false, false, true}, copy);
+    c.mask = view(in[k_reset_state], "mask", ffi::DataType::PRED, true);
+    expect_rows(c.mask, c.s.states.rows, "mask");
+    c.bank = bank_arrays(e, in.data() + k_reset_state + 1);
+    if (e.cfg.starts && !c.bank.entries && !clear_visited && c.s.states.rows)
+        fail("a reset of an environment with a bank of starts needs the bank");
+    return c;
+}
+
+/// The starts of a mymyr_env_make_starts call after the bank (states, task_ids, goal_pos, goal_neg, length, valid,
+/// mask): the bank's arrays (results, the operands copied into them), the starts and the mask.
+constexpr usize k_starts = 7;
+
+struct MakeStartsCall
+{
+    rl::BankOut bank;
+    rl::StartsView starts;
+    const u8* mask = nullptr;
+};
+
+template<class Copy>
+MakeStartsCall make_starts_call(const Entry& e, const ffi::RemainingArgs& args, const ffi::RemainingRets& rets,
+                                Copy copy)
+{
+    const auto in = leading_buffers<ffi::AnyBuffer>(args, k_bank + k_starts, "operands");
+    auto out = leading_buffers<ffi::Result<ffi::AnyBuffer>>(rets, k_bank, "results");
+    std::vector<ffi::AnyBuffer> written;
+    written.reserve(k_bank);
+    for (usize k = 0; k < k_bank; ++k)
+    {
+        ffi::AnyBuffer& r = *out[k];
+        if (r.size_bytes() != in[k].size_bytes())
+            fail("make_starts: the sizes of a bank's operand and result differ");
+        copy(r.untyped_data(), in[k].untyped_data(), in[k].size_bytes());
+        written.push_back(r);
+    }
+    MakeStartsCall c;
+    c.bank = bank_arrays(e, written.data());
+    const u64 B = c.bank.entries;
+    if (!B)
+        fail("make_starts needs an environment with a bank of starts (starts=)");
+    usize k = k_bank;
+    auto next = [&](const char* name, ffi::DataType t, bool vec, i64 cols, bool optional = false) -> View {
+        const View v = view(in[k++], name, t, vec, cols);
+        if (!(optional && !v.count))
+            expect_rows(v, B, name);
+        return v;
+    };
+    const i64 W2 = 2 * static_cast<i64>(e.W);
+    const View states = next("states", ffi::DataType::U32, false, 2 * static_cast<i64>(e.row_words()));
+    const View ids = next("task_ids", ffi::DataType::S32, true, -1);
+    const View pos = next("goal_pos", ffi::DataType::U32, false, W2);
+    const View neg = next("goal_neg", ffi::DataType::U32, false, W2);
+    const View length = next("length", ffi::DataType::S32, true, -1, true);
+    const View valid = next("valid", ffi::DataType::PRED, true, -1, true);
+    const View mask = next("mask", ffi::DataType::PRED, true, -1, true);
+    c.starts.states = states.as<u64>();
+    c.starts.task_ids = ids.as<i32>();
+    c.starts.goal_pos = pos.as<u64>();
+    c.starts.goal_neg = neg.as<u64>();
+    c.starts.length = length.as<i32>();
+    c.starts.valid = valid.as<u8>();
+    c.mask = mask.as<u8>();
+    c.starts.rows = B;
+    c.starts.words = e.W;
+    return c;
+}
+
 void require_host_cache(const StateBufs& s)
 {
     if (s.counts.cols || s.views.cols)
@@ -801,35 +1008,34 @@ ffi::Error env_init_cpu(i64 handle, ffi::AnyBuffer task_ids, ffi::Result<ffi::An
     });
 }
 
-ffi::Error env_reset_cpu(i64 handle, bool keep_goals, bool clear_visited, ffi::AnyBuffer states_in, ffi::AnyBuffer task_ids,
-                         ffi::AnyBuffer steps_in, ffi::AnyBuffer count_in, ffi::AnyBuffer counts_in,
-                         ffi::AnyBuffer views_in, ffi::AnyBuffer goal_pos_in, ffi::AnyBuffer goal_neg_in,
-                         ffi::AnyBuffer at_goal_in, ffi::AnyBuffer visited_in, ffi::AnyBuffer visited_count_in,
-                         ffi::AnyBuffer visited_status_in, ffi::AnyBuffer mask, ffi::Result<ffi::AnyBuffer> states,
-                         ffi::Result<ffi::AnyBuffer> steps, ffi::Result<ffi::AnyBuffer> count,
-                         ffi::Result<ffi::AnyBuffer> counts, ffi::Result<ffi::AnyBuffer> views,
-                         ffi::Result<ffi::AnyBuffer> goal_pos, ffi::Result<ffi::AnyBuffer> goal_neg,
-                         ffi::Result<ffi::AnyBuffer> at_goal, ffi::Result<ffi::AnyBuffer> visited,
-                         ffi::Result<ffi::AnyBuffer> visited_count, ffi::Result<ffi::AnyBuffer> visited_status)
+ffi::Error env_reset_cpu(i64 handle, bool keep_goals, bool clear_visited, ffi::RemainingArgs args,
+                         ffi::RemainingRets rets)
 {
     return guarded([&] {
         EntryPtr e = entry(handle);
-        ffi::Result<ffi::AnyBuffer> res[] = {states, steps, count, counts, views, goal_pos, goal_neg, at_goal,
-                                         visited, visited_count, visited_status};
-        const ffi::AnyBuffer args[] = {states_in,   steps_in,    count_in,   counts_in,
-                                       views_in,    goal_pos_in, goal_neg_in, at_goal_in,
-                                       visited_in, visited_count_in, visited_status_in};
-        const StateBufs s = state_results(*e, res, args, Fields{}, Host::copy);
-        require_host_cache(s);
-        const u64 N = s.states.rows;
-        const View m = view(mask, "mask", ffi::DataType::PRED, true);
-        expect_rows(m, N, "mask");
-        rl::EnvBatch b = make_batch(*e, s, N, task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), N));
+        const ResetCall c = reset_call(*e, clear_visited, args, rets, Host::copy);
+        require_host_cache(c.s);
+        const u64 N = c.s.states.rows;
+        rl::EnvBatch b = make_batch(*e, c.s, N, e->multi() ? c.s.task_ids.as<i32>() : nullptr);
+        if (c.bank.cache_words || c.bank.view_words)
+            fail("the CPU environment keeps no cache: a bank's 'cache' and 'views' must have 0 columns on the CPU (a "
+                 "bank made for a CUDA device's fast path is used there, not here)");
+        b.bank = c.bank;
         std::lock_guard lock(e->host_mutex);
         if (clear_visited)
-            e->host->clear_visited(b, m.as<u8>());
+            e->host->clear_visited(b, c.mask.as<u8>());
         else
-            e->host->reset(b, m.as<u8>(), s.count.as<i32>(), keep_goals);
+            e->host->reset(b, c.mask.as<u8>(), c.s.count.as<i32>(), keep_goals);
+    });
+}
+
+ffi::Error env_make_starts_cpu(i64 handle, ffi::RemainingArgs args, ffi::RemainingRets rets)
+{
+    return guarded([&] {
+        EntryPtr e = entry(handle);
+        const MakeStartsCall c = make_starts_call(*e, args, rets, Host::copy);
+        std::lock_guard lock(e->host_mutex);
+        e->host->write_starts(c.bank, c.starts, c.mask);
     });
 }
 
@@ -884,31 +1090,14 @@ ffi::Error env_refresh_cpu(i64 handle, ffi::AnyBuffer states, ffi::AnyBuffer tas
 
 /// The operands and results of a step by position: the environment state's arrays, each result updated in place from
 /// its operand (state_results); the operands of step_inputs and the results of step_results; those of step_providers.
-constexpr usize k_step_state = 17, k_step_inputs = 6, k_step_outputs = 15;
-
-/// The first `n` buffers of a call's operands or results.
-template<class Buffer, class Remaining>
-std::vector<Buffer> leading_buffers(const Remaining& from, usize n, const char* what)
-{
-    if (from.size() < n)
-        fail("a step takes " + std::to_string(n) + " " + what + " or more, not " + std::to_string(from.size()));
-    std::vector<Buffer> out;
-    out.reserve(n);
-    for (usize k = 0; k < n; ++k)
-    {
-        auto b = from.template get<ffi::AnyBuffer>(k);
-        if (!b.has_value())
-            fail("each of a step's " + std::string(what) + " must be a buffer");
-        out.push_back(*b);
-    }
-    return out;
-}
+constexpr usize k_step_state = 19, k_step_rows = 6, k_step_inputs = k_step_rows + k_bank, k_step_outputs = 17;
 
 /// The outputs of a step, checked against N rows.
 struct StepBufs
 {
     View reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited;
     View outcome, final_task_ids, final_steps, final_return, cost, final_cost;
+    View final_start_ids, final_start_length;  // empty without a bank of starts
 };
 
 StepBufs step_results(const Entry& e, u64 N, const ffi::Result<ffi::AnyBuffer>* res)
@@ -940,6 +1129,8 @@ StepBufs step_results(const Entry& e, u64 N, const ffi::Result<ffi::AnyBuffer>* 
     o.final_return = rows("final_return", ffi::DataType::F32);
     o.cost = rows("cost", ffi::DataType::F32, e.cfg.costs);
     o.final_cost = rows("final_cost", ffi::DataType::F32, e.cfg.costs);
+    o.final_start_ids = rows("final_start_ids", ffi::DataType::S32, e.cfg.starts != 0);
+    o.final_start_length = rows("final_start_length", ffi::DataType::S32, e.cfg.starts != 0);
     if (o.binding.count && o.binding.cols < e.L)
         fail("'binding' needs at least " + std::to_string(e.L) + " columns (the largest schema arity)");
     return o;
@@ -965,6 +1156,8 @@ rl::StepOutputs make_outputs(const StepBufs& o)
     out.final_return = o.final_return.as<f32>();
     out.cost = o.cost.as<f32>();
     out.final_cost = o.final_cost.as<f32>();
+    out.final_start_ids = o.final_start_ids.as<i32>();
+    out.final_start_length = o.final_start_length.as<i32>();
     return out;
 }
 
@@ -1010,6 +1203,7 @@ struct StepCall
     StateBufs s;
     StepInputs in;
     StepBufs o;
+    rl::BankOut bank;  // entries 0 without one
     u64 N = 0;
     std::optional<rl::Inputs> provided;
 };
@@ -1142,9 +1336,12 @@ StepCall step_call(const Entry& e, ffi::Span<const i64> capacities, const ffi::R
     const auto in = leading_buffers<ffi::AnyBuffer>(args, k_step_state + k_step_inputs, "operands");
     auto out = leading_buffers<ffi::Result<ffi::AnyBuffer>>(rets, k_step_state + k_step_outputs, "results");
     StepCall c;
-    c.s = state_results(e, out.data(), in.data(), Fields{true, true, true, true}, copy);
+    c.s = state_results(e, out.data(), in.data(), Fields{true, true, true, true, true}, copy);
     c.N = c.s.states.rows;
     c.in = step_inputs(e, c.N, in.data() + k_step_state);
+    c.bank = bank_arrays(e, in.data() + k_step_state + k_step_rows);
+    if (e.cfg.starts && e.cfg.autoreset && !c.bank.entries && c.N)
+        fail("a step of an environment with a bank of starts and autoreset needs the bank");
     c.o = step_results(e, c.N, out.data() + k_step_state);
     c.provided = step_providers(e, c, capacities, args, rets, copy);
     return c;
@@ -1157,6 +1354,7 @@ std::pair<rl::EnvBatch, rl::StepOutputs> step_batch(const Entry& e, const StepCa
     b.seeds = c.in.seed.as<u64>();
     b.env_ids = c.in.env_id.as<u32>();
     b.sampling_seeds = c.in.sampling_seed.as<u64>();
+    b.bank = c.bank;
     rl::StepOutputs out = make_outputs(c.o);
     out.count = c.s.count.as<i32>();
     return {b, out};
@@ -1166,7 +1364,7 @@ std::pair<rl::EnvBatch, rl::StepOutputs> step_batch(const Entry& e, const StepCa
 template<class Env>
 void step_env(const Entry& e, Env& env, rl::EnvBatch& b, const rl::StepOutputs& out, const StepCall& c)
 {
-    const i32* next = e.multi() ? c.in.next.as<i32>() : nullptr;
+    const i32* next = e.multi() || e.cfg.starts ? c.in.next.as<i32>() : nullptr;  // instances or bank entries
     if (e.cfg.actions == rl::ActionSpace::Label)
         env.step(b, out,
                  rl::Labels{c.in.action.as<i32>(), c.in.binding.as<i32>(),
@@ -1182,6 +1380,9 @@ ffi::Error env_step_cpu(i64 handle, ffi::Span<const i64> capacities, ffi::Remain
         EntryPtr e = entry(handle);
         const StepCall c = step_call(*e, capacities, args, rets, Host::copy);
         require_host_cache(c.s);
+        if (c.bank.cache_words || c.bank.view_words)
+            fail("the CPU environment keeps no cache: a bank's 'cache' and 'views' must have 0 columns on the CPU (a "
+                 "bank made for a CUDA device's fast path is used there, not here)");
         auto [b, out] = step_batch(*e, c);
         std::lock_guard lock(e->host_mutex);
         step_env(*e, *e->host, b, out, c);
@@ -1395,7 +1596,7 @@ ThresholdBufs threshold_bufs(const Entry& e, ffi::AnyBuffer weights, ffi::AnyBuf
                              ffi::Result<ffi::AnyBuffer> thresholds)
 {
     ThresholdBufs t;
-    t.instances = e.suite->size();
+    t.instances = e.cfg.starts ? e.cfg.starts : e.suite->size();  // (with a bank of starts: its entries)
     t.f64 = weights.element_type() == ffi::DataType::F64;
     t.weights = view(weights, "weights", t.f64 ? ffi::DataType::F64 : ffi::DataType::F32, false, t.instances);
     t.thresholds = view(*thresholds, "thresholds", ffi::DataType::U32, false, t.instances);
@@ -1717,8 +1918,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     mymyr_ffi_expand_flat_cpu, expand_flat_cpu,
     ffi::Ffi::Bind().Ctx<ffi::State<CpuExpandState>>().Attrs().RemainingArgs().RemainingRets());
 
-#define MYMYR_VISIT_ARGS                                                                                                \
-    .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>() .Arg<ffi::AnyBuffer>()
 #define MYMYR_THRESHOLDS_BINDING .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>()
 #define MYMYR_RESTORED_BINDING                                                                                         \
     .Attr<i64>("source_rows")                                                                                          \
@@ -1740,18 +1939,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ret<ffi::AnyBuffer>()                                                                                          \
         .Ret<ffi::AnyBuffer>()
 #define MYMYR_INIT_BINDING .Arg<ffi::AnyBuffer>() MYMYR_RETS8 MYMYR_VISIT_RETS
-#define MYMYR_RESET_BINDING                                                                                             \
-    .Attr<bool>("keep_goals").Attr<bool>("clear_visited")                                                               \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>()                                                                                          \
-        .Arg<ffi::AnyBuffer>() MYMYR_VISIT_ARGS MYMYR_RETS8 MYMYR_VISIT_RETS
+#define MYMYR_RESET_BINDING .Attr<bool>("keep_goals").Attr<bool>("clear_visited").RemainingArgs().RemainingRets()
 #define MYMYR_REFRESH_BINDING                                                                                           \
     .Arg<ffi::AnyBuffer>()                                                                                              \
         .Arg<ffi::AnyBuffer>()                                                                                          \
@@ -1782,6 +1970,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_reset_cpu, env_reset_cpu,
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_refresh_cpu, env_refresh_cpu,
                               ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_REFRESH_BINDING);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_step_cpu, env_step_cpu, ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_STEP_BINDING);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_make_starts_cpu, env_make_starts_cpu,
+                              ffi::Ffi::Bind().Attr<i64>("handle").RemainingArgs().RemainingRets());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_expand_cpu, expand_cpu, ffi::Ffi::Bind().Attr<i64>("handle") MYMYR_EXPAND_ATTRS MYMYR_EXPAND_BINDING);
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_cpu, instance_thresholds_cpu,
@@ -1882,39 +2072,41 @@ ffi::Error env_init_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::AnyBuffe
     });
 }
 
-ffi::Error env_reset_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool keep_goals, bool clear_visited, ffi::AnyBuffer states_in,
-                          ffi::AnyBuffer task_ids, ffi::AnyBuffer steps_in, ffi::AnyBuffer count_in,
-                          ffi::AnyBuffer counts_in, ffi::AnyBuffer views_in, ffi::AnyBuffer goal_pos_in,
-                          ffi::AnyBuffer goal_neg_in, ffi::AnyBuffer at_goal_in, ffi::AnyBuffer visited_in, ffi::AnyBuffer visited_count_in,
-                         ffi::AnyBuffer visited_status_in, ffi::AnyBuffer mask,
-                          ffi::Result<ffi::AnyBuffer> states, ffi::Result<ffi::AnyBuffer> steps,
-                          ffi::Result<ffi::AnyBuffer> count, ffi::Result<ffi::AnyBuffer> counts,
-                          ffi::Result<ffi::AnyBuffer> views, ffi::Result<ffi::AnyBuffer> goal_pos,
-                          ffi::Result<ffi::AnyBuffer> goal_neg, ffi::Result<ffi::AnyBuffer> at_goal, ffi::Result<ffi::AnyBuffer> visited,
-                         ffi::Result<ffi::AnyBuffer> visited_count, ffi::Result<ffi::AnyBuffer> visited_status)
+ffi::Error env_reset_cuda(cudaStream_t st, i32 ordinal, i64 handle, bool keep_goals, bool clear_visited,
+                          ffi::RemainingArgs args, ffi::RemainingRets rets)
 {
     return guarded([&] {
         const cuda::CallScope scope("Env.reset");
         EntryPtr e = entry(handle);
-        ffi::Result<ffi::AnyBuffer> res[] = {states, steps, count, counts, views, goal_pos, goal_neg, at_goal,
-                                         visited, visited_count, visited_status};
-        const ffi::AnyBuffer args[] = {states_in,   steps_in,    count_in,   counts_in,
-                                       views_in,    goal_pos_in, goal_neg_in, at_goal_in,
-                                       visited_in, visited_count_in, visited_status_in};
-        const StateBufs s = state_results(*e, res, args, Fields{}, OnStream{st});
-        const u64 N = s.states.rows;
-        const View m = view(mask, "mask", ffi::DataType::PRED, true);
-        expect_rows(m, N, "mask");
-        i32* ids = task_ids_of(*e, view(task_ids, "task_ids", ffi::DataType::S32, true), N);
+        const ResetCall c = reset_call(*e, clear_visited, args, rets, OnStream{st});
+        const u64 N = c.s.states.rows;
+        i32* ids = e->multi() ? c.s.task_ids.as<i32>() : nullptr;
         auto d = e->device(ordinal);
         std::lock_guard lock(d->mutex);
-        cuda::DeviceEnv& env = device_env(*e, *d, s);
+        cuda::DeviceEnv& env = device_env(*e, *d, c.s);
         env.set_stream(st);
-        rl::EnvBatch b = make_batch(*e, s, N, ids);
+        rl::EnvBatch b = make_batch(*e, c.s, N, ids);
+        b.bank = c.bank;
         if (clear_visited)
-            env.clear_visited(b, m.as<u8>());
+            env.clear_visited(b, c.mask.as<u8>());
         else
-            env.reset(b, m.as<u8>(), s.count.as<i32>(), keep_goals);
+            env.reset(b, c.mask.as<u8>(), c.s.count.as<i32>(), keep_goals);
+    });
+}
+
+ffi::Error env_make_starts_cuda(cudaStream_t st, i32 ordinal, i64 handle, ffi::RemainingArgs args,
+                                ffi::RemainingRets rets)
+{
+    return guarded([&] {
+        const cuda::CallScope scope("Env.make_starts");
+        EntryPtr e = entry(handle);
+        const MakeStartsCall c = make_starts_call(*e, args, rets, OnStream{st});
+        auto d = e->device(ordinal);
+        std::lock_guard lock(d->mutex);
+        // the path of the bank's caches, which the calls that take the bank share
+        cuda::DeviceEnv& env = path_env(*e, *d, c.bank.cache_words != 0);
+        env.set_stream(st);
+        env.write_starts(c.bank, c.starts, c.mask);
     });
 }
 
@@ -2330,6 +2522,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_refresh_sync_cuda, env_refresh_cuda,
                               ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_REFRESH_BINDING);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_step_sync_cuda, env_step_cuda,
                               ffi::Ffi::Bind() MYMYR_CUDA_CTX MYMYR_STEP_BINDING);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_make_starts_cuda, env_make_starts_cuda,
+                              ffi::Ffi::Bind() MYMYR_CUDA_CTX.RemainingArgs().RemainingRets(), MYMYR_CMD_BUFFER);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_env_make_starts_sync_cuda, env_make_starts_cuda,
+                              ffi::Ffi::Bind() MYMYR_CUDA_CTX.RemainingArgs().RemainingRets());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_initialize_cuda, instance_thresholds_initialize_cuda,
                               MYMYR_INITIALIZE);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(mymyr_ffi_instance_thresholds_cuda, instance_thresholds_cuda,
@@ -2403,6 +2599,8 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_refresh_sync", "cpu", mymyr_ffi_env_refresh_cpu);
     add("mymyr_env_step", "cpu", mymyr_ffi_env_step_cpu);
     add("mymyr_env_step_sync", "cpu", mymyr_ffi_env_step_cpu);
+    add("mymyr_env_make_starts", "cpu", mymyr_ffi_env_make_starts_cpu);
+    add("mymyr_env_make_starts_sync", "cpu", mymyr_ffi_env_make_starts_cpu);
     add("mymyr_instance_thresholds", "cpu", mymyr_ffi_instance_thresholds_cpu);
     add("mymyr_env_restored", "cpu", mymyr_ffi_env_restored_cpu);
     add("mymyr_expand", "cpu", mymyr_ffi_expand_cpu);
@@ -2413,6 +2611,8 @@ std::vector<Target> ffi_targets()
     add("mymyr_env_refresh_sync", "CUDA", mymyr_ffi_env_refresh_sync_cuda);
     add("mymyr_env_step", "CUDA", mymyr_ffi_env_step_cuda, mymyr_ffi_env_initialize_rows_cuda);
     add("mymyr_env_step_sync", "CUDA", mymyr_ffi_env_step_sync_cuda);
+    add("mymyr_env_make_starts", "CUDA", mymyr_ffi_env_make_starts_cuda, mymyr_ffi_env_initialize_rows_cuda);
+    add("mymyr_env_make_starts_sync", "CUDA", mymyr_ffi_env_make_starts_sync_cuda);
     add("mymyr_instance_thresholds", "CUDA", mymyr_ffi_instance_thresholds_cuda,
         mymyr_ffi_instance_thresholds_initialize_cuda);
     add("mymyr_env_restored", "CUDA", mymyr_ffi_env_restored_cuda, mymyr_ffi_env_restored_initialize_cuda);
@@ -2474,11 +2674,12 @@ void bind_rl_jax(nb::module_& parent)
             [](PyJaxEnv* self, SuiteArg table, Arg<int> device, ContextArg ctx, Arg<ann::StepLimits> max_steps,
                f32 step_reward, f32 goal_reward, Arg<ann::DeadEnd> dead_end, f32 dead_end_reward,
                bool dead_end_terminal, bool autoreset, bool canonical, bool witness, Arg<ann::EnvPath> path, Arg<std::variant<bool, int>> track_visited,
-               Arg<ann::InstanceSampler> sampler, bool costs, Arg<ann::ActionSpace> actions) {
+               Arg<ann::InstanceSampler> sampler, bool costs, Arg<ann::ActionSpace> actions, Arg<int> starts) {
                 const std::string action_space = nb::cast<std::string>(actions);
                 if (action_space != "index" && action_space != "label")
                     throw nb::value_error("mymyr: actions must be 'index' or 'label'");
                 rl::EnvConfig c;
+                c.starts = opt_int_arg<u32>(starts, "starts", 1, u32{0x7fffffff}).value_or(0);
                 c.instance_thresholds = thresholds_of(sampler);
                 c.max_steps = step_limits_arg(max_steps, suite_of(table).suite->size(), "Env");
                 c.step_reward = step_reward;
@@ -2498,7 +2699,7 @@ void bind_rl_jax(nb::module_& parent)
             "step_reward"_a = 0.0f, "goal_reward"_a = 1.0f, "dead_end"_a = "no_successors", "dead_end_reward"_a = 0.0f,
             "dead_end_terminal"_a = true, "autoreset"_a = true, "canonical_order"_a = true, "witness_pruning"_a = false,
             "path"_a = "auto", "track_visited"_a = false, "sampler"_a = nb::none(), "costs"_a = false,
-            "actions"_a = "index")
+            "actions"_a = "index", "starts"_a = nb::none())
         .def_prop_ro("visited_capacity", [](const PyJaxEnv& e) { return e.entry().H; })
         .def_prop_ro("handle", &PyJaxEnv::handle, "The FFI attribute `handle` of this environment's calls.")
         .def_prop_ro("table", [](const PyJaxEnv& e) { return SuiteArg(e.ref().obj); })
@@ -2520,6 +2721,14 @@ void bind_rl_jax(nb::module_& parent)
                      "u64 columns of the fast path's views cache (a JAX row is 2 cache_view_words uint32).")
         .def_prop_ro("initial_counts", &PyJaxEnv::initial_counts, "Successors of each instance's initial state [I].")
         .def_prop_ro("max_objects", [](const PyJaxEnv& e) { return e.entry().suite->max_objects(); })
+        .def_prop_ro("num_starts", [](const PyJaxEnv& e) { return e.entry().cfg.starts; },
+                     "The entries of the bank of starts (starts=), 0 without one.")
+        .def_prop_ro("bank_cache_words", &PyJaxEnv::bank_cache_words,
+                     "uint32 columns of a bank's cache (0 on the CPU and on the general path).")
+        .def_prop_ro("bank_view_words", &PyJaxEnv::bank_view_words,
+                     "u64 columns of a bank's views (a JAX row is 2 bank_view_words uint32).")
+        .def("initial_starts", &PyJaxEnv::initial_starts,
+             "The entries a bank begins with: states, task_ids, goal_pos, goal_neg as flat uint32 lists.")
         .def_prop_ro("num_schemas", [](const PyJaxEnv& e) { return e.entry().suite->max_schemas(); })
         .def_prop_ro("max_steps", [](const PyJaxEnv& e) { return step_limits_value(e.entry().cfg.max_steps); },
                      "The steps after which an episode is truncated: an int, int32 [num_instances] for limits per "
