@@ -11,6 +11,7 @@
 #include "rl_search.hpp"
 
 #include "mymyr/rl/batch_search.hpp"
+#include "mymyr/rl/tree_search.hpp"
 #if defined(MYMYR_HAS_CUDA)
 #include "cuda_stream.hpp"
 #include "mymyr/cuda/batch_search.hpp"
@@ -61,6 +62,7 @@ const char* dtype_name(rl::DType d)
     {
         case rl::DType::U8: return "uint8";
         case rl::DType::I32: return "int32";
+        case rl::DType::I64: return "int64";
         case rl::DType::U32: return "uint32";
         case rl::DType::U64: return "uint64";
         case rl::DType::F32: return "float32";
@@ -82,7 +84,8 @@ HostArray host_array(nb::handle obj, const char* name, rl::DType dtype, usize si
         {
             case rl::DType::F32:
             case rl::DType::F64: return nb::dlpack::dtype_code::Float;
-            case rl::DType::I32: return nb::dlpack::dtype_code::Int;
+            case rl::DType::I32:
+            case rl::DType::I64: return nb::dlpack::dtype_code::Int;
             default: return nb::dlpack::dtype_code::UInt;
         }
     }();
@@ -533,6 +536,103 @@ void bind_rl_search(nb::module_& parent)
             "table"_a, "algorithm"_a, "scores"_a, "searches"_a, "width"_a, "max_states"_a, "parents"_a, "successors"_a,
             "evaluations"_a, "weight"_a, "reopen"_a, "max_expanded"_a.none(), "max_depth"_a.none(), "unit_costs"_a,
             "root_successors"_a, "stop_at_goal"_a, "pool"_a.none())
+        .def_static(
+            "tree",
+            [](SuiteArg table, u32 searches, u32 max_edges, u32 successors, u32 simulations, u32 considered,
+               double gamma, double step_reward, double goal_reward, double dead_end_reward, double cost_weight,
+               double visit_offset, double value_scale, bool mask_revisits, IntArg max_depth, PoolArg pool)
+            {
+                rl::BatchSearchConfig c;
+                c.algorithm = bs::Algorithm::Tree;
+                c.scores = bs::Scores::Policy;
+                c.searches = searches;
+                c.max_edges = max_edges;
+                c.successors = successors;
+                c.simulations = simulations;
+                c.considered = considered;
+                c.gamma = gamma;
+                c.step_reward = step_reward;
+                c.goal_reward = goal_reward;
+                c.dead_end_reward = dead_end_reward;
+                c.cost_weight = cost_weight;
+                c.visit_offset = visit_offset;
+                c.value_scale = value_scale;
+                c.mask_revisits = mask_revisits;
+                if (!max_depth.is_none())
+                    c.max_depth = int_arg<u32>(max_depth, "max_depth", 0);
+                PyPool* p = pool_arg(pool);
+                SuiteRef ref = suite_of(table);
+                std::shared_ptr<rl::HostBatchSearch> engine;
+                run([&]
+                    { engine = std::make_shared<rl::HostBatchSearch>(ref.suite, c, p ? p->pool : nullptr); });
+                return PyBatchSearch{std::move(engine), std::move(ref)};
+            },
+            "table"_a, "searches"_a, "max_edges"_a, "successors"_a, "simulations"_a, "considered"_a, "gamma"_a,
+            "step_reward"_a, "goal_reward"_a, "dead_end_reward"_a, "cost_weight"_a, "visit_offset"_a, "value_scale"_a,
+            "mask_revisits"_a, "max_depth"_a.none(), "pool"_a.none(), "The host engine of mymyr.rl.TreeSearch.")
+        .def(
+            "draws",
+            [](const PyBatchSearch& self, PyBatchArrays& arrays, u64 seed, nb::handle env_ids, nb::handle draws,
+               bool noise)
+            {
+                const usize n = arrays.a.searches;
+                const HostArray e = host_array(env_ids, "env_ids", rl::DType::U64, n);
+                const HostArray d = host_array(draws, "draws", rl::DType::U64, n);
+                run(
+                    [&]
+                    {
+                        self.engine->draws(arrays.a, seed, static_cast<const u64*>(e.data()),
+                                           static_cast<const u64*>(d.data()), noise);
+                    });
+            },
+            "arrays"_a, "seed"_a, "env_ids"_a, "draws"_a, "noise"_a)
+        .def(
+            "supply_tree",
+            [](PyBatchSearch& self, PyBatchArrays& arrays, nb::handle logits, nb::handle values, u32 flat_exponent,
+               bool overflow)
+            {
+                const rl::BatchSearchConfig& c = self.engine->config();
+                const HostArray l = host_array(logits, "logits", rl::DType::F32, c.successors);
+                const HostArray v = host_array(values, "value", rl::DType::F32, c.parents);
+                run(
+                    [&]
+                    {
+                        self.engine->supply_tree(arrays.a, static_cast<const f32*>(l.data()),
+                                                 static_cast<const f32*>(v.data()), flat_exponent, overflow);
+                    });
+            },
+            "arrays"_a, "logits"_a, "values"_a, "flat_exponent"_a, "overflow"_a)
+        .def(
+            "tree_result",
+            [](PyBatchSearch& self, PyBatchArrays& arrays, nb::handle begin, nb::handle action, nb::handle schema,
+               nb::handle binding, nb::handle value, nb::handle raw_value, nb::handle policy, nb::handle visits,
+               nb::handle q)
+            {
+                const usize n = arrays.a.searches, L = self.engine->suite()->label_width();
+                const HostArray at = host_array(begin, "begin", rl::DType::I64, n);
+                HostArray act = host_array(action, "action", rl::DType::I32, n);
+                HostArray sch = host_array(schema, "schema", rl::DType::I32, n);
+                HostArray bind = host_array(binding, "binding", rl::DType::I32, n * L);
+                HostArray val = host_array(value, "value", rl::DType::F32, n);
+                HostArray raw = host_array(raw_value, "raw_value", rl::DType::F32, n);
+                HostArray pol = host_array(policy, "policy", rl::DType::F32, 0);
+                const usize M = pol.size();
+                HostArray vis = host_array(visits, "visits", rl::DType::I32, M);
+                HostArray qs = host_array(q, "q", rl::DType::F32, M);
+                rl::TreeSearchOutputs out;
+                out.begin = static_cast<const i64*>(at.data());
+                out.action = static_cast<i32*>(act.data());
+                out.schema = static_cast<i32*>(sch.data());
+                out.binding = static_cast<i32*>(bind.data());
+                out.value = static_cast<f32*>(val.data());
+                out.raw_value = static_cast<f32*>(raw.data());
+                out.policy = static_cast<f32*>(pol.data());
+                out.visits = static_cast<i32*>(vis.data());
+                out.q = static_cast<f32*>(qs.data());
+                run([&] { self.engine->result(arrays.a, out); });
+            },
+            "arrays"_a, "begin"_a, "action"_a, "schema"_a, "binding"_a, "value"_a, "raw_value"_a, "policy"_a,
+            "visits"_a, "q"_a)
         .def(
             "layout", [](const PyBatchSearch& self) { return described(self.engine->layout()); },
             "(name, dtype, shape, scope) of every array; scope 'search' arrays have one row per search.")
@@ -633,6 +733,9 @@ void bind_rl_search(nb::module_& parent)
             },
             "task_ids"_a, "states"_a.none(), "goals"_a.none(), "rows"_a,
             "Checks the inputs of init for len(task_ids) searches and writes their start rows to `rows`.");
+    // the functions of rl/tree_search.hpp that every backend computes the same, for tests against other libraries
+    m.def("tree_exp", [](double x) { return rl::tree_search::det_exp(x); }, "x"_a);
+    m.def("tree_log", [](double x) { return rl::tree_search::det_log(x); }, "x"_a);
 #if defined(MYMYR_HAS_CUDA)
     bind_device(m);
 #endif

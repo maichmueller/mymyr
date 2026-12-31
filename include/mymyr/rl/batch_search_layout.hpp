@@ -18,6 +18,7 @@ enum class Algorithm : u8
     Astar,
     Iw,  // width-1 lookahead (rl.IwLookahead): nodes are expanded in the order of their numbers and only novel
          // successors become nodes
+    Tree,  // Gumbel MuZero tree search (rl.TreeSearch, rl/tree_search.hpp)
 };
 enum class Scores : u8
 {
@@ -75,6 +76,7 @@ enum class Failure : u32
                    // or under jax.jit, which a call cannot refuse)
     NotInt32,      // a successor's numeric value is not an int32 (i32 storage), found by an expansion that does not
                    // wait for the device (a waiting step raises std::overflow_error instead)
+    Edges,         // tree search: the successors of the start do not fit into `max_edges`
 };
 
 /// The bits of a node's flags (the low two: its state in the search).
@@ -182,6 +184,28 @@ struct BatchSearchArrays
     f64* stale_g = nullptr;    // [B, N]
     u32* stale_seq = nullptr;  // [B, N]
     i32* stale_node = nullptr; // [B, N]
+    // Tree search (rl/tree_search.hpp): per node (N = simulations + 1), and per edge (A = max_edges), the successors of
+    // the expanded nodes
+    u64* node_hash = nullptr;     // [B, N]: batch_search::row_hash of the state
+    i32* node_edge = nullptr;     // [B, N]: the edge into the node, -1 for the start
+    f64* reward = nullptr;        // [B, N]: the reward of that edge
+    i32* visits = nullptr;        // [B, N]: backups through the node
+    f64* returns = nullptr;       // [B, N]: the sum of their returns
+    f32* raw_value = nullptr;     // [B, N]: the function's value
+    i32* first_edge = nullptr;    // [B, N]
+    i32* num_edges = nullptr;     // [B, N]
+    u64* edge_states = nullptr;   // [B, A, R]
+    i32* edge_schema = nullptr;   // [B, A]
+    i32* edge_binding = nullptr;  // [B, A, L]
+    f32* edge_logit = nullptr;    // [B, A]
+    f64* edge_reward = nullptr;   // [B, A]
+    i32* edge_child = nullptr;    // [B, A]: -1 without a node
+    u8* edge_flags = nullptr;     // [B, A]
+    f64* edge_gumbel = nullptr;   // [B, A]: the noise of the start's edges
+    u64* seeds = nullptr;         // [B]: the noise of a search is a function of seed, env id and draw
+    u64* env_ids = nullptr;       // [B]
+    u64* draws = nullptr;         // [B]
+    u32* noise = nullptr;         // [B]: 0: no noise
     // of one set of searches
     u32* batch_control = nullptr;  // [k_batch_words]
     i32* count = nullptr;          // [1]: live rows of the batch

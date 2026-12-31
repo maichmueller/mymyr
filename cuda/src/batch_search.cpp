@@ -114,6 +114,8 @@ DeviceBatchSearch::DeviceBatchSearch(ContextPtr ctx, rl::TaskSuitePtr suite, u32
     I.domain = domain;
     if (domain >= I.suite->num_domains())
         throw std::invalid_argument("mymyr: BatchSearch: no such domain");
+    if (config.algorithm == bs::Algorithm::Tree)
+        throw std::invalid_argument("mymyr: TreeSearch: the tree search runs on the host; use mymyr.rl.TreeSearch");
     I.host = std::make_unique<rl::HostBatchSearch>(I.suite, config, nullptr);
     DeviceGuard guard(I.ctx->device());
     const PassiveWaits constructing;

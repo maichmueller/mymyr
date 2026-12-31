@@ -45,6 +45,10 @@
 // only the novel ones. Nodes of depth max_depth are not expanded. There are no values: advance() does everything and
 // supply() is not called.
 //
+// Tree (Algorithm::Tree, rl.TreeSearch): B Monte Carlo tree searches of Gumbel MuZero (rl/tree_search.hpp says what
+// one does). Scores::Policy. A step expands at most one state of each search; init, then draws, then advance and
+// supply_tree while searches run, and result for the answers.
+//
 // Limit. With max_expanded, A* keeps at most max_states replaced open-list entries (stale_g); with more, it can go on
 // where search::astar_eager ends with OutOfStates.
 //
@@ -85,6 +89,18 @@ struct BatchSearchConfig
     // IW (rl.IwLookahead; max_states is its max_nodes, width the parents of one search in one step)
     bool root_successors = true;  // every distinct successor of the start becomes a node, the optimized IW(1) rule
     bool stop_at_goal = true;     // a search ends at the first node that satisfies the goal
+    // Tree search (max_states is simulations + 1, parents = searches, max_depth bounds the depth that is searched)
+    u32 simulations = 0;       // leaves of one search after its root
+    u32 considered = 16;       // actions of the root that sequential halving considers
+    u32 max_edges = 1;         // successors that the nodes of one search can have in all
+    f64 gamma = 1;             // discount
+    f64 step_reward = 0;       // the rewards of an action, as the environments give them
+    f64 goal_reward = 1;
+    f64 dead_end_reward = 0;
+    f64 cost_weight = 0;       // times the action's cost is subtracted; with 0 (unit_costs) no costs are read
+    f64 visit_offset = 50;     // sigma: (visit_offset + the largest visit count) * value_scale
+    f64 value_scale = 0.1;
+    bool mask_revisits = true;  // an action back to a state on the path is never taken
 };
 
 /// One array of BatchSearchArrays: how to allocate it.
@@ -100,6 +116,21 @@ struct BatchSearchArray
     DType dtype;
     std::vector<i64> shape;
     Scope scope;
+};
+
+/// The arrays that HostBatchSearch::result writes for a tree search: per search, and over the successors of the starts,
+/// where search b writes [begin[b], begin[b] + num_edges[b][0]).
+struct TreeSearchOutputs
+{
+    const i64* begin = nullptr;  // [n]
+    i32* action = nullptr;       // [n]: the position of the chosen action among the successors, -1 without one
+    i32* schema = nullptr;       // [n]: its schema, -1
+    i32* binding = nullptr;      // [n, L]: its objects, then -1
+    f32* value = nullptr;        // [n]: the value of the start after the search
+    f32* raw_value = nullptr;    // [n]: the function's value of it
+    f32* policy = nullptr;       // [M]: the improved policy
+    i32* visits = nullptr;       // [M]
+    f32* q = nullptr;            // [M]: the completed values
 };
 
 /// What a search starts with (HostBatchSearch::starts).
@@ -161,6 +192,15 @@ public:
     /// Takes the values of the batch: [E] of its states, or [M] of its successor rows (action and policy scores). With
     /// `overflow` (the batch's observation did not fit) it takes nothing and sets batch_control[k_halted].
     void supply(const BatchSearchArrays& a, const f32* values, bool overflow);
+    /// Tree search, after init: the noise of search b comes from (seed, env_ids[b], draws[b]); none without `noise`.
+    void draws(const BatchSearchArrays& a, u64 seed, const u64* env_ids, const u64* draws, bool noise) const;
+    /// Tree search: takes what the function returned for the batch, a logit per successor row [M] and a value per
+    /// expanded state [P]. `flat_exponent`: tree_search::k_flat_exponent, or that of the half precision type the values
+    /// came in. `overflow` as for supply.
+    void supply_tree(const BatchSearchArrays& a, const f32* logits, const f32* values, u32 flat_exponent,
+                     bool overflow);
+    /// Tree search: the result of the simulations done so far.
+    void result(const BatchSearchArrays& a, const TreeSearchOutputs& out);
 
     /// The actions to node[b] (-1: none) of each search: schema [B, T], binding [B, T, L] and index [B, T], padded with
     /// -1, and length [B], the number of actions of the whole path (a path longer than T gives its first T actions).
