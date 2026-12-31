@@ -1,5 +1,6 @@
 """Random walks as generated problems (:mod:`mymyr.rl._walks`) on JAX arrays, under ``jit`` and ``scan``."""
 
+import functools
 import operator
 from typing import Any, Optional
 
@@ -38,7 +39,8 @@ class RandomWalks:
     of as many rows with ``seed=s``. The other arguments are those of :meth:`mymyr.rl.RandomWalks.__call__`; ``prefix``,
     ``length`` and ``among`` may be JAX arrays, and traced (``among`` then as uint32 halves, [2 words] or
     [rows, 2 words]). A number of moves outside its range in a JAX array walks as the nearest number in it, and a task
-    id outside the table is an error of the call on the CPU and one that :meth:`check_errors` reports on a CUDA device.
+    id outside the table is an error of the call on the CPU and one that :meth:`check_errors` reports on a CUDA device
+    (a table of one instance reads no task ids of a JAX array: every row walks in instance 0, and the result says so).
     ``atoms`` and ``new`` are Python values, static under ``jit``.
 
     The result is a :class:`~mymyr.rl.Starts` of JAX arrays: ``states`` uint32 [rows, 2 row_words], ``task_ids`` and
@@ -56,7 +58,9 @@ class RandomWalks:
         # bit set in both masks) holds nowhere
         self.env = Env(self.table, device=device, goals=True, sampler=None, autoreset=False, dead_end="none",
                        path=path, ctx=ctx)
-        self._walk = jax.jit(self._walked, static_argnums=(6, 7))
+        # (of the environments and the sizes only: a jitted method would keep the walker alive in a reference cycle)
+        self._walk = jax.jit(functools.partial(_walked, self.env, self.max_prefix, self.max_length),
+                             static_argnums=(6, 7))
 
     @property
     def device(self) -> jax.Device:
@@ -103,6 +107,8 @@ class RandomWalks:
         if not jnp.issubdtype(value.dtype, jnp.integer) or value.shape not in ((), (rows,)):
             raise ValueError(f"mymyr: RandomWalks: {name} must be an int or integers [{rows}], not {value.dtype} "
                              f"{list(value.shape)}")
+        if value.dtype.itemsize < 4:  # (clipped in a narrower dtype, the bound could wrap)
+            value = value.astype(jnp.int32)
         return jnp.clip(value, 0, most).astype(jnp.int32)
 
     def _among(self, among: Any, rows: int) -> Optional[jax.Array]:
@@ -114,8 +120,8 @@ class RandomWalks:
             masks = np.ascontiguousarray(walk_among(among, rows, words))
             return jnp.asarray(masks.view(np.uint32).reshape(rows, 2 * words))
         if among.dtype != jnp.uint32 or among.shape not in ((2 * words,), (1, 2 * words), (rows, 2 * words)):
-            raise ValueError(f"mymyr: RandomWalks: among must be uint32 halves of state words of shape [{2 * words}] or "
-                             f"[{rows}, {2 * words}], not {among.dtype} {list(among.shape)}")
+            raise ValueError("mymyr: RandomWalks: among must be uint32 halves of state words of shape "
+                             f"[{2 * words}] or [{rows}, {2 * words}], not {among.dtype} {list(among.shape)}")
         return jnp.broadcast_to(among, (rows, 2 * words))
 
     def _call(self, call: Any) -> jax.Array:
@@ -129,47 +135,49 @@ class RandomWalks:
             raise ValueError(f"mymyr: RandomWalks: call must be one integer, not {call.dtype} {list(call.shape)}")
         return call.astype(jnp.uint32)
 
-    def _walked(self, seed: Any, ids: Any, prefix: Any, length: Any, among: Any, call: Any, atoms: Optional[int],
-                new: bool) -> Starts:
-        """One walk, of the arguments as :meth:`__call__` gives them."""
-        env = self.env
-        rows, words = ids.shape[0], env.words
-        never = jnp.zeros((rows, 2 * words), jnp.uint32).at[:, 0].set(1)
-        state = env._initial(None, ids, 0, never, never)
-        # walker r's s-th step is draw call * (max_prefix + max_length) + s of the environments' random policy, and
-        # every step takes one draw of every row
-        high, low = rng.mulhilo32(call, jnp.uint32(self.max_prefix + self.max_length))
-        state = state._replace(draws=jnp.broadcast_to(jnp.stack([low, high]), (rows, 2)))
-
-        unroll = env.device.platform in ("gpu", "cuda")  # (a loop of rounds would be most of a step's time there)
-
-        def scan(state: Any, made: Any, moves: Any, steps: int) -> tuple[Any, Any]:
-            def body(carry: tuple, s: Any) -> tuple[tuple, None]:
-                state, made = carry
-                low, high = rng.bits64(seed, state.env_ids, state.draws, rng.PURPOSE_SUCCESSOR, unroll=unroll)
-                pick = rng.below(low, high, jnp.maximum(state.count, 1).astype(jnp.uint32)).astype(jnp.int32)
-                action = jnp.where((s < moves) & (state.count > 0), pick, -1)
-                state, _, _, _, _, info = env._step(0, state, action, None, None, None, False, encode=False,
-                                                    encode_final=False, observe=False)
-                return (state, made + (info["schema"] >= 0).astype(jnp.int32)), None
-
-            (state, made), _ = jax.lax.scan(body, (state, made), jnp.arange(steps, dtype=jnp.int32))
-            return state, made
-
-        none = jnp.zeros(rows, jnp.int32)
-        state, _ = scan(state, none, prefix, self.max_prefix)
-        start = state.states
-        state, made = scan(state, none, length, self.max_length)
-        begun = start[:, : 2 * words]
-        goal_atoms = among
-        if new:
-            goal_atoms = ~begun if among is None else among & ~begun
-        relabelled = her_relabel(state.states[None], jnp.ones((1, rows), jnp.bool_), seed[::-1],
-                                 prev_states=start[None], strategy="final", k=1, subset=atoms, goal_atoms=goal_atoms,
-                                 env_ids=call * jnp.uint32(rows) + jnp.arange(rows, dtype=jnp.uint32), words=words)
-        goal = relabelled.goal[0, :, 0]
-        return Starts(start, state.task_ids, goal, jnp.zeros_like(goal), made, relabelled.valid[0, :, 0])
-
     def __repr__(self) -> str:
         return (f"RandomWalks(max_prefix={self.max_prefix}, max_length={self.max_length}, "
                 f"device={self.env.device})")
+
+
+def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, prefix: Any, length: Any, among: Any,
+            call: Any, atoms: Optional[int], new: bool) -> Starts:
+    """One walk in the environments ``env``, of the arguments as :meth:`RandomWalks.__call__` gives them."""
+    rows, words = ids.shape[0], env.words
+    never = jnp.zeros((rows, 2 * words), jnp.uint32).at[:, 0].set(1)
+    state = env._initial(None, ids, 0, never, never)
+    # walker r's s-th step is draw call * (max_prefix + max_length) + s of the environments' random policy, and
+    # every step takes one draw of every row
+    high, low = rng.mulhilo32(call, jnp.uint32(max_prefix + max_length))
+    state = state._replace(draws=jnp.broadcast_to(jnp.stack([low, high]), (rows, 2)))
+
+    unroll = env.device.platform in ("gpu", "cuda")  # (a loop of rounds would be most of a step's time there)
+
+    def scan(state: Any, made: Any, moves: Any, steps: int) -> tuple[Any, Any]:
+        def body(carry: tuple, s: Any) -> tuple[tuple, None]:
+            state, made = carry
+            low, high = rng.bits64(seed, state.env_ids, state.draws, rng.PURPOSE_SUCCESSOR, unroll=unroll)
+            pick = rng.below(low, high, jnp.maximum(state.count, 1).astype(jnp.uint32)).astype(jnp.int32)
+            action = jnp.where((s < moves) & (state.count > 0), pick, -1)
+            state, _, _, _, _, info = env._step(0, state, action, None, None, None, False, encode=False,
+                                                encode_final=False, observe=False)
+            return (state, made + (info["schema"] >= 0).astype(jnp.int32)), None
+
+        (state, made), _ = jax.lax.scan(body, (state, made), jnp.arange(steps, dtype=jnp.int32))
+        return state, made
+
+    none = jnp.zeros(rows, jnp.int32)
+    state, _ = scan(state, none, prefix, max_prefix)
+    start = state.states
+    state, made = scan(state, none, length, max_length)
+    begun = start[:, : 2 * words]
+    goal_atoms = among
+    if new:
+        goal_atoms = ~begun if among is None else among & ~begun
+    relabelled = her_relabel(state.states[None], jnp.ones((1, rows), jnp.bool_), seed[::-1],
+                             prev_states=start[None], strategy="final", k=1, subset=atoms, goal_atoms=goal_atoms,
+                             env_ids=call * jnp.uint32(rows) + jnp.arange(rows, dtype=jnp.uint32), words=words)
+    goal = relabelled.goal[0, :, 0]
+    # a table of one reads no task ids, so an array of the caller's may hold any: the rows walked in instance 0
+    made_in = state.task_ids if env.num_instances > 1 else jnp.zeros_like(state.task_ids)
+    return Starts(start, made_in, goal, jnp.zeros_like(goal), made, relabelled.valid[0, :, 0])

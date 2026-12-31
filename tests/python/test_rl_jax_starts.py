@@ -10,12 +10,13 @@ compared bit for bit. One test compares both with the torch walks and environmen
 """
 
 import logging
+import weakref
 
 import numpy as np
 import pytest
 
 from mymyr import rl
-from conftest import assert_same, no_host_waits
+from conftest import assert_same, no_garbage_collection, no_host_waits
 from test_rl_starts import CASES, RESULTS, Bank, banks, cases, make_starts, pool_weights  # noqa: F401
 from test_rl_table import sets  # noqa: F401
 from test_rl_walks import arguments, chain
@@ -130,6 +131,35 @@ def test_the_jax_walks_equal_the_numpy_walks(cases, name, dev):  # noqa: F811
     outside = (jnp.full((N,), n, jnp.int32) for n in (-5, L + 90))
     assert_walks(walks(SEED, N, *outside), reference(0, L))
     walks.check_errors()
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_narrow_numbers_of_moves_walk_as_themselves(cases, dev):  # noqa: F811
+    table = cases("blocks").table
+    walks = rj.RandomWalks(table, 300, 300, device=gpu(dev))  # bounds that the narrow types do not hold
+    reference = rl.RandomWalks(table, N, 300, 300, seed=SEED)
+    for k, (dtype, moves) in enumerate([(np.uint8, 200), (np.int8, 100)]):
+        given = jnp.full(N, moves, dtype)
+        assert_walks(walks(SEED, N, given, given, call=k), reference(moves, moves), k)
+    walks.check_errors()
+
+
+@pytest.mark.parametrize("dev", ["cpu", "cuda"])
+def test_jax_walks_of_a_table_of_one_name_its_instance(cases, dev):  # noqa: F811
+    table = rl.as_table(cases("blocks").tasks[0])
+    walks = rj.RandomWalks(table, P, L, device=gpu(dev))
+    ids = jnp.array([0, 9] * (N // 2), jnp.int32)  # ids that are not read
+    assert_walks(walks(SEED, ids, P, L), rl.RandomWalks(table, N, P, L, seed=SEED)(P, L))
+    walks.check_errors()
+
+
+def test_a_dropped_jax_walker_is_freed_at_once(cases):  # noqa: F811
+    with no_garbage_collection():
+        walks = rj.RandomWalks(cases("blocks").table, P, L, device="cpu")
+        walks(SEED, N, P, L)
+        walker, env = weakref.ref(walks), weakref.ref(walks.env)
+        del walks
+        assert walker() is None and env() is None
 
 
 def test_jax_walks_refuse_what_does_not_fit(cases):  # noqa: F811
