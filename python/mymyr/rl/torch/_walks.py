@@ -6,7 +6,7 @@ from typing import Any, Optional, Union
 import torch
 from torch import Tensor
 
-from mymyr._waits import first_upload, host_wait, passive_waits, to_device
+from mymyr._waits import host_wait, passive_waits, to_device
 from mymyr.rl._ops import her_relabel
 from mymyr.rl._starts import Starts
 from mymyr.rl._walks import (
@@ -36,7 +36,9 @@ class RandomWalks:
     A call takes the arguments of :meth:`mymyr.rl.RandomWalks.__call__`. ``prefix``, ``length``, ``among`` and
     ``task_ids`` may be tensors on the walks' device; their values are then not read on the host (a number of moves
     outside its range walks as the nearest number in it; a task id outside the table is reported by
-    :meth:`check_errors`), and ``atoms`` and ``new`` are Python values. The results are new tensors on the device:
+    :meth:`check_errors`), and ``atoms`` and ``new`` are Python values. Host values of these arguments (arrays,
+    sequences, CPU tensors) are checked and copied to the device by every call, which waits for it; ints are not. A
+    table of one instance reads no task ids: every row walks in instance 0. The results are new tensors on the device:
     ``states`` [rows, row_words] int64, ``task_ids`` and ``length`` int32, ``goal_pos`` and ``goal_neg`` [rows, words]
     int64, ``valid`` bool.
 
@@ -102,8 +104,9 @@ class RandomWalks:
                 env.set_starts(captured.replay())
 
         Tensors on the device given as ``prefix``, ``length``, ``among`` or ``task_ids`` are read at every replay, other
-        values are those of the capture. ``pool`` shares a memory pool with other graphs (``torch.cuda.graph``). Making
-        it waits for all work on the device and walks nothing; it needs a device walker whose steps can be captured."""
+        values are those of the capture. The graph keeps the arrays it reads alive. ``pool`` shares a memory pool with
+        other graphs (``torch.cuda.graph``). Making it waits for all work on the device and walks nothing; it needs a
+        device walker whose steps can be captured."""
         env = self.env
         if env.device.type != "cuda":
             raise ValueError("mymyr: capture: CUDA graphs capture device walks and these run on the CPU; call the "
@@ -133,7 +136,7 @@ class RandomWalks:
                                      f"{list(value.shape)}")
                 return value
             checked = walk_moves(name, value, rows, most)
-            return checked if isinstance(checked, int) else first_upload(checked, d)
+            return checked if isinstance(checked, int) else to_device(call, name, checked, d)
 
         prefix, length = moves("prefix", prefix, self.max_prefix), moves("length", length, self.max_length)
         atoms = walk_atoms(atoms)
@@ -142,7 +145,7 @@ class RandomWalks:
                 raise ValueError(f"mymyr: {call}: among must be torch.int64 state words of shape [{words}] or "
                                  f"[{rows}, {words}], not {among.dtype} {list(among.shape)}")
         elif among is not None:
-            among = first_upload(walk_among(among, rows, words).astype("int64"), d)
+            among = to_device(call, "among", walk_among(among, rows, words).astype("int64"), d)
         ids = self._default_ids
         if own(task_ids):
             if task_ids.dtype != torch.int32 or tuple(task_ids.shape) != (rows,):
@@ -181,7 +184,9 @@ class RandomWalks:
                           seed=self.seed, goal_atoms=goal_atoms, env_ids=self._row_ids, words=words)
         self._row_ids += rows  # after the draws, in stream order
         goal = her.goal[0, :, 0]
-        return Starts(start, env.task_ids.clone(), goal, torch.zeros_like(goal), made, her.valid[0, :, 0])
+        # a table of one reads no task ids, so a tensor of the caller's may hold any: the rows walked in instance 0
+        made_in = env.task_ids.clone() if env.multi else torch.zeros_like(env.task_ids)
+        return Starts(start, made_in, goal, torch.zeros_like(goal), made, her.valid[0, :, 0])
 
     def __repr__(self) -> str:
         return (f"RandomWalks(rows={self.rows}, max_prefix={self.max_prefix}, max_length={self.max_length}, "
@@ -195,6 +200,8 @@ class CapturedWalks:
 
     def __init__(self, walks: RandomWalks, args: tuple, new: bool, pool: Any) -> None:
         self.walks = walks
+        # the graph reads these at every replay, the uploads of host arguments and the caller's tensors alike
+        self._args = args
         device = walks.env.device
         host_wait("RandomWalks.capture", "a CUDA graph capture begins with an idle device")
         self.graph = torch.cuda.CUDAGraph()

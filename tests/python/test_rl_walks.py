@@ -382,6 +382,75 @@ def test_captured_walks_read_their_tensors_at_every_replay(cases, name):  # noqa
     walks.check_errors()
 
 
+def test_captured_walks_keep_the_arrays_they_read(cases):  # noqa: F811
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import RandomWalks
+
+    device = gpu_device()
+    table, rows = cases("suite").table, 512
+    walks = RandomWalks(table, rows, P, L, seed=SEED, device=device)
+    reference = rl.RandomWalks(table, rows, P, L, seed=SEED)
+    assert walks.env.capturable and walks.env.multi
+    rng = np.random.default_rng(5)
+    ids = rng.integers(0, len(table), rows).astype(np.int32)
+    host_given = dict(prefix=rng.integers(1, P + 1, rows).astype(np.int32),
+                      length=rng.integers(1, L + 1, rows).astype(np.int32), task_ids=ids,
+                      among=rl.predicate_atoms(table, [fluent_predicate(table)], ids))
+    uploaded = walks.capture(atoms=2, **host_given)
+    # (tensors of the device that nobody but the graph holds)
+    dropped = walks.capture(torch.full((rows,), P, dtype=torch.int32, device=device),
+                            torch.full((rows,), L - 1, dtype=torch.int32, device=device))
+    # what takes the memory of an array that was given away (many tensors: the allocator has other free blocks)
+    other = [torch.full((n,), -1, dtype=torch.int32, device=device)
+             for n in (rows, 2 * rows, 2 * rows * table.words) for _ in range(1024)]
+    for k in range(2):
+        assert_walks(dropped.replay(), reference(P, L - 1), k)
+        assert_walks(uploaded.replay(), reference(atoms=2, **host_given), k)
+    assert all(bool((x == -1).all()) for x in other)
+    walks.check_errors()
+
+
+@pytest.mark.parametrize("name", ["prefix", "length", "among", "task_ids"])
+def test_a_host_argument_of_device_walks_waits_for_the_device(cases, name):  # noqa: F811
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import RandomWalks
+
+    device = gpu_device()
+    from mymyr import cuda
+
+    table = cases("suite").table
+    walks = RandomWalks(table, N, P, L, seed=SEED, device=device)
+    reference = rl.RandomWalks(table, N, P, L, seed=SEED)
+    assert_walks(walks(P, L), reference(P, L))  # the first call uploads the tables of its stream
+    ids = (np.arange(N) % len(table)).astype(np.int32)[::-1].copy()
+    value = {"prefix": np.full(N, P - 1, np.int32), "length": np.full(N, L - 1, np.int32), "task_ids": ids,
+             "among": rl.predicate_atoms(table, [fluent_predicate(table)], ids)}[name]
+    tensor = torch.from_numpy(value.view(np.int64) if name == "among" else value)
+    refusal = rf"mymyr: RandomWalks waits for the device \({name} in host memory\)"
+    for given in (value, tensor):
+        with cuda.sync_debug_mode("error"), pytest.raises(RuntimeError, match=refusal):
+            walks(**dict(dict(prefix=P, length=L), **{name: given}))
+    on_device = tensor.to(device)
+    with no_host_waits(walks.env.capturable):  # ints and tensors of the device are not copied
+        got = walks(**dict(dict(prefix=P, length=L), **{name: on_device}))
+    assert_walks(got, reference(**dict(dict(prefix=P, length=L), **{name: value})))  # (the refused calls drew nothing)
+
+
+def test_device_walks_of_a_table_of_one_name_its_instance(cases):  # noqa: F811
+    torch = pytest.importorskip("torch")
+    from mymyr.rl.torch import RandomWalks
+
+    device = gpu_device()
+    table = rl.as_table(cases("blocks").tasks[0])
+    walks = RandomWalks(table, N, P, L, seed=SEED, device=device)
+    reference = rl.RandomWalks(table, N, P, L, seed=SEED)
+    ids = torch.tensor([0, 9] * (N // 2), dtype=torch.int32, device=device)  # ids that are not read
+    assert_walks(walks(P, L, task_ids=ids), reference(P, L))
+    if walks.env.capturable:
+        assert_walks(walks.capture(P, L, task_ids=ids).replay(), reference(P, L))
+    walks.check_errors()
+
+
 def test_walks_and_set_starts_in_one_graph(cases):  # noqa: F811
     torch = pytest.importorskip("torch")
     from mymyr.rl.torch import BatchedEnv, RandomWalks

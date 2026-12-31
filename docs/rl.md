@@ -1541,9 +1541,8 @@ assert int(np.asarray(stats.totals().episodes).sum()) > 0
 
 Episodes begin in the initial states of the table's instances. With `starts=B` and `goals=True`, `CpuEnvPool`,
 `mymyr.rl.torch.BatchedEnv` and `mymyr.rl.jax.Env` begin them from a bank of `B` starts that you write while the
-environments run: states of a
-data set, of a search or a [random walk](#random-walks), goals relabelled from transitions, or whatever a curriculum
-chooses. An entry is a `mymyr.rl.Starts` row:
+environments run: states of a data set, of a search or a [random walk](#random-walks), goals relabelled from
+transitions, or whatever a curriculum chooses. An entry is a `mymyr.rl.Starts` row:
 
 | Field | Value |
 | --- | --- |
@@ -1693,7 +1692,8 @@ differ between instances, so over several instances give it the rows' `task_ids`
 On a CUDA device a call of the torch walks runs in stream order and, where the environments' steps can be captured,
 waits for nothing: it may be captured together with `set_starts`, or alone with `capture()`. `prefix`, `length`,
 `among` and `task_ids` that are tensors on the device are read at every replay, so a schedule changes them between
-replays:
+replays. Arrays in host memory are copied to the device, once by `capture()` and by every eager call, which waits for
+the device (`mymyr.cuda.sync_debug_mode` reports it):
 
 ```python needs-torch skip-if-no-cuda
 import torch
