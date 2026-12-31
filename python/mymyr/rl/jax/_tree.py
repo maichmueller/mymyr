@@ -13,7 +13,7 @@ from mymyr._waits import to_numpy, wait_scope
 from mymyr.rl import _search as base_search
 from mymyr.rl import _tree as base
 from mymyr.rl._search import _MOST, BatchPaths, SearchBatch, _whole
-from mymyr.rl._tree import _error
+from mymyr.rl._tree import _error, _flag
 
 from . import _ffi, _search
 from ._env import key_seed
@@ -58,6 +58,15 @@ class _Engine(_search.BatchSearch, base._Engine):
         # split here: without x64, jnp.asarray keeps only the low half of each counter
         return self._placed(np.ascontiguousarray(value.astype(np.uint64)).view(np.uint32).reshape(B, 2))
 
+    def _noise_flag(self, noise: Any) -> Any:
+        """``noise`` as uint32 0 or 1 (traced when it is)."""
+        if not isinstance(noise, jax.Array):
+            return self._placed(np.asarray(_flag(noise), np.uint32))
+        if noise.shape != () or not any(jnp.issubdtype(noise.dtype, kind) for kind in (jnp.bool_, jnp.integer,
+                                                                                       jnp.floating)):
+            raise _error(f"noise must be one bool, not {noise.dtype} {list(noise.shape)}")
+        return self._placed((noise != 0).astype(jnp.uint32))
+
     def init(self, task_ids: Any = None, states: Any = None, goals: Any = None, *, seed: Any = 0, env_ids: Any = None,
              draws: Any = None, noise: Any = True) -> SearchState:
         try:
@@ -70,8 +79,8 @@ class _Engine(_search.BatchSearch, base._Engine):
         env_ids = (self._placed(np.stack((np.arange(B, dtype=np.uint32), np.zeros(B, np.uint32)), axis=1))
                    if env_ids is None else self._counters(env_ids, "env_ids", False))
         draws = self._placed(np.zeros((B, 2), np.uint32)) if draws is None else self._counters(draws, "draws", True)
-        words, noise = self._placed(words), self._placed(jnp.asarray(noise).astype(jnp.uint32))
-        words, env_ids, draws, noise = _unbatched(lambda *given: given)(words, env_ids, draws, noise)
+        words, noise = self._placed(words), self._noise_flag(noise)
+        words, env_ids, draws, noise = _unbatched(lambda *given: given, self._error)(words, env_ids, draws, noise)
         state = super().init(task_ids, states, goals)
         env_ids, draws = env_ids[state.order], draws[state.order]  # in the order of the arrays
         places = self._places_of["search"]
@@ -159,7 +168,7 @@ class _Engine(_search.BatchSearch, base._Engine):
                         visits, q, truncated, goal, control[:, base._SIMULATIONS].astype(jnp.int32),
                         status.astype(jnp.uint8), control[:, base._REASON])
 
-            run = self._compiled[key] = jax.jit(_unbatched(core))
+            run = self._compiled[key] = jax.jit(_unbatched(core, self._error))
         return run
 
     def tree_result(self, state: SearchState) -> "_JaxResult":

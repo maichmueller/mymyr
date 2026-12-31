@@ -35,6 +35,18 @@ def _error(message: str) -> ValueError:
     return ValueError(f"mymyr: TreeSearch: {message}")
 
 
+def _flag(noise: Any) -> bool:
+    """``noise`` as a bool: one bool or number, also as an array or tensor without dimensions."""
+    if isinstance(noise, (numbers.Real, np.bool_)):
+        return bool(noise)
+    if getattr(noise, "shape", None) == ():
+        dtype = noise.dtype  # (of NumPy or torch: the latter has no kind)
+        if getattr(dtype, "kind", "f") in "biuf" and not getattr(dtype, "is_complex", False):
+            return bool(noise != 0)
+    got = f"{noise.dtype} {list(noise.shape)}" if hasattr(noise, "shape") else type(noise).__name__
+    raise _error(f"noise must be one bool, not {got}")
+
+
 def _number(value: Any, name: str, least: int, most: int = _MOST) -> int:
     return _whole(value, name, least, most, of="TreeSearch")
 
@@ -355,10 +367,11 @@ class TreeSearch:
             seed = int(seed.__index__())
         except AttributeError:
             raise TypeError(f"mymyr: TreeSearch: seed must be an int, not {type(seed).__name__}") from None
+        noise = _flag(noise)
         with engine._exclusive():
             given = engine._draw_inputs(env_ids, draws)
             engine._reset(task_ids, states, goals)
-            engine._set_draws(seed & 0xFFFFFFFFFFFFFFFF, given, bool(noise))
+            engine._set_draws(seed & 0xFFFFFFFFFFFFFFFF, given, noise)
 
     def step(self, fn: Callable[[SearchBatch], Any]) -> None:
         """One step of every running search: at most one simulation each, and ``fn(batch)`` once per domain of a suite

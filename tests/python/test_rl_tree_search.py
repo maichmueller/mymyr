@@ -893,6 +893,11 @@ def test_a_function_and_arguments_that_are_refused():
         search.reset(env_ids=np.zeros(3, np.int64))
     with pytest.raises(TypeError, match="seed must be an int"):
         search.reset(seed=1.5)
+    for noise in (None, "no", np.ones(2, np.bool_), [True]):
+        with pytest.raises(ValueError, match="mymyr: TreeSearch: noise must be one bool"):
+            search.reset(noise=noise)
+    with pytest.raises(ValueError, match=r"mymyr: TreeSearch: states must be \[2, words\]"):
+        search.reset(states=np.zeros(2, np.uint64))
     for options, match in [
         ({"revisits": "drop"}, "revisits"),
         ({"gamma": 1.5}, "gamma"),

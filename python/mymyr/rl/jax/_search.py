@@ -39,14 +39,15 @@ def _traced(*values: Any) -> bool:
     return any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(values))
 
 
-def _unbatched(function: Callable[..., Any]) -> Callable[..., Any]:
-    """``function``, a call of searches over arrays, which ``jax.vmap`` cannot map."""
+def _unbatched(function: Callable[..., Any], error: Callable[[str], ValueError]) -> Callable[..., Any]:
+    """``function``, a call of searches over arrays, which ``jax.vmap`` cannot map; ``error`` makes the searches'
+    ValueError."""
     mapped = jax.custom_batching.custom_vmap(function)
 
     @mapped.def_vmap
     def _(size: int, in_batched: Any, *args: Any) -> Any:
-        raise _error("the searches are already a batch (searches=B): jax.vmap does not map them; make the search with "
-                     "more searches")
+        raise error("the searches are already a batch (searches=B): jax.vmap does not map them; make the search with "
+                    "more searches")
 
     return mapped
 
@@ -186,12 +187,12 @@ class BatchSearch(base.BatchSearch):
         place = _device_of(device)
         index = _cuda_index(place)
         if index is None and place.platform != "cpu":
-            raise _error(f"device must be a CPU or a CUDA device, not {place}")
+            raise self._error(f"device must be a CPU or a CUDA device, not {place}")
         if index is not None:
             if not _ffi.on_cuda() or not hasattr(_rl_search, "DeviceBatchSearch"):
-                raise _error("this build of mymyr has no CUDA backend for JAX; use device=\"cpu\"")
+                raise self._error("this build of mymyr has no CUDA backend for JAX; use device=\"cpu\"")
             if pool is not None:
-                raise _error("pool runs the searches on the CPU; leave it out on a device")
+                raise self._error("pool runs the searches on the CPU; leave it out on a device")
         self.device = place
         self._index = index
         self._id = next(_ids)
@@ -273,7 +274,8 @@ class BatchSearch(base.BatchSearch):
         x = np.asarray(x)
         if x.ndim == 2 and x.dtype in (np.uint32, np.int32):
             if x.shape[1] % 2:
-                raise _error(f"'{name}' must be uint32 [B, 2 W], the halves of rows of u64 words, not {list(x.shape)}")
+                raise self._error(f"'{name}' must be uint32 [B, 2 W], the halves of rows of u64 words, not "
+                                  f"{list(x.shape)}")
             x = np.ascontiguousarray(x).view(np.uint64)
         return x
 
@@ -287,14 +289,14 @@ class BatchSearch(base.BatchSearch):
         if x.ndim == 2 and x.dtype in (jnp.uint64, jnp.int64):
             return jax.lax.bitcast_convert_type(x, jnp.uint32).reshape(x.shape[0], 2 * x.shape[1])
         if x.ndim != 2 or x.dtype not in (jnp.uint32, jnp.int32) or x.shape[1] % 2:
-            raise _error(f"'{name}' must be uint32 [B, 2 W], the halves of rows of u64 words, not {x.dtype} "
-                         f"{list(x.shape)}")
+            raise self._error(f"'{name}' must be uint32 [B, 2 W], the halves of rows of u64 words, not {x.dtype} "
+                              f"{list(x.shape)}")
         return jnp.asarray(x).astype(jnp.uint32)
 
     # ------------------------------------------------------------------------------------------ init
 
     def reset(self, *args: Any, **kwargs: Any) -> None:
-        raise _error("a JAX search holds no searches: use state = search.init(task_ids, ...)")
+        raise self._error("a JAX search holds no searches: use state = search.init(task_ids, ...)")
 
     @renews_empty_arrays
     def init(self, task_ids: Any = None, states: Any = None, goals: Any = None) -> SearchState:
@@ -307,25 +309,25 @@ class BatchSearch(base.BatchSearch):
         call, why = f"{self._name}.init", "the start states"
         if task_ids is None:
             if len(table) != 1:
-                raise _error(f"a table of {len(table)} instances needs task_ids, one per search")
+                raise self._error(f"a table of {len(table)} instances needs task_ids, one per search")
             task_ids = np.zeros(B, np.int32)
         if not isinstance(task_ids, jax.Array):
             task_ids = np.asarray(task_ids)
         if task_ids.shape != (B,) or task_ids.dtype.kind not in "iu":
-            raise _error(f"task_ids must be integers [{B}], one per search, not {task_ids.dtype} "
-                         f"{list(task_ids.shape)}")
+            raise self._error(f"task_ids must be integers [{B}], one per search, not {task_ids.dtype} "
+                              f"{list(task_ids.shape)}")
         if goals is not None:
             if not isinstance(goals, (list, tuple)) or len(goals) != 2:
-                raise _error("goals must be a pair (goal_pos, goal_neg) of masks over the fluent atoms")
+                raise self._error("goals must be a pair (goal_pos, goal_neg) of masks over the fluent atoms")
             goals = tuple(goals)
         listed = isinstance(states, (list, tuple))
         if states is not None and len(states) != B:
-            raise _error(f"states must have one row per search, {B}, not {len(states)}")
+            raise self._error(f"states must have one row per search, {B}, not {len(states)}")
         if goals is not None and any(np.ndim(g) != 2 or len(g) != B for g in goals):
-            raise _error(f"each goal mask must be [{B}, words]")
+            raise self._error(f"each goal mask must be [{B}, words]")
         if suite and _traced(task_ids):
-            raise _error("the searches of a suite are split by domain, so task_ids must be concrete under jax.jit and "
-                         "other transformations; search over suite.tables[d] for one domain")
+            raise self._error("the searches of a suite are split by domain, so task_ids must be concrete under "
+                              "jax.jit and other transformations; search over suite.tables[d] for one domain")
 
         given = (task_ids, None if listed else states, goals)
         ids = None
@@ -333,13 +335,15 @@ class BatchSearch(base.BatchSearch):
             ids = np.asarray(to_numpy(call, why, task_ids) if isinstance(task_ids, jax.Array) else task_ids)
             bad = np.flatnonzero((ids < 0) | (ids >= len(table)))
             if len(bad):
-                raise _error(f"task id {int(ids[bad[0]])} of search {int(bad[0])} is outside the table's "
-                             f"{len(table)} instances")
+                raise self._error(f"task id {int(ids[bad[0]])} of search {int(bad[0])} is outside the table's "
+                                  f"{len(table)} instances")
             ids = ids.astype(np.int32)
         if ids is not None and not _traced(given):
             # concrete inputs are checked here, where a bad one is a ValueError
             if states is not None and not listed:
                 states = self._host(call, why, states, "states")
+                if states.dtype != object and states.ndim != 2:
+                    raise self._error(f"states must be [{B}, words], not {list(states.shape)}")
             if goals is not None:
                 goals = tuple(self._host(call, why, g, name) for g, name in zip(goals, ("goal_pos", "goal_neg")))
             rows = np.zeros((B, table.words + table.numeric_words), np.uint64)
@@ -348,7 +352,7 @@ class BatchSearch(base.BatchSearch):
             goals = None if goals is None else tuple(_halves(g) for g in goals)
         else:
             if listed:
-                raise _error("states as a list of States need concrete task_ids and goals; pass rows")
+                raise self._error("states as a list of States need concrete task_ids and goals; pass rows")
             if states is not None:
                 states = self._words(states, "states")
             if goals is not None:
@@ -432,7 +436,7 @@ class BatchSearch(base.BatchSearch):
             def call(*operands: Any) -> Any:
                 return tuple(_ffi.search_init(shapes, attributes, *operands))
 
-            run = self._compiled[key] = jax.jit(_unbatched(call))
+            run = self._compiled[key] = jax.jit(_unbatched(call, self._error))
         return run
 
     def _advance_call(self, domain: int, goals: bool) -> Callable[..., Any]:
@@ -444,7 +448,7 @@ class BatchSearch(base.BatchSearch):
             def call(*arrays: Any) -> Any:
                 return tuple(_ffi.search_advance(attributes, arrays, waits, whole_step))
 
-            run = self._compiled[key] = jax.jit(_unbatched(call))
+            run = self._compiled[key] = jax.jit(_unbatched(call, self._error))
         return run
 
     def _supply_call(self, domain: int, goals: bool, static: tuple) -> Callable[..., Any]:
@@ -456,7 +460,7 @@ class BatchSearch(base.BatchSearch):
             def call(*operands: Any) -> Any:
                 return tuple(target(attributes, operands, static))
 
-            unbatched = _unbatched(call)
+            unbatched = _unbatched(call, self._error)
 
             def split(trees: tuple, rest: tuple, *given_values: Any) -> tuple:
                 order = self._engine_order
@@ -537,14 +541,14 @@ class BatchSearch(base.BatchSearch):
             values = np.asarray(values)
         if values.shape not in ((size,), (size, 1)) or not (jnp.issubdtype(values.dtype, jnp.integer)
                                                             or jnp.issubdtype(values.dtype, jnp.floating)):
-            raise _error(f"the function must return numbers [{size}], one per {what}, not {values.dtype} "
-                         f"{list(values.shape)}")
+            raise self._error(f"the function must return numbers [{size}], one per {what}, not {values.dtype} "
+                              f"{list(values.shape)}")
         if not isinstance(values, jax.Array):
             # cast on the host, as mymyr.rl.BatchSearch does: without x64, jnp.asarray cuts 64-bit numbers
             values = values.astype(np.float32)
         elif not isinstance(values, jax.core.Tracer) and values.committed and values.devices() != {self.device}:
             found = ", ".join(sorted(str(d) for d in values.devices()))
-            raise _error(f"the function must return values on {self.device}, the search's device, not on {found}")
+            raise self._error(f"the function must return values on {self.device}, the search's device, not on {found}")
         return (jax.lax.stop_gradient(self._placed(values).reshape(size).astype(jnp.float32)),), ()
 
     def _domain_rows(self, part: Any, rows: Any) -> Any:
@@ -704,7 +708,7 @@ class BatchSearch(base.BatchSearch):
             def call(*operands: Any) -> Any:
                 return tuple(_ffi.search_paths(attributes, shapes, operands))
 
-            run = self._compiled[key] = jax.jit(_unbatched(call))
+            run = self._compiled[key] = jax.jit(_unbatched(call, self._error))
         return run
 
     def _part_paths(self, state: SearchState, nodes: Any, steps: int) -> list:

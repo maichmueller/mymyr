@@ -251,10 +251,10 @@ def test_steps_results_and_paths_do_not_wait(name):
         assert_results(want, result)
 
 
-def test_numeric_tables_as_the_numpy_search():
+@pytest.mark.parametrize("device", DEVICES)
+def test_numeric_tables_as_the_numpy_search(device):
     table = numeric_levels_task.table((2, 4, 3), "i32")
-    for device in DEVICES:
-        lockstep(table, device, dict(searches=4, simulations=10), start={"task_ids": [1, 0, 2, 1]}, jitted=True)
+    lockstep(table, device, dict(searches=4, simulations=10), start={"task_ids": [1, 0, 2, 1]}, jitted=True)
 
 
 def test_tables_whose_expansion_needs_the_host():
@@ -265,16 +265,23 @@ def test_tables_whose_expansion_needs_the_host():
 
 
 @pytest.mark.parametrize("jitted", [False, True])
-def test_a_value_past_int32_fails_the_search(jitted):
-    device = device_of("cuda")
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_value_past_int32_fails_the_search(device, jitted):
+    device = device_of(device)
     search = rj.TreeSearch(rl.as_table(past_int32()), searches=3, simulations=4, device=device)
     run = functools.partial(search.run, fn=hashed)
-    state = (jax.jit(run) if jitted else run)(search.init())
-    result = search.result(state)
+    run = jax.jit(run) if jitted else run
+    other = rj.TreeSearch(two_counters(), searches=4, simulations=12, device=device)
+    if device.platform == "cpu":  # the call raises, and there is no result
+        for failing, start in ((run, search.init()),
+                               (functools.partial(other.run, fn=hashed), other.init([0, 0, 0, 1], seed=1))):
+            with pytest.raises(jax.errors.JaxRuntimeError, match="a numeric value is not an int32"):
+                jax.block_until_ready(failing(start))
+        return
+    result = search.result(run(search.init()))
     assert np.all(np.asarray(result.status) == result.FAILED)
     with pytest.raises(OverflowError, match="not an int32"):
         result.check()
-    other = rj.TreeSearch(two_counters(), searches=4, simulations=12, device=device)
     result = other.result(other.run(other.init([0, 0, 0, 1], seed=1), hashed))
     assert np.all(np.asarray(result.status) == result.FAILED)
 
@@ -373,7 +380,7 @@ def test_an_observation_that_does_not_fit_halts_until_the_capacities_grow(device
 @pytest.mark.parametrize("device", DEVICES)
 def test_vmap_is_refused(device):
     search = rj.TreeSearch(task_table("blocks", "probBLOCKS-8-0"), searches=2, simulations=4, device=device_of(device))
-    refused = pytest.raises(ValueError, match="mymyr: .*already a batch")
+    refused = pytest.raises(ValueError, match="mymyr: TreeSearch: .*already a batch")
     with refused:
         jax.vmap(lambda seed: search.init(seed=seed))(jnp.arange(3))
     state = search.init()
@@ -382,6 +389,57 @@ def test_vmap_is_refused(device):
         jax.vmap(lambda s: search.step(s, hashed))(stacked)
     with refused:
         jax.vmap(search.result)(stacked)
+
+
+@pytest.mark.parametrize("message, table, start", [
+    ("a table of 2 instances needs task_ids", "suite", {}),
+    ("task_ids must be integers", "one", {"task_ids": [0.5, 0]}),
+    ("task id 7 of search 1 is outside", "one", {"task_ids": [0, 7]}),
+    ("goals must be a pair", "one", {"goals": 3}),
+    ("each goal mask must be", "one", {"goals": (np.zeros(2, np.uint64), np.zeros(2, np.uint64))}),
+    ("states must have one row per search", "one", {"states": np.zeros((3, 1), np.uint64)}),
+    (r"states must be \[2, words\]", "one", {"states": np.zeros(2, np.uint64)}),
+    ("noise must be one bool", "one", {"noise": None}),
+    ("noise must be one bool", "one", {"noise": "no"}),
+    ("noise must be one bool", "one", {"noise": np.array([True, False])}),
+    ("noise must be one bool", "suite", {"task_ids": [0, 1], "noise": np.ones(3, np.bool_)}),
+])
+def test_a_refused_start_is_refused_as_by_the_numpy_search(message, table, start):
+    table = two_domains() if table == "suite" else task_table("blocks", "probBLOCKS-8-0")
+    options = dict(searches=2, simulations=2)
+    with pytest.raises(ValueError, match=f"mymyr: TreeSearch: {message}"):
+        rl.TreeSearch(table, **options).reset(**start)
+    with pytest.raises(ValueError, match=f"mymyr: TreeSearch: {message}"):
+        rj.TreeSearch(table, device="cpu", **options).init(**start)
+
+
+def test_traced_starts_and_capacities_that_are_refused():
+    suite = two_domains()
+    search = rj.TreeSearch(suite, searches=2, simulations=2, device="cpu")
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: .*task_ids must be concrete"):
+        jax.jit(search.init)(jnp.array([0, 1]))
+    one = rj.TreeSearch(task_table("blocks", "probBLOCKS-8-0"), searches=2, simulations=2, device="cpu")
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: 'states' must be uint32"):
+        jax.jit(lambda states: one.init(states=states))(jnp.zeros((2, 3), jnp.uint32))
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: noise must be one bool"):
+        jax.jit(lambda noise: one.init(noise=noise))(jnp.ones(2, jnp.bool_))
+    with pytest.raises(ValueError, match="mymyr: TreeSearch: obs_capacities needs an observation"):
+        rj.TreeSearch(suite, searches=2, obs_capacities={}, device="cpu")
+
+
+@pytest.mark.parametrize("noise", [0.5, 0, np.False_, np.float32(2)])
+@pytest.mark.parametrize("device", DEVICES)
+def test_noise_counts_by_its_truth_as_in_the_numpy_search(device, noise):
+    table = task_table("blocks", "probBLOCKS-8-0")
+    _, search, _ = lockstep(table, device, dict(searches=3, simulations=6), start={"seed": 5, "noise": noise})
+    want = rl.TreeSearch(table, searches=3, simulations=6).run(numpy_of(hashed), seed=5, noise=bool(noise))
+
+    @jax.jit
+    def whole(noise):
+        return search.result(search.run(search.init(seed=5, noise=noise), hashed))
+
+    with jax.default_device(search.device):  # (the compiled function has no input on the search's device)
+        assert_results(want, whole(jnp.asarray(noise)))
 
 
 def test_arguments_and_values_are_checked():

@@ -535,6 +535,9 @@ def test_the_arguments_and_outputs_are_checked(device):
         search.reset(draws=torch.zeros(2, device=device))
     with pytest.raises(TypeError, match="mymyr: TreeSearch: seed must be an int"):
         search.reset(seed=0.5)
+    for noise in (None, torch.ones(2, dtype=torch.bool, device=device)):
+        with pytest.raises(ValueError, match="mymyr: TreeSearch: noise must be one bool"):
+            search.reset(noise=noise)
     if device.type == "cuda":
         with pytest.raises(ValueError, match="mymyr: TreeSearch: pool runs the searches on the CPU"):
             rt.TreeSearch(table, searches=2, device=device, pool=rl.ThreadPool(2))

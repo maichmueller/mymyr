@@ -426,13 +426,13 @@ class BatchSearch:
     def _default_capacities(self, given: Any) -> None:
         parts = self._domains
         if given is not None and self._domains[0].encoder is None:
-            raise _error("obs_capacities needs an observation")
+            raise self._error("obs_capacities needs an observation")
         if given is None:
             given = [None] * len(parts)
         elif isinstance(given, Mapping):
             given = [given]
         if len(given) != len(parts):
-            raise _error(f"obs_capacities needs one dict per domain, {len(parts)}, not {len(given)}")
+            raise self._error(f"obs_capacities needs one dict per domain, {len(parts)}, not {len(given)}")
         for part, own in zip(parts, given, strict=True):
             if part.encoder is None:
                 continue
@@ -441,8 +441,8 @@ class BatchSearch:
                 own = part.encoder.capacity_bounds(part.table, self._rows, **options)
             own = dict(own)
             if own.setdefault("graphs", self._rows) < self._rows:
-                raise _error(f"obs_capacities['graphs'] must be at least the {self._rows} rows of a batch, not "
-                             f"{own['graphs']}")
+                raise self._error(f"obs_capacities['graphs'] must be at least the {self._rows} rows of a batch, not "
+                                  f"{own['graphs']}")
             part.capacities = own
 
     @property
@@ -507,6 +507,8 @@ class BatchSearch:
                 states = np.asarray(states)
             if len(states) != B:
                 raise self._error(f"states must have one row per search, {B}, not {len(states)}")
+            if isinstance(states, np.ndarray) and states.dtype != object and states.ndim != 2:
+                raise self._error(f"states must be [{B}, words], not {list(states.shape)}")
         if goals is not None:
             if not isinstance(goals, (list, tuple)) or len(goals) != 2:
                 raise self._error("goals must be a pair (goal_pos, goal_neg) of masks over the fluent atoms")
