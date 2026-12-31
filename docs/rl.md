@@ -778,7 +778,9 @@ of `td["next"]`: `stats.update({"outcome": td["next", "outcome"], "final_task_id
   NaN as 0. Integer sums do not depend on the order, so every backend and every way to update give the same table.
   (JAX has it as pairs of uint32, low word first, because it has no int64 by default; `totals()` then gives int32,
   at most 2^31 - 1, and float32.)
-- Tables of several processes add up, `torch.distributed.all_reduce(stats.table)` included. The statistics of the last
+- Tables of several processes add up, `torch.distributed.all_reduce` included: reduce a clone of `stats.table`, since a
+  table that is reduced in place and goes on being updated counts the episodes twice at the next exchange
+  ([Several GPUs](#several-gpus)). The statistics of the last
   iterations are the difference to a copy that was made before them: `stats.table - before`.
 - On a CUDA device nothing waits, and an update may be part of a captured graph or of a compiled function. An update is
   a few dozen array operations, whatever the number of rows: one eager update for all steps of a rollout costs much less
@@ -3439,6 +3441,156 @@ observed = progress.encode(reached.reshape(12, -1), task_ids.reshape(12), previo
                            goals=(goals, np.zeros_like(goals)))
 assert observed.relation("[+]at[g][sat+]").counts().reshape(3, 4)[-1].tolist() == [1, 1, 1, 1]
 ```
+
+## Several GPUs
+
+mymyr starts no processes and exchanges nothing between them. To train on several GPUs with torch, run one process per
+GPU (`torchrun`), give each process its rows of one global batch, and add up what the processes share with torch's
+collectives. This is tested with several processes on the CPU and with several environments on one GPU, not on two
+GPUs.
+
+### Rows of one batch
+
+Of `N` environments, process `r` of `R` holds the rows `a = r * N // R` up to `b = (r + 1) * N // R`. The random numbers
+are functions of the seed, a draw counter and the row's id, so a process draws what one process with all rows draws for
+these rows, if each passes where its rows are:
+
+| Draws | What process `r` passes |
+|---|---|
+| resets, sampled instances, the random policy | `first_env=a` to `BatchedEnv`, `CpuEnvPool` or the gym `VectorEnv` |
+| a policy's draws ([`segment_sample`](#sampling-actions)) | `env_ids=env.env_ids` |
+| hindsight goals (`rl.her_relabel`) | `env_ids=env.env_ids`, or `first_env=a` |
+| [random walks](#random-walks) | `first_row=a, total_rows=N` |
+| your own noise (`torch.rand`, dropout) | a different torch seed in each process |
+
+Searches and lookaheads draw nothing: give each process its roots. A [bank of starts](#a-bank-of-starts) is drawn from
+as a whole, so every process holds all of it: walk the rows `a .. b - 1` of the entries, gather the `Starts` of all
+processes, and `set_starts` them everywhere.
+
+**What does not depend on `R`.** For a fixed `N`, seed and policy outputs, the rows' states, instances, draws, walks
+and episode statistics are the same whatever the number of processes, and so is the [evaluation](#evaluating-a-policy)
+of a policy without randomness. Network weights are not: gradients are added in another order, so weights differ by
+rounding, and once a rounding changes a sampled action, the runs part ways.
+
+### A training loop with torch
+
+`torchrun --nproc-per-node=R train.py` runs this on `R` GPUs, and `python train.py` in one process:
+
+```python needs-torch
+import os
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+
+from mymyr import rl
+from mymyr.rl.torch import BatchedEnv, EpisodeStats, evaluate
+
+cuda = torch.cuda.is_available()
+if dist.is_torchelastic_launched():  # by torchrun
+    dist.init_process_group("nccl" if cuda else "gloo")
+else:
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+rank, R = dist.get_rank(), dist.get_world_size()
+if cuda:
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))  # before the first call of mymyr
+device = "cuda" if cuda else "cpu"
+
+N, K, ACTIONS = 32, 8, 64  # environments of all processes, steps per update, successors that get a score
+assert N % R == 0  # else the mean of the processes' mean losses is not the mean over N environments
+a, b = rank * N // R, (rank + 1) * N // R
+data = Path("tests/data/pddl/blocks")
+table = rl.TaskTable.from_pddl(data / "domain.pddl", [data / "probBLOCKS-8-0.pddl", data / "smedium.pddl"],
+                               threads=max(1, os.cpu_count() // R))
+env = BatchedEnv(table, b - a, first_env=a, seed=0, device=device, max_steps=20)
+
+torch.manual_seed(0)
+net = torch.nn.Linear(64 * env.words, ACTIONS).to(device)
+model = DistributedDataParallel(net)
+optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+stats = EpisodeStats(env.num_instances, device=env.device)
+
+
+def scores(network, states, count):
+    bits = (states[:, :, None] >> torch.arange(64, device=states.device)) & 1
+    missing = torch.arange(ACTIONS, device=states.device) >= count[:, None]
+    return network(bits.flatten(1).float()).masked_fill(missing, -1e9)
+
+
+def policy(env, obs):
+    logits = scores(net, obs.states, obs.count)  # the network itself: its forward exchanges nothing
+    offsets = torch.arange(env.num_envs + 1, device=env.device) * ACTIONS
+    return rl.segment_sample(logits.flatten(), offsets, seed=env.seed, env_ids=env.env_ids, draws=env.draws)
+
+
+for update in range(3):
+    out = env.rollout(K, policy)
+    env.check_errors()
+    stats.update(out)
+    total = stats.table.clone()  # the process's own table stays what it counted
+    dist.all_reduce(total)
+    episodes = total[:, :, 0].double()  # [instances, outcomes] of all processes, the goals first
+    env.set_instance_weights(1.1 - (episodes[:, 0] + 1) / (episodes.sum(1) + 2))  # the same in every process
+
+    seen = out.observed()  # the K * (b - a) states that the policy acted on
+    log_probability = scores(model, seen.states, seen.count).log_softmax(1)
+    taken = log_probability.gather(1, out.action.flatten().clamp(min=0)[:, None])[:, 0]
+    loss = -(taken * out.reward.flatten()).mean()
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+
+
+def greedy(env, obs):
+    return scores(net, obs.states, obs.count).argmax(1)
+
+
+part = evaluate(table, greedy, max_steps=20, device=device, part=(rank, R))
+parts = [None] * R
+dist.all_gather_object(parts, part)
+result = rl.Evaluation.merge(parts)
+assert result.outcome.shape == (2, 1)
+dist.destroy_process_group()
+```
+
+### What the processes exchange
+
+Every exchange is a sum or a concatenation of arrays that mymyr hands out, with the collectives of torch:
+
+| What | Exchange |
+|---|---|
+| [`EpisodeStats`](#statistics-per-instance) | `all_reduce` of a clone of `stats.table`: int64 sums, exact. A table reduced in place counts its episodes again at the next exchange |
+| instance weights, curricula | none, if every process computes them from the summed table |
+| [evaluation](#evaluating-a-policy) | `evaluate(..., part=(r, R))`, `all_gather_object` of the parts, `rl.Evaluation.merge` |
+| teacher labels, searches over many roots | concatenate the rows |
+| datasets of rows (`datasets.StateRows`) | torch's `DistributedSampler`, or a permutation from a common seed cut into `R` parts |
+| novelty and visited tables | none: each belongs to one environment |
+
+**Loading.** Every process parses and grounds its tasks, which `from_pddl(..., threads=)` does on several threads
+(default: one). State spaces can be expensive: generate them in one process, save them with `datasets.save` and load
+them in the others.
+
+### Failures and hangs
+
+mymyr adds no timeouts and no collectives, so a process that leaves the others waiting is up to your program:
+
+- An error of the device work surfaces at `env.check_errors()`, in its process only. Call it before an exchange. An
+  exception that ends the process makes `torchrun` stop the others. If you catch it instead, `all_reduce` an error flag
+  and stop in every process, or the others wait at their next collective.
+- Rollouts cannot give uneven batches: finished environments restart, so every process has `K * (b - a)` rows.
+  Choose `N` divisible by `R`. Data loaders of uneven length need `drop_last=True` or DDP's `join()`.
+- A process that finishes its part of an evaluation early waits in the gather, which is right. A policy that calls the
+  `DistributedDataParallel` wrapper can hang there, as the parts take different numbers of steps: call the network
+  itself.
+
+### NumPy and C++
+
+With NumPy, each process (of `multiprocessing` or MPI, say) makes its own
+`rl.CpuEnvPool(table, b - a, first_env=a, seed=0, threads=...)`, and the processes add their
+`rl.EpisodeStats` tables; `rl.evaluate(..., part=(r, R))` and `rl.Evaluation.merge` work as above. In one process,
+`threads=` of one pool does the same work without any of this. In C++, give each GPU a thread with its own context and
+`cuda::DeviceEnv`, whose `rl::EnvConfig::first_env` is `a`, and sum what the GPUs share in your program.
 
 ## A learning smoke example
 

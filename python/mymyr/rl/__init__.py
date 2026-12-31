@@ -139,7 +139,9 @@ steps, in NumPy here, on a device in :mod:`mymyr.rl.torch` and as a pytree in :m
 
 Evaluation: :func:`evaluate` runs a policy on every instance of a table or suite, each pair (instance, episode) exactly
 once, and returns an :class:`Evaluation` with outcomes, costs and plans; ``mymyr.rl.torch.evaluate`` and
-``mymyr.rl.jax.evaluate`` do the same in their environments, on the CPU or a CUDA device.
+``mymyr.rl.jax.evaluate`` do the same in their environments, on the CPU or a CUDA device. ``part=(r, R)`` runs one of
+``R`` parts of an evaluation and :meth:`Evaluation.merge` joins them, for processes on several GPUs (``docs/rl.md``,
+"Several GPUs").
 
 Policy helpers over the ragged action sets of a batch (one flat array of scores with CSR offsets, as expansions and
 encodings give them), for NumPy arrays, torch tensors on any device and JAX arrays: :func:`segment_max`,
