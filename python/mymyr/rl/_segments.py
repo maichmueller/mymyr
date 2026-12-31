@@ -16,9 +16,9 @@ import numpy as np
 
 from mymyr.rl._ops import _framework
 
-__all__ = ["PaddedSegments", "gae", "popcount", "segment_argmax", "segment_entropy", "segment_improve",
+__all__ = ["PaddedSegments", "UniqueEntries", "gae", "popcount", "segment_argmax", "segment_entropy", "segment_improve",
            "segment_log_softmax", "segment_logsumexp", "segment_max", "segment_pad", "segment_sample", "segment_take",
-           "segment_topk"]
+           "segment_topk", "segment_unique"]
 
 _FLOATS = ("float16", "bfloat16", "float32", "float64")
 _OFFSETS = ("int32", "int64")
@@ -35,6 +35,15 @@ class PaddedSegments(NamedTuple):
     index: Any
     mask: Any
     overflow: Any
+
+
+class UniqueEntries(NamedTuple):
+    """The entries of each segment without repeated keys: ``index`` int64 [T], the position within the segment of the
+    first entry with the key of this one (its own position if it is the first, -1 outside every segment), and ``mask``
+    bool [T], the entries that are the first with their key."""
+
+    index: Any
+    mask: Any
 
 
 # ------------------------------------------------------------------------------------------------ arguments
@@ -268,6 +277,36 @@ def segment_take(values: Any, offsets: Any, index: Any, fill: float = 0) -> Any:
     out = np.full((*index.shape, *values.shape[1:]), fill, values.dtype)
     out[inside] = values[(cut[:-1] + index)[inside]]
     return out
+
+
+def segment_unique(keys: Any, offsets: Any) -> UniqueEntries:
+    """The entries of each segment that repeat the key of an earlier one: ``(index int64 [T], mask bool [T])``
+    (:class:`UniqueEntries`). ``index`` is the position within the segment of the first entry with the same key, and
+    ``mask`` marks these first entries, one for each key of a segment. Entries outside every segment have -1 and False.
+
+    ``keys`` are integers [T], or [T, K] for keys of K words: the colours of :mod:`mymyr.encoding.wl`, successor rows,
+    labels. With the colours of the actions, ``mask`` keeps one of the actions that the refinement does not tell
+    apart, and ``segment_take(index, offsets, at)`` is the one that stands for the entry at position ``at`` of a
+    segment of ``keys`` (over the targets of an encoding a target slot, not the index that ``step`` takes)."""
+    fw = _framework(keys)
+    _same_framework("segment_unique", fw, "keys", keys, offsets=offsets)
+    _typed("segment_unique", "keys", keys, _WORDS, keys.ndim == 1 or (keys.ndim == 2 and keys.shape[1] >= 1),
+           "[T] or [T, K]")
+    _check_offsets("segment_unique", offsets)
+    if fw != "numpy":
+        return UniqueEntries(*_module(fw).segment_unique(keys, offsets))
+    cut, lengths = _cut(offsets, len(keys))
+    x = keys[cut[0] : cut[-1]].reshape(-1, 1 if keys.ndim == 1 else keys.shape[1])
+    owner = _owner(lengths)
+    order = np.lexsort((*x.T[::-1], owner))
+    new = np.ones(len(x), bool)
+    new[1:] = (owner[order[1:]] != owner[order[:-1]]) | (x[order[1:]] != x[order[:-1]]).any(1)
+    first = np.empty(len(x), np.int64)
+    first[order] = order[np.maximum.accumulate(np.where(new, np.arange(len(x)), 0))]
+    index, mask = np.full(len(keys), -1, np.int64), np.zeros(len(keys), bool)
+    index[cut[0] : cut[-1]] = first - (cut[:-1] - cut[0])[owner]
+    mask[cut[0] : cut[-1]] = first == np.arange(len(x))
+    return UniqueEntries(index, mask)
 
 
 def segment_pad(offsets: Any, width: int, *, size: Optional[int] = None) -> PaddedSegments:

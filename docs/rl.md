@@ -3189,6 +3189,7 @@ torch tensors on any device and JAX arrays, and return arrays of the same framew
 | `rl.segment_sample(logits, offsets, *, seed, env_ids, draws)` | one draw per segment from its softmax `[G]` |
 | `rl.segment_improve(logits, q, offsets, visits=None, value=None)` | the [improved policy](#improved-policies), log-probabilities `[T]` |
 | `rl.segment_take(values, offsets, index, fill=0)` | the entries at such positions `[G]`, `fill` where there is none |
+| `rl.segment_unique(keys, offsets)` | `(index, mask)`, both `[T]`: the first entry with the same key, and the entries that are the first ([Equivalent actions](#equivalent-actions)) |
 | `rl.segment_pad(offsets, width, *, size=None)` | `(index, mask, overflow)`: the segments as rows of `width` slots |
 | `rl.gae(rewards, values, terminated, truncated, final_values, *, gamma, lam)` | `(advantages, returns)`, both `[K, N]` |
 | `rl.popcount(x)` | the number of set bits of each integer |
@@ -3247,6 +3248,87 @@ equally. Torch gives first derivatives. Masked entries, empty segments and paddi
 compositions of ordinary torch operations, so they trace under `torch.compile(fullgraph=True)`, with dynamic numbers of
 entries and environments too, capture with `torch.cuda.graph` and in the policy of a captured rollout, and replay with
 new contents. In JAX they are pure functions for `jit`, `vmap` and `scan`.
+
+### Equivalent actions
+
+Picking up one of five balls that lie in the same room is one decision, not five. `segment_unique` finds such repetitions
+in an action set, given a key per action: its `mask` keeps the first action with each key, and its `index` says for
+every action which one stands for it. The colours of the [Weisfeiler-Leman hierarchy](wl.md) are such keys, for the
+encoding that the policy reads:
+
+```python
+from mymyr import encoding
+from mymyr.encoding import wl
+
+data = Path("tests/data/pddl/gripper")
+gripper = mymyr.Task.from_pddl(data / "domain.pddl", data / "p02.pddl")
+policy_encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
+
+
+def merged(batch):
+    """The action targets of a batch without those that repeat another one of their graph."""
+    colors = wl.stable(batch, tuples=False).entity
+    return rl.segment_unique(colors[batch.target_entity], batch.target_offsets)
+
+
+states = [gripper.initial_state, *gripper.successor_states(gripper.initial_state)]
+batch = policy_encoder.encode(states, actions=True)
+unique = merged(batch)
+print(int(unique.mask.sum()), "of", len(unique.mask), "actions differ")
+logits = np.zeros(len(unique.mask), np.float32)                             # the "model"
+logits[~unique.mask] = -np.inf
+print(np.exp(rl.segment_log_softmax(logits, batch.target_offsets)))
+
+taught = np.zeros(len(states), np.int64)                                    # a teacher's actions, as step takes them
+slot = encoding.target_of_action(batch, taught)
+slot = rl.segment_take(unique.index, batch.target_offsets, slot, fill=-1)   # the target that stands for each of them
+taught = encoding.action_of_target(batch, slot)                             # and as an action again
+```
+
+- **Policies.** Mask the logits before the draw, the log-probability and the entropy alike: the entropy then counts
+  decisions and not names. An action from elsewhere, the one of a teacher for example, is trained as the action that
+  stands for it. The positions here are those of the targets, which are not in the order of the successors:
+  [`target_of_action` and `action_of_target`](encoding.md#targets-actions-and-rows) translate, as above.
+- **Searches.** A `BatchSearch` with `scores="policy"` takes no action of log-probability `-inf`, so a mask prunes it.
+  Mask the logits before the softmax, so that the action that stands for others gets their share too:
+
+  ```python
+  def distinct_actions(b):
+      logits = np.zeros(len(b.obs.target_entity), np.float32)               # the "model"
+      logits[~merged(b.obs).mask] = -np.inf
+      return rl.segment_log_softmax(b.scores_of_targets(logits), b.actions.offsets)
+
+
+  found = rl.BatchSearch(gripper, "beam", searches=1, width=64, max_states=2000, scores="policy",
+                         observation=policy_encoder).run(distinct_actions)
+  assert (found.status == found.SOLVED).all()
+  ```
+
+- **Other keys.** `wl.stable(...).graph` of the encoded successors, with the offsets of the expansion, merges the actions
+  whose successors the refinement does not tell apart, at the price of a graph per successor. The successor rows
+  themselves (`rl.segment_unique(expansion.succ, expansion.offsets)`) merge those that lead to the same state. Such
+  actions can have different costs, and the first one is kept, not the cheapest.
+
+**Equal colours are no proof that two actions are equally good.** The refinement does not tell them apart, but one of the
+two may be cheaper or lead closer to the goal, and the mask can remove just that one. So a search with it is neither
+complete nor optimal in general. Check first what the encoding leaves out:
+
+- Static numeric functions and action costs are in no preset encoding. If roads have different lengths, or trucks
+  different capacities, the actions over them can still have one colour.
+- [Constants of the domain](wl.md#what-a-colour-sees) look like any other object. Mark them if an action schema or an
+  axiom names one: with `constant_labels=True` and the `'simple'` output, or with a relation of a definition.
+
+`k=2` tells more actions apart, and `wl.hierarchy(batches, labels, of="target")` says on solved tasks whether equal
+colours ever have different labels.
+
+`wl.stable` and `segment_unique` run on tensors and JAX arrays too, in captured rollouts, under `torch.compile` and in
+`jit`. There a graph that is too large for the refinement raises no error: its colours are 0, so that all its actions
+seem equal, and the [`status`](wl.md#tensors-and-devices) of the colours is not 0. Check it, or keep the actions without
+a colour: `unique.mask | ((keys == 0) & (unique.index >= 0))`, in JAX with `(keys == 0).all(-1)`.
+
+`wl.refine(batch, L)` runs `L` rounds and no more. The last row of its entity colours merges what a policy with `L`
+layers cannot tell apart, if its layers start from the roles of the entities and its head reads the entity of the action
+alone. [Other networks](wl.md#which-call-for-which-network) see more, and need another round or another colour.
 
 ### Sampling actions
 

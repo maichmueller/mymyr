@@ -166,6 +166,21 @@ def segment_take(values: Any, offsets: Any, index: Any, fill: float) -> Any:
     return jnp.where(inside.reshape(*index.shape, *(1,) * (values.ndim - 1)), taken, jnp.array(fill, values.dtype))
 
 
+def segment_unique(keys: Any, offsets: Any) -> tuple[Any, Any]:
+    size = keys.shape[0]
+    closed, owner = _segments(keys, offsets)
+    slots = jnp.arange(size)
+    columns = (keys,) if keys.ndim == 1 else tuple(keys[:, i] for i in range(keys.shape[1]))
+    *ordered, order = jax.lax.sort((owner, *columns, slots), num_keys=len(columns) + 2)
+    new = jnp.zeros(size, bool)
+    for column in ordered:
+        new = new | (column != jnp.roll(column, 1))
+    starts = jax.lax.cummax(jnp.where(new, slots, 0))  # the first run starts at 0 whatever new[0] is
+    first = jnp.zeros_like(order).at[order].set(order[starts], unique_indices=True)
+    inside = (owner > 0) & (owner < closed.shape[0] - 2)
+    return _index(jnp.where(inside, first - closed[owner], -1)), inside & (first == slots)
+
+
 def segment_pad(offsets: Any, width: int, size: Optional[int]) -> tuple[Any, Any, Any]:
     cut = offsets if size is None else jnp.clip(offsets, 0, size)
     slots = jnp.arange(width)

@@ -344,6 +344,8 @@ TRACED = {
     "numeric_values task_ids": lambda c, x: rl.numeric_values(c.table, x(c.rows), x(c.ids)),
     "object_offsets": lambda c, x: rl.object_offsets(c.table, x(c.ids)),
     "task_domains": lambda c, x: rl.task_domains(c.table, x(c.ids)),
+    "segment_unique": lambda c, x: rl.segment_unique(x(c.rows), x(torch.tensor([0, 2, N]))),
+    "segment_improve": lambda c, x: rl.segment_improve(x(zeros(N)), x(zeros(N)), x(torch.tensor([0, 2, N]))),
     "popcount": lambda c, x: rl.popcount(x(c.rows)),
     "gae": lambda c, x: rl.gae(x(zeros(3, N)), x(zeros(3, N)), x(zeros(3, N, dtype=torch.bool)),
                                x(zeros(3, N, dtype=torch.bool)), x(zeros(3, N)), gamma=0.9, lam=0.9),

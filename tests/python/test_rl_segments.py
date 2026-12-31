@@ -3,10 +3,12 @@ CUDA device, and JAX against loops over the segments; equal draws everywhere; gr
 use."""
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+import mymyr
 from mymyr import datasets, rl
 from conftest import cuda_graph, no_host_waits, text_task, walk
 from test_rl_visited import gpu_device
@@ -1076,6 +1078,119 @@ def test_gae_promotes_and_differentiates(other):
     assert half[1].dtype == torch.float32
 
 
+# ------------------------------------------------------------------------------------------------ repeated entries
+
+
+def first_of_key(keys, offsets):
+    """(index, mask) of segment_unique by a loop over all pairs of a segment."""
+    index, mask = np.full(len(keys), -1), np.zeros(len(keys), bool)
+    cut = np.clip(offsets, 0, len(keys))
+    for start, end in zip(cut, cut[1:]):
+        for i in range(start, end):
+            first = next(j for j in range(start, end) if np.array_equal(keys[j], keys[i]))
+            index[i], mask[i] = first - start, first == i
+    return index, mask
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64"])
+def test_unique_entries_equal_a_loop_over_the_segments(backend, dtype):
+    if backend.name.startswith("jax") and dtype.endswith("64"):
+        pytest.skip("JAX has no 64-bit integers without x64")
+    for seed, options in enumerate(BATCHES):
+        values, offsets = random_batch(seed, **options)
+        few = np.random.default_rng(seed).integers(0, 3, (len(values), 3))
+        # keys that differ in their highest or lowest bit alone, of one word and of three
+        words = few.astype(dtype) * np.array(1 << (np.dtype(dtype).itemsize * 8 - 2), dtype)
+        for keys in (words[:, 0], words, few.astype(dtype)):
+            got = rl.segment_unique(backend.to(keys), backend.to(offsets))
+            for a, b in zip(got, first_of_key(keys, offsets), strict=True):
+                np.testing.assert_array_equal(backend.back(a), b)
+            index = "int32" if backend.name.startswith("jax") else "int64"
+            assert [str(a.dtype).removeprefix("torch.") for a in got] == [index, "bool"]
+
+
+def test_unique_entries_at_the_edges(backend):
+    for keys, offsets in ((np.zeros(0, np.int32), [0]), (np.zeros(0, np.int32), [0, 0, 0]),
+                          (np.zeros(3, np.int32), [2]), (np.zeros((0, 2), np.int32), [0, 0]),
+                          (np.zeros(3, np.int32), [1, 1, 3]),
+                          (np.array([5, 5, 5], np.int32), [0, 2, 7]), (np.arange(3, dtype=np.int32), [4, 5])):
+        offsets = np.array(offsets, np.int32)
+        got = rl.segment_unique(backend.to(keys), backend.to(offsets))
+        for a, b in zip(got, first_of_key(keys, offsets), strict=True):
+            np.testing.assert_array_equal(backend.back(a), b)
+    offsets = backend.to(np.array([0, 2], np.int32))
+    for keys in (np.zeros(2, np.float32), np.zeros(2, bool), np.zeros((2, 0), np.int32), np.zeros((2, 1, 1), np.int32)):
+        with pytest.raises(ValueError, match=r"segment_unique: 'keys' must be .* \[T\] or \[T, K\]"):
+            rl.segment_unique(backend.to(keys), offsets)
+
+
+@pytest.mark.parametrize("name", ["gripper/p02", "gripper/test_problem", "delivery/test_problem",
+                                  "visitall/test_problem"])
+def test_actions_of_equal_colour_are_equally_good(name):
+    from mymyr import encoding
+    from mymyr.encoding import wl
+    folder, problem = name.split("/")
+    data = Path(__file__).parents[1] / "data/pddl" / folder
+    task = mymyr.Task.from_pddl(data / "domain.pddl", data / f"{problem}.pddl")
+    table = rl.as_table(task)
+    states = [np.array(rl.CpuEnvPool(task, num_envs=1, seed=0).reset().states)]
+    seen = {states[0].tobytes()}
+    while len(states[-1]):
+        succ = np.unique(np.asarray(rl.expand(table, states[-1]).succ), axis=0)
+        new = np.array([row.tobytes() not in seen for row in succ], bool)
+        seen.update(row.tobytes() for row in succ[new])
+        states.append(succ[new])
+    states = np.concatenate(states)
+    x = rl.expand(table, states, goal=True)
+    where = {row.tobytes(): i for i, row in enumerate(states)}
+    after = np.array([where[row.tobytes()] for row in np.asarray(x.succ)])
+    source = np.repeat(np.arange(len(states)), np.diff(x.offsets))
+    distance = np.full(len(states), len(states))
+    distance[after[np.asarray(x.goal)]] = 0
+    for _ in range(len(states)):
+        np.minimum.at(distance, source, distance[after] + 1)
+
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
+    batch = encoder.encode(states, actions=x)
+    by_target = rl.segment_unique(wl.stable(batch).entity[batch.target_entity], batch.target_offsets)
+    q = distance[after[encoding.action_rows(batch, x)]]
+    start = np.repeat(batch.target_offsets[:-1], np.diff(batch.target_offsets))
+    np.testing.assert_array_equal(q, q[start + by_target.index])
+    assert by_target.mask.sum() < len(q)
+
+    graphs = wl.stable(encoding.FlatRelationEncoder(task, include_actions=False).encode(np.asarray(x.succ))).graph
+    by_successor = rl.segment_unique(graphs, x.offsets)
+    q = distance[after]
+    np.testing.assert_array_equal(q, q[np.asarray(x.offsets)[source] + by_successor.index])
+    assert by_successor.mask.sum() < len(q)
+
+
+def test_merged_actions_shrink_a_search():
+    from mymyr import encoding
+    from mymyr.encoding import wl
+    data = Path(__file__).parents[1] / "data/pddl/gripper"
+    task = mymyr.Task.from_pddl(data / "domain.pddl", data / "p02.pddl")
+    encoder = encoding.FlatRelationEncoder(task, targets=("action",))
+
+    def run(merge):
+        def scores(batch):
+            mask = np.ones(len(batch.obs.target_entity), bool)
+            if merge:
+                colors = wl.stable(batch.obs, tuples=False).entity
+                mask = rl.segment_unique(colors[batch.obs.target_entity], batch.obs.target_offsets).mask
+            logits = batch.scores_of_targets(np.where(mask, 0, -INF).astype(np.float32))
+            return rl.segment_log_softmax(logits, batch.actions.offsets)
+
+        search = rl.BatchSearch(rl.as_table(task), "beam", searches=1, width=64, max_states=2000, scores="policy",
+                                observation=encoder)
+        result = search.run(scores)
+        assert result.status[0] == result.SOLVED
+        return len(result.plans()[0]), int(result.states[0])
+
+    (length, states), (merged_length, merged_states) = run(False), run(True)
+    assert merged_length == length and merged_states < states
+
+
 # ------------------------------------------------------------------------------------------------ popcount
 
 
@@ -1225,7 +1340,8 @@ def everything(rl_logits, offsets, envs, draws, seed=SEED):
     index, mask, overflow = rl.segment_pad(offsets, 4, size=x.shape[0])
     best, order = rl.segment_topk(x, offsets, 3)
     value = rl.segment_entropy(x, offsets)  # the logits serve as q values too
-    return (rl.segment_improve(x, x, offsets), rl.segment_improve(x, x, offsets, (x > 0) * 3, value),
+    keys = rl.segment_unique((x > 0) * 1, offsets)
+    return (*keys, rl.segment_improve(x, x, offsets), rl.segment_improve(x, x, offsets, (x > 0) * 3, value),
             slot, rl.segment_argmax(x, offsets), best, order, index, mask, overflow,
             rl.segment_take(x, offsets, slot), rl.segment_take(x, offsets, order, fill=-INF),
             rl.segment_take(x > 0, offsets, slot, fill=1),
