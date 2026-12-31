@@ -176,6 +176,26 @@ def segment_take(values: Tensor, offsets: Tensor, index: Tensor, fill: float) ->
     return torch.where(inside.reshape(*index.shape, *(1,) * (values.ndim - 1)), taken, values.new_full((), fill))
 
 
+def segment_unique(keys: Tensor, offsets: Tensor) -> tuple[Tensor, Tensor]:
+    if keys.dtype in _SIGNED:  # torch does not sort these on CUDA
+        keys = keys.view(_SIGNED[keys.dtype])
+    size = keys.shape[0]
+    closed, owner = _segments(keys, offsets)
+    slots = torch.arange(size, device=keys.device)
+    order = slots
+    columns = (keys,) if keys.ndim == 1 else keys.unbind(1)
+    for column in (*reversed(columns), owner):
+        order = order[torch.sort(column[order], stable=True).indices]
+    new = torch.zeros(size, dtype=torch.bool, device=keys.device)
+    for column in (owner, *columns):
+        ordered = column[order]
+        new = new | (ordered != ordered.roll(1))
+    starts = torch.where(new, slots, 0).cummax(0).values  # the first run starts at 0 whatever new[0] is
+    first = torch.empty_like(order).scatter(0, order, order[starts])
+    inside = (owner > 0) & (owner < closed.shape[0] - 2)
+    return torch.where(inside, first - closed[owner], -1), inside & (first == slots)
+
+
 def segment_pad(offsets: Tensor, width: int, size: int | None) -> tuple[Tensor, Tensor, Tensor]:
     offsets = offsets.to(torch.int64)
     cut = offsets if size is None else offsets.clamp(0, size)

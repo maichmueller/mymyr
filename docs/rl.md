@@ -3185,6 +3185,7 @@ torch tensors on any device and JAX arrays, and return arrays of the same framew
 | `rl.segment_sample(logits, offsets, *, seed, env_ids, draws)` | one draw per segment from its softmax `[G]` |
 | `rl.segment_improve(logits, q, offsets, visits=None, value=None)` | the [improved policy](#improved-policies), log-probabilities `[T]` |
 | `rl.segment_take(values, offsets, index, fill=0)` | the entries at such positions `[G]`, `fill` where there is none |
+| `rl.segment_unique(keys, offsets)` | `(index, mask)`, both `[T]`: the first entry with the same key, and the entries that are the first ([Equivalent actions](#equivalent-actions)) |
 | `rl.segment_pad(offsets, width, *, size=None)` | `(index, mask, overflow)`: the segments as rows of `width` slots |
 | `rl.gae(rewards, values, terminated, truncated, final_values, *, gamma, lam)` | `(advantages, returns)`, both `[K, N]` |
 | `rl.popcount(x)` | the number of set bits of each integer |
@@ -3243,6 +3244,56 @@ equally. Torch gives first derivatives. Masked entries, empty segments and paddi
 compositions of ordinary torch operations, so they trace under `torch.compile(fullgraph=True)`, with dynamic numbers of
 entries and environments too, capture with `torch.cuda.graph` and in the policy of a captured rollout, and replay with
 new contents. In JAX they are pure functions for `jit`, `vmap` and `scan`.
+
+### Equivalent actions
+
+Picking up one of five balls that lie in the same room is one decision, not five. `segment_unique` finds such repetitions
+in an action set, given a key per action: its `mask` keeps the first action with each key, and its `index` says for
+every action which one stands for it. The colours of the [Weisfeiler-Leman hierarchy](wl.md) are such keys, for the
+encoding that the policy reads:
+
+```python
+from mymyr import encoding
+from mymyr.encoding import wl
+
+data = Path("tests/data/pddl/gripper")
+gripper = mymyr.Task.from_pddl(data / "domain.pddl", data / "p02.pddl")
+policy_encoder = encoding.FlatRelationEncoder(gripper, targets=("action",))
+
+
+def merged(batch):
+    """The actions of a batch without those that repeat another one."""
+    colors = wl.stable(batch, tuples=False).entity
+    return rl.segment_unique(colors[batch.target_entity], batch.target_offsets)
+
+
+batch = policy_encoder.encode([gripper.initial_state], actions=True)
+unique = merged(batch)
+print(int(unique.mask.sum()), "of", len(unique.mask), "actions differ")
+logits = np.zeros(len(unique.mask), np.float32)                             # the "model"
+logits[~unique.mask] = -np.inf
+print(np.exp(rl.segment_log_softmax(logits, batch.target_offsets)))
+```
+
+- **Policies.** Use the masked scores for the draw, the log-probability and the entropy alike: the entropy then counts
+  decisions and not names. An action from elsewhere, the one of a teacher for example, is trained as the action that
+  stands for it: `rl.segment_take(unique.index, batch.target_offsets, action)`.
+- **Searches.** A `BatchSearch` with `scores="policy"` takes no action of log-probability `-inf`, so the mask over
+  `batch.obs` prunes it: `batch.scores_of_targets(np.where(merged(batch.obs).mask, scores, -np.inf))`.
+- **Other keys.** `wl.stable(...).graph` of the encoded successors, with the offsets of the expansion, merges the actions
+  whose successors are equal up to names, at the price of a graph per successor. The successor rows themselves
+  (`rl.segment_unique(expansion.succ, expansion.offsets)`) merge those that lead to the same state.
+
+**Equal colours are no proof that two actions are symmetric.** The refinement does not tell them apart, and neither does
+a message-passing network on the same encoding: it gives them equal scores whatever it has learned. But one of the two
+may lead closer to the goal, and the mask can remove just that one, so a search with it is not complete in general.
+[Constants of the domain](wl.md#what-a-colour-sees) look like any other object unless the encoding marks them, so mark
+them where an action schema names one. `k=2` tells more actions apart, and
+`wl.hierarchy(batches, labels, of="target")` says on solved tasks whether equal colours ever have different labels.
+
+`wl.stable` and `segment_unique` run on tensors and JAX arrays too, in captured rollouts, under `torch.compile` and in
+`jit`. `wl.refine(batch, L)` with the `L` layers that the policy has runs `L` rounds and no more; the last row of its
+colours merges what this policy cannot tell apart, which may be more than what `wl.stable` merges.
 
 ### Sampling actions
 
