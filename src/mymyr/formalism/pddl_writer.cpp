@@ -380,7 +380,6 @@ private:
         return conjunction(shared);
     }
 
-
     /// m_pred_name: the declared predicates keep their names; a helper (a name with '@', not a PDDL name) is written
     /// as `helper-` followed by its name without the '@' and with every other character that PDDL names cannot
     /// contain left out ("@domain-3" -> "helper-domain-3"). If that name is taken by a declared predicate, function or

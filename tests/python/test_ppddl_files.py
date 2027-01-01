@@ -317,3 +317,27 @@ def test_the_head_of_a_derived_predicate_has_the_arguments_of_its_declaration(he
     with pytest.raises(mymyr.PddlError, match=f"derived predicate 'r' \\({given}\\)") as error:
         mymyr.Domain.from_string(text)
     assert error.value.line == 3
+
+
+@pytest.mark.parametrize(
+    "body, variable",
+    [
+        ("(s ?v ?x)", "?x"),  # the declaration of the predicate calls its argument ?x
+        ("(and (p ?v) (not (p ?z)))", "?z"),
+        ("(and (exists (?z - t) (p ?z)) (p ?z))", "?z"),  # behind the quantifier that declares it
+        ("(exists (?z - t) (s ?v ?z))", None),
+        ("(forall (?z - t) (or (s ?v ?z) (exists (?w - t) (s ?z ?w))))", None),
+    ],
+)
+def test_the_rule_of_a_derived_predicate_declares_its_variables(body, variable):
+    text = f"""(define (domain d) (:requirements :strips :typing :derived-predicates :adl) (:types t)
+ (:predicates (p ?x - t) (s ?x ?y - t) (r ?x - t))
+ (:derived (r ?v - t)
+  {body})
+ (:action go :parameters (?x - t) :precondition (r ?x) :effect (not (p ?x))))"""
+    if variable is None:
+        mymyr.Domain.from_string(text)
+        return
+    with pytest.raises(mymyr.PddlError, match=f"undefined variable '\\{variable}' .*'r'") as error:
+        mymyr.Domain.from_string(text)
+    assert error.value.line == 4

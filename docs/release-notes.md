@@ -158,7 +158,8 @@ the library as it is.
   of a disjunct of its precondition; the text format now writes the number of own parameters of every action that has
   others.
 - A `:derived` rule whose head has another number of arguments than the predicate's declaration crashed the process;
-  it raises a `PddlError` with the line.
+  it raises a `PddlError` with the line. So does a variable in the rule's body that nothing declares, which was read as
+  "some object".
 - `mymyr.Task(...)` took time with the fifth power of the side of a grid for domains with tens of thousands of
   schemas that name constants (the 24 x 24 room of the IPC-2006 set took 27 s); the relaxed reachability now tries an
   atom only on the rules that can match it (0.04 s, and 0.17 s at 44 x 44). Tasks are the same.

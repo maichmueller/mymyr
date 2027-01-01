@@ -46,7 +46,8 @@ inline constexpr std::string_view k_oneof =
                                  std::string_view domain = {}, bool choices = false);
 
 /// Throws PddlError if a derived predicate of the domain `text` has other arguments in its head than its declaration
-/// has (loki's parser crashes on a head with another number).
+/// has (loki's parser crashes on a head with another number), or a variable in its body that neither the head nor a
+/// quantifier declares.
 void reject_inconsistent_derived(std::string_view text, const std::string& path);
 
 /// Throws PddlError if `text` has a construct that loki parses but drops, so that mymyr would silently ignore it:
