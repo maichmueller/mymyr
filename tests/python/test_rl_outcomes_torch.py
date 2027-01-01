@@ -178,3 +178,25 @@ def test_action_values_of_a_device_space():
         got, want = datasets.action_values(on_device, discount=0.9), datasets.action_values(space(name), discount=0.9)
         np.testing.assert_array_equal(got.state, want.state)
         np.testing.assert_array_equal(got.action, want.action)
+
+
+@pytest.mark.torch_compile
+@pytest.mark.needs_gil
+@pytest.mark.parametrize("device", DEVICES)
+def test_compiled_steps_serve_batches_of_any_size(device):
+    """Without a capacity the number of successors is a dynamic size of the trace."""
+    device = on(device)
+    table = rl.TaskTable([det("tires")])
+    handle = rlt.register(table)
+    states = torch.from_numpy(np.array(space("tires").arrays()["state_words"])[:20].view(np.int64)).to(device)
+
+    def step(states):
+        succ, parent, schema, binding, _, offsets, *_ = rlt.expand_flat(handle, states, None)
+        return rl.outcome_mean(value_of(succ), rlt.outcomes(handle, parent, schema, binding, offsets))
+
+    try:
+        compiled = torch.compile(step, backend="aot_eager", fullgraph=True, dynamic=True)
+        for n in (5, 9, 20, 0):
+            torch.testing.assert_close(compiled(states[:n]), step(states[:n]), rtol=0, atol=0)
+    finally:
+        torch.compiler.reset()

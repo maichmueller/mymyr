@@ -160,3 +160,15 @@ def test_keys_past_32_bit_integers_are_refused():
     with pytest.raises(ValueError, match="do not fit the keys of int32 integers"):
         jax.eval_shape(lambda *a: rl.outcomes(task, _Rows(*a)), rows, rows,
                        jax.ShapeDtypeStruct((16, 2), jnp.int32), offsets)
+
+
+def test_under_vmap(device):
+    task = det("tires")
+    rows = jnp.asarray(np.ascontiguousarray(state_rows(task, 8)).view(np.uint32))
+
+    def values(states):
+        x = rj.expand_flat(task, states, capacity=32)
+        return rl.outcome_mean(jnp.linspace(0, 1, 32), rl.outcomes(task, x))
+
+    mapped = jax.vmap(values)(rows.reshape(2, 4, -1))
+    np.testing.assert_array_equal(np.asarray(mapped), np.stack([values(rows[:4]), values(rows[4:])]))
