@@ -1,0 +1,7 @@
+(define (domain tires) (:requirements :typing :negative-preconditions :probabilistic-effects)
+  (:types place)
+  (:predicates (at ?p - place) (road ?a ?b - place) (spare ?p - place) (flat) (loaded))
+  (:action drive :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b) (not (flat)))
+    :effect (and (not (at ?a)) (at ?b) (probabilistic 2/5 (flat))))
+  (:action load :parameters (?a - place) :precondition (and (at ?a) (spare ?a)) :effect (and (loaded) (not (spare ?a))))
+  (:action change :parameters () :precondition (and (loaded) (flat)) :effect (probabilistic 0.5 (and (not (loaded)) (not (flat))))))

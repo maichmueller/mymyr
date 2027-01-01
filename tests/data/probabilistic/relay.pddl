@@ -1,0 +1,11 @@
+(define (domain relay)
+  (:requirements :typing :negative-preconditions :disjunctive-preconditions :existential-preconditions :conditional-effects
+                 :derived-predicates :probabilistic-effects)
+  (:types node)
+  (:predicates (link ?a ?b - node) (up ?a - node) (source ?a - node) (powered ?a - node) (broken ?a - node))
+  (:derived (powered ?a - node)
+    (and (up ?a) (or (source ?a) (exists (?b - node) (and (link ?b ?a) (powered ?b))))))
+  (:action switch :parameters (?a - node) :precondition (and (not (up ?a)) (not (broken ?a)))
+    :effect (probabilistic 3/4 (up ?a) 1/8 (broken ?a)))
+  (:action surge :parameters (?a ?b - node) :precondition (and (powered ?a) (link ?a ?b))
+    :effect (when (not (powered ?b)) (probabilistic 0.5 (up ?b) 0.5 (not (up ?b))))))

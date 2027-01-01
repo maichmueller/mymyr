@@ -7,6 +7,9 @@ the library as it is.
 
 ### What is new
 
+- [Probabilistic effects](parsing-and-tasks.md#probabilistic-effects) (PPDDL's `probabilistic`) are read. The task
+  knows the outcomes of its actions and their probabilities; `task.determinized()` is the all-outcomes determinization,
+  which everything that plans takes. Everything that plans or enumerates refuses the probabilistic task itself.
 - [`rl.TreeSearch`](search.md#tree-searches-with-a-network): Monte Carlo tree searches (Gumbel MuZero) from many states
   at once on the host, with a policy and values of a function of yours. It returns the action to take, the improved
   policy over the ragged action set of each state, and the path to a goal that the tree holds.

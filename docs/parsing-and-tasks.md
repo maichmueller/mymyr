@@ -321,6 +321,61 @@ the entry, e.g. `mymyr: init[3] '(on a zz)': there is no object 'zz'`; so does a
 only reading the problem shows, an error inside a goal formula or a metric, raises [`mymyr.PddlError`](#errors). Its
 message names `goal` or `metric` and quotes the line of the written problem; it has no path or line number.
 
+## Probabilistic effects
+
+mymyr reads PPDDL's `(probabilistic p1 e1 p2 e2 ...)`. An action of such a domain has several **outcomes**: the choices
+of its effect are multiplied out when the domain is read, one schema per outcome, all with the action's precondition.
+
+```python
+import mymyr
+
+domain = mymyr.Domain.from_string("""(define (domain tires)
+  (:requirements :typing :negative-preconditions :probabilistic-effects)
+  (:types place)
+  (:predicates (at ?p - place) (road ?a ?b - place) (flat))
+  (:action drive :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b) (not (flat)))
+    :effect (and (not (at ?a)) (at ?b) (probabilistic 2/5 (flat)))))""")
+task = mymyr.Task(domain.instantiate_string("""(define (problem p) (:domain tires) (:objects a b c - place)
+  (:init (at a) (road a b) (road b c)) (:goal (at c)))"""))
+
+assert task.is_probabilistic and task.schemas == ["drive"]
+assert [str(o.probability) for o in task.outcomes("drive")] == ["2/5", "3/5"]
+assert [str(a) for a in task.applicable_actions(task.initial_state)] == ["(drive a b)"]
+
+det = task.determinized()
+assert det.schemas == ["drive", "drive@1"]
+assert det.determinization.action.tolist() == [0, 0]
+assert mymyr.search.brfs(det).solved
+```
+
+- Probabilities are exact fractions; `0.9`, `9/10` and `1e-1` are read alike. Their sum is at most 1, and the missing
+  mass is the outcome in which the choice has no effect. Outcomes with the same effects are one outcome, one of
+  probability 0 is none.
+- Choices may be nested, an effect may hold several of them (they are independent) and they may stand inside `when`;
+  `when` and `forall` may stand inside a choice. The outcomes are in the order of the text, "nothing" from a missing
+  mass last.
+- As everywhere in mymyr, an atom that an outcome both adds and deletes stays (PPDDL leaves such an effect undefined).
+- `task.schemas`, `applicable_actions`, `iter_applicable_actions` and `bindings` are about the actions.
+  `task.outcomes(a)` gives the outcomes of one: index, probability (a `fractions.Fraction`) and the schema of
+  `task.determinized()` that it is. The r-th applicable binding of an action is the r-th of each of its outcomes.
+- `task.determinized()` is the all-outcomes determinization: an ordinary task in which every outcome is an action of its
+  own (outcome 0 under the action's name, outcome j under `name@j`), with the same atoms. `determinization` says, for
+  each of its schemas, which action and which probability it stands for. `Task.translate` maps states between the two.
+- Everything that plans or enumerates refuses a probabilistic task with a `ValueError`: successors and `apply`, the
+  searches, heuristics, landmarks, state spaces, `validate_plan` and the plan text, `mymyr.rl`, and what runs on a GPU.
+  They take `determinized()`. What they find there is **optimistic**: a plan, a cost, a heuristic value or a distance
+  assumes that one may choose the outcome.
+- The text format, pickling and `write_pddl` keep the outcomes; `write_pddl` writes the determinization with `--o` for
+  the `@` of the names.
+
+Refused: a choice inside `forall` (it has exponentially many outcomes), more than 256 outcomes of one action, a numeric
+effect inside a choice other than an amount of `total-cost` that depends on no fluent, and a probabilistic initial state
+(the `starts=` of the environments draw problems). `oneof` has no probabilities and is refused.
+
+PPDDL's rewards (`(increase (reward) r)`, `(:goal-reward r)`, `(:metric maximize (reward))`, the requirements
+`:rewards` and `:mdp`) are refused, because mymyr's environments set their own rewards. `rewards="ignore"` on
+`Task.from_pddl`, `Domain.from_file` and `Domain.from_string` drops them.
+
 ## The text format
 
 `task.to_text()` writes the normalized task as plain text and `Task.from_text(path)` reads it back. The text names the
@@ -336,7 +391,8 @@ PDDL that mymyr cannot read raises `mymyr.PddlError`, a `ValueError`. Its messag
 line, the action the error is in, and what is wrong: a syntax error, an undefined predicate, type, object or function,
 a wrong number of arguments, a requirement used but not declared, or a construct mymyr does not support. Unsupported
 constructs are durative actions, processes and events, preferences, trajectory constraints (`:constraints`), object
-fluents, timed initial literals, non-deterministic (`oneof`) and probabilistic effects, and unknown requirement flags.
+fluents, timed initial literals, non-deterministic (`oneof`) effects,
+[PPDDL's rewards](#probabilistic-effects) and unknown requirement flags.
 The parts are also attributes: `message`, `path` (None for PDDL given as a string), `line` and `action` (None when
 unknown). A file that cannot be opened raises `FileNotFoundError` (an `OSError`).
 
