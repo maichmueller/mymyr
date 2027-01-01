@@ -77,8 +77,10 @@ def own_states(encoder: Any, states: Any, task_ids: Any = None) -> Any:
 
 
 def refuse_probabilistic_actions(table: Any, what: str) -> None:
-    """An observation's actions are listed by an expansion, which has one row per outcome of a probabilistic task."""
-    if table.probabilistic:
+    """An observation's actions are listed by an expansion, which has one row per outcome of a probabilistic task.
+    table: a Task, a TaskHandle, a TaskTable, a TaskSuite or an environment."""
+    of = getattr(table, "task", table) if not hasattr(table, "probabilistic") else table
+    if of.is_probabilistic if hasattr(of, "is_probabilistic") else of.probabilistic:
         raise ValueError(f"mymyr: {what} is not available for probabilistic tasks: the expansion of a state has one row "
                          "per outcome, not per action: leave it out, or encode task.determinized(), whose actions are "
                          "the outcomes")

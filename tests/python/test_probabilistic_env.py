@@ -305,8 +305,10 @@ def test_observations_hold_no_actions():
     table = rl.TaskTable([load("tires")])
     encoder = encoding.FlatRelationEncoder(table)
     rows = np.array(rl.CpuEnvPool(table, 2).reset().states)
-    with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
-        encoder.encode(rows, actions=True)
+    for of in (encoder, encoding.FlatRelationEncoder(load("tires"))):
+        with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic"):
+            of.encode(rows, actions=True)
+    assert encoding.FlatRelationEncoder(load("tires").determinized()).encode(rows, actions=True) is not None
     suite = rl.TaskSuite.group([load("tires"), load("relay")])
     of_suite = encoding.SuiteEncoder(suite)
     with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
