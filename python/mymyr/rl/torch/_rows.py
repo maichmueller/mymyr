@@ -36,7 +36,7 @@ from mymyr._tables import device_tables
 
 from .._rows import (COUNT, DOMAINS, GOAL_NEG, GOAL_POS, HOLDS, INITIAL_STATES, NUMERIC_SLOTS, OBJECTS, STATUS,
                      WORDS, _action_shapes, _host_action_costs)
-from ._ops import _op, _ordinary_state, _ordinary_tensors, _stream, lookup, register
+from ._ops import _op, _ordinary_state, _ordinary_tensors, _stream, constant_handle, lookup, register
 
 __all__ = ["action_costs", "instance_rows", "is_goal", "num_unsatisfied_goals", "numeric_values", "row_heuristic", "row_status"]
 
@@ -55,21 +55,12 @@ _UPLOADS = {
 _CALLS = {what: call for call, arrays in _UPLOADS.items() for what in arrays}
 
 
-def handle(table: Any) -> int:
-    """The op handle of ``table`` (:func:`register`), a constant of a traced function: a call that brings another table
-    recompiles it."""
-    return register(table)
-
-
 def heuristic_handle(heuristic: Any) -> int:
     """The op handle of a :class:`mymyr.rl.RowHeuristic`, a constant of a traced function."""
     return heuristic._handle("torch")
 
 
 heuristic_handle._dynamo_marked_constant = True  # type: ignore[attr-defined]
-
-# what torch._dynamo.assume_constant_result(handle) does, without the import of torch._dynamo (_batched._mark_static)
-handle._dynamo_marked_constant = True  # type: ignore[attr-defined]
 
 
 def plain(*arguments: Any) -> bool:

@@ -1,7 +1,7 @@
 """:func:`mymyr.rl.outcomes` and :func:`mymyr.rl.outcome_mean` on torch tensors.
 
 The custom op ``mymyr::outcomes(table, parent, schema, binding, offsets, task_ids)`` gives the three tensors of
-:class:`mymyr.rl.OutcomeRows` for the table or suite with the handle ``table`` (:func:`register`). The first use of a
+:class:`mymyr.rl.OutcomeRows` for the table or suite with the handle ``table`` (:func:`mymyr.rl.torch.register`). The first use of a
 table on a CUDA device uploads its outcomes, which waits; later uses run on torch's current stream, wait for nothing and
 capture into CUDA graphs. It traces under ``torch.compile``."""
 
@@ -13,19 +13,10 @@ from torch import Tensor
 from mymyr._tables import device_tables
 
 from .._outcomes import OutcomeRows, check_shapes, check_task_ids, determinizations
-from ._ops import _op, _ordinary_state, _ordinary_tensors, lookup, register
+from ._ops import _op, _ordinary_state, _ordinary_tensors, constant_handle, lookup
 from ._segments import _reduce, _single
 
 __all__ = ["outcomes"]
-
-
-def _handle(table: Any) -> int:
-    """The op handle of ``table`` (:func:`register`), a constant of a traced function."""
-    return register(table)
-
-
-# what torch._dynamo.assume_constant_result(_handle) does, without the import of torch._dynamo (_batched._mark_static)
-_handle._dynamo_marked_constant = True  # type: ignore[attr-defined]
 
 
 def of_table(table: Any, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
@@ -34,7 +25,7 @@ def of_table(table: Any, parent: Tensor, schema: Tensor, binding: Tensor, offset
     tensors = [t for t in (parent, schema, binding, offsets, task_ids) if t is not None]
     if _ordinary_state() and _ordinary_tensors(tensors):
         return OutcomeRows(*_compute(table, parent, schema, binding, offsets, task_ids))
-    return OutcomeRows(*outcomes(_handle(table), parent, schema, binding, offsets, task_ids))
+    return OutcomeRows(*outcomes(constant_handle(table), parent, schema, binding, offsets, task_ids))
 
 
 def _check(table: Any, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
@@ -114,8 +105,9 @@ def outcome_mean(value: Tensor, action_row: Tensor, probability: Tensor, is_acti
     valid = (action_row >= 0) & ~probability.isnan()
     weighted = torch.where(valid, value.to(torch.float64), 0.0) * torch.where(valid, probability, 0.0)
     # by sorting, so that the sums have one order on every device: a scatter on CUDA has none
-    key, order = torch.where(valid, action_row, rows).sort(stable=True)
-    offsets = torch.searchsorted(key, torch.arange(rows + 2, device=value.device))
+    # (int32 keys, which sort in less time)
+    key, order = torch.where(valid, action_row, rows).to(torch.int32).sort(stable=True)
+    offsets = torch.searchsorted(key, torch.arange(rows + 2, dtype=torch.int32, device=value.device))
     total = _reduce(weighted[order], "sum", offsets)[:rows]
     out = torch.where(probability.isnan(), torch.nan, total)
     return torch.where(is_action, out, -torch.inf).to(dtype)

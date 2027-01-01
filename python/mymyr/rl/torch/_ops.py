@@ -286,6 +286,17 @@ def register(obj: Any) -> int:
         return h
 
 
+def constant_handle(table: Any) -> int:
+    """The op handle of ``table`` (:func:`register`), a constant of a traced function: a call that brings another table
+    recompiles it."""
+    return register(table)
+
+
+# what torch._dynamo.assume_constant_result(constant_handle) does, without the import of torch._dynamo
+# (_batched._mark_static)
+constant_handle._dynamo_marked_constant = True  # type: ignore[attr-defined]
+
+
 def unregister(handle: int) -> None:
     """Drops the registry's reference (ops with this handle fail afterwards)."""
     with _lock:

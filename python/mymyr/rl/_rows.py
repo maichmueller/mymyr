@@ -43,7 +43,7 @@ def _goals(what: int, table: TableLike, states: Any, task_ids: Any, goals: Optio
             pos, neg = _goal_pair(goals)
             if plain:
                 return ops.goals_of(what, table, states, task_ids, pos, neg)[0]
-            out = ops.GOAL_OPS[what](ops.handle(table), states, task_ids, pos, neg)
+            out = ops.GOAL_OPS[what](ops.constant_handle(table), states, task_ids, pos, neg)
             return out if what == STATUS else out[0]
     elif _in_jax(states, task_ids, *masks):
         from mymyr.rl.jax import _rows
@@ -151,7 +151,7 @@ def action_costs(table: TableLike, states: Any, schema: Any, binding: Any, task_
         if plain and states.is_cuda:
             return ops.costs_of(table, states, schema, binding, task_ids, parent)
         if not plain or parent is not None and not isinstance(parent, type(states)):
-            return ops.action_costs(ops.handle(table), states, schema, binding, task_ids, parent)
+            return ops.action_costs(ops.constant_handle(table), states, schema, binding, task_ids, parent)
     elif _in_jax(states, schema, binding, task_ids, parent):
         from mymyr.rl.jax import _rows
 
@@ -215,7 +215,7 @@ def _instance_rows(table: TableLike, what: int, task_ids: Any) -> Any:
 
         if ops.plain(task_ids):
             return ops.rows_of(table, what, task_ids)
-        return ops.instance_rows(ops.handle(table), what, task_ids)
+        return ops.instance_rows(ops.constant_handle(table), what, task_ids)
     if _in_jax(task_ids):
         from mymyr.rl.jax import _rows
 
@@ -258,7 +258,7 @@ def numeric_values(table: TableLike, states: Any, task_ids: Optional[Any] = None
 
         if ops.plain(states, task_ids):
             return ops.values_of(table, states, task_ids)
-        return ops.numeric_values(ops.handle(table), states, task_ids)
+        return ops.numeric_values(ops.constant_handle(table), states, task_ids)
     if _in_jax(states, task_ids):
         from mymyr.rl.jax import _rows
 

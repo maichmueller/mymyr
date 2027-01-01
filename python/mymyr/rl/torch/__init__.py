@@ -46,8 +46,8 @@ of one):
   masks of mymyr.rl on a table handle, with a status scalar in place of errors on a device;
   ``is_goal`` / ``num_unsatisfied_goals`` / ``row_status`` / ``numeric_values`` / ``instance_rows``
   (:mod:`mymyr.rl.torch._rows`) are its functions of rows, ``outcomes`` (:mod:`mymyr.rl.torch._outcomes`) the actions
-  and probabilities of the rows of an expansion of a determinized task (:func:`mymyr.rl.outcomes`), and ``action_costs`` there the costs of actions
-  (:func:`mymyr.rl.action_costs`).
+  and probabilities of the rows of an expansion of a determinized task (:func:`mymyr.rl.outcomes`), and
+  ``action_costs`` there the costs of actions (:func:`mymyr.rl.action_costs`).
   These Python entry points call their implementations directly in eager mode, keeping torch's compiler modules
   unloaded. Compilation and fake or meta tensors use the registered ``torch.ops.mymyr`` ops.
   All have fake implementations: they trace under ``torch.compile`` without graph breaks
