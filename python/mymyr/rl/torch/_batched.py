@@ -12,6 +12,7 @@ from torch import Tensor
 from mymyr import rl
 from mymyr._core import _rl, _rl_torch
 from mymyr._waits import as_tensor, first_upload, passive_waits, to_device, to_numpy, wait_scope
+from mymyr.encoding._flat import refuse_probabilistic_actions
 from mymyr.rl._paths import PathStep
 from mymyr.rl._starts import Starts
 from mymyr.rl._sampling import InstanceSampler, _device_weights, _env_range, _instance_sampler, _num_instances
@@ -410,6 +411,8 @@ class BatchedEnv:
             self.core.reserve(n)
         if observation is None and (obs_capacities is not None or obs_actions or obs_drop_noops):
             raise ValueError("mymyr: obs_capacities, obs_actions and obs_drop_noops need an observation encoder")
+        if obs_actions and self.probabilistic:
+            refuse_probabilistic_actions(self, "obs_actions=True")
         self._observer = None if observation is None else Observer(self, observation, obs_capacities, obs_actions,
                                                                     obs_drop_noops)
         from mymyr.rl._inputs import attach

@@ -5,7 +5,8 @@
 
 namespace mymyr::rl
 {
-/// Applicable schemas [N, suite.max_schemas()]. Schemas are local to each row's domain; padding is zero.
+/// Applicable actions [N, suite.max_actions()]: the columns are each row's domain's actions (its schemas, and of a
+/// probabilistic task only the first of each action's outcomes: TaskTable::num_actions). Padding is zero.
 void schema_masks(const TaskSuite& suite, StateBatchView rows, const i32* task_ids, u8* out,
                   ThreadPool* pool = nullptr);
 

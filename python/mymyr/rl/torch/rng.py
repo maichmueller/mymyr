@@ -4,8 +4,9 @@ A draw is a pure function of (seed, env id, draw counter, purpose): the successo
 its draw counter ``d`` is ``successor_indices(seed, first_env + i, d, count)``. No state is shared between
 environments, so trajectories do not depend on the batch an environment runs in, the thread count, or the device's
 launch configuration. The purpose separates what is drawn (``PURPOSE_SUCCESSOR``: the random policy's successors,
-``PURPOSE_HER``: hindsight relabels, ``PURPOSE_POLICY``: :func:`mymyr.rl.segment_sample`), so equal counters of two
-purposes give unrelated bits.
+``PURPOSE_HER``: hindsight relabels, ``PURPOSE_POLICY``: :func:`mymyr.rl.segment_sample`, ``PURPOSE_OUTCOME``: the
+outcomes of the actions of probabilistic tasks), so equal counters of two purposes give unrelated bits. mymyr keeps the
+purposes whose low byte is 0 to 5 (2: lifted goal templates, 4: tree search); draws of your own take 6 to 255.
 
 :func:`block` computes the draws' random words with torch operations, on the device of its arguments and without
 waiting for it. :func:`philox` and :func:`successor_indices` compute on the host (tests, replays); the environments
@@ -21,11 +22,12 @@ import torch
 from mymyr._core import _rl_torch
 from mymyr.rl._ops import host_array
 
-__all__ = ["PURPOSE_HER", "PURPOSE_POLICY", "PURPOSE_SUCCESSOR", "block", "philox", "successor_indices"]
+__all__ = ["PURPOSE_HER", "PURPOSE_OUTCOME", "PURPOSE_POLICY", "PURPOSE_SUCCESSOR", "block", "philox", "successor_indices"]
 
 PURPOSE_SUCCESSOR = 0  # rl::rng::k_successor
 PURPOSE_HER = 1  # rl::rng::k_her
 PURPOSE_POLICY = 3  # rl::rng::k_policy
+PURPOSE_OUTCOME = 5  # rl::rng::k_outcome
 
 _WORD = 0xFFFFFFFF
 _INTEGERS = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, torch.uint16, torch.uint32, torch.uint64)

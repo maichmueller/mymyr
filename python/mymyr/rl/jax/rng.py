@@ -12,11 +12,12 @@ import jax.numpy as jnp
 from ._varying import varying
 
 __all__ = ["mulhilo32", "philox", "block", "bits64", "below", "successor_index", "PURPOSE_SUCCESSOR", "PURPOSE_HER",
-           "PURPOSE_POLICY"]
+           "PURPOSE_POLICY", "PURPOSE_OUTCOME"]
 
 PURPOSE_SUCCESSOR = 0  # rl::rng::k_successor
 PURPOSE_HER = 1  # rl::rng::k_her (the future step and the goal atoms of a relabelled transition)
 PURPOSE_POLICY = 3  # rl::rng::k_policy (the entries of mymyr.rl.segment_sample)
+PURPOSE_OUTCOME = 5  # rl::rng::k_outcome (the outcome of an action of a probabilistic task)
 
 _M0, _M1 = 0xD2511F53, 0xCD9E8D57
 _W0, _W1 = 0x9E3779B9, 0xBB67AE85

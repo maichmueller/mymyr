@@ -10,7 +10,8 @@ import numpy as np
 from mymyr._core import _encoding as _core
 from mymyr._core._rl import TaskSuite, TaskTable
 from mymyr._suite import _Split, _take
-from mymyr.encoding._flat import bounded_batch, on_cuda, own_states, split_successors
+from mymyr.encoding._flat import (bounded_batch, on_cuda, own_states, refuse_probabilistic_actions,
+                                  split_successors)
 from mymyr.encoding._literals import _Masks
 from mymyr.encoding._spec import call_inputs
 
@@ -266,6 +267,8 @@ class SuiteEncoder:
             names = [given["name"] for own in signatures for given in own["inputs"]]
             if any(isinstance(key, str) and any(name.startswith(f"{key}.") for name in names) for key in inputs):
                 states, task_ids, inputs = call_inputs(states, task_ids, inputs, names)
+        if actions is True:
+            refuse_probabilistic_actions(self.suite, "encode(actions=True)")
         if task_ids is None:
             raise ValueError("mymyr: encoding: a suite needs task_ids, one per row")
         if not isinstance(states, (list, tuple)) and not hasattr(states, "shape"):

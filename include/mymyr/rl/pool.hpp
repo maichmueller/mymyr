@@ -217,6 +217,12 @@ public:
     /// Clears selected idle environments and inserts their current states.
     void clear_visited(const u32* env_ids = nullptr, u64 n = 0);
 
+    /// Gives envs env_ids [n] (null: every env) RNG keys of their own, seeds [n], for the successor and outcome draws
+    /// of their steps (EnvBatch::seeds); the others keep theirs, the config's seed until they are given one. With
+    /// `restart` their draw counters begin at 0 again. Instance draws go on with the config's seed. The keys stay
+    /// through resets, restores and loads. Throws for an env with a step in flight.
+    void set_env_seeds(const u32* env_ids, u64 n, const u64* seeds, bool restart);
+
     /// Resets envs `env_ids` [n] (null: every env, n ignored) into instances `task_ids` [n] (with a bank of starts:
     /// into its entries `task_ids`; null: sampled ones with a distribution, else their current ones) with goal masks
     /// `goal_pos` / `goal_neg` [n, goal_words] (null: their instances' goals; per-env goals only; bits past the

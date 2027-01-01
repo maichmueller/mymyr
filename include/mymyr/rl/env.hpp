@@ -21,8 +21,9 @@
 // Probabilistic tasks (TaskTable::probabilistic()): the actions of 1 and 2 are the task's actions, and the successors,
 // counts and labels are about them. A move draws the outcome of the chosen action from the row's RNG stream (the draw
 // counter of 1, purpose k_outcome; rng::outcome_draw with the table's thresholds) and s' is that outcome's successor
-// (StepOutputs::drawn). The draw does not depend on the action: two actions tried from one saved row see the same
-// random number. Every rule below is about the reached state, and the step needs the draw counters, with actions too.
+// (StepOutputs::drawn). The draw does not depend on the action: two actions tried from one saved row in one
+// environment see the same random number (the draw belongs to (seed, env id, counter): other environments that take the
+// row draw their own). Every rule below is about the reached state, and the step needs the draw counters, with actions too.
 //   5. rewards and termination: reward = step_reward, plus goal_reward at a goal, plus dead_end_reward
 //      at a dead end; terminated = goal, or dead end when dead_end_terminal; truncated = not terminated and
 //      the episode's step count reaches the limit of instance t (EnvConfig::max_steps);

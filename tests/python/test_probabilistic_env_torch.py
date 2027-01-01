@@ -4,7 +4,7 @@ test_probabilistic_env.py compares with the task."""
 import numpy as np
 import pytest
 
-from probabilistic_steps import load
+from probabilistic_steps import CASE_RUNS, ENVS, SEED, load, options_of, trajectory
 
 torch = pytest.importorskip("torch")
 mymyr = pytest.importorskip("mymyr")
@@ -37,7 +37,31 @@ def same(step, batch, k=None):
         np.testing.assert_array_equal(got, want, err_msg=name)
 
 
-@pytest.mark.parametrize("name", ["tires", "courier"])
+def words_of(tensor):
+    return tensor.numpy().astype(np.uint64)
+
+
+@pytest.mark.parametrize("name, case", CASE_RUNS)
+def test_cases(name, case):
+    goals, steps = trajectory(name, case)
+    env = rt.BatchedEnv(rl.TaskTable([load(name)]), ENVS, device="cpu", seed=SEED, **options_of(case))
+    if goals:
+        env.reset(goal_pos=torch.from_numpy(goals[0].astype(np.int64)),
+                  goal_neg=torch.from_numpy(goals[1].astype(np.int64)))
+    else:
+        env.reset()
+    for states, _, actions, batch, _ in steps:
+        np.testing.assert_array_equal(words_of(env.states), states)
+        if case == "label":
+            actions = tuple(torch.from_numpy(a) for a in actions)
+        elif actions is not None:
+            actions = torch.from_numpy(actions)
+        step = env.step(actions, final=True)
+        same(step, batch)
+        np.testing.assert_array_equal(step.invalid.numpy(), batch.invalid)
+
+
+@pytest.mark.parametrize("name", ["tires", "courier", "pump"])
 def test_steps_and_rollouts(name):
     table = rl.TaskTable([load(name)])
     batches = reference(table)
@@ -127,6 +151,49 @@ def test_planning_env():
     check_env_specs(env)
 
 
+def test_a_suite():
+    suite = rl.TaskSuite.group([load("tires"), load("courier").determinized(), load("relay"), load("pump")])
+    ids = np.arange(4, dtype=np.int32)
+    pool = rl.CpuEnvPool(suite, 4, seed=SEED, sampler=None, max_steps=LIMIT, costs=True)
+    pool.reset(task_ids=ids)
+    env = rt.BatchedEnv(suite, 4, device="cpu", seed=SEED, sampler=None, max_steps=LIMIT, costs=True)
+    env.reset(task_ids=torch.from_numpy(ids))
+    for _ in range(STEPS):
+        same(env.step(None, final=True), pool.step())
+
+
+@pytest.mark.needs_gil
+def test_action_observations_are_refused():
+    from mymyr import encoding
+
+    table = rl.TaskTable([load("tires")])
+    encoder = encoding.FlatRelationEncoder(table)
+    with pytest.raises(ValueError, match="mymyr: obs_actions=True is not available for probabilistic tasks"):
+        rt.BatchedEnv(table, 2, device="cpu", observation=encoder, obs_actions=True)
+    env = env_of(table, observation=encoder, obs_capacities=encoder.capacity_bounds(table, N))
+    env.reset()
+    for _ in range(STEPS):
+        env.step(None)
+        assert not env.observation().encoding.sizes["capacity_overflow"]
+    with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
+        encoder.encode(env.states, env.task_ids, actions=True)
+
+
+def test_the_purpose_of_the_outcome_draws():
+    from mymyr.rl.torch import rng
+
+    env = env_of(rl.TaskTable([load("tires")]))
+    env.reset()
+    step = env.step(None)
+    low, high, *_ = rng.block(SEED, env.env_ids, torch.zeros(N, dtype=torch.int64), rng.PURPOSE_OUTCOME)
+    x = (low.to(torch.int64) & 0xFFFFFFFF).numpy().astype(np.uint64) | \
+        ((high.to(torch.int64) & 0xFFFFFFFF).numpy().astype(np.uint64) << np.uint64(32))
+    task = load("tires")
+    want = [sum(int(float(c) * 2**64) <= int(v) for c in np.cumsum([o.probability for o in task.outcomes(s)])[:-1])
+            for s, v in zip(step.schema.tolist(), x)]
+    assert step.drawn.tolist() == want
+
+
 def test_refusals():
     table = rl.TaskTable([load("tires")])
     env = env_of(table)
@@ -144,4 +211,7 @@ def test_the_gpu_environments_refuse():
     table = rl.TaskTable([load("tires")])
     with pytest.raises(ValueError, match=r"mymyr: .*probabilistic.*determinized\(\)"):
         rt.BatchedEnv(table, 2, device="cuda")
+    rows = torch.as_tensor(np.array(rl.CpuEnvPool(table, 2).reset().states).astype(np.int64), device="cuda")
+    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
+        rl.applicable_schemas(table, rows)
     assert rt.BatchedEnv(rl.TaskTable([load("tires").determinized()]), 2, device="cuda").num_envs == 2

@@ -28,11 +28,12 @@ u64 sat_mul(u64 a, u64 b)
 }
 
 /// Per action schema of `task`, its ground actions that the delete relaxation reaches and whose static preconditions
-/// hold; nullopt (and `reason`) when the grounding exceeds its budget.
+/// hold (of a probabilistic task: zero for the schemas that are further outcomes of an action); nullopt (and `reason`) when the grounding exceeds its budget.
 std::optional<std::vector<u64>> reachable_actions(const Task& task, std::string& reason)
 {
     heuristics::GroundingStats stats;
-    const auto relaxed = heuristics::RelaxedTask::build(task, {}, &stats);
+    // of a probabilistic task: the determinization reaches what any outcome reaches
+    const auto relaxed = heuristics::RelaxedTask::build(task, {}, &stats, {.every_outcome = true});
     if (!relaxed)
     {
         reason = stats.reason.empty() ? std::string("the grounding exceeds its budget") : stats.reason;
@@ -40,7 +41,8 @@ std::optional<std::vector<u64>> reachable_actions(const Task& task, std::string&
     }
     std::vector<u64> out(task.data().schemas.size(), 0);
     for (u32 ga = 0; ga < relaxed->num_ground_actions(); ++ga)
-        ++out[relaxed->ground_action_label(ga).schema.v];
+        if (const u32 s = relaxed->ground_action_label(ga).schema.v; s < task.num_actions())
+            ++out[s];
     return out;
 }
 

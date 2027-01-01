@@ -3356,7 +3356,11 @@ more than about 21.5 below the largest of its segment has a weight below one uni
 
 `mymyr.rl.torch.rng.block(seed, env, draw, purpose)` gives the generator's words as torch tensors for draws of your own,
 on the device of its arguments and without waiting. `env` and `draw` are integer tensors that broadcast, `seed` is an int
-or a tensor as above. `mymyr.rl.jax.rng.block` is its counterpart.
+or a tensor as above. `mymyr.rl.jax.rng.block` is its counterpart. The purpose says what is drawn: mymyr keeps those
+whose low byte is 0 (the random policy's successors, `PURPOSE_SUCCESSOR`), 1 (hindsight relabels, `PURPOSE_HER`), 2
+(lifted goal templates), 3 (`segment_sample`, `PURPOSE_POLICY`), 4 (tree search) or 5 (the outcomes of probabilistic
+tasks, `PURPOSE_OUTCOME`). Draws of your own take a purpose from 6 to 255; with one of mymyr's and the environments'
+seed and counters they would repeat its bits.
 
 An actor-critic update in torch, with a value from the number of goal atoms that hold:
 
@@ -3600,9 +3604,9 @@ assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_a
 ## Probabilistic tasks
 
 A `TaskTable` or `TaskSuite` takes tasks with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects), and
-the environments on the CPU step them: `CpuEnvPool`, `mymyr.rl.torch.BatchedEnv` and `PlanningEnv`,
-`mymyr.rl.jax.Env` and the Gymnasium environments. A policy chooses an **action** of the task; chance chooses its
-outcome. (The CUDA environments refuse such a table.)
+the environments on the CPU step them: `CpuEnvPool`, `mymyr.rl.torch.BatchedEnv` and `PlanningEnv`, `mymyr.rl.jax.Env`
+and the Gymnasium environments. A policy chooses an **action** of the task; chance chooses its outcome. (The CUDA
+backend refuses such a table: its environments, and the action masks of rows in device memory.)
 
 ```python
 import numpy as np
@@ -3625,25 +3629,32 @@ assert set(np.unique(batch.drawn)) <= {0, 1}          # which of its outcomes th
 - **Actions.** Successor indices, counts, labels, action masks, `applicable_objects` and `is_applicable` are about the
   actions, in the order of `task.applicable_actions`; `table.num_schemas` and `schema_names` name the actions, and a
   label of another schema is `invalid`. `successor_bounds` bounds the actions of a state. Encoders take the table too:
-  their action relations are the actions.
+  their action relations are the actions. An observation of states holds no action tuples: an expansion would list a
+  row per outcome (see *Refused*).
 - **The draw.** A move draws the outcome with the probabilities of `task.outcomes`, from Philox of (seed, env id, draw
   counter), the counter of the random policy. It is reported as `drawn`: int32, the index of the outcome within the
   action, -1 for no move (`PoolBatch.drawn`, `StepResult.drawn`, `Rollout.drawn`, `PathStep.drawn`, `info["drawn"]` in
   JAX and Gymnasium; None, or no entry, for deterministic tasks). The reward, the cost, the goal test and the episode's
   end are those of the state reached.
 - **Reproducing and branching.** Every step advances the draw counters, also with actions given, so a seed and the
-  actions fix a trajectory. A saved state holds the counters: rows restored from it repeat its outcomes, and two actions
-  tried from it see the same random number. For independent samples, change the seed (`set_seed`, or the key in JAX, of
-  which an `EnvState` is a snapshot).
+  actions fix a trajectory. A draw belongs to (seed, environment id, counter), and a saved state holds the counters, not
+  the ids. An environment that takes its own row of a saved state again repeats the outcomes, and two actions tried from
+  that row there see the same random number. A row restored into other environments
+  (`restore(snapshot, index=...)`) draws independently in each, and so does a restore with `rng=False`, which keeps the
+  present counters. For independent samples in the same environment, use `rng=False` or change the seed (`set_seed`, or
+  the key in JAX, of which an `EnvState` is a snapshot).
 - **Paths.** `step_path` takes labels (`actions="label"`), or one successor index (T = 1): a later index would name a
   successor of a state that chance decides. A label that is not applicable in the reached state ends the path as
   `invalid`. The JAX `step_path` needs `key=`, as `step` does.
-- **Gymnasium.** `reset(seed=s)` also starts the outcome draws of the reset environments afresh under `s`.
+- **Gymnasium.** `reset(seed=s)` also starts the outcome draws of the reset environments afresh under `s`: env
+  `env_id` (`first_env + i`) then draws as env `env_id` of a `CpuEnvPool(seed=s)`, step for step. The ids are below
+  2**32 for these tasks.
 - **Goals** are per instance or per environment as for other tasks. With hindsight relabelling, note that relabelled
   goals favour states that luck reached.
 - **Refused**, with a `ValueError`: what plans or enumerates (`rl.expand`, `BatchSearch`, `TreeSearch` and the mctx
-  adapter, `action_costs`, heuristics of rows), `rl.evaluate`, `RandomWalks` and `canonical_order=False`. Where the
-  expected value of an action is wanted, expand the determinization (next section).
+  adapter, `action_costs`, heuristics of rows), `rl.evaluate`, `RandomWalks`, `canonical_order=False`, and the action
+  relations of an observation, `obs_actions=True` and `encode(actions=True)`. Where the expected value of an action is
+  wanted, expand the determinization (next section).
 
 ## Expected values over outcomes
 

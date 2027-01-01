@@ -1506,6 +1506,17 @@ public:
         return out;
     }
 
+    /// CpuEnvPool._seed_envs: rl::CpuEnvPool::set_env_seeds.
+    void seed_envs(nb::handle env_ids, std::span<const u64> seeds, bool restart)
+    {
+        PoolArgs a;
+        const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
+        if (seeds.size() != a.n)
+            throw nb::value_error("mymyr: 'seeds' needs one seed per env of the call");
+        nb::gil_scoped_release release;
+        m_pool->set_env_seeds(envs, a.n, seeds.data(), restart);
+    }
+
     PyPoolBatch reset(nb::handle env_ids, nb::handle task_ids, nb::handle goal_pos, nb::handle goal_neg,
                       nb::handle start_ids)
     {
@@ -3171,6 +3182,12 @@ void bind_rl(nb::module_& parent)
             return p.restore(columns, env_ids, index, rng);
         }, "columns"_a, "env_ids"_a.none(), "index"_a.none(), "rng"_a,
              "restore() of checked columns; index int64 [n] or None.")
+        .def(
+            "_seed_envs",
+            [](PyCpuPool& p, TaskIdsArg env_ids, nb::ndarray<const u64, nb::ndim<1>, nb::c_contig, nb::device::cpu> seeds,
+               bool restart) { p.seed_envs(env_ids, std::span<const u64>(seeds.data(), seeds.shape(0)), restart); },
+            "env_ids"_a.none(), "seeds"_a, "restart"_a,
+            "RNG keys of their own for envs env_ids (rl::CpuEnvPool::set_env_seeds), for the Gymnasium environments.")
         .def("_save_starts", [](const PyCpuPool& p) { return ResultDict(p.save_starts()); },
              "The bank of starts of a state_dict() (empty without one).")
         .def("_load", [](PyCpuPool& p, const nb::dict& columns, IntArg seed, ArrayArg thresholds) {

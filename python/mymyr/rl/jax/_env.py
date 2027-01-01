@@ -1420,6 +1420,7 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
     from mymyr import rl
     from mymyr._core._encoding import FlatRelationEncoder
     from mymyr.encoding import jax as encoding_jax
+    from mymyr.encoding._flat import refuse_probabilistic_actions
 
     suite = isinstance(table, _rl.TaskSuite) and table.num_domains > 1
     tables = list(table.tables) if suite else [table.tables[0] if isinstance(table, _rl.TaskSuite) else rl.as_table(table)]
@@ -1440,6 +1441,9 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
     if actions and not canonical:
         raise ValueError("mymyr: obs_actions lists the actions in canonical order, which is not the index order of "
                          "environments with canonical_order=False: leave canonical_order=True")
+    if actions:
+        for t in tables:
+            refuse_probabilistic_actions(t, "obs_actions=True")
     if drop_noops and not actions:
         raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
     if actions and not all(e.reads_actions for e in encoders):

@@ -27,7 +27,7 @@ from ._core import (
     make_observer,
     render_text,
     save_state,
-    seed_outcomes,
+    outcome_env_id,
 )
 
 __all__ = ["Env"]
@@ -88,7 +88,8 @@ class Env(gymnasium.Env):
     whose construction starts episode 0. The transitions of a deterministic task are deterministic, so a seed fixes
     the trajectory of a sequence of actions in every process. Of a probabilistic task every step draws the outcome of
     its action (``info["drawn"]``, -1 for no move and for a reset): the draws are those of (the seed, ``env_id``, the
-    steps made since the seed was set), so a seed fixes the trajectory there too.
+    steps made since the seed was set), those of env ``env_id`` of a ``CpuEnvPool(seed=s)`` or a ``BatchedEnv(seed=s)``
+    step for step, so a seed fixes the trajectory there too. ``env_id`` is then below 2**32.
 
     ``info``: ``task_id`` (the instance), ``num_actions`` (applicable actions of the observed state), ``is_goal``
     (the observed state is a goal), ``steps`` (the episode's steps), ``episode_return`` (the sum of its rewards), with
@@ -152,7 +153,7 @@ class Env(gymnasium.Env):
         words = self._problems.words or None
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, 1, threads=1, autoreset=False, sampler=None, words=words,
-            first_env=self._env_id,  # of the outcome draws of probabilistic tasks
+            first_env=outcome_env_id(self._problems, "env_id", self._env_id, 1),
             **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
         self._inputs: Optional[HostInputs] = None
@@ -269,7 +270,7 @@ class Env(gymnasium.Env):
         self._draws.start(envs, ids)
         batch = self._open_pool().reset(task_ids=ids)
         if seeded and self._drawn is not None:
-            seed_outcomes(self._open_pool(), envs, self._draws.seeds[envs])
+            self._open_pool()._seed_envs(envs.astype(np.int32), self._draws.seeds[envs], True)
         terminal = bool(batch.terminated[0])
         self._capture(batch)
         info = self._info()
@@ -312,6 +313,7 @@ class Env(gymnasium.Env):
             self._cost = float(cost)
         if drawn:
             self._drawn = int(drawn[0])
+            self._open_pool()._seed_envs(None, self._draws.seeds, False)
         return self._observe(), self._info()
 
     def render(self) -> Optional[str]:

@@ -230,6 +230,30 @@ TEST(Rng, PhiloxKnownAnswers)
         EXPECT_EQ(a.v[j], b.v[j]);
 }
 
+TEST(Rng, OutcomeIndexAtTheThresholds)
+{
+    // outcome k takes the words from threshold k - 1 up to, not including, threshold k
+    const u64 thresholds[] = {1000, 1000 + (u64{1} << 63), ~u64{0}};
+    for (u32 j = 0; j < 3; ++j)
+    {
+        const u64 t = thresholds[j];
+        EXPECT_EQ(rl::rng::outcome_index(t - 1, thresholds, 4), j) << "below threshold " << j;
+        EXPECT_EQ(rl::rng::outcome_index(t, thresholds, 4), j + 1) << "at threshold " << j;
+        if (t != ~u64{0})
+        {
+            EXPECT_EQ(rl::rng::outcome_index(t + 1, thresholds, 4), j + 1) << "above threshold " << j;
+        }
+    }
+    EXPECT_EQ(rl::rng::outcome_index(0, thresholds, 4), 0u);
+    EXPECT_EQ(rl::rng::outcome_index(~u64{0}, thresholds, 1), 0u);  // one outcome reads no threshold
+    // the draw is that of the outcome purpose
+    const u64 x = rl::rng::bits64(9, 4, 7, rl::rng::k_outcome);
+    const u64 around[] = {x};
+    EXPECT_EQ(rl::rng::outcome_draw(9, 4, 7, around, 2), 1u);
+    const u64 above[] = {x + 1};
+    EXPECT_EQ(rl::rng::outcome_draw(9, 4, 7, above, 2), 0u);
+}
+
 TEST(Rng, SuccessorIndexIsInRangeAndUniform)
 {
     for (u32 n : {1u, 2u, 3u, 7u, 1000u, 0xFFFFFFFFu})

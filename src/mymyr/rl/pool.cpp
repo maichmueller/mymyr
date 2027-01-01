@@ -145,6 +145,7 @@ struct CpuEnvPool::Impl
     bool uniform = true;          // every instance has W atom words
     bool goals = false;
     std::vector<u64> states, draws, gpos, gneg;
+    std::vector<u64> env_seeds;  // per env: its RNG key (set_env_seeds; empty: every env has the config's seed)
     std::vector<i32> task_ids, steps;
     std::vector<i32> start_ids, start_length;  // per env (empty without a bank of starts)
     std::vector<i32> count;   // per env: the successors of its state
@@ -781,6 +782,25 @@ void CpuEnvPool::clear_visited(const u32* env_ids, u64 n)
     for (u32 e : ids)
         mask[e] = 1;
     I.env.clear_visited(I.batch, mask.data());
+}
+
+void CpuEnvPool::set_env_seeds(const u32* env_ids, u64 n, const u64* seeds, bool restart)
+{
+    Impl& I = *m_impl;
+    const std::vector<u32> ids = I.env_list(env_ids, n);
+    std::lock_guard lock(I.mu);
+    I.check_envs(ids, env_ids == nullptr, "set_env_seeds");
+    if (I.env_seeds.empty())
+    {
+        I.env_seeds.assign(I.N, I.env.config().seed);
+        I.batch.seeds = I.env_seeds.data();
+    }
+    for (u64 p = 0; p < ids.size(); ++p)
+    {
+        I.env_seeds[ids[p]] = seeds[p];
+        if (restart)
+            I.draws[ids[p]] = 0;
+    }
 }
 
 PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, const u64* goal_pos, const u64* goal_neg,

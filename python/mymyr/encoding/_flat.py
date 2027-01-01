@@ -76,6 +76,14 @@ def own_states(encoder: Any, states: Any, task_ids: Any = None) -> Any:
     return out
 
 
+def refuse_probabilistic_actions(table: Any, what: str) -> None:
+    """An observation's actions are listed by an expansion, which has one row per outcome of a probabilistic task."""
+    if table.probabilistic:
+        raise ValueError(f"mymyr: {what} is not available for probabilistic tasks: the expansion of a state has one row "
+                         "per outcome, not per action: leave it out, or encode task.determinized(), whose actions are "
+                         "the outcomes")
+
+
 def encode_expanded(encoder: Any, states: Any, task_ids: Any = None, *, drop_noops: bool = False,
                     witness_pruning: bool = False, capacities: Mapping[str, Any] | None = None, into: Any = None,
                     threads: int = 1, pool: Any = None, **inputs: Any) -> Any:
@@ -151,6 +159,7 @@ def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: di
 def encode(self: FlatRelationEncoder, states: Any = None, task_ids: Any = None, *, actions: Any = None,
            drop_noops: bool = False, witness_pruning: bool = False, **inputs: Any) -> Any:
     if actions is True:
+        refuse_probabilistic_actions(self.table, "encode(actions=True)")
         if states is None and inputs.get("inputs") and self.signature:  # the states are those of the call's tree
             names = [given["name"] for given in self.signature["inputs"]]
             states, task_ids, inputs["inputs"] = call_inputs(states, task_ids, inputs["inputs"], names)

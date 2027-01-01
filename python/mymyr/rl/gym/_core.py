@@ -164,14 +164,15 @@ class Draws:
             self.sampler = InstanceSampler._of(thresholds)
 
 
-def seed_outcomes(pool: Any, envs: np.ndarray, seeds: np.ndarray) -> None:
-    """Starts the outcome draws of the ``envs`` of a pool over probabilistic tasks afresh under their ``seeds``
-    (uint64, one per env of ``envs``): the draw counters, which each step advances, begin at the seed's halves combined,
-    above the 32 bits that the steps of a run count in."""
-    state = pool.state_dict()
-    seeds = np.asarray(seeds, np.uint64)
-    state["draws"][envs] = ((seeds ^ (seeds >> np.uint64(32))) & np.uint64(0xFFFFFFFF)) << np.uint64(32)
-    pool.load_state_dict(state)
+def outcome_env_id(problems: Problems, name: str, first: int, num_envs: int) -> int:
+    """The id of env 0 of the pool, for the outcome draws of probabilistic tasks, whose env ids are 32 bits; 0 for
+    deterministic tasks, whose pools draw nothing, so that their environments take any id."""
+    if not any(task.is_probabilistic for task in problems.tasks):
+        return 0
+    if first > 2**32 - num_envs:
+        raise ValueError(f"mymyr: {name} must be at most {2**32 - num_envs} for probabilistic tasks, whose draws take "
+                         f"env ids below 2**32, not {first}")
+    return first
 
 
 # ------------------------------------------------------------------------------------------------ saved states

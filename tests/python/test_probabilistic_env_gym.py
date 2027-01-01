@@ -57,6 +57,60 @@ def test_vector_environments_are_the_single_ones():
                 s.reset()
 
 
+@pytest.mark.parametrize("seed", [0, SEED, 2**32 + 1, 2**33 + 2])
+def test_the_draws_are_those_of_the_pool(seed):
+    from mymyr import rl
+
+    table = rl.TaskTable([load("tires")])
+    pool = rl.CpuEnvPool(table, N, seed=seed, max_steps=LIMIT, first_env=2)
+    pool.reset()
+    env = mg.VectorEnv(load("tires"), N, max_steps=LIMIT, first_env=2,
+                       autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
+    env.reset(seed=seed)
+    for _ in range(20):
+        info = env.step(np.zeros(N, np.int64))[4]
+        batch = pool.step(actions=np.zeros(N, np.int64))
+        np.testing.assert_array_equal(info["drawn"], batch.drawn)
+
+
+def test_a_loaded_state_draws_with_its_seeds():
+    task = load("tires")
+    env = mg.Env(task, max_steps=LIMIT, env_id=1)
+    env.reset(seed=SEED)
+    drawn(env, 3)
+    saved = env.state_dict()
+    rest = drawn(env)
+    other = mg.Env(task, max_steps=LIMIT, env_id=1)
+    other.load_state_dict(saved)
+    assert drawn(other) == rest
+    vector = mg.VectorEnv(task, N, max_steps=LIMIT)
+    vector.reset(seed=SEED)
+    for _ in range(3):
+        vector.step(np.zeros(N, np.int64))
+    saved = vector.state_dict()
+
+    def rollout(of):
+        return np.stack([of.step(np.zeros(N, np.int64))[4]["drawn"] for _ in range(12)])
+
+    rest = rollout(vector)
+    other = mg.VectorEnv(task, N, max_steps=LIMIT)
+    other.load_state_dict(saved)
+    np.testing.assert_array_equal(rollout(other), rest)
+
+
+def test_env_ids_past_32_bits():
+    task = load("tires")
+    for env in (mg.Env(task.determinized(), env_id=2**40), mg.VectorEnv(task.determinized(), 2, first_env=2**32 - 1)):
+        env.reset(seed=SEED)
+        env.step(env.action_space.sample() * 0)
+    mg.Env(task, env_id=2**32 - 1)
+    mg.VectorEnv(task, 2, first_env=2**32 - 2)
+    with pytest.raises(ValueError, match="mymyr: env_id must be at most"):
+        mg.Env(task, env_id=2**32)
+    with pytest.raises(ValueError, match="mymyr: first_env must be at most"):
+        mg.VectorEnv(task, 2, first_env=2**32 - 1)
+
+
 def test_the_environment_checker():
     from gymnasium.utils.env_checker import check_env
 

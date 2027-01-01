@@ -31,7 +31,7 @@ from ._core import (
     make_observer,
     render_text,
     save_state,
-    seed_outcomes,
+    outcome_env_id,
     shortest_limit,
 )
 
@@ -64,7 +64,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
     ``CpuEnvPool(seed=s)`` and the torch ``BatchedEnv(seed=s)`` start at their construction and at their later resets
     and autoresets, and in those of single :class:`Env` with ``env_id = first_env + i`` reset with s. Of probabilistic
     tasks every step draws the outcome of its action (``info["drawn"]``, -1 for no move and for a reset) as that single
-    environment's steps do.
+    environment's steps do: from (s, ``first_env + i``, the steps env i made since the seed was set), as env
+    ``first_env + i`` of a ``CpuEnvPool(seed=s)``. ``first_env + num_envs`` is then at most 2**32.
 
     Autoreset (``autoreset_mode``, ``metadata["autoreset_mode"]``), as Gymnasium defines it:
 
@@ -159,7 +160,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         words = self._problems.words or None
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, n, threads=threads, autoreset=mode == AutoresetMode.SAME_STEP, sampler=None,
-            words=words, first_env=first,  # of the outcome draws of probabilistic tasks
+            words=words, first_env=outcome_env_id(self._problems, "first_env", first, n),
             **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
 
@@ -318,7 +319,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             self._capture(envs, batch)
             self._autoreset[envs] = False
             if self._drawn is not None and (seed is not None or not self._started):
-                seed_outcomes(self._open_pool(), envs, self._draws.seeds[envs])
+                self._open_pool()._seed_envs(envs.astype(np.int32), self._draws.seeds[envs], True)
         self._started = True
         infos = self._infos()
         infos["terminated"], infos["_terminated"] = terminal, mask.copy()
@@ -405,6 +406,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             lambda batch: self._capture(slice(None), batch))
         if drawn:
             self._drawn[:] = drawn[0]
+            self._open_pool()._seed_envs(None, self._draws.seeds, False)
         self._next_task_ids[:] = next_task_ids
         self._autoreset = np.array(autoreset, np.bool_)
         if self._cost is not None:

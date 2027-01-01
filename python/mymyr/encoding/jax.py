@@ -87,6 +87,7 @@ from mymyr._core._encoding import definition_index
 from mymyr._waits import to_numpy
 from mymyr.encoding import _device
 from mymyr.encoding._device_actions import actions_bound
+from mymyr.encoding._flat import refuse_probabilistic_actions
 from mymyr.encoding._literals import GoalMasks, LayerMasks, LiteralKind
 from mymyr.encoding._spec import call_inputs, pad_rows
 from mymyr.encoding._suite import SuiteEncoder
@@ -1652,6 +1653,8 @@ def encode(
     them, as well as those of the rows, unless both are given."""
     states, task_ids, inputs, actions = _of_trees(encoder, states, task_ids, inputs, actions, derived)
     actions = None if actions is False else actions
+    if actions is True:
+        refuse_probabilistic_actions(encoder.table, "encode(actions=True)")
     if (drop_noops or witness_pruning) and actions is not True:
         raise _error(f"{'drop_noops' if drop_noops else 'witness_pruning'} needs actions=True")
     expansion = {"drop_noops": bool(drop_noops), "witness_pruning": bool(witness_pruning)}

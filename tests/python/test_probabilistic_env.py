@@ -1,10 +1,14 @@
 """The environments of probabilistic tasks on the CPU: CpuEnvPool against the task (probabilistic_steps.py) and the
 calls that take the tables. The torch, JAX and Gymnasium environments: test_probabilistic_env_{torch,jax,gym}.py."""
 
+import math
+from fractions import Fraction
+
 import numpy as np
 import pytest
 
-from probabilistic_steps import NAMES, SUCCESSOR, actions_of, bits64, drawn_outcome, load, successor
+from probabilistic_steps import (CASE_RUNS, ENVS, LIMIT as CASE_LIMIT, NAMES, OUTCOME, SEED, STEPS, SUCCESSOR, actions_of,
+                                 bits64, drawn_outcome, load, successor, trajectory)
 
 mymyr = pytest.importorskip("mymyr")
 from mymyr import rl  # noqa: E402
@@ -51,6 +55,80 @@ def test_steps_against_the_task(name):
         states = np.array(batch.states)
         assert list(batch.count) == [len(actions_of(task, state_of(task, row))) for row in states]
     assert any(outcome > 0 for _, outcome in seen)
+
+
+def pruned_actions(task, state):
+    """The actions that witness pruning keeps, from the expansion of the determinization."""
+    det = task.determinized()
+    x = rl.expand(det, [task.translate(state, det)], witness_pruning=True)
+    keep = {(int(s), tuple(int(o) for o in b if o >= 0)) for s, b in zip(x.schema, x.binding) if s < task.num_schemas}
+    return [a for a in actions_of(task, state) if (a.schema, a.binding) in keep]
+
+
+@pytest.mark.parametrize("name, case", CASE_RUNS)
+def test_cases_against_the_task(name, case):
+    task = load(name)
+    goals, steps = trajectory(name, case)
+    moved = refused = pruned = 0
+    for states, draws, actions, batch, under in steps:
+        for i in range(ENVS):
+            state = state_of(task, states[i])
+            own = actions_of(task, state)
+            if case == "witness":
+                kept = pruned_actions(task, state)
+                pruned += len(own) - len(kept)
+                own = kept
+
+            def reached_goal(row, of):
+                if under is None:
+                    return task.is_goal(of)
+                return bool(np.all(row[: under.shape[1]] & under[i] == under[i]))
+
+            if reached_goal(states[i], state) or not own:
+                assert batch.schema[i] == -1 and batch.drawn[i] == -1
+                continue
+            action = None
+            if case == "given":
+                action = own[actions[i]] if 0 <= actions[i] < len(own) else None
+            elif case == "label":
+                label = (int(actions[0][i]), tuple(int(o) for o in actions[1][i] if o >= 0))
+                action = next((a for a in own if (a.schema, a.binding) == label), None)
+            else:
+                action = own[bits64(SEED, i, int(draws[i]), SUCCESSOR) * len(own) >> 64]
+            if action is None:
+                assert batch.invalid[i] and batch.schema[i] == -1 and batch.drawn[i] == -1
+                np.testing.assert_array_equal(batch.final_states[i], states[i])
+                refused += 1
+                continue
+            outcome = drawn_outcome(task, action.schema, SEED, i, int(draws[i]))
+            reached, _ = successor(task, state, action, outcome)
+            assert (batch.schema[i], batch.drawn[i], batch.invalid[i]) == (action.schema, outcome, False)
+            assert state_of(task, batch.final_states[i]) == reached
+            assert batch.goal[i] == reached_goal(np.asarray(batch.final_states[i]), reached)
+            moved += 1
+    assert moved > STEPS
+    if case in ("given", "label"):
+        assert refused
+    if case == "witness" and name == "pump":
+        assert pruned
+    if case == "goals":
+        assert any(np.asarray(batch.terminated).any() for _, _, _, batch, _ in steps)
+        np.testing.assert_array_equal(steps[0][4], goals[0])
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_the_draw_at_a_threshold(seed):
+    """Probabilities that put the threshold just below, at and just above the 64 bits of the first draw."""
+    x = bits64(seed, 0, 0, OUTCOME)
+    for numerator in (x // 2 - 1, x // 2, x // 2 + 1):  # the thresholds 2 numerator: around x, one below x among them
+        p = Fraction(numerator, 2**63)
+        text = f"""(define (domain d) (:requirements :probabilistic-effects) (:predicates (p) (q))
+          (:action go :parameters () :effect (probabilistic {p.numerator}/{p.denominator} (q))))"""
+        problem = "(define (problem e) (:domain d) (:init) (:goal (p)))"
+        task = mymyr.Task(mymyr.Domain.from_string(text).instantiate_string(problem))
+        pool = rl.CpuEnvPool(rl.TaskTable([task]), 1, seed=seed)
+        pool.reset()
+        assert pool.step(actions=np.zeros(1, np.int64)).drawn[0] == (0 if math.floor(p * 2**64) > x else 1)
 
 
 def test_outcomes_come_with_their_probabilities():
@@ -113,24 +191,37 @@ def test_step_path():
 
 
 def test_a_suite_of_both_kinds():
-    base = load("tires")
-    det = load("courier").determinized()
-    suite = rl.TaskSuite.group([base, det, load("relay")])
+    tasks = [load("tires"), load("courier").determinized(), load("relay"), load("pump")]
+    suite = rl.TaskSuite.group(tasks)
     assert suite.probabilistic
-    assert suite.num_schemas == max(base.num_schemas, det.num_schemas, load("relay").num_schemas)
-    pool = rl.CpuEnvPool(suite, 3, seed=1, sampler=None, max_steps=5)
-    batch = pool.reset(task_ids=np.arange(3, dtype=np.int32))
-    for _ in range(20):
-        states, ids = np.array(batch.states), np.array(batch.task_ids)
-        masks = rl.applicable_schemas(suite, states, ids)
-        assert masks.shape == (3, suite.num_schemas)
-        decoded = rl.decode(suite, states, ids)
-        for i, state in enumerate(decoded):
-            task = state.task
-            own = {a.schema for a in task.applicable_actions(state)}
+    assert suite.num_schemas == max(t.num_schemas for t in tasks)
+    n = len(tasks)
+    pool = rl.CpuEnvPool(suite, n, seed=SEED, sampler=None, max_steps=CASE_LIMIT, costs=True)
+    batch = pool.reset(task_ids=np.arange(n, dtype=np.int32))
+    # every row steps as the only environment of a table of its instance with the same env id
+    singles = [rl.CpuEnvPool(rl.TaskTable([t]), 1, seed=SEED, first_env=i, max_steps=CASE_LIMIT, costs=True)
+               for i, t in enumerate(tasks)]
+    for single in singles:
+        single.reset()
+    drawn = set()
+    for _ in range(STEPS):
+        masks = rl.applicable_schemas(suite, np.array(batch.states), np.array(batch.task_ids))
+        assert masks.shape == (n, suite.num_schemas)
+        for i, state in enumerate(rl.decode(suite, np.array(batch.states), np.array(batch.task_ids))):
+            own = {a.schema for a in state.task.applicable_actions(state)}
             assert set(np.flatnonzero(masks[i])) == own
         batch = pool.step()
-        assert batch.drawn[1] in (-1, 0)
+        decoded = rl.decode(suite, np.array(batch.states), np.array(batch.task_ids))
+        for i, single in enumerate(singles):
+            alone = single.step()
+            for name in ("schema", "drawn", "reward", "cost", "terminated", "truncated", "count"):
+                if name == "drawn" and alone.drawn is None:
+                    assert batch.drawn[i] == (-1 if batch.schema[i] < 0 else 0)
+                    continue
+                assert getattr(batch, name)[i] == getattr(alone, name)[0], (name, i)
+            assert decoded[i] == rl.decode(single.table, np.array(alone.states), np.array(alone.task_ids))[0]
+            drawn.add((i, int(batch.drawn[i])))
+    assert {(0, 0), (0, 1), (2, 1), (3, 1)} <= drawn
 
 
 def test_what_takes_the_table_and_what_refuses():
@@ -171,6 +262,55 @@ def test_tables_of_other_probabilities_are_other_domains():
         rl.TaskTable(tasks)
     with pytest.raises(ValueError, match="probabilistic"):
         rl.TaskTable([tasks[0], tasks[0].determinized()])
+
+
+@pytest.mark.parametrize("actions", [True, False], ids=["action-relations", "states"])
+@pytest.mark.parametrize("name", ["tires", "courier", "pump"])
+def test_capacity_bounds(name, actions):
+    from mymyr import encoding
+
+    task = load(name)
+    own = rl.TaskTable([task, task])
+    for table in (own, rl.TaskSuite([own])):
+        encoder = encoding.FlatRelationEncoder(own, include_actions=actions)
+        bounds = encoder.capacity_bounds(table, ENVS)
+        pool = rl.CpuEnvPool(table, ENVS, seed=1, max_steps=20)
+        batch = pool.reset()
+        for _ in range(30):
+            encoded = encoder.encode(np.array(batch.states), np.array(batch.task_ids), capacities=bounds)
+            assert not encoded.sizes["overflow"] and not encoded.sizes["capacity_overflow"]
+            batch = pool.step()
+
+
+def test_capacity_bounds_of_a_suite_of_domains():
+    from mymyr import encoding
+
+    suite = rl.TaskSuite.group([load("tires"), load("relay"), load("pump")])
+    encoder = encoding.SuiteEncoder(suite)
+    n = 3
+    pool = rl.CpuEnvPool(suite, n, seed=1, sampler=None, max_steps=20)
+    batch = pool.reset(task_ids=np.arange(n, dtype=np.int32))
+    bounds = [e.capacity_bounds(t, n) for e, t in zip(encoder.encoders, suite.tables)]
+    for _ in range(30):
+        for e, (encoder_of, capacities) in enumerate(zip(encoder.encoders, bounds)):
+            rows = np.array(batch.states)[[e], : suite.tables[e].words + suite.tables[e].numeric_words]
+            encoded = encoder_of.encode(rows, capacities=capacities)
+            assert not encoded.sizes["overflow"] and not encoded.sizes["capacity_overflow"]
+        batch = pool.step()
+
+
+def test_observations_hold_no_actions():
+    from mymyr import encoding
+
+    table = rl.TaskTable([load("tires")])
+    encoder = encoding.FlatRelationEncoder(table)
+    rows = np.array(rl.CpuEnvPool(table, 2).reset().states)
+    with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
+        encoder.encode(rows, actions=True)
+    suite = rl.TaskSuite.group([load("tires"), load("relay")])
+    of_suite = encoding.SuiteEncoder(suite)
+    with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
+        of_suite.encode(rows, np.zeros(2, np.int32), actions=True)
 
 
 def test_encoders_name_the_actions():
