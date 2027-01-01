@@ -111,6 +111,14 @@ def test_outcomes_in_the_order_of_the_text():
     assert task.determinized() is det
 
 
+def test_the_requirements_name_what_the_domain_needs():
+    task = load("tires")  # declares :probabilistic-effects alone
+    names = [r.lstrip(":") for r in task.formalism.requirements]
+    assert names.count("probabilistic-effects") == 1 and "non-deterministic" not in names
+    determinized = mymyr.write_pddl([task.determinized()])[0].split("\n")[1]
+    assert "probabilistic-effects" not in determinized and "non-deterministic" not in determinized
+
+
 def test_independent_choices_and_equal_outcomes():
     half = "(probabilistic 0.5 (q ?x))"
     # two equal choices stay two choices: nothing 1/4, q 3/4

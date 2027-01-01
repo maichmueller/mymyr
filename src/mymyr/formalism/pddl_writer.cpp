@@ -229,7 +229,7 @@ public:
                 req.push_back(std::move(r));
         };
         for (const std::string& r : T.requirements)
-            if (!T.determinized || r != ":probabilistic-effects")
+            if (!T.determinized || requirement(r) != "probabilistic-effects")
                 add(requirement(r));
         if (T.is_probabilistic())
             add("probabilistic-effects");

@@ -88,10 +88,12 @@ struct Domain::Impl
             if (choices.probabilistic)
             {
                 detail::order_outcomes(state->data, normalized.probability);
+                // the translation writes a requirement as "::name"
                 if (choices.added_requirement)
-                    std::erase(state->data.requirements, ":non-deterministic");
-                if (std::ranges::find(state->data.requirements, std::string(":probabilistic-effects")) == state->data.requirements.end())
-                    state->data.requirements.push_back(":probabilistic-effects");
+                    std::erase(state->data.requirements, "::non-deterministic");
+                if (std::ranges::find(state->data.requirements, std::string("::probabilistic-effects")) ==
+                    state->data.requirements.end())
+                    state->data.requirements.push_back("::probabilistic-effects");
             }
             formalism::TaskData v = state->data;
             if (detail::apply_union_types(*state, v, false))
@@ -148,6 +150,8 @@ struct Domain::Impl
             problem_origin.declared.insert(pred->get_name());
         formalism::TaskData data = detail::translate_problem(*state, translated, init, objects, problem_origin);
         lap("translate");
+        if (choices.added_requirement)  // the problem's requirements include the domain's
+            std::erase(data.requirements, "::non-deterministic");
         detail::record_encoding_goal(*state, parsed, data);
         lap("encoding goal");
         if (options.collapse_unused_parameters)
