@@ -3631,7 +3631,7 @@ assert np.allclose(np.bincount(o.action_row, o.probability, minlength=len(x.pare
 
 # here the teacher's exact values stand for the network: 1 for a goal, else the discounted value of the state
 space = datasets.state_space(det, remove_if_unsolvable=False)
-v = datasets.action_values(space, discount=0.95)
+v = datasets.action_values(space, gamma=0.95)
 reached = v.state[[space.find(s) for s in det.decode(x.succ)]]
 value = np.where(x.goal, 1.0, 0.95 * reached).astype(np.float32)
 q = rl.outcome_mean(value, o)
@@ -3642,8 +3642,9 @@ assert np.allclose(q[o.is_action], v.action[: o.is_action.sum()], atol=1e-6)   #
 The expansion must hold all successors of its states in canonical order, as `rl.expand`, `expand_flat` and
 `Env.expand_flat` give them by default. `drop_noops=True` is refused. `witness_pruning=True` keeps or drops an action
 with all its outcomes, because the outcomes of an action share the parameters that the pruning looks at; the actions'
-rows are then those of the pruned expansion, without the actions that only repeat another one. Where rows of an action are missing, because the
-capacity of the expansion is below the number of successors, or out of order, its probabilities and its value are NaN.
+rows are then those of the pruned expansion, without the actions that only repeat another one. Where rows of an action
+are missing, because the capacity of the expansion is below the number of successors, or out of order, its probabilities
+and its value are NaN.
 Padding rows have `action_row` -1 and probability 0, and their values are not read. `probability` is float64 (float32
 in JAX without x64); `q` has the dtype of `value`, at least float32, and frameworks agree up to rounding. In a suite,
 the rows of a domain without probabilistic effects are actions of their own with probability 1. In JAX without 64-bit

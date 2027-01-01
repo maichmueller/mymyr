@@ -84,13 +84,13 @@ def test_witness_pruning_keeps_or_drops_an_action_with_all_its_outcomes(name):
         assert set(after) == set(before) and len(after) <= len(before)
 
 
-# discount 1 takes the reference long to converge on arms
-@pytest.mark.parametrize("name, discount", [(n, d) for n in NAMES for d in (0.95, 1.0) if (n, d) != ("arms", 1.0)])
-def test_action_values_against_the_reference(name, discount):
+# gamma 1 takes the reference long to converge on arms
+@pytest.mark.parametrize("name, gamma", [(n, d) for n in NAMES for d in (0.95, 1.0) if (n, d) != ("arms", 1.0)])
+def test_action_values_against_the_reference(name, gamma):
     task, found = det(name), space(name)
     reference = Reference(DATA / f"{name}.pddl", DATA / f"{name}-p1.pddl")
-    value, q = reference.optimal_values(discount)
-    v = datasets.action_values(found, discount=discount)
+    value, q = reference.optimal_values(gamma)
+    v = datasets.action_values(found, gamma=gamma)
     assert v.state.shape == (found.num_states,) and v.action.shape == (found.num_transitions,)
     assert len(value) == found.num_states
     offsets = np.asarray(found.arrays()["forward_offsets"]).astype(np.int64)
@@ -105,7 +105,7 @@ def test_action_values_against_the_reference(name, discount):
 
 def test_action_values_of_a_deterministic_task_count_the_steps():
     found = datasets.state_space(blocks())
-    v = datasets.action_values(found, discount=0.5)
+    v = datasets.action_values(found, gamma=0.5)
     arrays = found.arrays()
     distance, goal = np.asarray(arrays["unit_goal_distances"]), np.asarray(arrays["goal"])
     np.testing.assert_allclose(v.state, np.where(goal, 1.0, 0.5 ** np.maximum(distance - 1, 0)))
@@ -114,12 +114,10 @@ def test_action_values_of_a_deterministic_task_count_the_steps():
 
 def test_action_values_refusals():
     found = space("tires")
-    with pytest.raises(ValueError, match=r"action_values: discount must be in \[0, 1\]"):
-        datasets.action_values(found, discount=1.5)
-    with pytest.raises(ValueError, match="action_values: tolerance must be positive"):
-        datasets.action_values(found, tolerance=0.0)
-    with pytest.raises(TypeError, match="action_values: discount must be a number"):
-        datasets.action_values(found, discount="1")
+    with pytest.raises(ValueError, match=r"action_values: gamma must be in \[0, 1\]"):
+        datasets.action_values(found, gamma=1.5)
+    with pytest.raises(TypeError, match="action_values: gamma must be a number"):
+        datasets.action_values(found, gamma="1")
     with pytest.raises(TypeError, match="action_values: expected a StateSpace"):
         datasets.action_values(det("tires"))
     unlabelled = datasets.state_space(det("tires"), labels=False, remove_if_unsolvable=False)

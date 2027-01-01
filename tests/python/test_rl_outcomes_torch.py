@@ -175,7 +175,7 @@ def test_action_values_of_a_device_space():
     gpu_device()
     for name in ("tires", "relay"):
         on_device = datasets.state_space(det(name), device=0, remove_if_unsolvable=False)
-        got, want = datasets.action_values(on_device, discount=0.9), datasets.action_values(space(name), discount=0.9)
+        got, want = datasets.action_values(on_device, gamma=0.9), datasets.action_values(space(name), gamma=0.9)
         np.testing.assert_array_equal(got.state, want.state)
         np.testing.assert_array_equal(got.action, want.action)
 
@@ -201,7 +201,6 @@ def test_compiled_steps_serve_batches_of_any_size(device):
             torch.testing.assert_close(compiled(states[:n]), step(states[:n]), rtol=0, atol=0)
     finally:
         torch.compiler.reset()
-
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -21,7 +21,7 @@ core), on the CPU or a CUDA device, for classical and numeric tasks.
     mymyr.datasets.save(kb, "kb.npz"); kb = mymyr.datasets.load("kb.npz")   # files: arrays + JSON, no pickle
     pickle.dumps(space)                                          # pickles: the arrays, nothing generated again
 
-    v = mymyr.datasets.action_values(space, discount=0.95)       # of a determinized() task: exact values over the
+    v = mymyr.datasets.action_values(space, gamma=0.95)       # of a determinized() task: exact values over the
     v.state, v.action                                            # outcomes of its actions
 
 On the device (CUDA builds; mymyr.cuda): ``device=`` a device ordinal or a mymyr.cuda.Context.

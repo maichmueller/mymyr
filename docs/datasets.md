@@ -303,7 +303,7 @@ keeps the dataset in device memory, where `EncodingCollate` encodes it without a
 ## Values over outcomes
 
 For a task with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects),
-`datasets.action_values(space, discount=1.0, tolerance=1e-12)` runs value iteration over the state space of
+`datasets.action_values(space, gamma=1.0)` runs policy iteration over the state space of
 `task.determinized()`, with its transitions grouped to actions and weighted by their probabilities:
 
 ```python
@@ -314,7 +314,7 @@ from mymyr import datasets
 
 tires = mymyr.Task.from_pddl("tests/data/probabilistic/tires.pddl", "tests/data/probabilistic/tires-p1.pddl")
 space = datasets.state_space(tires.determinized(), remove_if_unsolvable=False)
-v = datasets.action_values(space, discount=0.95)
+v = datasets.action_values(space, gamma=0.95)
 assert v.state.shape == (space.num_states,) and v.action.shape == (space.num_transitions,)
 solvable = datasets.action_values(space).state[space.initial_state_id]   # the largest probability of reaching the goal
 assert 0 < solvable <= 1
@@ -326,15 +326,18 @@ print(v.action[start : start + count])                                   # the v
 assert np.isnan(v.action[start + count : int(offsets[space.initial_state_id + 1])]).all()
 ```
 
-- A transition into a goal state is worth 1, one into another state `discount` times that state's value; an action is
+- A transition into a goal state is worth 1, one into another state `gamma` times that state's value; an action is
   worth the expectation over its outcomes, a state as much as its best action. These are the returns of the environments
   of `mymyr.rl` with their default rewards. Goal states have the value 1, states that cannot reach a goal 0. Costs are
   not read.
 - `v.state` is float64 `[N]` and `v.action` float64 `[E]`, one entry per transition. Of a state's transitions the first
   are its actions, in the order of the actions of the probabilistic task; the entries of the further outcomes are NaN.
-- The iteration starts from 0, rises to the values and stops when no value changes by more than `tolerance`. With
-  `discount=1` the values are the largest probabilities of reaching a goal. A greedy policy from them can walk in circles
-  between states of equal value, so take a discount below 1 for a policy.
+- The values are exact up to float64 rounding, also where a goal is only reached after very many attempts: each
+  policy's linear system is solved, by sweeps that bound the values from both sides or, where those are slow, by
+  elimination without subtractions. A large state space whose states are densely interconnected cannot be eliminated and
+  is left to the sweeps; if a goal is also rare there, `ValueError` is raised rather than values that are not exact.
+- With `gamma=1` the values are the largest probabilities of reaching a goal. A greedy policy from them can walk in
+  circles between states of equal value, so take a `gamma` below 1 for a policy.
 - It runs in NumPy on the host and gives the same result for a `DeviceStateSpace`. Generate the space with
   `remove_if_unsolvable=False`, so that it is there when the initial state cannot reach a goal, and with labels (the
   default). The space of a task without probabilistic effects gives the values of that task.
