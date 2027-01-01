@@ -520,6 +520,43 @@ void reject_dropped_constructs(std::string_view text, const std::string& path)
     }
 }
 
+void reject_inconsistent_derived(std::string_view text, const std::string& path)
+{
+    if (text.find(":derived") == std::string_view::npos)
+        return;
+    const std::vector<Token> tk = tokenize(text);
+    size_t at = 0;
+    const std::vector<Node> top = nodes(tk, at, 0);
+    const auto is_domain = [](const Node& d)
+    { return d.head() == "define" && d.list.size() > 1 && d.list[1].head() == "domain"; };
+    const auto domain = std::ranges::find_if(top, is_domain);
+    if (domain == top.end())
+        return;
+    // loki does not compare the head of a derived predicate with the predicate's declaration: its parser fails on it
+    std::map<std::string_view, size_t> arity;  // the variables of each declared predicate
+    const auto variables = [](const Node& n)
+    {
+        return static_cast<size_t>(
+            std::ranges::count_if(n.list, [](const Node& x) { return x.word.starts_with('?'); }));
+    };
+    for (const Node& s : domain->list)
+        if (s.head() == ":predicates")
+            for (size_t i = 1; i < s.list.size(); ++i)
+                if (!s.list[i].list.empty())
+                    arity.emplace(s.list[i].head(), variables(s.list[i]));
+    for (const Node& s : domain->list)
+        if (s.head() == ":derived" && s.list.size() > 1 && !s.list[1].list.empty())
+        {
+            const Node& head = s.list[1];
+            const auto declared = arity.find(head.head());
+            if (declared != arity.end() && declared->second != variables(head))
+                throw PddlError("wrong number of arguments for derived predicate '" + std::string(head.head()) + "' (" +
+                                    std::to_string(variables(head)) + " given, " + std::to_string(declared->second) +
+                                    " expected)",
+                                path, line_of(text, head.pos));
+        }
+}
+
 u32 line_of(std::string_view text, size_t pos)
 {
     pos = std::min(pos, text.size());

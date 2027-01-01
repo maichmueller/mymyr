@@ -395,14 +395,15 @@ struct Effects
 
 bool has_choice(const Node& n) { return is_choice(n) || std::ranges::any_of(n.list, has_choice); }
 
-/// The sections of the (define ...) of a text: of its domain, if it has one (a problem behind it is not read), else
-/// of every define.
-std::vector<const Node*> sections(const std::vector<Node>& top)
+/// The sections of the (define ...) of a text: of its first define of that `kind` ("domain" or "problem"), if it has
+/// one (a problem behind a domain, or a domain behind a problem, is not read), else of every define.
+std::vector<const Node*> sections(const std::vector<Node>& top, std::string_view kind)
 {
     std::vector<const Node*> out;
-    const Node* domain = domain_define(top);
+    const auto of_kind = std::ranges::find_if(
+        top, [&](const Node& d) { return d.head() == "define" && d.list.size() > 1 && d.list[1].head() == kind; });
     for (const Node& define : top)
-        if (!domain || &define == domain)
+        if (of_kind == top.end() || &define == &*of_kind)
             for (const Node& s : define.list)
                 if (!s.list.empty())
                     out.push_back(&s);
@@ -447,7 +448,7 @@ Scan scan(const std::string& text, Choices& found)
     d.tokens = tokenize(text);
     size_t i = 0;
     d.top = nodes(d.tokens, i, 0);
-    d.parts = sections(d.top);
+    d.parts = sections(d.top, "domain");
     for (const Node* s : d.parts)
     {
         if (s->head() == "domain")
@@ -602,7 +603,7 @@ std::string prepare_problem(std::string text, const std::string& path, bool igno
     size_t i = 0;
     const std::vector<Node> top = nodes(tk, i, 0);
     std::vector<Edit> edits;
-    for (const Node* s : sections(top))
+    for (const Node* s : sections(top, "problem"))
     {
         const std::string_view head = s->head();
         if (head == ":init")

@@ -207,20 +207,22 @@ def test_a_domain_without_choices_still_refuses_a_file_with_both(tmp_path):
             call()
 
 
-@pytest.mark.parametrize("later", [1, 4, 9])
-def test_an_error_in_a_later_action_names_it_after_requirements_were_declared(later):
-    actions = "\n".join(
-        f"  (:action a{i} :parameters (?x - t) :precondition (not (p ?x)) :effect (probabilistic 0.5 (q ?x)))"
-        for i in range(10)
-    )
-    lines = actions.split("\n")
-    lines[later] = lines[later].replace("(q ?x)", "(nosuch ?x)")
-    text = ("(define (domain d) (:requirements :probabilistic-effects)\n  (:types t)\n"
-            "  (:predicates (p ?x - t) (q ?x - t))\n")
-    text += "\n".join(lines) + ")"
-    with pytest.raises(mymyr.PddlError, match="undefined predicate 'nosuch'") as error:
-        mymyr.Domain.from_string(text)
-    assert (error.value.action, error.value.line) == (f"a{later}", 4 + later)
+def test_an_error_in_any_action_names_it_after_requirements_were_declared():
+    """The text is completed while it is read: :typing is missing, and so are the three that the actions use."""
+    for count in range(2, 13):
+        for later in range(count):
+            actions = [
+                f"  (:action a{i} :parameters (?x ?y - t) :precondition (and (p ?x) (not (q ?x)) (not (= ?x ?y)) "
+                f"(or (p ?y) (q ?y)))\n    :effect (probabilistic 0.5 (when (p ?y) (q ?x))))"
+                for i in range(count)
+            ]
+            actions[later] = actions[later].replace("(q ?x))))", "(nosuch ?x))))")
+            text = ("(define (domain d) (:requirements :probabilistic-effects)\n  (:types t)\n"
+                    "  (:predicates (p ?x - t) (q ?x - t))\n" + "\n".join(actions) + ")")
+            with pytest.raises(mymyr.PddlError, match="undefined predicate 'nosuch'") as error:
+                mymyr.Domain.from_string(text)
+            line = text.count("\n", 0, text.index("nosuch")) + 1
+            assert (error.value.action, error.value.line) == (f"a{later}", line)
 
 
 def test_a_problem_that_declares_requirements_in_a_file_with_the_domain():
@@ -288,3 +290,30 @@ def test_a_domain_with_constraints_given_as_a_problem_says_so():
     with pytest.raises(mymyr.PddlError, match="this is a PDDL domain, where a problem belongs"):
         constrained = plain.replace("(:types t)", "(:types t)\n  (:constraints (and))")
         mymyr.Domain.from_string(plain).instantiate_string(constrained)
+
+
+def test_a_file_with_the_problem_and_then_the_domain(tmp_path):
+    both = PROBLEM + "\n" + domain()
+    same(task(domain(), both), task(domain()))
+    # the sections of each define are its own: a reward of the problem, and a domain that declares none
+    with_reward = PROBLEM.replace("(q a))", "(q a)) (:goal-reward 5)", 1) + "\n" + domain()
+    with pytest.raises(mymyr.PddlError, match="PPDDL rewards are not supported"):
+        task(domain(), with_reward)
+    same(task(domain(), with_reward, rewards="ignore"), task(domain()))
+    start = PROBLEM.replace("(:init (p a) (p b)", "(:init (probabilistic 0.5 (p a)) (p b)") + "\n" + domain()
+    with pytest.raises(mymyr.PddlError, match="probabilistic initial states are not supported"):
+        task(domain(), start)
+
+
+@pytest.mark.parametrize(
+    "head, given",
+    [("(r)", "0 given, 1 expected"), ("(r ?x ?y - t)", "2 given, 1 expected"), ("(r k)", "0 given, 1 expected")],
+)
+def test_the_head_of_a_derived_predicate_has_the_arguments_of_its_declaration(head, given):
+    text = f"""(define (domain d) (:requirements :strips :typing :derived-predicates) (:types t) (:constants k - t)
+ (:predicates (p ?x - t) (r ?x - t))
+ (:derived {head} (p k))
+ (:action go :parameters (?x - t) :precondition (p ?x) :effect (not (p ?x))))"""
+    with pytest.raises(mymyr.PddlError, match=f"derived predicate 'r' \\({given}\\)") as error:
+        mymyr.Domain.from_string(text)
+    assert error.value.line == 3

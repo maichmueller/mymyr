@@ -74,6 +74,7 @@ struct Domain::Impl
     {
         std::string prepared = reading(text, path, {}, choices, &choices, [&] {
             detail::reject_dropped_constructs(text, path.string());
+            detail::reject_inconsistent_derived(text, path.string());
             return detail::prepare_domain(text, path.string(), options.rewards == Rewards::Ignore, choices);
         });
         text = std::move(prepared);
