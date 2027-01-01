@@ -337,14 +337,49 @@ private:
         const std::vector<u32> outcomes = outcomes_of(a);
         if (outcomes.size() == 1)
             return effects(T.schemas[a]);
-        std::string o = "(probabilistic";
+        // PDDL has no numeric effect inside a probabilistic one (only of the total cost): what every outcome does to
+        // a fluent is written around the choice
+        std::vector<std::vector<std::pair<std::string, bool>>> entries;
         for (const u32 s : outcomes)
+            entries.push_back(effect_entries(T.schemas[s]));
+        std::vector<std::string> shared;
+        for (const auto& [text, fluent] : entries[0])
+            if (fluent)
+                shared.push_back(text);
+        // numeric effects take effect together, so the order they are listed in does not matter
+        std::vector<std::string> sorted_shared = shared;
+        std::ranges::sort(sorted_shared);
+        for (auto& list : entries)
         {
-            const SchemaOutcome& x = T.outcomes[s];
-            o += " " + std::to_string(x.numerator) + "/" + std::to_string(x.denominator) + " " + effects(T.schemas[s]);
+            std::vector<std::string> own;
+            for (const auto& [text, fluent] : list)
+                if (fluent)
+                    own.push_back(text);
+            std::ranges::sort(own);
+            if (own != sorted_shared)
+                throw std::invalid_argument("mymyr write_pddl: the outcomes of action '" +
+                                            std::string(T.str(T.schemas[a].name)) +
+                                            "' differ in a numeric effect on a fluent other than the total cost, which "
+                                            "PDDL cannot express");
+            std::erase_if(list, [](const auto& x) { return x.second; });
         }
-        return o + ")";
+        std::string o = "(probabilistic";
+        for (usize i = 0; i < outcomes.size(); ++i)
+        {
+            const SchemaOutcome& x = T.outcomes[outcomes[i]];
+            std::vector<std::string> parts;
+            for (auto& [text, fluent] : entries[i])
+                parts.push_back(std::move(text));
+            o += " " + std::to_string(x.numerator) + "/" + std::to_string(x.denominator) + " " +
+                 (parts.empty() ? "(and)" : conjunction(parts));
+        }
+        o += ")";
+        if (shared.empty())
+            return o;
+        shared.push_back(std::move(o));
+        return conjunction(shared);
     }
+
 
     /// m_pred_name: the declared predicates keep their names; a helper (a name with '@', not a PDDL name) is written
     /// as `helper-` followed by its name without the '@' and with every other character that PDDL names cannot
@@ -574,20 +609,16 @@ private:
         return "(" + std::string(ops[static_cast<usize>(e.op)]) + " " + f + " " + expr(e.expr, vars) + ")";
     }
 
-    /// The literal and numeric effects of e over `vars`. `numbered`: each numeric effect carries its place, so that
-    /// parts that are sorted for comparing still tell an order of numeric effects apart (which changes their result).
-    std::vector<std::string> effect_parts(const ConditionalEffect& e, const Vars& vars, bool numbered = false) const
+    /// The literal and numeric effects of e over `vars`.
+    std::vector<std::string> effect_parts(const ConditionalEffect& e, const Vars& vars) const
     {
         std::vector<std::string> parts;
         for (u32 j = e.effects.begin; j < e.effects.end(); ++j)
             parts.push_back(literal(T.literals[j], vars));
-        u32 place = 0;
-        const auto numeric = [&](const NumericEffect& n)
-        { parts.push_back((numbered ? std::to_string(place++) + ":" : std::string()) + numeric_effect(n, vars)); };
         for (u32 j = e.numeric_effects.begin; j < e.numeric_effects.end(); ++j)
-            numeric(T.numeric_effects[j]);
+            parts.push_back(numeric_effect(T.numeric_effects[j], vars));
         if (e.auxiliary)
-            numeric(*e.auxiliary);
+            parts.push_back(numeric_effect(*e.auxiliary, vars));
         return parts;
     }
 
@@ -602,7 +633,7 @@ private:
         const u32 from = static_cast<u32>(vars.size());
         for (u32 j = 0; j < e.extra_params.count; ++j)
             vars.push_back(var_name(e.extra_params.begin + j, from + j));
-        std::vector<std::string> parts = effect_parts(e, vars, sorted);
+        std::vector<std::string> parts = effect_parts(e, vars);
         if (sorted)
             std::ranges::sort(parts);
         std::string o = parts.empty() ? "(and)" : conjunction(parts);
@@ -670,23 +701,49 @@ private:
         return o;
     }
 
-    std::vector<std::string> effect_list(const Schema& s, bool sorted = false) const
+    /// Whether the numeric effect changes a fluent other than the total cost.
+    bool changes_fluent(const NumericEffect& n) const { return T.str(T.functions[n.func.v].name) != "total-cost"; }
+
+    bool changes_fluent(const ConditionalEffect& e) const
+    {
+        for (u32 j = e.numeric_effects.begin; j < e.numeric_effects.end(); ++j)
+            if (changes_fluent(T.numeric_effects[j]))
+                return true;
+        return e.auxiliary && changes_fluent(*e.auxiliary);
+    }
+
+    /// The effects of `s` as written, each of them: the text, and whether it changes a fluent other than the total
+    /// cost.
+    std::vector<std::pair<std::string, bool>> effect_entries(const Schema& s, bool sorted = false) const
     {
         const Vars vars = schema_vars(s);
         // In reverse order: the front end lists an action's effects in the reverse of their order in the PDDL, so
         // that the written action reads back with its effects in this order.
-        std::vector<std::string> parts;
+        std::vector<std::pair<std::string, bool>> parts;
         const std::span<const ConditionalEffect> effs = T.effects_of(s);
         for (const ConditionalEffect& e : std::views::reverse(effs))
         {
             if (unconditional(e))  // its effects at the top level, as the action declared them
             {
-                for (std::string& x : effect_parts(e, vars, sorted))
-                    parts.push_back(std::move(x));
+                for (u32 j = e.effects.begin; j < e.effects.end(); ++j)
+                    parts.emplace_back(literal(T.literals[j], vars), false);
+                for (u32 j = e.numeric_effects.begin; j < e.numeric_effects.end(); ++j)
+                    parts.emplace_back(numeric_effect(T.numeric_effects[j], vars),
+                                       changes_fluent(T.numeric_effects[j]));
+                if (e.auxiliary)
+                    parts.emplace_back(numeric_effect(*e.auxiliary, vars), changes_fluent(*e.auxiliary));
             }
             else
-                parts.push_back(effect(e, vars, sorted));
+                parts.emplace_back(effect(e, vars, sorted), changes_fluent(e));
         }
+        return parts;
+    }
+
+    std::vector<std::string> effect_list(const Schema& s, bool sorted = false) const
+    {
+        std::vector<std::string> parts;
+        for (auto& [text, fluent] : effect_entries(s, sorted))
+            parts.push_back(std::move(text));
         return parts;
     }
 

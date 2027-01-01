@@ -151,6 +151,14 @@ the library as it is.
   own, such as `(or (= k u) (exists (?v - s) ...))`, when the copies of the action listed the literals of an effect in
   another order. A task read with `Task.from_text` and `collapse_unused_parameters=False` raised it too, because the
   text did not say which parameters such a disjunct added; the text of an action split like that now does.
+- `write_pddl` wrote PDDL that mymyr refuses for a probabilistic action with a numeric effect on a fluent other than
+  the total cost ("only total-cost may differ between outcomes"): such an effect is written around the choice, as the
+  action declared it. Outcomes that differ in one cannot be written in PDDL, and `write_pddl` says so.
+- `write_pddl` wrote a domain that does not read back for an action with unused parameters collapsed and a variable
+  of a disjunct of its precondition; the text format now writes the number of own parameters of every action that has
+  others.
+- A `:derived` rule whose head has another number of arguments than the predicate's declaration crashed the process;
+  it raises a `PddlError` with the line.
 - `mymyr.Task(...)` took time with the fifth power of the side of a grid for domains with tens of thousands of
   schemas that name constants (the 24 x 24 room of the IPC-2006 set took 27 s); the relaxed reachability now tries an
   atom only on the rules that can match it (0.04 s, and 0.17 s at 44 x 44). Tasks are the same.

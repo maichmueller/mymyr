@@ -304,19 +304,69 @@ def test_a_task_from_text_with_collapsed_parameters_writes_a_domain_that_reads_b
     assert len(again.successor_states(again.initial_state)) == len(task.successor_states(task.initial_state))
 
 
-def test_copies_that_order_their_numeric_effects_differently_are_no_split_action(tmp_path):
-    domain = """(define (domain d) (:requirements :strips :numeric-fluents :disjunctive-preconditions)
- (:predicates (a) (b) (c)) (:functions (f))
- (:action go :parameters () :precondition (or (a) (b)) :effect (and (c) (assign (f) 5) (increase (f) 2))))"""
-    problem = "(define (problem p) (:domain d) (:init (a) (b) (= (f) 1)) (:goal (c)))"
+@pytest.mark.parametrize(
+    "precondition, effect",
+    [
+        ("(or (a) (b))", "(and (c) (assign (f) 5) (increase (f) 2))"),
+        ("(or (z) (exists (?e - t) (q ?e)))", "(forall (?y - t) (and (increase (g ?y) 1) (increase (g k) 2)))"),
+    ],
+)
+def test_copies_of_an_action_with_numeric_effects_are_written_once(tmp_path, precondition, effect):
+    domain = f"""(define (domain d) (:requirements :adl :numeric-fluents) (:types t) (:constants k - t)
+ (:predicates (a) (b) (c) (z) (q ?x - t)) (:functions (f) - number (g ?x - t) - number)
+ (:action go :parameters () :precondition {precondition} :effect {effect}))"""
+    problem = """(define (problem p) (:domain d) (:objects o - t)
+ (:init (a) (b) (z) (q o) (= (f) 1) (= (g k) 0) (= (g o) 0))
+ (:goal (z)))"""
+    task = mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem))
+    path = tmp_path / "task.txt"
+    path.write_text(task.to_text())
+    for x in (task, mymyr.Task.from_text(str(path))):
+        written, _ = mymyr.write_pddl([x])
+        assert written.count("(:action go") == 1
+
+
+@pytest.mark.parametrize(
+    "effect, old, new",
+    [
+        ("(increase (h) (f k))", "increase 1 1 s 0 -1", "increase 1 1 s 0 0"),
+        ("(when (> (f k) 0) (done))", "> 1 s 0 -1 1 c 0", "> 1 s 0 0 1 c 0"),
+        ("(increase (total-cost) (f k))", "NA increase 1 s 0 -1", "NA increase 1 s 0 0"),
+        ("(increase (f k) 1)", "increase 1 -1 1 c 1", "increase 1 0 1 c 1"),
+    ],
+    ids=["value", "condition", "total-cost", "target"],
+)
+def test_no_numeric_part_of_an_effect_may_use_a_parameter_that_a_disjunct_added(tmp_path, effect, old, new):
+    domain = f"""(define (domain d) (:requirements :adl :numeric-fluents :action-costs) (:constants k)
+ (:predicates (p ?a) (z) (done)) (:functions (f ?a) - number (h) - number (total-cost) - number)
+ (:action go :parameters () :precondition (or (and (z) (z)) (exists (?e) (p ?e))) :effect {effect}))"""
+    problem = """(define (problem p) (:domain d) (:objects a)
+ (:init (p a) (= (f k) 1) (= (f a) 1) (= (h) 0) (= (total-cost) 0)) (:goal (z)))"""
     text = mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem)).to_text()
     path = tmp_path / "task.txt"
     path.write_text(text)
-    written, _ = mymyr.write_pddl([mymyr.Task.from_text(str(path))])
-    assert written.count("(:action go") == 1
-    lines = text.split("\n")
-    at = [i for i, line in enumerate(lines) if line.startswith(("assign", "increase"))]
-    lines[at[0]], lines[at[1]] = lines[at[1]], lines[at[0]]  # the first copy only
-    path.write_text("\n".join(lines))
-    with pytest.raises(ValueError, match="no split action"):
-        mymyr.write_pddl([mymyr.Task.from_text(str(path))])
+    assert mymyr.write_pddl([mymyr.Task.from_text(str(path))])[0].count("(:action go") == 1
+    copy = text.index("\ngo 1 0")  # the copy with the added parameter; the value of the other one is the constant
+    assert old in text[copy:]
+    path.write_text(text[:copy] + text[copy:].replace(old, new, 1))
+    with pytest.raises(RuntimeError, match="uses a parameter that a disjunct of its precondition added"):
+        mymyr.Task.from_text(str(path))
+
+
+def test_the_outcomes_of_a_probabilistic_action_share_its_numeric_effects_on_fluents():
+    domain = """(define (domain d) (:requirements :adl :numeric-fluents :action-costs :probabilistic-effects)
+ (:types t) (:constants k - t) (:predicates (p ?a - t) (q ?a - t) (z))
+ (:functions (f ?a - t) - number (total-cost) - number)
+ (:action go :parameters (?x - t) :precondition (p ?x)
+  :effect (and (increase (f ?x) 2) (when (q ?x) (decrease (f k) 1)) (increase (total-cost) 1)
+               (probabilistic 1/3 (and (q ?x) (increase (total-cost) 2)) 1/4 (z)))))"""
+    problem = """(define (problem e) (:domain d) (:objects a - t)
+ (:init (p a) (= (f a) 1) (= (f k) 1) (= (total-cost) 0)) (:goal (z)))"""
+    task = mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem))
+    written, problems = mymyr.write_pddl([task])
+    # the numeric effects on fluents are written around the choice, the cost stays in the outcomes
+    assert written.count("(probabilistic") == 1
+    assert written.index("(increase (f ") < written.index("(probabilistic")
+    assert written.index("(when (q ") < written.index("(probabilistic")
+    again = mymyr.Task(mymyr.Domain.from_string(written).instantiate_string(problems[0]))
+    assert again.to_text() == task.to_text()
