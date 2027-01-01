@@ -7,6 +7,7 @@
 #include "probabilistic.hpp"
 #include "translate.hpp"
 
+#include <loki/details/pddl/exceptions.hpp>
 #include <loki/details/pddl/parser.hpp>
 #include <loki/details/pddl/translator.hpp>
 #include <loki/details/utils/filesystem.hpp>
@@ -26,10 +27,11 @@ namespace mymyr::frontend
 namespace
 {
 /// Runs `f`, which reads `text` (the PDDL of `path`), and turns its errors into PddlError (diagnose.hpp; `domain`
-/// is the domain's PDDL when `text` is a problem). Allocation failures and unreadable files propagate as they are.
+/// is the domain's PDDL when `text` is a problem; the lines of an error are those of the file if `lines` is the
+/// domain's choices, else those of `text`). Allocation failures and unreadable files propagate as they are.
 template<class F>
 auto reading(std::string_view text, const std::filesystem::path& path, std::string_view domain,
-             const detail::Choices& choices, F&& f)
+             const detail::Choices& choices, const detail::Choices* lines, F&& f)
 {
     try
     {
@@ -45,7 +47,10 @@ auto reading(std::string_view text, const std::filesystem::path& path, std::stri
     }
     catch (const std::exception& e)
     {
-        throw detail::diagnose(e, text, path.string(), domain, choices.probabilistic);
+        PddlError error = detail::diagnose(e, text, path.string(), domain, choices.probabilistic);
+        if (lines && !lines->lines.empty())
+            throw PddlError(error.message(), error.path(), detail::original_line(*lines, error.line()), error.action());
+        throw error;
     }
 }
 }  // namespace
@@ -67,13 +72,26 @@ struct Domain::Impl
     Impl(std::string pddl, std::filesystem::path p, DomainOptions o)
         : path(std::move(p)), text(std::move(pddl)), options(std::move(o))
     {
-        std::string prepared = reading(text, path, {}, choices, [&] {
+        std::string prepared = reading(text, path, {}, choices, &choices, [&] {
             detail::reject_dropped_constructs(text, path.string());
             return detail::prepare_domain(text, path.string(), options.rewards == Rewards::Ignore, choices);
         });
         text = std::move(prepared);
-        reading(text, path, {}, choices, [&] {
-            parser = std::make_unique<loki::Parser>(text, path, loki::ParserOptions());
+        reading(text, path, {}, choices, &choices, [&] {
+            for (;;)  // a domain with choices is read without the requirements that it uses and does not declare
+                try
+                {
+                    parser = std::make_unique<loki::Parser>(text, path, loki::ParserOptions());
+                    break;
+                }
+                catch (const loki::UndefinedRequirementError& e)
+                {
+                    std::string flag = choices.lenient ? detail::requirement_to_declare(e.what(), text) : "";
+                    if (flag.empty() || std::ranges::contains(choices.declared, flag))
+                        throw;
+                    text = detail::declare_requirement(std::move(text), flag, "domain");
+                    choices.declared.push_back(std::move(flag));
+                }
             detail::NormalizedDomain normalized = detail::translate_loki_domain(
                 parser->get_domain(), choices.probabilistic ? &choices.probability : nullptr,
                 [&](const std::string& message, const std::string& action)
@@ -90,8 +108,8 @@ struct Domain::Impl
             {
                 detail::order_outcomes(state->data, normalized.probability);
                 // the translation writes a requirement as "::name"
-                if (choices.added_requirement)
-                    std::erase(state->data.requirements, "::non-deterministic");
+                for (const std::string& flag : choices.declared)
+                    std::erase(state->data.requirements, ":" + flag);
                 if (std::ranges::find(state->data.requirements, std::string("::probabilistic-effects")) ==
                     state->data.requirements.end())
                     state->data.requirements.push_back("::probabilistic-effects");
@@ -106,16 +124,31 @@ struct Domain::Impl
     TaskPtr instantiate(const std::string& problem, const std::filesystem::path& problem_path,
                         const InstantiateOptions& options) const
     {
-        return reading(problem, problem_path, text, choices, [&] {
+        return reading(problem, problem_path, text, choices, nullptr, [&] {
             detail::reject_dropped_constructs(problem, problem_path.string());
-            return instantiate_unchecked(
-                detail::prepare_problem(problem, problem_path.string(), this->options.rewards == Rewards::Ignore, choices),
-                problem_path, options);
+            std::string prepared =
+                detail::prepare_problem(problem, problem_path.string(), this->options.rewards == Rewards::Ignore, choices);
+            std::vector<std::string> declared = choices.declared;  // the domain's, and then the problem's own
+            for (;;)
+                try
+                {
+                    return instantiate_unchecked(prepared, problem_path, options, declared);
+                }
+                catch (const loki::UndefinedRequirementError& e)
+                {
+                    // :equality is the domain's to declare: without it the domain has no "="
+                    std::string flag = choices.lenient ? detail::requirement_to_declare(e.what(), prepared) : "";
+                    if (flag.empty() || flag == ":equality" || std::ranges::contains(declared, flag))
+                        throw;
+                    prepared = detail::declare_requirement(std::move(prepared), flag, "problem");
+                    declared.push_back(std::move(flag));
+                }
         });
     }
 
+    /// `declared`: the requirements that the text pass added, which the task does not list
     TaskPtr instantiate_unchecked(const std::string& text, const std::filesystem::path& problem_path,
-                                  const InstantiateOptions& options) const
+                                  const InstantiateOptions& options, const std::vector<std::string>& declared) const
     {
         // profiling aid: MYMYR_FRONTEND_TIMING=1 prints the time of each stage to stderr
         static const bool timing = std::getenv("MYMYR_FRONTEND_TIMING") != nullptr;
@@ -151,8 +184,8 @@ struct Domain::Impl
             problem_origin.declared.insert(pred->get_name());
         formalism::TaskData data = detail::translate_problem(*state, translated, init, objects, problem_origin);
         lap("translate");
-        if (choices.added_requirement)  // the problem's requirements include the domain's
-            std::erase(data.requirements, "::non-deterministic");
+        for (const std::string& flag : declared)  // the problem's requirements include the domain's
+            std::erase(data.requirements, ":" + flag);
         detail::record_encoding_goal(*state, parsed, data);
         lap("encoding goal");
         if (options.collapse_unused_parameters)

@@ -5,6 +5,7 @@
 #include <loki/details/pddl/parser.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdlib>
 #include <optional>
@@ -144,6 +145,142 @@ std::optional<Fraction> parse_number(std::string_view s)
     return formalism::detail::reduced(n, d);
 }
 
+/// The (define (domain ...) ...) of a text, if it has one.
+const Node* domain_define(const std::vector<Node>& top)
+{
+    for (const Node& d : top)
+        if (d.head() == "define" && d.list.size() > 1 && d.list[1].head() == "domain")
+            return &d;
+    return nullptr;
+}
+
+/// Where loki expects each section of a domain: :requirements, :types, :constants, :predicates, :functions,
+/// :constraints, then the actions and the rest.
+size_t section_rank(std::string_view head)
+{
+    constexpr std::array<std::string_view, 6> order{":requirements", ":types", ":constants",
+                                                    ":predicates",   ":functions", ":constraints"};
+    return static_cast<size_t>(std::ranges::find(order, head) - order.begin());
+}
+
+/// Whether a list inside `n` is a section of a domain: a parenthesis missing at the end of one section swallows the next.
+bool holds_section(const Node& n)
+{
+    return std::ranges::any_of(n.list, [](const Node& x)
+                               { return (!x.list.empty() && x.head().starts_with(":") && section_rank(x.head()) < 6) ||
+                                        x.head() == ":action" || x.head() == ":derived" || holds_section(x); });
+}
+
+bool uses_total_cost(const Node& n)
+{
+    return n.head() == "total-cost" || std::ranges::any_of(n.list, uses_total_cost);
+}
+
+/// Gives the actions that have no :parameters an empty list, declares (total-cost) if the actions use it and no
+/// :functions section does, and closes a domain that a missing parenthesis left open
+/// at the end of the file, if every section is closed. Nothing else is touched.
+std::string complete(std::string text)
+{
+    const std::vector<Token> tk = tokenize(text);
+    size_t i = 0;
+    const std::vector<Node> top = nodes(tk, i, 0);
+    const Node* define = domain_define(top);
+    if (!define)
+        return text;
+    std::vector<Edit> edits;
+    for (const Node& s : define->list)
+        if (s.head() == ":action" && s.list.size() > 1)
+        {
+            bool parameters = false;
+            for (size_t k = 2; k < s.list.size(); k += 2)
+                parameters |= s.list[k].word == ":parameters";
+            if (!parameters)
+                edits.push_back({s.list[1].end, s.list[1].end, " :parameters ()"});
+        }
+    const auto declares = [](const Node& s)
+    { return s.head() == ":functions" && std::ranges::any_of(s.list, [](const Node& f) { return f.head() == "total-cost"; }); };
+    if (std::ranges::any_of(define->list, [](const Node& s) { return s.head() == ":action" && uses_total_cost(s); }) &&
+        std::ranges::none_of(define->list, declares))
+    {
+        const auto functions = std::ranges::find(define->list, std::string_view(":functions"), &Node::head);
+        if (functions != define->list.end() && functions->end != std::string_view::npos)
+            edits.push_back({functions->end - 1, functions->end - 1, " (total-cost) - number"});
+        else
+            edits.push_back({define->list[1].end, define->list[1].end, " (:functions (total-cost) - number)"});
+    }
+    const auto balance = std::ranges::count(tk, std::string_view("("), &Token::text) - std::ranges::count(tk, std::string_view(")"), &Token::text);
+    if (balance == 1 && define == &top.back() &&
+        std::ranges::none_of(define->list, [](const Node& s) { return holds_section(s); }))
+        edits.push_back({text.size(), text.size(), "\n)"});
+    return edits.empty() ? std::move(text) : apply(text, std::move(edits));
+}
+
+/// The sections of the domain in the order loki reads them, if they are not (`lines` then says, for each line of the
+/// result, the line of the text it came from). Sections that occur twice are left as they are.
+std::string in_order(std::string text, std::vector<u32>& lines)
+{
+    const std::vector<Token> tk = tokenize(text);
+    size_t i = 0;
+    const std::vector<Node> top = nodes(tk, i, 0);
+    const Node* define = domain_define(top);
+    if (!define || define->list.size() < 3)
+        return text;
+    std::vector<const Node*> slots;
+    for (size_t k = 2; k < define->list.size(); ++k)
+    {
+        const Node& s = define->list[k];
+        if (s.list.empty() || s.end == std::string_view::npos)
+            return text;
+        slots.push_back(&s);
+    }
+    std::vector<const Node*> sorted = slots;
+    std::ranges::stable_sort(sorted, {}, [](const Node* s) { return section_rank(s->head()); });
+    if (sorted == slots)
+        return text;
+    for (size_t k = 1; k < sorted.size(); ++k)
+        if (const size_t r = section_rank(sorted[k]->head()); r < 6 && r == section_rank(sorted[k - 1]->head()))
+            return text;
+    std::vector<size_t> newline;
+    for (size_t k = 0; k < text.size(); ++k)
+        if (text[k] == '\n')
+            newline.push_back(k);
+    std::string out;
+    out.reserve(text.size());
+    lines.assign(1, 0);
+    bool seen = false;  // the line being written has a character that is no space
+    const auto emit = [&](size_t begin, size_t end)
+    {
+        u32 line = static_cast<u32>(std::ranges::lower_bound(newline, begin) - newline.begin()) + 1;
+        for (size_t k = begin; k < end; ++k)
+        {
+            out += text[k];
+            if (text[k] == '\n')
+            {
+                lines.back() = lines.back() != 0 ? lines.back() : line;
+                lines.push_back(0);
+                seen = false;
+                ++line;
+            }
+            else if (!seen && text[k] != ' ' && text[k] != '\t' && text[k] != '\r')
+            {
+                lines.back() = line;
+                seen = true;
+            }
+        }
+    };
+    size_t at = 0;
+    for (size_t k = 0; k < slots.size(); ++k)
+    {
+        emit(at, slots[k]->pos);
+        emit(sorted[k]->pos, sorted[k]->end);
+        at = slots[k]->end;
+    }
+    emit(at, text.size());
+    if (lines.back() == 0)
+        lines.back() = static_cast<u32>(newline.size()) + 1;
+    return out;
+}
+
 bool is_reward(const Node& n) { return n.word == "reward" || (n.list.size() == 1 && n.list[0].word == "reward"); }
 
 constexpr std::string_view k_rewards_hint = "; load with rewards=\"ignore\" to drop them (mymyr's environments set their "
@@ -245,6 +382,49 @@ void requirements(const std::string& text, const std::string& path, const Node& 
         edits.push_back({flag.pos, flag.end, ""});
     }
 }
+
+/// What prepare_domain reads of a domain's text (its views point into the text).
+struct Scan
+{
+    std::vector<Token> tokens;
+    std::vector<Node> top;
+    std::vector<const Node*> parts;    // the sections
+    const Node* declared = nullptr;    // (:requirements ...)
+    const Node* name = nullptr;        // (domain <name>)
+    std::vector<const Node*> effects;  // of the actions
+    bool ppddl_requirement = false;    // :rewards or :mdp
+    bool probabilistic_requirement = false;  // :probabilistic-effects
+};
+
+Scan scan(const std::string& text, Choices& found)
+{
+    Scan d;
+    d.tokens = tokenize(text);
+    size_t i = 0;
+    d.top = nodes(d.tokens, i, 0);
+    d.parts = sections(d.top);
+    for (const Node* s : d.parts)
+    {
+        if (s->head() == "domain")
+            d.name = s;
+        else if (s->head() == ":requirements")
+        {
+            d.declared = s;
+            for (const Node& flag : s->list)
+                d.ppddl_requirement |= flag.word == ":rewards" || flag.word == ":mdp";
+            for (const Node& flag : s->list)
+                d.probabilistic_requirement |= flag.word == ":probabilistic-effects";
+        }
+        else if (s->head() == ":action")
+            for (size_t k = 1; k + 1 < s->list.size(); ++k)
+                if (s->list[k].word == ":effect")
+                {
+                    d.effects.push_back(&s->list[k + 1]);
+                    found.probabilistic |= has_choice(s->list[k + 1]);
+                }
+    }
+    return d;
+}
 }  // namespace
 
 std::string prepare_domain(std::string text, const std::string& path, bool ignore_rewards, Choices& found)
@@ -253,32 +433,19 @@ std::string prepare_domain(std::string text, const std::string& path, bool ignor
     found.probability.resize(1);
     if (!mentions(text, "probab") && !mentions(text, ":rewards") && !mentions(text, ":mdp"))
         return text;
-    const std::vector<Token> tk = tokenize(text);
-    size_t i = 0;
-    const std::vector<Node> top = nodes(tk, i, 0);
-    const std::vector<const Node*> parts = sections(top);
-    const Node* declared = nullptr;  // (:requirements ...)
-    const Node* name = nullptr;      // (domain <name>)
-    std::vector<const Node*> effects;
-    bool ppddl_requirement = false;
-    for (const Node* s : parts)
-    {
-        if (s->head() == "domain")
-            name = s;
-        else if (s->head() == ":requirements")
+    Scan d = scan(text, found);
+    found.lenient = found.probabilistic || d.probabilistic_requirement;
+    if (found.lenient)
+        if (std::string tidy = in_order(complete(text), found.lines); tidy != text)
         {
-            declared = s;
-            for (const Node& flag : s->list)
-                ppddl_requirement |= flag.word == ":rewards" || flag.word == ":mdp";
+            text = std::move(tidy);
+            d = scan(text, found);
         }
-        else if (s->head() == ":action")
-            for (size_t k = 1; k + 1 < s->list.size(); ++k)
-                if (s->list[k].word == ":effect")
-                {
-                    effects.push_back(&s->list[k + 1]);
-                    found.probabilistic |= has_choice(s->list[k + 1]);
-                }
-    }
+    const std::vector<const Node*>& parts = d.parts;
+    const Node* const declared = d.declared;
+    const Node* const name = d.name;
+    const std::vector<const Node*>& effects = d.effects;
+    const bool ppddl_requirement = d.ppddl_requirement;
     found.rewards = found.probabilistic || ppddl_requirement;
     std::vector<Edit> edits;
     if (declared)
@@ -338,7 +505,7 @@ std::string prepare_domain(std::string text, const std::string& path, bool ignor
     if (found.probabilistic &&
         !(declared && std::ranges::any_of(declared->list, [](const Node& f) { return f.word == ":non-deterministic"; })))
     {
-        found.added_requirement = true;
+        found.declared.push_back(":non-deterministic");
         if (declared && declared->end != std::string_view::npos)
             edits.push_back({declared->end - 1, declared->end - 1, " :non-deterministic"});
         else if (name && name->end != std::string_view::npos)
@@ -391,6 +558,52 @@ std::string prepare_problem(std::string text, const std::string& path, bool igno
         }
     }
     return edits.empty() ? std::move(text) : apply(text, std::move(edits));
+}
+
+std::string declare_requirement(std::string text, std::string_view flag, std::string_view kind)
+{
+    const std::vector<Token> tk = tokenize(text);
+    size_t i = 0;
+    const std::vector<Node> top = nodes(tk, i, 0);
+    const Node* define = nullptr;  // of the file's first domain or problem
+    for (const Node& d : top)
+        if (!define && d.head() == "define" && d.list.size() > 1 && d.list[1].head() == kind)
+            define = &d;
+    if (!define)
+        return text;
+    for (const Node& s : define->list)
+        if (s.head() == ":requirements" && s.end != std::string_view::npos)
+        {
+            text.insert(s.end - 1, " " + std::string(flag));
+            return text;
+        }
+    size_t at = define->list[1].end;  // behind (domain ..) or (problem ..) and (:domain ..)
+    if (define->list.size() > 2 && define->list[2].head() == ":domain")
+        at = define->list[2].end;
+    if (at != std::string_view::npos)
+        text.insert(at, " (:requirements :strips " + std::string(flag) + ")");
+    return text;
+}
+
+std::string requirement_to_declare(std::string_view what, std::string_view text)
+{
+    constexpr std::string_view prefix = "Undefined requirement: ";
+    if (!what.starts_with(prefix))
+        return {};
+    what.remove_prefix(prefix.size());
+    what = what.substr(0, what.find('\n'));
+    // what loki asks for in a domain of PPDDL: it is the flag that the construct names, or one of two that stand for it
+    constexpr std::array<std::string_view, 10> asked{
+        ":typing", ":equality", ":negative-preconditions", ":disjunctive-preconditions", ":existential-preconditions",
+        ":universal-preconditions", ":conditional-effects", ":derived-predicates", ":action-costs", ":numeric-fluents"};
+    if (what == ":action-costs or :numeric-fluents")
+        return std::string(text.find("total-cost") != std::string_view::npos ? ":action-costs" : ":numeric-fluents");
+    return std::ranges::find(asked, what) != asked.end() ? std::string(what) : std::string();
+}
+
+u32 original_line(const Choices& found, u32 line)
+{
+    return line >= 1 && line <= found.lines.size() ? found.lines[line - 1] : line;
 }
 
 namespace

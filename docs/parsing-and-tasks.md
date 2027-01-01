@@ -390,15 +390,43 @@ PPDDL's rewards (`(increase (reward) r)`, `(:goal-reward r)`, `(:metric maximize
 `:rewards` and `:mdp`) are refused, because mymyr's environments set their own rewards. `rewards="ignore"` on
 `Task.from_pddl`, `Domain.from_file` and `Domain.from_string` drops them.
 
-The PDDL itself is read as strictly as that of any other domain, and many published PPDDL files, competition files
-among them, need changes before they load:
+A domain with probabilistic effects (a `probabilistic` in an effect, or `:probabilistic-effects` among its
+requirements), and the problems read for it, are read as they are published:
 
-- every construct in use has its requirement declared in `:requirements` (often missing: `:action-costs`,
-  `:numeric-fluents`, `:negative-preconditions`, `:typing`, `:equality`; `:probabilistic-effects` itself may be left
-  out);
-- the sections of the domain stand in the order `:requirements`, `:types`, `:constants`, `:predicates`, `:functions`,
-  then the actions;
-- every action has `:parameters`, `()` if it takes none.
+```python
+import mymyr
+
+published = mymyr.Domain.from_string("""(define (domain tires)
+  (:requirements :probabilistic-effects)
+  (:predicates (at ?p - place) (road ?a ?b - place) (flat))
+  (:types place)
+  (:action fix :precondition (flat) :effect (not (flat)))
+  (:action drive :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b) (not (flat)))
+    :effect (and (not (at ?a)) (at ?b) (probabilistic 2/5 (flat)))))""")
+written = mymyr.Task(published.instantiate_string("""(define (problem p) (:domain tires) (:objects a b - place)
+  (:init (at a) (road a b)) (:goal (at b)))"""))
+assert written.schemas == ["fix", "drive"] and written.is_probabilistic
+assert "negative-preconditions" not in [r.lstrip(":") for r in written.formalism.requirements]
+```
+
+Before loki reads such a file, mymyr
+
+- declares the requirements that the file uses and does not declare: `:typing`, `:negative-preconditions`,
+  `:equality`, `:disjunctive-preconditions`, `:existential-preconditions`, `:universal-preconditions`,
+  `:conditional-effects`, `:derived-predicates`, `:action-costs` (for `total-cost`) and `:numeric-fluents`. The
+  task does not list them; it is otherwise the task of the file with the requirements declared. In a problem,
+  `:equality` is the domain's to declare;
+- gives an action without `:parameters` an empty list;
+- reads the sections of the domain in the order `:requirements`, `:types`, `:constants`, `:predicates`, `:functions`,
+  then the actions, wherever they stand, unless a section occurs twice;
+- declares `(total-cost) - number` if the actions use `total-cost` and no `:functions` declares it;
+- closes a `(define ...)` whose last parenthesis is missing, if every section in it is closed.
+
+Errors keep the file, the line and the action of the file as written. Everything else is read as strictly as the PDDL of
+any other domain, and raises a `PddlError`: a type, object, predicate or function that is not declared (other than
+`total-cost`), a syntax error, an unsupported requirement, and the [refused constructs](#probabilistic-effects) above.
+A domain without probabilistic effects is read as strictly as ever. A file that holds a domain and then a problem is
+a domain file; `Domain.from_file` reads its domain, and the problem has to be given as a file of its own.
 
 ## The text format
 

@@ -131,6 +131,11 @@ the library as it is.
   `jax.distributed`. `EpisodeStats.sum(axis_name)` adds the statistics of devices, and `reset(first_env=)` takes a
   scalar array, so that each device's rows get env ids of their own.
 
+- PPDDL files are read as published: a domain with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects)
+  and its problems no longer need the requirements they use, `:parameters` on every action, the sections in
+  the order of the grammar, `total-cost` declared, or the last parenthesis. What is read and what is refused is
+  listed there. Errors name the lines of the file as written.
+
 ### What is fixed
 
 - A conjunction with two disjunctions, such as `(and (or (a) (b)) (or (c) (e)))`, lost one of them: actions applied,
