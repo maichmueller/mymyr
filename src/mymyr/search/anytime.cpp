@@ -134,6 +134,7 @@ void run_anytime(const AnytimeOptions& o, bool admissible, Clock::time_point t0,
 
 AnytimeResult anytime_astar(const Task& task, const AnytimeOptions& o)
 {
+    task.require_deterministic("anytime_astar");
     AnytimeResult r;
     r.algorithm = o.lazy ? "anytime_astar_lazy" : "anytime_astar";
     const Clock::time_point t0 = Clock::now();

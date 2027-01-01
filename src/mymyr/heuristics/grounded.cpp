@@ -11,6 +11,7 @@ namespace mymyr::heuristics
 {
 std::unique_ptr<GroundedEvaluator> make_grounded_evaluator(const Task& task, const Options& options)
 {
+    task.require_deterministic("heuristics");
     const Kind k = options.kind;
     if (k != Kind::Max && k != Kind::Add && k != Kind::FF && k != Kind::SetAdditive && k != Kind::H2 &&
         k != Kind::LmCut)

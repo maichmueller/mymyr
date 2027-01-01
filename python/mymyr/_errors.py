@@ -8,7 +8,8 @@ __all__ = ["PddlError"]
 class PddlError(ValueError):
     """PDDL that mymyr cannot read: a syntax error, an undefined or mismatched name, a wrong number of arguments, or a
     construct mymyr does not support (durative actions, processes and events, preferences, trajectory constraints,
-    object fluents, timed initial literals, non-deterministic or probabilistic effects, an unknown requirement flag).
+    object fluents, timed initial literals, non-deterministic effects (oneof), PPDDL's rewards unless
+    rewards="ignore", an unknown requirement flag).
 
     ``str(error)`` is one line, ``"<path>:<line>: <message> (in action <name>)"`` with the parts that are known.
     A file that cannot be opened raises OSError (FileNotFoundError) instead.

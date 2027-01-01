@@ -888,6 +888,8 @@ void climb_and_fall_back(ContextPtr ctx, TaskPtr task, const DeviceEhcOptions& o
 
 DeviceEhcResult ehc(ContextPtr ctx, TaskPtr task, const DeviceEhcOptions& options)
 {
+    if (task)
+        task->require_deterministic("ehc");
     const WaitScope scope("ehc", "the search's progress");
     if (!ctx || !task)
         throw std::invalid_argument("mymyr: device EHC: null context or task");

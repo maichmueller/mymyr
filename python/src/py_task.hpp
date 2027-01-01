@@ -75,6 +75,8 @@ public:
         nb::object wrapper;  // weak reference: the twin's wrapper owns its source
     };
     std::unordered_map<u64, FrozenCore> frozen_cores;
+    nb::ft_mutex determinized_mutex;
+    FrozenCore determinized_core;  // of a probabilistic task: Task.determinized()
 
     [[nodiscard]] const NameIndex& names();
     /// Cached snapshots (rebuilt when lazy slots were added since).

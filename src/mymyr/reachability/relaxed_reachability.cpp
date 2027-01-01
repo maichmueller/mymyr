@@ -1024,6 +1024,7 @@ RelaxedReachability::~RelaxedReachability() = default;
 
 std::shared_ptr<const RelaxedReachability> RelaxedReachability::create(const Task& task, const Options& options)
 {
+    task.require_deterministic("relaxed reachability");
     return std::make_shared<const RelaxedReachability>(Private{}, task, options);
 }
 

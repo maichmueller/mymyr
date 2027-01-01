@@ -62,7 +62,7 @@ const NameIndex& PyTaskCore::names()
             m_names.objects.emplace(std::string(D.str(D.objects[i].name)), i);
         for (u32 i = 0; i < D.predicates.size(); ++i)
             m_names.predicates.emplace(std::string(D.str(D.predicates[i].name)), i);
-        for (u32 i = 0; i < D.schemas.size(); ++i)
+        for (u32 i = 0, n = D.num_actions(); i < n; ++i)
             m_names.schemas.emplace(std::string(D.str(D.schemas[i].name)), i);
     });
     return m_names;
@@ -511,7 +511,7 @@ std::pair<u32, std::vector<u32>> action_label(PyTaskCore& core, nb::handle schem
         for (nb::handle o : nb::borrow<nb::iterable>(objects))
             out.second.push_back(object_index(core, o));
     }
-    if (out.first >= core.data->schemas.size())
+    if (out.first >= core.task->num_actions())
         throw nb::index_error("mymyr: schema index out of range");
     const formalism::Schema& sc = core.data->schemas[out.first];
     if (sc.collapsed.count != 0 && out.second.size() == sc.arity() + sc.collapsed.count)
@@ -1091,7 +1091,7 @@ ActionList applicable_actions(const Owner& o, StateView s)
             bindings.insert(bindings.end(), b, b + succ.arity(schema));
             return true;
         },
-        false, true);
+        false, true, 0, o.core->task->num_actions());
     nb::list out;
     usize at = 0;
     for (u32 schema : schemas)
@@ -1127,7 +1127,7 @@ Arg<PyAction> applicable_next(PyApplicableIter& it)
         it.schemas.clear();
         it.bindings.clear();
         it.pos = it.at = 0;
-        const u32 n = succ.num_schemas();
+        const u32 n = it.o.core->task->num_actions();
         if (it.next_schema < n)
         {
             succ.prepare(it.s.view());
@@ -1191,6 +1191,7 @@ AtomList derived_atoms(const Owner& o, StateView s)
 /// Successor states in canonical order; with labels, (Action, State) pairs.
 nb::list successors(const Owner& o, StateView s, bool labels)
 {
+    o.core->task->require_deterministic("successors");
     const WorkspaceLease lease = o.core->task->workspace();
     Successors& succ = lease->successors();
     std::vector<State> states;
@@ -1248,6 +1249,7 @@ bool is_applicable(const Task& t, StateView s, const ActionLabel& a)
 /// The successor of s under a; std::invalid_argument (ValueError) if a is not applicable in s.
 State apply_action(const Task& t, StateView s, const ActionLabel& a)
 {
+    t.require_deterministic("apply");
     const WorkspaceLease ws = t.workspace();
     StateBuilder b;
     ws->successors().apply(s, a, b);
@@ -1283,7 +1285,7 @@ u32 schema_index(PyTaskCore& core, nb::handle h)
     if (nb::isinstance<nb::int_>(h))
     {
         const i64 v = int_arg<i64>(h, "a schema index");
-        if (v < 0 || v >= static_cast<i64>(core.data->schemas.size()))
+        if (v < 0 || v >= static_cast<i64>(core.task->num_actions()))
             throw nb::index_error("mymyr: schema index out of range");
         return static_cast<u32>(v);
     }
@@ -1630,12 +1632,97 @@ bool holds_arg(const PyState& s, nb::handle x)
 }
 
 /// Methods shared by Task and TaskHandle (the owner of what they return is `self`).
+nb::object outcomes_of(const PyTaskCore& core, u32 action)
+{
+    if (!core.task->is_probabilistic())
+        throw nb::value_error("mymyr: outcomes: the task is not probabilistic (every action has one outcome)");
+    const formalism::TaskData& D = *core.data;
+    nb::list out;
+    for (u32 s = 0; s < D.outcomes.size(); ++s)
+        if (const formalism::SchemaOutcome& o = D.outcomes[s]; o.action == action)
+            out.append(nb::make_tuple(o.index, o.numerator, o.denominator, s));
+    return nb::module_::import_("mymyr._probabilistic").attr("outcomes")(out);
+}
+
+nb::object determinization_of(const PyTaskCore& core)
+{
+    const formalism::TaskData& D = *core.data;
+    if (!D.determinized)
+        return nb::none();
+    nb::list action, numerator, denominator;
+    for (const formalism::SchemaOutcome& o : D.outcomes)
+    {
+        action.append(o.action);
+        numerator.append(o.numerator);
+        denominator.append(o.denominator);
+    }
+    return nb::module_::import_("mymyr._probabilistic").attr("determinization")(action, numerator, denominator);
+}
+
+nb::object determinized_task(nb::handle source)
+{
+    const Owner owner = owner_of(source);
+    PyTaskCore& core = *owner.core;
+    if (!core.task->is_probabilistic())
+        throw nb::value_error("mymyr: determinized: the task is not probabilistic (every action has one outcome)");
+    nb::ft_lock_guard lock(core.determinized_mutex);
+    auto& cached = core.determinized_core;
+    if (cached.wrapper.is_valid())
+    {
+        nb::object wrapper = cached.wrapper();
+        if (!wrapper.is_none())
+            return wrapper;
+    }
+    if (!cached.core)
+    {
+        auto data = std::make_shared<formalism::TaskData>(*core.data);
+        data->determinized = true;
+        const TaskOptions options = core.task->options();
+        cached.core = build_core(std::move(data), core.source, options);
+        if (!core.task->atoms().frozen() && !cached.core->task->atoms().frozen())
+            adopt_lazy_slots(*cached.core->task, lazy_slots(*core.task), "probabilistic task");
+    }
+    nb::object wrapper = nb::cast(PyTask{cached.core});
+    cached.wrapper = nb::weakref(wrapper);
+    return wrapper;
+}
+
 template<class C>
 void bind_task_api(nb::class_<C>& cls)
 {
     using Self = nb::pointer_and_handle<C>;
     auto owner = [](const Self& self) { return Owner{self.p->core.get(), nb::borrow(self.h)}; };
-    cls.def("translate", [](Self self, StatesLike states, Arg<std::variant<PyTask, PyHandle>> other, std::string_view missing,
+    cls.def_prop_ro(
+           "is_probabilistic", [](Self self) { return self.p->core->task->is_probabilistic(); },
+           "Whether actions have several outcomes that chance chooses among (PPDDL's probabilistic effects). "
+           "applicable_actions, bindings and the schemas are then those of the actions; see outcomes() and "
+           "determinized(). Everything that plans or enumerates refuses such a task.")
+        .def(
+            "outcomes",
+            [](Self self, SchemaArg schema) {
+                PyTaskCore& core = *self.p->core;
+                return Arg<ann::Any>(outcomes_of(core, schema_index(core, schema)));
+            },
+            "schema"_a,
+            "The outcomes of an action (name or index) of a probabilistic task: a tuple of mymyr.Outcome(index, "
+            "probability, schema), probability a fractions.Fraction and schema the outcome's schema index in "
+            "determinized(). "
+            "The probabilities sum to 1; an outcome that changes nothing, from the mass missing to 1, comes last. "
+            "Raises ValueError for a task that is not probabilistic.")
+        .def(
+            "determinized",
+            [](nb::handle self) { return Arg<PyTask>(determinized_task(self)); },
+            "The all-outcomes determinization of a probabilistic task: an ordinary Task in which every outcome is an "
+            "action of its own (outcome 0 under the action's name, outcome j under 'name@j'), with the same atoms. "
+            "Search, heuristics, datasets and rl take it. Plans, costs, heuristic values and distances found there are "
+            "optimistic: they choose what happens. Raises ValueError for a task that is not probabilistic.")
+        .def_prop_ro(
+            "determinization",
+            [](Self self) { return Arg<ann::Any>(determinization_of(*self.p->core)); },
+            "Of a determinized() task: mymyr.Determinization(action int32[S], probability float64[S], exact), for each "
+            "schema the action of the probabilistic task it is an outcome of and the probability. None for other "
+            "tasks.")
+        .def("translate", [](Self self, StatesLike states, Arg<std::variant<PyTask, PyHandle>> other, std::string_view missing,
                             Arg<PyPool> pool, Arg<ann::ArrayLike> status, StreamArg stream, Arg<ann::Any> ctx) {
                return Arg<ann::Any>(translate_task(self.h, states, other, missing, pool, status, stream, ctx));
            }, "states"_a, "other"_a, nb::kw_only(), "missing"_a = "raise", "pool"_a = nb::none(),
@@ -1955,7 +2042,7 @@ nb::object task_reduce(nb::handle self)
     const u64 fp = core.task->fingerprint();
     const nb::tuple enc = encoding_state(*core.task);
     if (core.source && core.source->kind == TaskSource::Kind::Pddl)
-        return nb::make_tuple(restore, nb::make_tuple("pddl", core.source->domain, core.source->problem, core.source->domain_path,
+        return nb::make_tuple(restore, nb::make_tuple(core.data->determinized ? "pddl-determinized" : "pddl", core.source->domain, core.source->problem, core.source->domain_path,
                                                       core.source->problem_path, opts, fp, enc,
                                                       core.data->unused_parameters_collapsed));
     const std::string text = formalism::write_task_text(*core.data, {.encoding_goal = true});
@@ -1987,12 +2074,19 @@ nb::object restore_task(std::string_view kind, std::string a, std::string b, std
     const TaskOptions options = options_of_tuple(opts);
     std::shared_ptr<const formalism::TaskData> data;
     auto source = std::make_shared<TaskSource>();
-    if (kind == "pddl")
+    if (kind == "pddl" || kind == "pddl-determinized")
     {
 #if defined(MYMYR_HAS_FRONTEND)
         nb::gil_scoped_release release;
-        auto dom = frontend::Domain::from_string(a, apath);
+        // what loaded under rewards="refuse" loads alike with them dropped
+        auto dom = frontend::Domain::from_string(a, apath, {.rewards = frontend::Rewards::Ignore});
         data = dom->instantiate_string(b, bpath, {.collapse_unused_parameters = collapse_unused_parameters});
+        if (kind == "pddl-determinized")
+        {
+            auto det = std::make_shared<formalism::TaskData>(*data);
+            det->determinized = true;
+            data = std::move(det);
+        }
         source->kind = TaskSource::Kind::Pddl;
         source->domain = std::move(a);
         source->problem = std::move(b);
@@ -2311,17 +2405,23 @@ void bind_task(nb::module_& m)
         .def_static(
             "from_pddl",
             [](Arg<std::variant<PyDomain, std::filesystem::path>> domain, const std::filesystem::path& problem,
-               MYMYR_TASK_OPTION_PARAMS, bool collapse_unused_parameters) {
+               MYMYR_TASK_OPTION_PARAMS, bool collapse_unused_parameters, std::string_view rewards) {
                 const TaskOptions o = make_options(MYMYR_TASK_OPTION_VALUES);
+                const frontend::Rewards r = rewards_of(rewards);
                 PyDomain dom;
                 const bool callers = nb::isinstance<PyDomain>(domain);
                 if (callers)
+                {
                     dom = *nb::inst_ptr<PyDomain>(domain);
+                    if (r == frontend::Rewards::Ignore && dom.d->options().rewards != r)
+                        throw nb::value_error("mymyr: rewards= belongs to the mymyr.Domain; give it when the domain is "
+                                              "read");
+                }
                 else
                 {
                     const std::filesystem::path path = nb::cast<std::filesystem::path>(domain);
                     nb::gil_scoped_release release;
-                    dom = load_domain(path);
+                    dom = load_domain(path, r);
                 }
                 std::shared_ptr<const formalism::TaskData> data;
                 auto source = std::make_shared<TaskSource>();
@@ -2339,10 +2439,13 @@ void bind_task(nb::module_& m)
                 return PyTask{build_core(std::move(data), std::move(source), o)};
             },
             "domain"_a, "problem"_a, MYMYR_TASK_OPTION_ARGS, "collapse_unused_parameters"_a = true,
+            "rewards"_a = "refuse",
             "Parse (domain: a path or a mymyr.Domain) and instantiate the problem file.\n\n"
             "collapse_unused_parameters: remove the action parameters that nothing but their type mentions (no "
             "precondition, effect or effect condition), so that one action stands for the actions with any object of the "
-            "type; it is written with the first object of the type. False binds them to every object of their type.")
+            "type; it is written with the first object of the type. False binds them to every object of their type.\n\n"
+            "rewards: what to do with PPDDL's rewards, (:goal-reward f) and (increase (reward) f): 'refuse' "
+            "(PddlError) or 'ignore' (drop them).")
 #endif
         .def("local", [](nb::handle self) { return PyHandle{nb::inst_ptr<PyTask>(self)->core, nb::borrow(self)}; },
              "A per-thread handle: same methods, but the states and actions it creates reference the handle instead of "
@@ -2402,8 +2505,9 @@ void bind_task(nb::module_& m)
                      "The name of the PDDL problem.")
         .def_prop_ro("num_objects", [](const PyTask& t) { return t.core->task->num_objects(); },
                      "The number of objects, constants included.")
-        .def_prop_ro("num_schemas", [](const PyTask& t) { return t.core->task->num_schemas(); },
-                     "The number of action schemas after normalization (an action may become several).")
+        .def_prop_ro("num_schemas", [](const PyTask& t) { return t.core->task->num_actions(); },
+                     "The number of action schemas after normalization (an action may become several). Of a "
+                     "probabilistic task: the actions, however many outcomes they have.")
         .def_prop_ro("num_predicates", [](const PyTask& t) { return t.core->data->predicates.size(); },
                      "The number of predicates (static, fluent and derived, normalization's included).")
         .def_prop_ro("objects", [](const PyTask& t) {
@@ -2414,8 +2518,8 @@ void bind_task(nb::module_& m)
         }, "Object names by index.")
         .def_prop_ro("schemas", [](const PyTask& t) {
             std::vector<std::string> v;
-            for (const auto& s : t.core->data->schemas)
-                v.push_back(name_of(*t.core->data, s.name));
+            for (u32 i = 0, n = t.core->task->num_actions(); i < n; ++i)
+                v.push_back(name_of(*t.core->data, t.core->data->schemas[i].name));
             return v;
         }, "Schema names by index.")
         .def_prop_ro("predicates", [](const PyTask& t) {
@@ -2550,8 +2654,9 @@ void bind_task(nb::module_& m)
         .def("__reduce__", &task_reduce)
         .def("__repr__", [](const PyTask& t) {
             return "Task(" + t.core->data->domain_name + "/" + t.core->data->problem_name + ", " +
-                   std::to_string(t.core->task->num_objects()) + " objects, " + std::to_string(t.core->task->num_schemas()) +
-                   " schemas, " + atom_mode_name(t.core->task->atoms().mode()) + " slots)";
+                   std::to_string(t.core->task->num_objects()) + " objects, " + std::to_string(t.core->task->num_actions()) +
+                   " schemas, " + atom_mode_name(t.core->task->atoms().mode()) + " slots" +
+                   (t.core->task->is_probabilistic() ? ", probabilistic)" : ")");
         });
     bind_task_api(task);
 #if defined(MYMYR_HAS_FRONTEND)

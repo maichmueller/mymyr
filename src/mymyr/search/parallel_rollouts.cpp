@@ -167,6 +167,7 @@ void collect(const Task& task, Successors& succ, const detail::StateTracker& tr,
 
 ParallelRolloutsResult find_rollouts_parallel(const Task& task, const ParallelRolloutOptions& o)
 {
+    task.require_deterministic("find_rollouts_parallel");
     if (task.numeric_slots() > 0)
         throw std::invalid_argument("mymyr: parallel rollouts do not support tasks with numeric fluents (IW and SIW do)");
     ParallelRolloutsResult out;

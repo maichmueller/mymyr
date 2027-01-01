@@ -29,6 +29,7 @@ State start_state(const Task& task, const std::optional<State>& start)
 
 std::string format_plan(const Task& task, std::span<const Action> plan, const std::optional<State>& start)
 {
+    task.require_deterministic("format_plan");
     const formalism::TaskData& D = task.data();
     const WorkspaceLease lease = task.workspace();
     Successors& succ = lease->successors();
@@ -192,6 +193,7 @@ std::optional<Action> match_plan_line(const formalism::TaskData& D, Successors& 
 
 std::vector<Action> parse_plan(const Task& task, std::string_view text, const std::optional<State>& start)
 {
+    task.require_deterministic("parse_plan");
     const formalism::TaskData& D = task.data();
     const WorkspaceLease lease = task.workspace();
     Successors& succ = lease->successors();

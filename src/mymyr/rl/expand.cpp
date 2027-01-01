@@ -910,6 +910,7 @@ void numeric_values(const TaskSuite& suite, StateBatchView in, const i32* ids, f
 
 WalkStats random_walks(const Task& task, u64 steps, u64 episode, u64 seed, const ExpandOptions& opt)
 {
+    task.require_deterministic("random_walks");
     WalkStats st;
     const WorkspaceLease ws = task.workspace();
     Successors& succ = ws->successors();

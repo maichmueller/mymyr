@@ -826,6 +826,7 @@ std::shared_ptr<const RelaxedTask> RelaxedTask::build(const Task& task, const Gr
 std::shared_ptr<const RelaxedTask> RelaxedTask::build(const Task& task, const GroundingBudget& budget, GroundingStats* stats,
                                                       const RelaxedTaskOptions& options)
 {
+    task.require_deterministic("grounding");
     auto out = std::make_shared<RelaxedTask>(Private{}, task);
     out->m_ga_bind_begin.push_back(0);
     Grounder g(task, budget, *out, options);

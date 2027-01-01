@@ -11,6 +11,7 @@ namespace mymyr::landmarks
 LandmarkTransitionOrdering::LandmarkTransitionOrdering(const Task& task, FactLandmarkGraph graph, LandmarkTransitionOrderingOptions options)
     : m_graph(std::move(graph)), m_options(options)
 {
+    task.require_deterministic("landmark ordering");
     if (!m_graph.has_achiever_index())
         throw std::invalid_argument("mymyr: the landmark transition ordering needs a landmark graph with an achiever index "
                                     "(the approximate generator's)");

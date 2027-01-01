@@ -1908,6 +1908,8 @@ std::string state_space_unsupported(const Task& task)
 
 DeviceStateSpaceResult state_space(ContextPtr ctx, TaskPtr task, const DeviceStateSpaceOptions& options, DeviceStateSpaceStats* stats)
 {
+    if (task)
+        task->require_deterministic("state space");
     if (!task)
         throw std::invalid_argument("mymyr: device state space: null task");
     const WaitScope scope("state_space", "the generator's progress");

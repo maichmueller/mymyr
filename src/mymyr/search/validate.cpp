@@ -259,6 +259,7 @@ const char* to_string(PlanError e) noexcept
 
 PlanValidation validate_plan(const Task& task, std::span<const Action> plan, const std::optional<State>& start)
 {
+    task.require_deterministic("validate_plan");
     Validator v(task, start);
     const TaskData& D = v.data();
     for (usize i = 0; i < plan.size(); ++i)
@@ -289,6 +290,7 @@ PlanValidation validate_plan(const Task& task, std::span<const Action> plan, con
 
 PlanValidation validate_plan_text(const Task& task, std::string_view text, const std::optional<State>& start)
 {
+    task.require_deterministic("validate_plan");
     Validator v(task, start);
     const TaskData& D = v.data();
     u64 line_no = 0, step = 0;

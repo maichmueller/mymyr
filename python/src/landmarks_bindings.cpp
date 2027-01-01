@@ -450,6 +450,7 @@ bool group_arg(nb::handle arrays, std::span<const std::string_view> keys, const 
 /// The graph of `task` from the arrays of to_arrays (validated: landmarks::check).
 lm::FactLandmarkGraph graph_from_arrays(const Task& t, nb::handle arrays)
 {
+    t.require_deterministic("landmarks");
     std::vector<std::string_view> known = {"fingerprint", "landmarks", "disjunctive_offsets", "disjunctive_atoms", "orderings"};
     known.insert(known.end(), std::begin(k_lifted_keys), std::end(k_lifted_keys));
     known.insert(known.end(), std::begin(k_index_keys), std::end(k_index_keys));
@@ -648,6 +649,7 @@ void bind_landmarks(nb::module_& m)
                OrderingsArg orderings, bool achiever_index, Arg<std::variant<lm::FirstAchievers, std::string>> first_achievers,
                IntArg max_operators_in, IntArg max_bindings_in, FloatArg max_seconds_in, IntArg max_ground_actions_in) {
                 Owner o = owner_of(task);
+                o.core->task->require_deterministic("landmarks");
                 const lm::FirstAchievers rule = enum_arg<lm::FirstAchievers>(
                     first_achievers, {{"hmax", lm::FirstAchievers::HMax}, {"possibly_before", lm::FirstAchievers::PossiblyBefore}},
                     "first_achievers");

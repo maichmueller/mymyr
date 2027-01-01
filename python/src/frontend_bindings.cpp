@@ -79,11 +79,20 @@ void expect_pddl(std::string_view text, std::string_view kind, const std::string
                                   path);
 }
 
-PyDomain load_domain(const std::filesystem::path& path)
+frontend::Rewards rewards_of(std::string_view name)
+{
+    if (name == "refuse")
+        return frontend::Rewards::Refuse;
+    if (name == "ignore")
+        return frontend::Rewards::Ignore;
+    throw std::invalid_argument("mymyr: rewards must be 'refuse' or 'ignore', not '" + std::string(name) + "'");
+}
+
+PyDomain load_domain(const std::filesystem::path& path, frontend::Rewards rewards)
 {
     auto text = std::make_shared<const std::string>(read_file(path.string()));
     expect_pddl(*text, "domain", path.string());
-    return PyDomain{frontend::Domain::from_file(path), std::move(text), path.string()};
+    return PyDomain{frontend::Domain::from_file(path, {.rewards = rewards}), std::move(text), path.string()};
 }
 
 std::string read_problem(const std::filesystem::path& path)
@@ -149,20 +158,25 @@ void bind_frontend(nb::module_& m)
                          "A PDDL domain, parsed and normalized once by loki. Instantiating problems is thread-safe.")
         .def_static(
             "from_file",
-            [](const std::filesystem::path& path) {
+            [](const std::filesystem::path& path, std::string_view rewards) {
+                const frontend::Rewards r = rewards_of(rewards);
                 nb::gil_scoped_release release;
-                return load_domain(path);
+                return load_domain(path, r);
             },
-            "path"_a, "Parse and normalize the domain file.")
+            "path"_a, nb::kw_only(), "rewards"_a = "refuse",
+            "Parse and normalize the domain file. rewards: what to do with PPDDL's rewards, of the domain and its "
+            "problems: 'refuse' (PddlError) or 'ignore' (drop them).")
         .def_static(
             "from_string",
-            [](std::string_view text) {
+            [](std::string_view text, std::string_view rewards) {
                 auto copy = std::make_shared<const std::string>(text);
+                const frontend::Rewards r = rewards_of(rewards);
                 nb::gil_scoped_release release;
                 expect_pddl(*copy, "domain", "");
-                return PyDomain{frontend::Domain::from_string(*copy), copy, ""};
+                return PyDomain{frontend::Domain::from_string(*copy, "", {.rewards = r}), copy, ""};
             },
-            "text"_a, "Parse and normalize domain PDDL text.")
+            "text"_a, nb::kw_only(), "rewards"_a = "refuse", "Parse and normalize domain PDDL text (rewards as for "
+            "from_file).")
         .def(
             "instantiate",
             [](const PyDomain& self, const std::filesystem::path& problem, bool fast_init, bool collapse_unused_parameters) {

@@ -336,6 +336,7 @@ std::vector<nb::handle> items(nb::handle h, usize n, const char* what)
 /// search_seconds, post_seconds) if given, else 1, 0, 0, 0.
 StateSpacePtr space_from_arrays(TaskPtr task, nb::handle arrays, nb::handle stats, ArraysCheck check)
 {
+    task->require_deterministic("state space");
     const char* what = "state space";
     check_keys(arrays,
                {"state_words", "forward_offsets", "forward_targets", "label_schemas", "label_bindings", "backward_offsets",

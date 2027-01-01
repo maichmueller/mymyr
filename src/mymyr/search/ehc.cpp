@@ -423,6 +423,7 @@ Outcome climb(Context& c, EhcOptions::Helpful helpful, EhcStatistics& stats)
 
 EhcResult ehc(const Task& task, const EhcOptions& o)
 {
+    task.require_deterministic("ehc");
     EhcResult r;
     r.algorithm = "ehc";
     BestFirstOptions opts;

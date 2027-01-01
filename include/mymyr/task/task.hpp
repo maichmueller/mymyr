@@ -38,6 +38,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 
@@ -193,6 +194,13 @@ public:
     [[nodiscard]] u32 num_objects() const noexcept { return m_compiled.num_objects; }
     [[nodiscard]] u32 num_schemas() const noexcept { return static_cast<u32>(m_compiled.schemas.size()); }
     [[nodiscard]] bool has_axioms() const noexcept { return !m_compiled.strata.empty(); }
+    /// Whether actions have several outcomes that chance chooses among (TaskData::outcomes).
+    [[nodiscard]] bool is_probabilistic() const noexcept { return m_data.is_probabilistic(); }
+    /// The schemas that are actions: the first num_actions() of num_schemas(). All of them unless is_probabilistic().
+    [[nodiscard]] u32 num_actions() const { return m_data.num_actions(); }
+    /// Throws std::invalid_argument if the task is probabilistic. `caller` names what was called. Everything that plans
+    /// or enumerates calls it, so that chance is never taken for a choice.
+    void require_deterministic(std::string_view caller) const;
     /// Fluent width W in u64 words: words_for(fluent slots). Fixed at construction for frozen slots; grows under lazy
     /// slots as atoms get theirs.
     [[nodiscard]] u32 words() const noexcept { return bits::words_for(m_atoms.fluent_slots()); }

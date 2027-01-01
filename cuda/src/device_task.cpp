@@ -19,6 +19,7 @@ std::shared_ptr<DeviceTask> DeviceTask::upload(ContextPtr ctx, std::shared_ptr<c
 
 std::shared_ptr<DeviceTask> DeviceTask::upload(ContextPtr ctx, const Task& task)
 {
+    task.require_deterministic("DeviceTask");
     return upload(std::move(ctx), std::make_shared<const rl::ArrayBundle>(rl::device_arrays(task, rl::k_device_arrays_version)));
 }
 

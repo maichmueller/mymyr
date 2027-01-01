@@ -242,6 +242,7 @@ struct Beam
 
 BestFirstResult beam(const Task& task, const BestFirstOptions& options)
 {
+    task.require_deterministic("beam");
     if (options.beam_width == 0)
         throw std::invalid_argument("mymyr beam: beam_width must be positive");
     return bf::run<Beam>(task, options, "beam");

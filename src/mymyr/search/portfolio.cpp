@@ -101,6 +101,7 @@ void add_stats(SearchStatistics& a, const SearchStatistics& b)
 
 PortfolioResult atomic_goal_portfolio(const Task& task, const PortfolioOptions& o)
 {
+    task.require_deterministic("atomic_goal_portfolio");
     // one search per goal atom: numeric goal constraints would be dropped
     if (task.numeric_slots() > 0)
         throw std::invalid_argument("mymyr: the atomic goal portfolio does not support tasks with numeric fluents");

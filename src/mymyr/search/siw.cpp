@@ -14,6 +14,7 @@ namespace mymyr::search
 {
 SiwResult siw(const Task& task, const SiwOptions& options)
 {
+    task.require_deterministic("siw");
     SiwResult r;
     const WorkspaceLease lease = task.workspace();
     Successors& succ = lease->successors();

@@ -1580,6 +1580,8 @@ std::unique_ptr<BestFirstRunner> make_best_first_runner(ContextPtr ctx, TaskPtr 
 
 DeviceBestFirstResult best_first(ContextPtr ctx, TaskPtr task, const DeviceBestFirstOptions& options, bool greedy)
 {
+    if (task)
+        task->require_deterministic("device best-first search");
     const auto t = Clock::now();
     const std::unique_ptr<BestFirstRunner> runner =
         make_best_first_runner(std::move(ctx), std::move(task), options, greedy);

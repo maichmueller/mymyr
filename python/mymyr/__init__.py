@@ -29,6 +29,7 @@ except ImportError as error:
     ) from error
 from mymyr import formalism
 from mymyr._errors import PddlError
+from mymyr._probabilistic import Determinization, Outcome
 from mymyr._core import (
     Action,
     ApplicableActions,
@@ -65,11 +66,13 @@ __all__ = [
     "Bindings",
     "ConjunctiveCondition",
     "DLArray",
+    "Determinization",
     "GroundAtom",
     "GroundCondition",
     "GroundConjunctions",
     "GroundLiteral",
     "Literal",
+    "Outcome",
     "PddlError",
     "SlotMap",
     "State",

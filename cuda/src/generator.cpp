@@ -306,6 +306,8 @@ ChunkGenerator::ChunkGenerator(ContextPtr ctx, TaskPtr task, cudaStream_t stream
     : m_ctx(std::move(ctx)), m_task(std::move(task)), m_s(stream ? stream : m_ctx->stream()),
       m_flag(m_ctx ? m_ctx->lease_pinned(1, sizeof(u32)) : PinnedLease{})
 {
+    if (task)
+        task->require_deterministic("device search");
     if (!m_ctx || !m_task)
         throw std::invalid_argument("mymyr: ChunkGenerator: null context or task");
     if (const std::string why = unsupported(*m_task); !why.empty())

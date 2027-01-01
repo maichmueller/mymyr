@@ -55,6 +55,7 @@ private:
 
 IwResult liw(const Task& task, const LiwOptions& o)
 {
+    task.require_deterministic("liw");
     if (o.max_width > novelty::k_max_arity)
         return detail::failed("LIW arity " + std::to_string(o.max_width) + " exceeds the maximum " + std::to_string(novelty::k_max_arity));
     const WorkspaceLease lease = task.workspace();

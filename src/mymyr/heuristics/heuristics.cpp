@@ -760,6 +760,7 @@ bool objective_costs(const Task& task, Costs costs)
 
 std::unique_ptr<Heuristic> make_heuristic(const Task& task, const Options& options)
 {
+    task.require_deterministic("heuristics");
     switch (options.kind)
     {
         case Kind::Blind: return std::make_unique<BlindHeuristic>();

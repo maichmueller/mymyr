@@ -270,6 +270,7 @@ void run(Context& c, const AStarIwOptions& o, AStarIwResult& r)
 
 AStarIwResult astar_iw(const Task& task, const AStarIwOptions& o)
 {
+    task.require_deterministic("astar_iw");
     if (task.numeric_slots() > 0)
         throw std::invalid_argument("mymyr: AStarIW does not support tasks with numeric fluents (IW and SIW do)");
     const heuristics::ActionCosts costs(task);
@@ -338,6 +339,7 @@ AStarIwResult astar_iw(const Task& task, const AStarIwOptions& o)
 
 AStarIwResult astar_iw(const Task& task, heuristics::Heuristic& heuristic, const AStarIwOptions& options)
 {
+    task.require_deterministic("astar_iw");
     AStarIwOptions o = options;
     o.evaluator = &heuristic;
     return astar_iw(task, o);

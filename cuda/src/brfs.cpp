@@ -227,6 +227,8 @@ struct DeviceBrfs::Impl
 
 DeviceBrfs::DeviceBrfs(ContextPtr ctx, TaskPtr task, const DeviceBrfsOptions& options) : m(std::make_unique<Impl>())
 {
+    if (task)
+        task->require_deterministic("brfs");
     if (!ctx || !task)
         throw std::invalid_argument("mymyr: DeviceBrfs: null context or task");
     m->ctx = std::move(ctx);

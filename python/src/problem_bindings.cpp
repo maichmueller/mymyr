@@ -306,7 +306,7 @@ std::shared_ptr<const frontend::Domain> shared_domain(const std::string& text, c
                 return d;
     }
     // parsed without the lock, so that other domains do not wait; of two that parse the same one, the first stays
-    std::shared_ptr<const frontend::Domain> parsed = frontend::Domain::from_string(text, path);
+    std::shared_ptr<const frontend::Domain> parsed = frontend::Domain::from_string(text, path, {.rewards = frontend::Rewards::Ignore});
     const std::lock_guard lock(mutex);
     std::erase_if(domains, [](const auto& entry) { return entry.second.expired(); });
     std::weak_ptr<const frontend::Domain>& known = domains[key];
@@ -515,7 +515,10 @@ Arg<PyTask> variant(const PyTask& task, nb::handle add_objects, nb::handle remov
     }
     if (metric)
         spec.metric = metric;
-    return make_task(origin.domain, true, spec, core.task->options(), core.data->unused_parameters_collapsed);
+    Arg<PyTask> out = make_task(origin.domain, true, spec, core.task->options(), core.data->unused_parameters_collapsed);
+    if (core.data->determinized)
+        return Arg<PyTask>(out.attr("determinized")());
+    return out;
 }
 }  // namespace
 

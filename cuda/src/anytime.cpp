@@ -53,6 +53,8 @@ void add(DeviceBestFirstStats& sum, const DeviceBestFirstStats& x)
 
 DeviceAnytimeResult anytime_astar(ContextPtr ctx, TaskPtr task, const DeviceAnytimeOptions& options)
 {
+    if (task)
+        task->require_deterministic("anytime_astar");
     const WaitScope scope("anytime_astar", "the search's progress");
     const auto t0 = Clock::now();
     search::AnytimeOptions schedule;

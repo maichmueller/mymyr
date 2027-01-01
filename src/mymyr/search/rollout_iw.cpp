@@ -736,6 +736,7 @@ RolloutIwResult run_rollout_iw(const Task& task, const RolloutIwOptions& options
 
 RolloutIwResult rollout_iw(const Task& task, const RolloutIwOptions& options)
 {
+    task.require_deterministic("rollout_iw");
     return detail::run_rollout_iw(task, options, options.control.observer, options.control.observer);
 }
 }  // namespace mymyr::search

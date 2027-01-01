@@ -267,6 +267,7 @@ struct GbfsLazy
 
 BestFirstResult gbfs_eager(const Task& task, const BestFirstOptions& options)
 {
+    task.require_deterministic("gbfs_eager");
     if (options.expansion_batch > 1)
         return bf::gbfs_eager_batched(task, options);
     return bf::run<GbfsEager>(task, options, "gbfs_eager");
@@ -274,6 +275,7 @@ BestFirstResult gbfs_eager(const Task& task, const BestFirstOptions& options)
 
 BestFirstResult gbfs_lazy(const Task& task, const BestFirstOptions& options)
 {
+    task.require_deterministic("gbfs_lazy");
     return bf::run<GbfsLazy>(task, options, "gbfs_lazy");
 }
 }  // namespace mymyr::search

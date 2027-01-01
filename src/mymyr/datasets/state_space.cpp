@@ -1305,6 +1305,8 @@ private:
 
 StateSpaceResult generate_state_space(TaskPtr task, const StateSpaceOptions& options)
 {
+    if (task)
+        task->require_deterministic("state space");
     if (!task)
         throw std::invalid_argument("mymyr: generate_state_space needs a task");
     const u32 T = resolve_threads(options.threads);

@@ -629,6 +629,7 @@ private:
 
 IwResult abstracted_iw(const Task& task, const AbstractedIwOptions& o)
 {
+    task.require_deterministic("abstracted_iw");
     detail::check_iw1_actions(task, o.incremental_first_applicability, o.precheck_add_effects, o.width,
                              static_cast<bool>(o.landmarks.graph), false, o.layers, o.threads);
     if (task.numeric_slots() > 0)
@@ -685,6 +686,7 @@ IwResult abstracted_iw(const Task& task, const AbstractedIwOptions& o)
 
 IwResult projective_iw(const Task& task, const ProjectiveIwOptions& o)
 {
+    task.require_deterministic("projective_iw");
     AbstractedIwOptions a = o;
     a.width = 1;
     a.base_abstracted = !o.typed_projection;

@@ -143,7 +143,7 @@ int64_t api_successors(const mymyr_task* t, const uint64_t* words, uint32_t num_
     try
     {
         const Task& T = *core_of(t)->task;
-        if (T.numeric_slots() > 0 || !assigned_only(T, words, num_words))
+        if (T.is_probabilistic() || T.numeric_slots() > 0 || !assigned_only(T, words, num_words))
             return -1;
         const WorkspaceLease lease = T.workspace();
         Successors& succ = lease->successors();
@@ -172,7 +172,8 @@ int64_t api_apply(const mymyr_task* t, const uint64_t* words, uint32_t num_words
     try
     {
         const Task& T = *core_of(t)->task;
-        if (T.numeric_slots() > 0 || !assigned_only(T, words, num_words) || schema >= T.num_schemas() ||
+        if (T.is_probabilistic() || T.numeric_slots() > 0 || !assigned_only(T, words, num_words) ||
+            schema >= T.num_schemas() ||
             arity != T.data().schemas[schema].arity())
             return -1;
         const WorkspaceLease lease = T.workspace();
@@ -393,7 +394,7 @@ int64_t api_successors_state(const mymyr_task* t, const mymyr_state_view* st, do
     {
         PyTaskCore& core = *core_of(t);
         const Task& T = *core.task;
-        if (!fits(T, st))
+        if (T.is_probabilistic() || !fits(T, st))
             return -1;
         const heuristics::ActionCosts& costs = core.costs();
         const StateView s = view_of(*st);

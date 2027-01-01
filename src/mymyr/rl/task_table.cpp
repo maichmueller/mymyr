@@ -117,6 +117,8 @@ TaskTable::TaskTable(Private, std::vector<TaskPtr> tasks)
     for (usize i = 0; i < tasks.size(); ++i)
         if (!tasks[i])
             throw std::invalid_argument("mymyr: TaskTable: instance " + std::to_string(i) + " is null");
+        else if (tasks[i]->is_probabilistic())
+            tasks[i]->require_deterministic("TaskTable: instance " + std::to_string(i));
         else if (!tasks[i]->atoms().frozen())
             throw std::invalid_argument("mymyr: TaskTable: instance " + std::to_string(i) +
                                         " has lazy atom slots, numbered in the order searches meet its atoms; the rows "

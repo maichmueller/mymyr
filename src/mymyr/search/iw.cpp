@@ -1294,7 +1294,15 @@ IwResult run_iw(const Task& task, const IwOptions& options, int only_arity)
 }
 }  // namespace
 
-IwResult iw(const Task& task, const IwOptions& options) { return run_iw(task, options, -1); }
+IwResult iw(const Task& task, const IwOptions& options)
+{
+    task.require_deterministic("iw");
+    return run_iw(task, options, -1);
+}
 
-IwResult iw_pass(const Task& task, u32 arity, const IwOptions& options) { return run_iw(task, options, static_cast<int>(arity)); }
+IwResult iw_pass(const Task& task, u32 arity, const IwOptions& options)
+{
+    task.require_deterministic("iw_pass");
+    return run_iw(task, options, static_cast<int>(arity));
+}
 }  // namespace mymyr::search

@@ -444,6 +444,7 @@ struct AStarLazy
 
 BestFirstResult astar_eager(const Task& task, const BestFirstOptions& options)
 {
+    task.require_deterministic("astar_eager");
     if (options.expansion_batch > 1)
         return bf::astar_eager_batched(task, options);
     return bf::run<AStarEager>(task, options, "astar_eager", true);
@@ -451,6 +452,7 @@ BestFirstResult astar_eager(const Task& task, const BestFirstOptions& options)
 
 BestFirstResult astar_lazy(const Task& task, const BestFirstOptions& options)
 {
+    task.require_deterministic("astar_lazy");
     return bf::run<AStarLazy>(task, options, "astar_lazy", true);
 }
 }  // namespace mymyr::search

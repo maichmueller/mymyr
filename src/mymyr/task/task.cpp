@@ -41,6 +41,15 @@ Task::Task(Private, formalism::TaskData data, const TaskOptions& options) : m_da
 
 Task::~Task() = default;
 
+void Task::require_deterministic(std::string_view caller) const
+{
+    if (is_probabilistic())
+        throw std::invalid_argument("mymyr: " + std::string(caller) +
+                                    ": the task is probabilistic (its actions have several outcomes). Use "
+                                    "task.determinized(), in which each outcome is an action of its own; plans, costs "
+                                    "and values found there are optimistic");
+}
+
 std::shared_ptr<const Task> Task::frozen(TaskOptions::Atoms atoms) const
 {
     if (atoms != TaskOptions::Atoms::Auto && atoms != TaskOptions::Atoms::Reachable && atoms != TaskOptions::Atoms::Dense)

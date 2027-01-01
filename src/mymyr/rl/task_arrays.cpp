@@ -840,6 +840,7 @@ ArrayBundle atom_metadata(const Task& task)
 
 GoalMasks goal_masks(const Task& task)
 {
+    task.require_deterministic("goal_masks");
     GoalMasks g;
     const plan::Goal& goal = task.compiled().goal;
     u32 unreachable = 0;  // the positive literals over atoms without a slot
@@ -891,6 +892,7 @@ GoalMasks goal_masks(const Task& task)
 
 ArrayBundle device_arrays(const Task& task, u32 version)
 {
+    task.require_deterministic("device_arrays");
     if (version != 1 && version != 2)
         throw std::invalid_argument("mymyr: device_arrays: unknown version " + std::to_string(version) +
                                     " (this build provides version " + std::to_string(k_device_arrays_version) + ")");

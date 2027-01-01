@@ -27,8 +27,12 @@ struct PyDomain
 /// with neither is left to the parser.
 void expect_pddl(std::string_view text, std::string_view kind, const std::string& path);
 
+/// The rewards= argument: 'refuse' or 'ignore' (ValueError otherwise).
+[[nodiscard]] frontend::Rewards rewards_of(std::string_view name);
+
 /// Reads and parses a domain file (expect_pddl, then frontend::Domain::from_file).
-[[nodiscard]] PyDomain load_domain(const std::filesystem::path& path);
+[[nodiscard]] PyDomain load_domain(const std::filesystem::path& path,
+                                   frontend::Rewards rewards = frontend::Rewards::Refuse);
 
 /// Reads a problem file's text (expect_pddl).
 [[nodiscard]] std::string read_problem(const std::filesystem::path& path);

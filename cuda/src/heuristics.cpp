@@ -116,6 +116,8 @@ struct DeviceHeuristic::Impl
 
 DeviceHeuristic::DeviceHeuristic(ContextPtr ctx, TaskPtr task, const DeviceHeuristicOptions& options) : m(std::make_unique<Impl>())
 {
+    if (task)
+        task->require_deterministic("heuristics");
     if (!ctx || !task)
         throw std::invalid_argument("mymyr: DeviceHeuristic: null context or task");
     m->ctx = std::move(ctx);

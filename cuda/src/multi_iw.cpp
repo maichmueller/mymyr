@@ -695,6 +695,7 @@ DeviceMultiIw::DeviceMultiIw(ContextPtr ctx, TaskPtr task, const MultiIwOptions&
     const PassiveWaits passive;
     if (!m->ctx || !m->task)
         throw std::invalid_argument("mymyr: DeviceMultiIw: null context or task");
+    m->task->require_deterministic("multi_iw");
     if (const std::string why = multi_iw_unsupported(*m->task, m->o); !why.empty())
         throw std::invalid_argument("mymyr: the CUDA backend cannot run these searches: " + why);
     if (m->o.chunk_states == 0)

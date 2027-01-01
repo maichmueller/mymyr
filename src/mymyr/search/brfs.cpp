@@ -1859,6 +1859,7 @@ private:
 
 BrfsResult brfs(const Task& task, const BrfsOptions& options)
 {
+    task.require_deterministic("brfs");
     u32 T = resolve_threads(options.threads);
     // a beam runs on the flat or chunked store, with the layer step for threads > 1 or a relaxed selection
     const bool ordered = options.layers.kind != search::LayerOrdering::Kind::Queue;
