@@ -207,7 +207,8 @@ def test_a_disjunct_that_adds_a_parameter_leaves_the_effect_as_it_was(choice, co
     assert task.schemas == ["go", "go"]
     written, problems = mymyr.write_pddl([task])
     assert written.count("(:action go") == 1
-    again = mymyr.Task(mymyr.Domain.from_string(written).instantiate_string(problems[0], collapse_unused_parameters=collapse))
+    again = mymyr.Task(
+        mymyr.Domain.from_string(written).instantiate_string(problems[0], collapse_unused_parameters=collapse))
     assert again.schemas == task.schemas and again.is_probabilistic == task.is_probabilistic
     if task.is_probabilistic:
         assert [again.outcomes(a) for a in range(2)] == [task.outcomes(a) for a in range(2)]
@@ -232,3 +233,90 @@ def test_a_task_read_from_text_writes_a_disjunct_that_adds_a_parameter(tmp_path,
     assert read.to_text() == task.to_text()
     written, _ = mymyr.write_pddl([read])
     assert written.count("(:action go") == 1
+
+
+SPLIT_TEXT = """O 2
+P 3
+F 1 p
+F 1 q
+F 0 z
+SI 0
+FI 2
+0 0
+2
+G 1
+1 1 0
+A 2
+go 1 0
+L 1
+0 1 0
+E 1
+{extra}
+L 0
+F 1
+1 1 {term}
+go 1 0
+L 1
+2 1
+E 1
+{extra}
+L 0
+F 1
+1 1 {term}
+"""
+
+
+def test_an_effect_may_not_use_a_parameter_that_a_disjunct_added(tmp_path):
+    path = tmp_path / "split.txt"
+    path.write_text(SPLIT_TEXT.format(extra=1, term=1))  # its own forall variable: fine
+    written, _ = mymyr.write_pddl([mymyr.Task.from_text(str(path))])
+    assert written.count("(:action go") == 1
+    path.write_text(SPLIT_TEXT.format(extra=0, term=0))  # the added parameter
+    with pytest.raises(RuntimeError, match="uses a parameter that a disjunct of its precondition added"):
+        mymyr.Task.from_text(str(path))
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        "(:action a0 :parameters (?x0 - t) :precondition (and (not (q k)) (or (exists (?e0 - t) (and (w ?e0 k))) "
+        "(and (st k)) (and (st ?x0) (w ?x0 ?x0)))) "
+        ":effect (and (not (p k)) (forall (?y - t) (and (r k k) (z) (p ?y)))))",
+        "(:action a0 :parameters (?x0 - t ?x1 - t) :precondition (and (p ?x1) "
+        "(or (exists (?e0 - t) (st ?e0)) (w ?x0 ?x1))) :effect (and (q ?x1) (p k)))",
+        "(:action a0 :parameters (?x0 - t ?x1 - t) :precondition (or (exists (?e0 - t ?e1 - t) (and (q ?x1) (z))) "
+        "(and (p ?x0) (st ?x1))) :effect (forall (?y - t) (when (r ?y ?x1) (q ?y))))",
+    ],
+)
+def test_a_task_from_text_with_collapsed_parameters_writes_a_domain_that_reads_back(tmp_path, actions):
+    domain = ("(define (domain d) (:requirements :adl) (:types t) (:constants k - t) "
+              "(:predicates (p ?a0 - t) (q ?a0 - t) (r ?a0 - t ?a1 - t) (z) (st ?a0 - t) (w ?a0 - t ?a1 - t)) "
+              + actions + ")")
+    problem = "(define (problem p) (:domain d) (:objects a b - t) (:init (z) (p a) (st b) (w a b)) (:goal (q a)))"
+    task = mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem, collapse_unused_parameters=True))
+    path = tmp_path / "task.txt"
+    path.write_text(task.to_text())
+    written, problems = mymyr.write_pddl([mymyr.Task.from_text(str(path))])
+    assert written.count("(:action a0") == 1
+    again = mymyr.Task(
+        mymyr.Domain.from_string(written).instantiate_string(problems[0], collapse_unused_parameters=True))
+    assert again.schemas == task.schemas
+    assert len(again.successor_states(again.initial_state)) == len(task.successor_states(task.initial_state))
+
+
+def test_copies_that_order_their_numeric_effects_differently_are_no_split_action(tmp_path):
+    domain = """(define (domain d) (:requirements :strips :numeric-fluents :disjunctive-preconditions)
+ (:predicates (a) (b) (c)) (:functions (f))
+ (:action go :parameters () :precondition (or (a) (b)) :effect (and (c) (assign (f) 5) (increase (f) 2))))"""
+    problem = "(define (problem p) (:domain d) (:init (a) (b) (= (f) 1)) (:goal (c)))"
+    text = mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem)).to_text()
+    path = tmp_path / "task.txt"
+    path.write_text(text)
+    written, _ = mymyr.write_pddl([mymyr.Task.from_text(str(path))])
+    assert written.count("(:action go") == 1
+    lines = text.split("\n")
+    at = [i for i, line in enumerate(lines) if line.startswith(("assign", "increase"))]
+    lines[at[0]], lines[at[1]] = lines[at[1]], lines[at[0]]  # the first copy only
+    path.write_text("\n".join(lines))
+    with pytest.raises(ValueError, match="no split action"):
+        mymyr.write_pddl([mymyr.Task.from_text(str(path))])

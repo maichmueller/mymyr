@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -155,17 +156,21 @@ public:
                 CollapsedParameter c;
                 c.position = u();
                 Parameter param;
-                param.name = t.intern_string("x" + std::to_string(c.position));
+                c.written = u() != 0;
+                if (c.written)  // the others stay without a name: write_pddl calls them by a name of their own
+                    param.name = t.intern_string("x" + std::to_string(c.position));
                 c.param = static_cast<u32>(t.params.size());
                 t.params.push_back(param);
-                c.written = u() != 0;
                 const i32 rep = i32v();
                 if (rep >= 0)
                     c.representative = ObjectId{static_cast<u32>(rep)};
                 per[s].push_back(c);
             }
             for (u32 s = 0; s < t.schemas.size(); ++s)
+            {
                 t.schemas[s].collapsed = TaskData::append<CollapsedParameter>(t.collapsed_params, per[s]);
+                name_by_position(t.schemas[s], per[s]);
+            }
             more = static_cast<bool>(m_in >> tag);
         }
         if (more && tag == "PR")
@@ -256,6 +261,26 @@ private:
         t.constants_recorded = true;
     }
     /// A parameter count: with `before` parameters already bound, at most k_max_parameters in all.
+    /// Names the parameters of a schema by their positions among the parameters it had before the unused ones were
+    /// collapsed, as the collapsed ones are named, so that the copies of a split action name them alike. The variables
+    /// of the effects are numbered behind the action's own parameters.
+    void name_by_position(const Schema& s, const std::vector<CollapsedParameter>& collapsed)
+    {
+        const u32 written =
+            static_cast<u32>(std::ranges::count_if(collapsed, [](const CollapsedParameter& c) { return c.written; }));
+        const u32 all = s.original_arity + written;  // the action's own parameters
+        u32 position = 0, k = 0;
+        for (u32 j = 0; j < s.arity(); ++j, ++position)
+        {
+            for (; k < collapsed.size() && collapsed[k].position == position; ++k)
+                ++position;
+            t.params[s.params.begin + j].name = t.intern_string("x" + std::to_string(position));
+        }
+        for (const ConditionalEffect& ce : t.effects_of(s))
+            for (u32 j = 0; j < ce.extra_params.count; ++j)
+                t.params[ce.extra_params.begin + j].name = t.intern_string("x" + std::to_string(all + j));
+    }
+
     u32 parameters(u32 before)
     {
         const u32 n = u();
@@ -469,7 +494,8 @@ private:
             const u32 extra = parameters(arity);
             std::vector<Parameter> ps(extra);
             for (u32 j = 0; j < extra; ++j)
-                ps[j].name = t.intern_string("x" + std::to_string(s.original_arity + j));  // as if no disjunct had added a parameter
+                // as if no disjunct had added a parameter
+                ps[j].name = t.intern_string("x" + std::to_string(s.original_arity + j));
             ce.extra_params = TaskData::append<Parameter>(t.params, ps);
             ce.condition = condition();
             ce.effects = literals("F");
@@ -503,6 +529,27 @@ private:
                     aux.expr = expr();
                     ce.auxiliary = aux;
                 }
+            }
+            if (s.original_arity < arity)  // the parameters that a disjunct added are not the effect's to use
+            {
+                const auto hidden = [&](std::span<const Term> terms)
+                {
+                    return std::ranges::any_of(terms,
+                                               [&](Term x) {
+                                                   return !is_object(x) && term_parameter(x) >= s.original_arity &&
+                                                          term_parameter(x) < arity;
+                                               });
+                };
+                bool uses = false;
+                for (const Literal& l : t.literals_of(ce.condition))
+                    uses |= hidden(t.terms_of(l));
+                for (const Literal& l : TaskData::slice(t.literals, ce.effects))
+                    uses |= hidden(t.terms_of(l));
+                for (const NumericEffect& e : TaskData::slice(t.numeric_effects, ce.numeric_effects))
+                    uses |= hidden(TaskData::slice(t.terms, e.terms));
+                if (uses)
+                    fail("an effect of schema '" + std::string(t.str(s.name)) +
+                         "' uses a parameter that a disjunct of its precondition added");
             }
             ces.push_back(ce);
         }
@@ -588,12 +635,17 @@ public:
                 o << "M none\n";
         }
         o << "A " << t.schemas.size() << "\n";
+        // the schemas of each name, if some has a parameter that a disjunct added
+        std::unordered_map<std::string_view, u32> copies;
+        if (m_sections.original_arities &&
+            std::ranges::any_of(t.schemas, [](const Schema& s) { return s.original_arity != s.arity(); }))
+            for (const auto& s : t.schemas)
+                ++copies[t.str(s.name)];
         for (const auto& s : t.schemas)
         {
             o << t.str(s.name) << " " << s.arity();
             // the copies of an action that a disjunction splits: the parameters a disjunct added are not the action's
-            if (m_sections.original_arities && s.original_arity != s.arity() &&
-                std::ranges::count_if(t.schemas, [&](const Schema& x) { return t.str(x.name) == t.str(s.name); }) > 1)
+            if (s.original_arity != s.arity() && copies[t.str(s.name)] > 1)
                 o << " " << s.original_arity;
             o << "\n";
             condition(s.precondition);

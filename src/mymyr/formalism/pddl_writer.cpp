@@ -574,16 +574,20 @@ private:
         return "(" + std::string(ops[static_cast<usize>(e.op)]) + " " + f + " " + expr(e.expr, vars) + ")";
     }
 
-    /// The literal and numeric effects of e over `vars`.
-    std::vector<std::string> effect_parts(const ConditionalEffect& e, const Vars& vars) const
+    /// The literal and numeric effects of e over `vars`. `numbered`: each numeric effect carries its place, so that
+    /// parts that are sorted for comparing still tell an order of numeric effects apart (which changes their result).
+    std::vector<std::string> effect_parts(const ConditionalEffect& e, const Vars& vars, bool numbered = false) const
     {
         std::vector<std::string> parts;
         for (u32 j = e.effects.begin; j < e.effects.end(); ++j)
             parts.push_back(literal(T.literals[j], vars));
+        u32 place = 0;
+        const auto numeric = [&](const NumericEffect& n)
+        { parts.push_back((numbered ? std::to_string(place++) + ":" : std::string()) + numeric_effect(n, vars)); };
         for (u32 j = e.numeric_effects.begin; j < e.numeric_effects.end(); ++j)
-            parts.push_back(numeric_effect(T.numeric_effects[j], vars));
+            numeric(T.numeric_effects[j]);
         if (e.auxiliary)
-            parts.push_back(numeric_effect(*e.auxiliary, vars));
+            numeric(*e.auxiliary);
         return parts;
     }
 
@@ -598,7 +602,7 @@ private:
         const u32 from = static_cast<u32>(vars.size());
         for (u32 j = 0; j < e.extra_params.count; ++j)
             vars.push_back(var_name(e.extra_params.begin + j, from + j));
-        std::vector<std::string> parts = effect_parts(e, vars);
+        std::vector<std::string> parts = effect_parts(e, vars, sorted);
         if (sorted)
             std::ranges::sort(parts);
         std::string o = parts.empty() ? "(and)" : conjunction(parts);
@@ -677,7 +681,7 @@ private:
         {
             if (unconditional(e))  // its effects at the top level, as the action declared them
             {
-                for (std::string& x : effect_parts(e, vars))
+                for (std::string& x : effect_parts(e, vars, sorted))
                     parts.push_back(std::move(x));
             }
             else
@@ -701,7 +705,8 @@ private:
         {
             std::vector<std::string>& parts = key.emplace_back(effect_list(T.schemas[s], true));
             if (T.is_probabilistic())
-                parts.push_back(std::to_string(T.outcomes[s].numerator) + "/" + std::to_string(T.outcomes[s].denominator));
+                parts.push_back(std::to_string(T.outcomes[s].numerator) + "/" +
+                                std::to_string(T.outcomes[s].denominator));
             std::ranges::sort(parts);
         }
         return key;
