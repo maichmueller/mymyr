@@ -271,7 +271,7 @@ def test_round_trips(tmp_path):
 
 
 def test_the_gpu_backend_refuses():
-    cuda = pytest.importorskip("mymyr.cuda")
+    cuda = pytest.importorskip("mymyr.cuda", exc_type=ImportError)
     if not cuda.available() or cuda.device_count() == 0:
         pytest.skip("no CUDA device")
     task = load("tires")
