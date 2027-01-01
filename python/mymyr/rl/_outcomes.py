@@ -118,7 +118,7 @@ def outcomes(table: Any, x: Any, task_ids: Optional[Any] = None) -> OutcomeRows:
 
     ``table`` is a TaskTable or TaskSuite of ``task.determinized()`` tasks (or such a Task), ``x`` the expansion of
     states over it (:func:`mymyr.rl.expand`, ``mymyr.rl.jax.expand_flat``, ``Env.expand_flat``; with torch's
-    ``expand_flat``, :func:`mymyr.rl.torch.outcomes`) and ``task_ids`` [N] the instances of the expanded states (None
+    ``expand_flat``, the op :func:`mymyr.rl.torch.outcomes`) and ``task_ids`` [N] the instances of the expanded states (None
     if all instances have the same outcomes, as those of one domain do). The expansion must hold all successors in
     canonical order, as it does by default: ``drop_noops=True`` is refused, and an action of which rows are missing (a
     capacity below the number of successors) or out of order has the probability NaN in all its rows. In a suite, an

@@ -65,7 +65,7 @@ def test_a_capacity_below_the_successors(device):
     want = expected(table, rows, ids, capacity=total // 2)
     states, task_ids = tensors(device, rows, ids)
     succ, parent, schema, binding, _, offsets, *_ = rlt.expand_flat(rlt.register(table), states, task_ids, total // 2)
-    o = rlt.outcomes(rlt.register(table), parent, schema, binding, offsets, task_ids)
+    o = rl.OutcomeRows(*rlt.outcomes(rlt.register(table), parent, schema, binding, offsets, task_ids))
     assert o.probability.isnan().any()
     q = rl.outcome_mean(value_of(succ), o)
     np.testing.assert_array_equal(o.probability.cpu().numpy(), want[1].probability)
@@ -126,7 +126,7 @@ def test_captured_steps_replay_with_new_contents():
 
     def step():
         succ, parent, schema, binding, _, offsets, *_ = rlt.expand_flat(handle, states, task_ids, capacity)
-        o = rlt.outcomes(handle, parent, schema, binding, offsets, task_ids)
+        o = rl.OutcomeRows(*rlt.outcomes(handle, parent, schema, binding, offsets, task_ids))
         return o, rl.outcome_mean(value_of(succ), o)
 
     with torch.cuda.stream(stream):
@@ -192,7 +192,8 @@ def test_compiled_steps_serve_batches_of_any_size(device):
 
     def step(states):
         succ, parent, schema, binding, _, offsets, *_ = rlt.expand_flat(handle, states, None)
-        return rl.outcome_mean(value_of(succ), rlt.outcomes(handle, parent, schema, binding, offsets))
+        o = rl.OutcomeRows(*rlt.outcomes(handle, parent, schema, binding, offsets))
+        return rl.outcome_mean(value_of(succ), o)
 
     try:
         compiled = torch.compile(step, backend="aot_eager", fullgraph=True, dynamic=True)

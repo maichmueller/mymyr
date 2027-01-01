@@ -129,6 +129,8 @@ def _exercise_ops(task_path, traced=None):
                 "applicable_schemas": (table_handle, states),
                 "applicable_objects": (table_handle, states, schema, None, 0),
                 "is_applicable": (table_handle, states, schema, binding),
+                "outcomes": (table_handle, parents, schema, binding,
+                             torch.tensor([0, 1, 2], dtype=torch.int32, device=device), None),
                 "match_first": (template_handle, states),
                 "her_relabel_lifted": (template_handle, states.unsqueeze(0),
                                        torch.zeros((1, 2), dtype=torch.bool, device=device),

@@ -3662,7 +3662,8 @@ assert np.isneginf(target[~o.is_action]).all() and np.isclose(np.exp(target).sum
 
 Both calls take NumPy arrays, torch tensors and JAX arrays, on the CPU and on CUDA, and wait for nothing on a device;
 the first call for a table on a CUDA device uploads its outcomes, so make it before a CUDA graph capture. With torch's
-`expand_flat`, `mymyr.rl.torch.outcomes` takes its handle and arrays. Both trace under `torch.compile`:
+`expand_flat`, the op `mymyr.rl.torch.outcomes` takes its handle and arrays and returns the three tensors of
+`rl.OutcomeRows`. The calls trace under `torch.compile`:
 
 ```python needs-torch
 import torch
@@ -3674,7 +3675,7 @@ states = torch.from_numpy(np.array(space.arrays()["state_words"])[:8].view(np.in
 ids = torch.zeros(8, dtype=torch.int32)
 
 succ, parent, schema, binding, goal, offsets, *_, status = expand_flat(chance_handle, states, ids, 256)
-rows = outcomes(chance_handle, parent, schema, binding, offsets)
+rows = rl.OutcomeRows(*outcomes(chance_handle, parent, schema, binding, offsets))
 heuristic = 0.95 ** rl.num_unsatisfied_goals(chance_table, succ, ids[parent.long()]).float()
 q_torch = rl.outcome_mean(torch.where(goal, 1.0, 0.95 * heuristic), rows)
 assert rl.segment_argmax(q_torch, offsets).shape == (8,) and not status.any()

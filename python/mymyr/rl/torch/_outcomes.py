@@ -13,29 +13,28 @@ from torch import Tensor
 from mymyr._tables import device_tables
 
 from .._outcomes import OutcomeRows, check_shapes, check_task_ids, determinizations
-from ._ops import _op, lookup
-from ._rows import handle, plain
+from ._ops import _op, _ordinary_state, _ordinary_tensors, lookup, register
 from ._segments import _reduce, _single
 
 __all__ = ["outcomes"]
 
 
-def outcomes(table: int, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
-             task_ids: Optional[Tensor] = None) -> OutcomeRows:
-    """:func:`mymyr.rl.outcomes` for the arrays of :func:`expand_flat`, whose table handle ``table`` is::
+def _handle(table: Any) -> int:
+    """The op handle of ``table`` (:func:`register`), a constant of a traced function."""
+    return register(table)
 
-        succ, parent, schema, binding, goal, offsets, *_ = expand_flat(table, states, task_ids, capacity)
-        o = mymyr.rl.torch.outcomes(table, parent, schema, binding, offsets, task_ids)
-    """
-    return OutcomeRows(*outcomes_op(table, parent, schema, binding, offsets, task_ids))
+
+# what torch._dynamo.assume_constant_result(_handle) does, without the import of torch._dynamo (_batched._mark_static)
+_handle._dynamo_marked_constant = True  # type: ignore[attr-defined]
 
 
 def of_table(table: Any, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
              task_ids: Optional[Tensor]) -> OutcomeRows:
     """:func:`mymyr.rl.outcomes` of tensors over the table itself."""
-    if plain(parent, schema, binding, offsets, task_ids):
+    tensors = [t for t in (parent, schema, binding, offsets, task_ids) if t is not None]
+    if _ordinary_state() and _ordinary_tensors(tensors):
         return OutcomeRows(*_compute(table, parent, schema, binding, offsets, task_ids))
-    return outcomes(handle(table), parent, schema, binding, offsets, task_ids)
+    return OutcomeRows(*outcomes(_handle(table), parent, schema, binding, offsets, task_ids))
 
 
 def _check(table: Any, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
@@ -90,13 +89,18 @@ def _compute(table: Any, parent: Tensor, schema: Tensor, binding: Tensor, offset
 
 
 @_op("mymyr::outcomes", mutates_args=())
-def outcomes_op(table: int, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
-                task_ids: Optional[Tensor] = None) -> tuple[Tensor, Tensor, Tensor]:
-    """The tensors of ``mymyr.rl.OutcomeRows`` (see the module docstring)."""
+def outcomes(table: int, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
+             task_ids: Optional[Tensor] = None) -> tuple[Tensor, Tensor, Tensor]:
+    """``(action_row, probability, is_action)`` of :func:`mymyr.rl.outcomes` for the arrays of :func:`expand_flat`,
+    whose table handle ``table`` is::
+
+        succ, parent, schema, binding, goal, offsets, *_ = expand_flat(table, states, task_ids, capacity)
+        o = mymyr.rl.OutcomeRows(*outcomes(table, parent, schema, binding, offsets, task_ids))
+    """
     return _compute(lookup(table), parent, schema, binding, offsets, task_ids)
 
 
-@outcomes_op.register_fake
+@outcomes.register_fake
 def _(table: int, parent: Tensor, schema: Tensor, binding: Tensor, offsets: Tensor,
       task_ids: Optional[Tensor] = None) -> tuple[Tensor, Tensor, Tensor]:
     _check(lookup(table), parent, schema, binding, offsets, task_ids)
