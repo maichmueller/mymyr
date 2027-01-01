@@ -213,3 +213,22 @@ def test_a_disjunct_that_adds_a_parameter_leaves_the_effect_as_it_was(choice, co
         assert [again.outcomes(a) for a in range(2)] == [task.outcomes(a) for a in range(2)]
     else:
         assert again.to_text() == task.to_text()
+
+
+@pytest.mark.parametrize("collapse", [True, False])
+def test_a_task_read_from_text_writes_a_disjunct_that_adds_a_parameter(tmp_path, collapse):
+    """The text keeps which parameters a disjunct added, so the copies of the action write as one."""
+    domain = """(define (domain split) (:requirements :adl)
+ (:types t s - object) (:constants k - t u - s)
+ (:predicates (r ?x - t ?y - object) (z) (st ?x - object))
+ (:action go :parameters ()
+   :precondition (or (= k u) (exists (?v - s) (not (st u))))
+   :effect (forall (?y - t) (and (not (r ?y k)) (z)))))"""
+    problem = "(define (problem p) (:domain split) (:objects a b - t c - s) (:init (z)) (:goal (z)))"
+    task = mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem, collapse_unused_parameters=collapse))
+    path = tmp_path / "task.txt"
+    path.write_text(task.to_text())
+    read = mymyr.Task.from_text(str(path))
+    assert read.to_text() == task.to_text()
+    written, _ = mymyr.write_pddl([read])
+    assert written.count("(:action go") == 1

@@ -1,6 +1,8 @@
 #include "mymyr/formalism/text_format.hpp"
 #include "../third_party/fast_float.h"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <fstream>
@@ -449,7 +451,13 @@ private:
         Schema s;
         s.name = t.intern_string(word());
         const u32 arity = parameters(0);
-        s.original_arity = arity;  // the format does not record which parameters normalization introduced
+        s.original_arity = arity;  // unless the schema says which of its parameters a disjunct of a precondition added
+        if (m_in >> std::ws; std::isdigit(m_in.peek()))
+        {
+            s.original_arity = u();
+            if (s.original_arity > arity)
+                fail("original arity above the arity of schema '" + std::string(t.str(s.name)) + "'");
+        }
         s.params = anonymous_params(arity);
         s.precondition = condition();
         expect("E");
@@ -461,7 +469,7 @@ private:
             const u32 extra = parameters(arity);
             std::vector<Parameter> ps(extra);
             for (u32 j = 0; j < extra; ++j)
-                ps[j].name = t.intern_string("x" + std::to_string(arity + j));
+                ps[j].name = t.intern_string("x" + std::to_string(s.original_arity + j));  // as if no disjunct had added a parameter
             ce.extra_params = TaskData::append<Parameter>(t.params, ps);
             ce.condition = condition();
             ce.effects = literals("F");
@@ -582,7 +590,12 @@ public:
         o << "A " << t.schemas.size() << "\n";
         for (const auto& s : t.schemas)
         {
-            o << t.str(s.name) << " " << s.arity() << "\n";
+            o << t.str(s.name) << " " << s.arity();
+            // the copies of an action that a disjunction splits: the parameters a disjunct added are not the action's
+            if (s.original_arity != s.arity() &&
+                std::ranges::count_if(t.schemas, [&](const Schema& x) { return t.str(x.name) == t.str(s.name); }) > 1)
+                o << " " << s.original_arity;
+            o << "\n";
             condition(s.precondition);
             o << "E " << s.effects.count << "\n";
             for (const auto& ce : t.effects_of(s))
