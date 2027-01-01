@@ -259,20 +259,21 @@ def env_refresh(handle: int, states, task_ids, counts, views, goal_pos, goal_neg
     return call(states, task_ids, counts, views, goal_pos, goal_neg, handle=np.int64(handle))
 
 
-STEP_OUTPUTS = 17  # the results of mymyr_env_step after the state arrays, before the input providers'
+STEP_OUTPUTS = 18  # the results of mymyr_env_step after the state arrays, before the input providers'
 
 
 def env_step(
     handle: int, state: tuple, env_ids, seed, sampling_seeds, action, binding, next_task_ids, bank: tuple,
     label_width: Optional[int], final: bool, provided: Sequence[Any] = (), capacities: Optional[np.ndarray] = None,
-    provided_results: Sequence[Any] = (),
+    provided_results: Sequence[Any] = (), probabilistic: bool = False,
 ):  # fmt: skip
     """The results of mymyr_env_step. ``state``: the environments' arrays that it updates in place (states, task_ids,
     steps, draws, count, counts, views, goal_pos, goal_neg, at_goal, visited, visited_count, visited_status,
     reset_counts, episode_return, episode_cost, episode_over, start_ids, start_length), its first results; then follow
     reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids,
     final_steps, final_return, cost, final_cost (these two empty where episode_cost is, in environments without costs),
-    final_start_ids and final_start_length (empty where start_ids is, without a bank). ``next_task_ids`` names the
+    final_start_ids and final_start_length (empty where start_ids is, without a bank) and, with ``probabilistic``,
+    drawn (else empty). ``next_task_ids`` names the
     entries of the ``bank`` in environments with one.
     ``action``: successor indices (empty: the random policy), in label mode the schemas, with their objects
     ``binding`` [N, L] (else [0, 0]). ``label_width`` None: no binding labels (an empty [0, 1] output), else their
@@ -301,6 +302,7 @@ def env_step(
         _f32(n),
         *(_f32(n if episode_cost.shape == n else (0,)) for _ in range(2)),
         *(_i32(n if start_ids.shape == n else (0,)) for _ in range(2)),
+        _i32(n if probabilistic else (0,)),
     )
     inputs = (env_ids, seed, sampling_seeds, action, binding, next_task_ids, *bank)
     first_operand, first_result = len(state) + len(inputs), len(state) + STEP_OUTPUTS

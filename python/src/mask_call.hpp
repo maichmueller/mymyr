@@ -27,7 +27,7 @@ struct MaskCall
 
     [[nodiscard]] u64 columns(const rl::TaskSuite& suite) const
     {
-        return kind == MaskKind::Schemas ? suite.max_schemas() : kind == MaskKind::Objects ? num_objects : 1;
+        return kind == MaskKind::Schemas ? suite.max_actions() : kind == MaskKind::Objects ? num_objects : 1;
     }
 };
 

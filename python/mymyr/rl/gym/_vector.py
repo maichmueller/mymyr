@@ -31,6 +31,7 @@ from ._core import (
     make_observer,
     render_text,
     save_state,
+    seed_outcomes,
     shortest_limit,
 )
 
@@ -61,7 +62,9 @@ class VectorEnv(gymnasium.vector.VectorEnv):
     Env i is env ``first_env + i`` of the RL contract's RNG and instance streams: ``reset(seed=s)`` gives every env
     the seed s (a list gives one seed per env), so its episodes start in the instances of the episodes that
     ``CpuEnvPool(seed=s)`` and the torch ``BatchedEnv(seed=s)`` start at their construction and at their later resets
-    and autoresets, and in those of single :class:`Env` with ``env_id = first_env + i`` reset with s.
+    and autoresets, and in those of single :class:`Env` with ``env_id = first_env + i`` reset with s. Of probabilistic
+    tasks every step draws the outcome of its action (``info["drawn"]``, -1 for no move and for a reset) as that single
+    environment's steps do.
 
     Autoreset (``autoreset_mode``, ``metadata["autoreset_mode"]``), as Gymnasium defines it:
 
@@ -156,7 +159,7 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         words = self._problems.words or None
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, n, threads=threads, autoreset=mode == AutoresetMode.SAME_STEP, sampler=None,
-            words=words,
+            words=words, first_env=first,  # of the outcome draws of probabilistic tasks
             **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
 
@@ -191,6 +194,9 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._returns = np.zeros(n, np.float32)
         self._cost = np.zeros(n, np.float32) if costs else None  # of the last step, 0 after a reset
         self._costs = np.zeros(n, np.float32) if costs else None
+        # of probabilistic tasks: the outcome each env's last step drew (-1 after a reset and for no move), else None
+        probabilistic = any(task.is_probabilistic for task in self._problems.tasks)
+        self._drawn = np.full(n, -1, np.int32) if probabilistic else None
         self._at_goal = np.zeros(n, np.bool_)
         self._autoreset = np.zeros(n, np.bool_)
         self._next_task_ids = np.full(n, -1, np.int32)  # per env: the instance of its next autoreset, -1: drawn
@@ -311,6 +317,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
             terminal[envs] = batch.terminated
             self._capture(envs, batch)
             self._autoreset[envs] = False
+            if self._drawn is not None and (seed is not None or not self._started):
+                seed_outcomes(self._open_pool(), envs, self._draws.seeds[envs])
         self._started = True
         infos = self._infos()
         infos["terminated"], infos["_terminated"] = terminal, mask.copy()
@@ -383,16 +391,20 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         self._require_reset("state_dict()")
         return save_state(self._open_pool(), self._draws, self._inputs, self._layout(),
                           next_task_ids=self._next_task_ids.copy(), autoreset=self._autoreset.copy(),
-                          cost=None if self._cost is None else self._cost.copy())
+                          cost=None if self._cost is None else self._cost.copy(),
+                          **({} if self._drawn is None else {"drawn": self._drawn.copy()}))
 
     def load_state_dict(self, state: Mapping[str, Any]) -> tuple[Any, dict]:
         """Continues from the :meth:`state_dict` of an environment over the same problems with as many envs and the same
         ``autoreset_mode``, also before the first reset, and returns the current (observations, infos), as reset does.
         ``first_env`` and the options of the constructor are no state. ValueError, and nothing changes, for a state of
         other environments."""
-        next_task_ids, autoreset, cost = load_state(
-            "VectorEnv.load_state_dict", state, self._open_pool(), self._draws, self._inputs, self._layout(),
-            ("next_task_ids", "autoreset", "cost"), lambda batch: self._capture(slice(None), batch))
+        own = ("next_task_ids", "autoreset", "cost") + (() if self._drawn is None else ("drawn",))
+        next_task_ids, autoreset, cost, *drawn = load_state(
+            "VectorEnv.load_state_dict", state, self._open_pool(), self._draws, self._inputs, self._layout(), own,
+            lambda batch: self._capture(slice(None), batch))
+        if drawn:
+            self._drawn[:] = drawn[0]
         self._next_task_ids[:] = next_task_ids
         self._autoreset = np.array(autoreset, np.bool_)
         if self._cost is not None:
@@ -443,6 +455,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         if self._costs is not None:
             self._cost[envs] = batch.cost if batch.stepped else 0
             self._costs[envs] = batch.episode_cost
+        if self._drawn is not None:
+            self._drawn[envs] = batch.drawn if batch.stepped else -1
         self._at_goal[envs] = batch.at_goal
         if isinstance(envs, slice):
             self._states = [None] * self.num_envs
@@ -534,6 +548,8 @@ class VectorEnv(gymnasium.vector.VectorEnv):
         if self._costs is not None:
             infos["cost"], infos["_cost"] = self._cost.copy(), everyone.copy()
             infos["episode_cost"], infos["_episode_cost"] = self._costs.copy(), everyone.copy()
+        if self._drawn is not None:
+            infos["drawn"], infos["_drawn"] = self._drawn.copy(), everyone.copy()
         if self.max_actions is not None:
             infos["action_mask"] = (np.arange(self.max_actions)[None, :] < self._count[:, None]).astype(np.int8)
             infos["_action_mask"] = everyone.copy()

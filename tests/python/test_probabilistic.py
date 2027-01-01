@@ -244,9 +244,7 @@ def test_everything_that_plans_refuses(tmp_path):
         lambda: mymyr.datasets.state_space(task),
         lambda: mymyr.datasets.state_spaces([task]),
         lambda: mymyr.datasets.generate(task),
-        lambda: task.goal_masks(),
         lambda: mymyr.rl.expand(task, [state]),
-        lambda: mymyr.rl.TaskTable([task]),
     ]
     for call in calls:
         with pytest.raises(ValueError, match=r"mymyr: .*probabilistic.*determinized\(\)"):
@@ -301,7 +299,6 @@ def test_the_gpu_backend_refuses():
         lambda: cuda.batched_iw1(task, [task.initial_state]),
         lambda: cuda.rollouts(task, [0, 1]),
         lambda: cuda.DeviceTask(task),
-        lambda: mymyr.rl.TaskTable([task]),
     ]
     for call in calls:
         with pytest.raises(ValueError, match=r"mymyr: .*probabilistic.*determinized\(\)"):

@@ -81,6 +81,7 @@ class Rollout(NamedTuple):
     obs_sizes: Any = None  # int64 [K + 1, 6 + ...]: the observations' size words (obs_capacities; a tuple per domain)
     final_start_ids: Optional[Tensor] = None  # int32 [K, N]: the bank entry each step's episode began from (starts=)
     final_start_length: Optional[Tensor] = None  # int32 [K, N]: that entry's length, as it was then
+    drawn: Optional[Tensor] = None  # int32 [K, N]: the drawn outcomes (probabilistic tasks, else None; -1: no move)
 
     def observed(self, rows: Any = None) -> "Observation":
         """The K observations that the policy acted on (``initial``, then those after steps 0 .. K - 2) as one
@@ -286,6 +287,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_ids: Optional[Tens
         revisited=torch.zeros((K, n), dtype=torch.bool, device=dev),
         final_start_ids=stacked(torch.int32, n) if env.num_starts else None,
         final_start_length=stacked(torch.int32, n) if env.num_starts else None,
+        drawn=stacked(torch.int32, n) if env.probabilistic else None,
     )  # fmt: skip
     inputs = None if providers is None else _InputStack(K, providers.arrays(False))
     final_inputs = None
@@ -319,9 +321,10 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_ids: Optional[Tens
         obs = None  # an encoding that is not recorded is freed before the next one is made
         step = StepResult(*(None if x is None else x[k] for x in out[:_STACKED]), revisited=out.revisited[k],
                           final_start_ids=out.final_start_ids[k] if env.num_starts else None,
-                          final_start_length=out.final_start_length[k] if env.num_starts else None)
+                          final_start_length=out.final_start_length[k] if env.num_starts else None,
+                          drawn=out.drawn[k] if env.probabilistic else None)
         if k == 0:  # the slices of the later steps are like these
-            written = (*step[:_WRITTEN], step.final_start_ids, step.final_start_length)
+            written = (*step[:_WRITTEN], step.final_start_ids, step.final_start_length, step.drawn)
             check_step_outputs(env.handle, env.states, final, env.costs, env.num_starts > 0,
                                tuple(x for x in written if x is not None))
         ids = next_ids if next_ids is None or next_ids.dim() == 1 else next_ids[k]
@@ -346,7 +349,7 @@ def _run(env: "BatchedEnv", steps: int, policy: _Policy, next_ids: Optional[Tens
         tuple(visited) if recorded and visited[0] is not None else None, initial,
         None if inputs is None else inputs.arrays, None if final_inputs is None else final_inputs.arrays,
         extras or None, None if bootstrap is None else _bootstrapped(env, bootstrap, obs, policy.what), sizes.arrays,
-        out.final_start_ids, out.final_start_length,
+        out.final_start_ids, out.final_start_length, out.drawn,
     ), env_written  # fmt: skip
 
 

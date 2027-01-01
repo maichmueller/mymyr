@@ -95,6 +95,7 @@ void size_batch(PoolBatch& b, u64 n, u32 W, u32 NN, u32 L, bool goals, bool cost
     b.final_return.resize(step ? n : 0);
     b.cost.resize(costs && step ? n : 0);
     b.final_cost.resize(costs && step ? n : 0);
+    b.drawn.clear();  // a step of a probabilistic suite sizes it
     b.start_ids.resize(bank ? n : 0);
     b.start_length.resize(bank ? n : 0);
     b.final_start_ids.resize(bank && step ? n : 0);
@@ -537,6 +538,7 @@ struct CpuEnvPool::Impl
             append(out.final_return, o.final_return);
             append(out.cost, o.cost);
             append(out.final_cost, o.final_cost);
+            append(out.drawn, o.drawn);
             append(out.start_ids, o.start_ids);
             append(out.start_length, o.start_length);
             append(out.final_start_ids, o.final_start_ids);
@@ -1016,6 +1018,8 @@ u64 CpuEnvPool::enqueue(const u32* env_ids, u64 n, Actions actions, const Labels
                                     job->next.empty() ? nullptr : job->next.data(), true, job->bank.get());
         size_batch(job->out, B, W, I.NN, I.L, I.goals, I.env.config().costs, true, job->bank != nullptr);
         PoolBatch& o = job->out;
+        if (I.env.suite()->probabilistic())
+            o.drawn.resize(B);
         job->so = StepOutputs{.reward = o.reward.data(),
                               .terminated = o.terminated.data(),
                               .truncated = o.truncated.data(),
@@ -1034,6 +1038,7 @@ u64 CpuEnvPool::enqueue(const u32* env_ids, u64 n, Actions actions, const Labels
                               .final_return = o.final_return.data(),
                               .final_cost = I.env.config().costs ? o.final_cost.data() : nullptr,
                               .cost = I.env.config().costs ? o.cost.data() : nullptr,
+                              .drawn = o.drawn.empty() ? nullptr : o.drawn.data(),
                               .final_start_ids = job->bank ? o.final_start_ids.data() : nullptr,
                               .final_start_length = job->bank ? o.final_start_length.data() : nullptr};
         job->ticket = I.next_ticket++;
@@ -1131,6 +1136,9 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
                           const std::function<void(PoolBatch&&)>& each)
 {
     Impl& I = *m_impl;
+    // an index would name a successor of a state that chance decides
+    if (index && T > 1)
+        I.env.suite()->require_deterministic("step_path with successor indices (label mode takes the actions of a path)");
     const std::vector<u32> ids = I.env_list(env_ids, n);
     const u64 B = ids.size();
     I.check_choices(next_task_ids, B);
@@ -1157,6 +1165,8 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
     std::fill(path.goal.begin(), path.goal.end(), u8{0});
     std::fill(path.invalid.begin(), path.invalid.end(), u8{0});
     std::fill(path.outcome.begin(), path.outcome.end(), u8{0});
+    path.drawn.resize(I.env.suite()->probabilistic() ? B : 0);
+    std::fill(path.drawn.begin(), path.drawn.end(), -1);
     path.final_task_ids = path.task_ids;
     path.final_start_ids = path.start_ids;
     path.final_start_length = path.start_length;
@@ -1216,6 +1226,8 @@ PoolPath CpuEnvPool::walk(const u32* env_ids, u64 n, const i64* index, const Lab
             path.invalid[p] = b.invalid[j];
             over[p] = b.terminated[j] | b.truncated[j] | b.invalid[j];
             path.outcome[p] = b.outcome[j];
+            if (!path.drawn.empty())
+                path.drawn[p] = b.drawn[j];
             path.final_task_ids[p] = b.final_task_ids[j];
             if (banked)
             {

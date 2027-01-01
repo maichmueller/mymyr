@@ -107,12 +107,20 @@ TaskSuite::TaskSuite(Private, std::vector<TaskTablePtr> tables, std::vector<Ref>
         m_label_width = std::max(m_label_width, t->label_width());
         m_max_objects = std::max(m_max_objects, t->max_objects());
         m_max_schemas = std::max(m_max_schemas, t->num_schemas());
+        m_max_actions = std::max(m_max_actions, t->num_actions());
+        m_probabilistic = m_probabilistic || t->probabilistic();
         m_numeric = m_numeric || t->numeric();
-        m_schema_offsets.push_back(m_schema_offsets.back() + t->num_schemas());
+        m_schema_offsets.push_back(m_schema_offsets.back() + t->num_actions());
     }
     m_instance_words.resize(m_size);
     for (u32 g = 0; g < m_size; ++g)
         m_instance_words[g] = instance(g).words;
+}
+
+void TaskSuite::require_deterministic(std::string_view caller) const
+{
+    for (const TaskTablePtr& t : m_tables)
+        t->require_deterministic(caller);
 }
 
 u32 TaskSuite::batch_words(const i32* task_ids, u64 n) const noexcept
@@ -260,8 +268,8 @@ ArrayBundle suite_atom_metadata(const TaskSuite& suite)
         }
         poff.push_back(static_cast<i64>(parity.size()));
         dpreds[d] = static_cast<i32>(t.num_domain_predicates());
-        for (const u32 a : t.schema_arities())
-            sarity.push_back(static_cast<i32>(a));
+        for (u32 s = 0; s < t.num_actions(); ++s)
+            sarity.push_back(static_cast<i32>(t.schema_arities()[s]));
         soff.push_back(static_cast<i64>(sarity.size()));
     }
     const auto P = static_cast<u32>(parity.size());
@@ -276,7 +284,7 @@ ArrayBundle suite_atom_metadata(const TaskSuite& suite)
     out.scalar("num_domains", D);
     out.scalar("num_predicates", P);
     out.scalar("num_domain_predicates", suite.table(0)->num_domain_predicates());
-    out.scalar("num_schemas", suite.table(0)->num_schemas());
+    out.scalar("num_schemas", suite.table(0)->num_actions());
     out.scalar("max_arity", max_arity);
     out.scalar("label_width", suite.label_width());
     out.scalar("words", suite.words());

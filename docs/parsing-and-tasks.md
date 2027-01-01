@@ -368,9 +368,11 @@ assert mymyr.search.brfs(det).solved
 - `task.determinized()` is the all-outcomes determinization: an ordinary task in which every outcome is an action of its
   own (outcome 0 under the action's name, outcome j under `name@j`), with the same atoms. `determinization` says, for
   each of its schemas, which action and which probability it stands for. `Task.translate` maps states between the two.
+- The [environments of `mymyr.rl`](rl.md#probabilistic-tasks) on the CPU step a probabilistic task: a policy chooses
+  the action and each step draws its outcome.
 - Everything that plans or enumerates refuses a probabilistic task with a `ValueError`: successors and `apply`, the
-  searches, heuristics, landmarks, state spaces, `validate_plan` and the plan text, `mymyr.rl`, and what runs on a GPU.
-  They take `determinized()`. What they find there is **optimistic**: a plan, a cost, a heuristic value or a distance
+  searches, heuristics, landmarks, state spaces, `validate_plan` and the plan text, expansions of `mymyr.rl`, and what
+  runs on a GPU. They take `determinized()`. What they find there is **optimistic**: a plan, a cost, a heuristic value or a distance
   assumes that one may choose the outcome. Exact expected values are the exception:
   [`rl.outcomes`](rl.md#expected-values-over-outcomes) and
   [`datasets.action_values`](datasets.md#values-over-outcomes) take the determinization and weigh its outcomes.

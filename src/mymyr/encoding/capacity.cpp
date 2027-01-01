@@ -244,7 +244,7 @@ CapacityBounds capacity_bounds(const EncodingContext& context, const CapacityBou
                 };
                 // the expansion rows whose states the facts after actions are of: every ground action has one
                 u64 expansion = 0;
-                for (u32 s = 0; s < table.num_schemas() && actions; ++s)
+                for (u32 s = 0; s < table.num_actions() && actions; ++s)
                     expansion = sat_add(expansion, ground ? (*ground)[s] : k_unbounded);
                 const auto cell_bound = [&](const ed::CustomCell& cell)
                 {

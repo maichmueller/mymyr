@@ -123,6 +123,7 @@ class PlanningEnv(EnvBase):
         self._outcome = torch.zeros(n, dtype=torch.uint8, device=d)
         self._cost = torch.zeros(n, dtype=torch.float32, device=d) if env.costs else None
         self._revisited = torch.zeros(n, dtype=torch.bool, device=d) if env.visited_capacity else None
+        self._drawn = torch.full((n,), -1, dtype=torch.int32, device=d) if env.probabilistic else None
         if self._K is not None and self._K <= 0:
             raise ValueError("mymyr: max_actions must be positive")
         obs = {
@@ -139,6 +140,8 @@ class PlanningEnv(EnvBase):
         if env.costs:
             obs["cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
             obs["episode_cost"] = Unbounded(shape=(n,), dtype=torch.float32, device=d)
+        if env.probabilistic:
+            obs["drawn"] = Unbounded(shape=(n,), dtype=torch.int64, device=d)
         if env.visited_capacity:
             obs["revisited"] = Categorical(n=2, shape=(n,), dtype=torch.bool, device=d)
         if self._K is not None:
@@ -182,6 +185,8 @@ class PlanningEnv(EnvBase):
             obs["cost"], obs["episode_cost"] = keep(self._cost), keep(e.episode_cost)
         if self._revisited is not None:
             obs["revisited"] = keep(self._revisited)
+        if self._drawn is not None:
+            obs["drawn"] = self._drawn.to(torch.int64)
         if self._K is not None:
             obs["action_mask"] = torch.arange(self._K, device=e.device).unsqueeze(0) < e.count.unsqueeze(1)
         if e.goals:
@@ -196,6 +201,8 @@ class PlanningEnv(EnvBase):
             self._cost.copy_(r.cost)
         if self._revisited is not None:
             self._revisited.copy_(r.revisited)
+        if self._drawn is not None:
+            self._drawn.copy_(r.drawn)
         out = self._observation(copy)
         out.update(
             reward=r.reward.unsqueeze(-1),
@@ -239,8 +246,9 @@ class PlanningEnv(EnvBase):
             env.reset(mask, task_ids=task_ids, goal_pos=goal_pos, goal_neg=goal_neg, start_ids=start_ids)
             env.check_errors()  # device errors (task ids outside the table, ...) surface here
         rows = None if mask is None else env._mask("PlanningEnv.reset", mask)
-        for last in self._last().values():
-            last.zero_() if rows is None else last.masked_fill_(rows, 0)
+        for name, last in self._last().items():
+            none = -1 if name == "drawn" else 0  # no move drew an outcome
+            last.fill_(none) if rows is None else last.masked_fill_(rows, none)
         return self._present(torch.zeros_like(env.episode_over))  # the flags of the other rows are the caller's
 
     def observe(self) -> TensorDictBase:
@@ -282,7 +290,7 @@ class PlanningEnv(EnvBase):
 
     def _last(self) -> dict[str, torch.Tensor]:
         """The environment's own tensors by name: what the observations hold of the last step."""
-        last = {"outcome": self._outcome, "cost": self._cost, "revisited": self._revisited}
+        last = {"outcome": self._outcome, "cost": self._cost, "revisited": self._revisited, "drawn": self._drawn}
         return {name: t for name, t in last.items() if t is not None}
 
     def get_extra_state(self) -> dict[str, Any]:

@@ -20,7 +20,7 @@ __all__: list[str] = []
 
 
 def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: Any, length: Any, gamma: Any,
-              next_ids: Any, instance_thresholds: Any, final: bool, bank: Any, name: str
+              next_ids: Any, instance_thresholds: Any, final: bool, bank: Any, name: str, key: Any
               ) -> tuple["EnvState", PathStep]:
     """The body of :meth:`Env.step_path`; ``next_ids`` (the argument ``name``) and ``bank`` as for ``Env._step``."""
     from ._env import _actions
@@ -40,8 +40,13 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
     if labelled and binding.shape[2] < env.label_width:
         raise ValueError(NARROW_BINDING)
     env._one_of(instance_thresholds, next_ids, name)
+    if env.probabilistic and not labelled and T > 1:  # an index would name a successor of a state that chance decides
+        raise ValueError(f"mymyr: {call}: the tasks are probabilistic: a path of successor indices has one step "
+                         "(T = 1); actions='label' takes the actions of longer paths")
+    if env.probabilistic and key is None:
+        raise ValueError(f"mymyr: {call}: the tasks are probabilistic: the steps draw outcomes under key=")
     traced = any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(
-        (state, schema, binding, index, length, next_ids, instance_thresholds, bank)))
+        (state, schema, binding, index, length, next_ids, instance_thresholds, bank, key)))
     with env._dev():
         if labelled:
             schema, binding = _actions(schema, "schema"), _actions(binding, "binding")
@@ -70,6 +75,8 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
             sums.update(cost=zeros(jnp.float32), final_cost=state.episode_cost)
         if env.num_starts:
             sums.update(final_start_ids=state.start_ids, final_start_length=state.start_length)
+        if env.probabilistic:
+            sums["drawn"] = jnp.full(n, -1, jnp.int32)
         if final:
             sums["final_states"] = state.states
 
@@ -82,9 +89,9 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
             else:
                 action = jnp.where(moving, index[:, k], -1)
             stepped, _, reward, terminated, truncated, info = env._step(
-                0, state, action, next_ids, instance_thresholds, None, final,
-                encode=False, encode_final=False, observe=False, bank=bank, name=name)  # (the key draws nothing for
-                # given actions)
+                0 if key is None else key, state, action, next_ids, instance_thresholds, None, final,
+                encode=False, encode_final=False, observe=False, bank=bank, name=name)  # (with given actions the key
+                # draws nothing but the outcomes)
             state = _state.restore(env, stepped, state, None, ~moving, True)
 
             def took(name: str, value: jax.Array) -> jax.Array:
@@ -105,12 +112,14 @@ def step_path(env: "Env", state: "EnvState", schema: Any, binding: Any, index: A
                                                                                             info["final_cost"]))
             if env.num_starts:
                 new.update({key: took(key, info[key]) for key in ("final_start_ids", "final_start_length")})
+            if env.probabilistic:
+                new["drawn"] = took("drawn", info["drawn"])
             if final:
                 new["final_states"] = took("final_states", info["final_states"])
             return (state, new), None
 
         # in shard_map: the carry varies over all axes that the paths do
-        carry = varying((state, sums), schema, binding, index, length, next_ids, instance_thresholds, bank)
+        carry = varying((state, sums), schema, binding, index, length, next_ids, instance_thresholds, bank, key)
         if traced:
             carry, _ = jax.lax.scan(one, carry, jnp.arange(T))
         else:  # a scan of this function would be compiled anew in every call

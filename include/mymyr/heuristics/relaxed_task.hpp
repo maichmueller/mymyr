@@ -70,6 +70,8 @@ struct RelaxedTaskOptions
     /// never fire, but their positive effects count as achievers in the landmark generator's achiever index). The
     /// heuristics drop them.
     bool keep_unreachable_operators = false;
+    /// Ground a probabilistic task (which is refused otherwise) as its determinization: every outcome's schema.
+    bool every_outcome = false;
 };
 
 class RelaxedTask

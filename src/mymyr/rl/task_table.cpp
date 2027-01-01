@@ -4,6 +4,7 @@
 
 #include "mymyr/core/bitset.hpp"
 #include "mymyr/core/hash.hpp"
+#include "mymyr/formalism/fraction.hpp"
 #include "mymyr/rl/expand.hpp"
 
 #include <algorithm>
@@ -75,6 +76,9 @@ std::string TaskTable::domain_mismatch(const Task& ref, const Task& task)
 {
     const formalism::TaskData& R = ref.data();
     const formalism::TaskData& D = task.data();
+    if (D.is_probabilistic() != R.is_probabilistic())
+        return D.is_probabilistic() ? "it is probabilistic, instance 0 is not"
+                                    : "it is not probabilistic, instance 0 is";
     if (D.schemas.size() != R.schemas.size())
         return std::to_string(D.schemas.size()) + " action schemas, instance 0 has " + std::to_string(R.schemas.size());
     for (usize s = 0; s < D.schemas.size(); ++s)
@@ -93,6 +97,15 @@ std::string TaskTable::domain_mismatch(const Task& ref, const Task& task)
                                   : std::string("no more"));
     if (dp.size() != rp.size())
         return std::to_string(dp.size()) + " domain predicates, instance 0 has " + std::to_string(rp.size());
+    // a step draws the outcome from the table's probabilities, so they are the domain's
+    if (D.is_probabilistic())
+        for (usize s = 0; s < D.outcomes.size(); ++s)
+        {
+            const formalism::SchemaOutcome &a = D.outcomes[s], &b = R.outcomes[s];
+            if (a.action != b.action || a.index != b.index || a.numerator != b.numerator ||
+                a.denominator != b.denominator)
+                return "the outcomes of its actions or their probabilities differ at schema " + std::to_string(s);
+        }
     return {};
 }
 
@@ -117,8 +130,6 @@ TaskTable::TaskTable(Private, std::vector<TaskPtr> tasks)
     for (usize i = 0; i < tasks.size(); ++i)
         if (!tasks[i])
             throw std::invalid_argument("mymyr: TaskTable: instance " + std::to_string(i) + " is null");
-        else if (tasks[i]->is_probabilistic())
-            tasks[i]->require_deterministic("TaskTable: instance " + std::to_string(i));
         else if (!tasks[i]->atoms().frozen())
             throw std::invalid_argument("mymyr: TaskTable: instance " + std::to_string(i) +
                                         " has lazy atom slots, numbered in the order searches meet its atoms; the rows "
@@ -133,6 +144,7 @@ TaskTable::TaskTable(Private, std::vector<TaskPtr> tasks)
             m_schema_arity.push_back(s.arity());
             m_label_width = std::max(m_label_width, s.arity());
         }
+        m_num_actions = D.num_actions();
     }
     // predicates: the domain's (every instance's, in the same order: their table ids are the domain's own) first, then
     // the problem-local ones (derived predicates defined by problem axioms only, e.g. the goal helper "@problem-0"),
@@ -218,6 +230,8 @@ TaskTable::TaskTable(Private, std::vector<TaskPtr> tasks)
         m_pred_compiled.push_back(P.compiled() ? 1 : 0);
         m_pred_instance.push_back(static_cast<i32>(l.instance));
     }
+    if (probabilistic())
+        outcome_table(tasks[0]->data());
     // rows at the table width
     for (Instance& in : m_inst)
     {
@@ -230,6 +244,47 @@ TaskTable::TaskTable(Private, std::vector<TaskPtr> tasks)
         in.goal_pos.resize(m_words, 0);
         in.goal_neg.resize(m_words, 0);
     }
+}
+
+void TaskTable::outcome_table(const formalism::TaskData& D)
+{
+    const u32 S = num_schemas(), A = m_num_actions;
+    m_outcome_offsets.assign(A + 1, 0);
+    for (const formalism::SchemaOutcome& o : D.outcomes)
+        ++m_outcome_offsets[o.action + 1];
+    std::partial_sum(m_outcome_offsets.begin(), m_outcome_offsets.end(), m_outcome_offsets.begin());
+    m_outcome_schemas.assign(S, 0);
+    m_outcome_thresholds.assign(S, ~u64{0});
+    for (u32 s = 0; s < S; ++s)
+        m_outcome_schemas[m_outcome_offsets[D.outcomes[s].action] + D.outcomes[s].index] = s;
+    for (u32 a = 0; a < A; ++a)
+    {
+        formalism::Fraction mass;
+        for (u32 j = m_outcome_offsets[a]; j + 1 < m_outcome_offsets[a + 1]; ++j)
+        {
+            const formalism::SchemaOutcome& o = D.outcomes[m_outcome_schemas[j]];
+            mass = formalism::add(mass, {o.numerator, o.denominator}).value();  // TaskData's validation added these up
+            // floor(mass * 2^64) by long division; mass < 1 and its denominator is at most 2^63
+            u64 rest = mass.numerator, threshold = 0;
+            for (int bit = 0; bit < 64; ++bit)
+            {
+                rest <<= 1;
+                threshold <<= 1;
+                if (rest >= mass.denominator)
+                {
+                    rest -= mass.denominator;
+                    threshold |= 1;
+                }
+            }
+            m_outcome_thresholds[j] = threshold;
+        }
+    }
+}
+
+void TaskTable::require_deterministic(std::string_view caller) const
+{
+    if (probabilistic())
+        m_inst.front().task->require_deterministic(caller);
 }
 
 u64 TaskTable::fingerprint() const
@@ -350,14 +405,14 @@ ArrayBundle table_atom_metadata(const TaskTable& table)
     b.add("pred_kind", DType::I32, shape1(P), pkind);
     b.add("pred_instance", DType::I32, shape1(P), table.predicate_instances());
     b.add("domain_predicates", DType::I32, shape1(1), std::vector<i32>{static_cast<i32>(table.num_domain_predicates())});
-    b.add("schema_offsets", DType::I64, shape1(2), std::vector<i64>{0, table.num_schemas()});
-    std::vector<i32> sarity(table.schema_arities().begin(), table.schema_arities().end());
+    b.add("schema_offsets", DType::I64, shape1(2), std::vector<i64>{0, table.num_actions()});
+    std::vector<i32> sarity(table.schema_arities().begin(), table.schema_arities().begin() + table.num_actions());
     b.add("schema_arity", DType::I32, shape1(sarity.size()), sarity);
     b.scalar("num_instances", I);
     b.scalar("num_domains", 1);
     b.scalar("num_predicates", P);
     b.scalar("num_domain_predicates", table.num_domain_predicates());
-    b.scalar("num_schemas", table.num_schemas());
+    b.scalar("num_schemas", table.num_actions());
     b.scalar("max_arity", max_arity);
     b.scalar("label_width", table.label_width());
     b.scalar("words", table.words());

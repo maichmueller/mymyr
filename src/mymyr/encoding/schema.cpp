@@ -467,7 +467,8 @@ DomainSignature DomainSignature::of(const rl::TaskTable& table)
         predicate.compiled = table.predicate_compiled()[p] != 0;
         domain.predicates.push_back(std::move(predicate));
     }
-    for (u32 s = 0; s < table.num_schemas(); ++s)
+    // the actions: a probabilistic task's outcomes are no relations of their own
+    for (u32 s = 0; s < table.num_actions(); ++s)
         domain.schemas.push_back({table.schema_names()[s], table.schema_arities()[s]});
     for (u32 i = 0; i < table.size() && domain.constants_fault.empty(); ++i)
     {

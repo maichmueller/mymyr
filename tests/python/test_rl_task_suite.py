@@ -381,7 +381,8 @@ def test_captured_suite_rollout_equals_host(sets):
         nxt = torch.zeros(n, dtype=torch.int32, device=dev)
         g = env.capture(K, next_task_ids=nxt, final=True)
         skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs", "cost", "final_cost",
-                   "final_start_ids", "final_start_length")  # (the last two: with a bank of starts)
+                   "final_start_ids", "final_start_length",  # (with a bank of starts)
+                   "drawn")  # (probabilistic tasks)
         fields = [f for f in rt.StepResult._fields if f not in skipped]
         for r in range(R):
             nxt.copy_(torch.from_numpy(ROT(n, I)(r)))

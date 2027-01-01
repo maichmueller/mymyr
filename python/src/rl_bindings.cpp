@@ -1788,7 +1788,8 @@ public:
             field("truncated"), field("goal"), field("invalid"), field("final_states", final), field("cost", costs),
             field("outcome"), field("final_task_ids"), field("final_steps"), field("final_return"),
             field("final_cost", costs), wrap(std::move(r.observation)),
-            field("final_start_ids", num_starts() != 0), field("final_start_length", num_starts() != 0));
+            field("final_start_ids", num_starts() != 0), field("final_start_length", num_starts() != 0),
+            field("drawn", m_ref.suite->probabilistic()));
     }
 
 private:
@@ -2155,8 +2156,12 @@ void bind_rl(nb::module_& parent)
                      "Words of a derived-atom row (rl.expand(..., derived=True)): the most any instance has; 0 without "
                      "derived atoms.")
         .def_prop_ro("label_width", [](const PyTable& t) { return t.table->label_width(); }, "The largest schema arity.")
-        .def_prop_ro("num_schemas", [](const PyTable& t) { return t.table->num_schemas(); },
-                     "The number of action schemas of the domain.")
+        .def_prop_ro("num_schemas", [](const PyTable& t) { return t.table->num_actions(); },
+                     "The number of action schemas of the domain. Of probabilistic tasks: the actions, however many "
+                     "outcomes they have.")
+        .def_prop_ro("probabilistic", [](const PyTable& t) { return t.table->probabilistic(); },
+                     "Whether the instances are probabilistic tasks (Task.is_probabilistic): the environments draw the "
+                     "outcome of each action, and what plans or enumerates refuses the table.")
         .def_prop_ro("max_objects", [](const PyTable& t) { return t.table->max_objects(); },
                      "The most objects of an instance (the columns of rl.prefix_masks over the table).")
         .def_prop_ro("numeric_storage", [](const PyTable& t) -> Arg<std::optional<std::string>> {
@@ -2187,9 +2192,15 @@ void bind_rl(nb::module_& parent)
                 return v;
             },
             "Atom words per instance [I] (each instance's words, at least 1; its rows' words past them are padding).")
-        .def_prop_ro("schema_names", [](const PyTable& t) { return t.table->schema_names(); },
+        .def_prop_ro("schema_names", [](const PyTable& t) {
+                         const auto& all = t.table->schema_names();
+                         return std::vector<std::string>(all.begin(), all.begin() + t.table->num_actions());
+                     },
                      "The schema names, in schema order (the order of the schema ids of actions).")
-        .def_prop_ro("schema_arities", [](const PyTable& t) { return t.table->schema_arities(); },
+        .def_prop_ro("schema_arities", [](const PyTable& t) {
+                         const auto& all = t.table->schema_arities();
+                         return std::vector<u32>(all.begin(), all.begin() + t.table->num_actions());
+                     },
                      "The arity of each schema, in schema order.")
         .def_prop_ro("predicate_names", [](const PyTable& t) { return t.table->predicate_names(); },
                      "Table predicates: the domain's (ids [0, num_domain_predicates)), then the problem-local ones.")
@@ -2347,7 +2358,9 @@ void bind_rl(nb::module_& parent)
                      "derived atoms.")
         .def_prop_ro("label_width", [](const PySuite& t) { return t.suite->label_width(); },
                      "The largest schema arity of any domain.")
-        .def_prop_ro("num_schemas", [](const PySuite& t) { return t.suite->max_schemas(); },
+        .def_prop_ro("probabilistic", [](const PySuite& t) { return t.suite->probabilistic(); },
+                     "Whether some domain's tasks are probabilistic (TaskTable.probabilistic).")
+        .def_prop_ro("num_schemas", [](const PySuite& t) { return t.suite->max_actions(); },
                      "The most schemas of any domain: the columns of rl.schema_masks (schema ids are the domain's).")
         .def_prop_ro("schema_offsets", [](const PySuite& t) { return t.suite->schema_offsets(); },
                      "[D + 1]: domain d's schemas are flat ids schema_offsets[d] + schema.")
@@ -2637,7 +2650,7 @@ void bind_rl(nb::module_& parent)
             StateBatch in = import_table_states(states, *ref.suite);
             const TaskIds ids(task_ids, in, *ref.suite);
             PyPool* p = pool_arg(pool);
-            const u32 S = ref.suite->max_schemas();
+            const u32 S = ref.suite->max_actions();
             auto block = Block::make(std::max<u64>(1, in.view.rows * S));
             {
                 nb::gil_scoped_release release;
@@ -2746,11 +2759,23 @@ void bind_rl(nb::module_& parent)
                 nb::gil_scoped_release release;
                 for (u32 g = 0; g < n; ++g)
                 {
+                    // of a probabilistic task: the determinization reaches what any outcome reaches, and the successors
+                    // are those of the actions, its first schemas
+                    const Task& task = *ref.suite->task(g);
+                    const u32 actions = task.num_actions();
+                    const bool probabilistic = task.is_probabilistic();
                     heuristics::GroundingStats stats;
-                    if (!heuristics::RelaxedTask::build(*ref.suite->task(g), {}, &stats))
+                    const auto relaxed = heuristics::RelaxedTask::build(task, {}, &stats, {.every_outcome = true});
+                    if (!relaxed)
                         throw std::invalid_argument("mymyr: the successor bound of instance " + std::to_string(g) +
                                                     " needs a grounding beyond the budget (" + stats.reason + ")");
                     out[g] = stats.ground_actions;
+                    if (probabilistic)
+                    {
+                        out[g] = 0;
+                        for (u32 a = 0; a < relaxed->num_ground_actions(); ++a)
+                            out[g] += relaxed->ground_action_label(a).schema.v < actions;
+                    }
                 }
             }
             return out;
@@ -2915,6 +2940,10 @@ void bind_rl(nb::module_& parent)
             return opt(p.stepped() && p.b->costs, [&] { return p.array(p.b->final_cost, rl::DType::F32, {p.rows()}); });
         }, "[B] float32 the sums of the episodes' step costs, these steps' included, before the autoreset (pools with "
            "costs=True), else None (after a reset, too)")
+        .def_prop_ro("drawn", [opt](const PyPoolBatch& p) {
+            return opt(!p.b->drawn.empty(), [&] { return p.array(p.b->drawn, rl::DType::I32, {p.rows()}); });
+        }, "[B] int32 of a probabilistic task: the outcome of the row's action that the step drew (-1: no move); None "
+           "after a reset and for deterministic tasks")
         .def_prop_ro("schema", [opt](const PyPoolBatch& p) {
             return opt(p.stepped(), [&] { return p.array(p.b->schema, rl::DType::I32, {p.rows()}); });
         }, "[B] int32 the actions' schemas (-1: no move; None after a reset)")
@@ -3003,7 +3032,9 @@ void bind_rl(nb::module_& parent)
             "words fixes the width of every batch instead (at least table.words). first_env: env e's RNG stream "
             "(successor and instance draws) is first_env + e, as row e of a BatchedEnv or JAX Env with that first_env "
             "(the env ids of calls stay 0 .. num_envs - 1). costs: the steps have costs, the task's action costs "
-            "(PoolBatch.cost, final_cost and episode_cost), as those of a torch BatchedEnv with costs=True.")
+            "(PoolBatch.cost, final_cost and episode_cost), as those of a torch BatchedEnv with costs=True. Of probabilistic "
+            "tasks the actions are the task's and every move draws its outcome (PoolBatch.drawn) from (seed, env id, "
+            "draw counter).")
         .def_prop_ro("table", [](const PyCpuPool& p) { return SuiteArg(p.ref().obj); },
                      "The TaskTable or TaskSuite the environments run on.")
         .def_prop_ro("num_instances", [](const PyCpuPool& p) { return p.ref().suite->size(); },

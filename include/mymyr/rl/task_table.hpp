@@ -24,6 +24,12 @@
 // own and leaves the rest zero). Every numeric instance stores its values alike (numeric_storage(): one IEEE double
 // per word, or two int32 per word), so a column of the numeric words means the same in every row.
 //
+// Probabilistic tasks (Task::is_probabilistic()): a table holds them or deterministic ones, not both. Its schemas are the
+// outcomes of the domain's actions, actions first: num_schemas() counts all of them (what the matchers and kernels run
+// over), num_actions() the actions, the schemas [0, num_actions()) (what labels, masks and names mean to a caller). The
+// environments draw an outcome per step (rl/env.hpp); whatever plans or enumerates refuses the table
+// (require_deterministic).
+//
 // A table holds one domain. Batches that mix domains run over a TaskSuite (rl/task_suite.hpp): one table per
 // domain, every RL entry point takes either.
 
@@ -33,6 +39,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mymyr::rl
@@ -94,6 +101,27 @@ public:
     [[nodiscard]] u32 derived_words() const noexcept { return m_derived_words; }
     /// Schemas (every instance's) and the largest schema arity (the label width).
     [[nodiscard]] u32 num_schemas() const noexcept { return static_cast<u32>(m_schema_names.size()); }
+    /// The schemas that are actions: the first num_actions(). All of them unless probabilistic().
+    [[nodiscard]] u32 num_actions() const noexcept { return m_num_actions; }
+    /// Whether the instances are probabilistic tasks: actions have several outcomes, which chance chooses among.
+    [[nodiscard]] bool probabilistic() const noexcept { return m_num_actions != num_schemas(); }
+    /// The outcomes of action a < num_actions() of a probabilistic table: how many, the schema of each (outcome 0 is a
+    /// itself), and their thresholds (rng::outcome_index).
+    [[nodiscard]] u32 num_outcomes(u32 action) const noexcept
+    {
+        return m_outcome_offsets[action + 1] - m_outcome_offsets[action];
+    }
+    [[nodiscard]] const u32* outcome_schemas(u32 action) const noexcept
+    {
+        return m_outcome_schemas.data() + m_outcome_offsets[action];
+    }
+    [[nodiscard]] const u64* outcome_thresholds(u32 action) const noexcept
+    {
+        return m_outcome_thresholds.data() + m_outcome_offsets[action];
+    }
+    /// Throws std::invalid_argument for a table of probabilistic tasks. `caller` names what was called. Everything that
+    /// plans or enumerates calls this.
+    void require_deterministic(std::string_view caller) const;
     [[nodiscard]] u32 label_width() const noexcept { return m_label_width; }
     [[nodiscard]] u32 max_objects() const noexcept { return m_max_objects; }
     /// Whether some instance has numeric fluents.
@@ -128,8 +156,13 @@ public:
     }
 
 private:
+    void outcome_table(const formalism::TaskData& data);
+
     std::vector<Instance> m_inst;
     u32 m_words = 1, m_numeric_words = 0, m_derived_words = 0, m_label_width = 0, m_max_objects = 0;
+    u32 m_num_actions = 0;
+    std::vector<u32> m_outcome_offsets, m_outcome_schemas;  // [num_actions + 1], [num_schemas]; probabilistic only
+    std::vector<u64> m_outcome_thresholds;                  // [num_schemas]: an action's last one is not read
     bool m_numeric = false;
     NumericStorage m_numeric_storage = NumericStorage::F64;
     u32 m_numeric_instance = 0;  // the first numeric instance

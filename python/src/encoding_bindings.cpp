@@ -1962,7 +1962,9 @@ void import_expansion(ImportedRows& rows, nb::handle actions, const rl::TaskTabl
         throw nb::value_error(("mymyr: encoding: actions expand " + std::to_string(rows.actions.states) +
                                " states, the batch has " + std::to_string(states) + " rows")
                                   .c_str());
-    if (made_over.schema_names() != table.schema_names() || made_over.schema_arities() != table.schema_arities())
+    const auto actions_of = [](const auto& all, const rl::TaskTable& t) { return std::span(all).first(t.num_actions()); };
+    if (!std::ranges::equal(actions_of(made_over.schema_names(), made_over), actions_of(table.schema_names(), table)) ||
+        !std::ranges::equal(actions_of(made_over.schema_arities(), made_over), actions_of(table.schema_arities(), table)))
         throw nb::value_error("mymyr: encoding: actions were expanded over another domain than the encoder's");
     for (u64 row = 0; row < states; ++row)
     {

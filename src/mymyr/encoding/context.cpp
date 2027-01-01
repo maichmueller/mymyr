@@ -1238,7 +1238,7 @@ std::vector<u32> node_words(const SpecProgram& program, const BoundNodes& nodes,
     words[detail::k_node_schemas_at] = at[3];
     if (!links)
         return words;
-    std::vector<u32> families(table.num_schemas());
+    std::vector<u32> families(table.num_actions());
     for (u32 s = 0; s < families.size(); ++s)
     {
         families[s] = s;
@@ -1636,7 +1636,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
     }
     // The action relations: the schemas of each, and one cell per relation in every instance (the domain's schemas are
     // the instances'). A horizon's action relations list its edges instead.
-    std::vector<u32> action_schemas, schema_arity(table->schema_arities().begin(), table->schema_arities().end());
+    std::vector<u32> action_schemas, schema_arity(table->schema_arities().begin(),
+                                                   table->schema_arities().begin() + table->num_actions());
     std::vector<Cell> action_cells;
     for (u32 id = 0; id < own->num_relations() && options.include_actions && !horizon; ++id)
     {
@@ -1730,7 +1731,8 @@ std::shared_ptr<const EncodingContext> EncodingContext::build(rl::TaskTablePtr t
     std::vector<detail::CustomSlot> custom_slots;
     std::vector<u32> custom_schemas;
     Executed executed;
-    executed.schema_arities.assign(table->schema_arities().begin(), table->schema_arities().end());
+    executed.schema_arities.assign(table->schema_arities().begin(),
+                                   table->schema_arities().begin() + table->num_actions());
     std::vector<CustomCollection> collections;
     std::shared_ptr<const SpecProgram> history_program;
     std::vector<BoundRelation> history_relations;
@@ -2303,7 +2305,7 @@ detail::ContextView EncodingContext::make_view(const std::byte* block) const noe
     v.goal_constants = reinterpret_cast<const i32*>(at(6));
     v.action_schemas = reinterpret_cast<const u32*>(at(7));
     v.schema_arity = reinterpret_cast<const u32*>(at(8));
-    v.num_schemas = m_table->num_schemas();
+    v.num_schemas = m_table->num_actions();
     if (m_schema->options().predicate_virtual_nodes)
     {
         v.relation_virtual = reinterpret_cast<const u32*>(at(9));

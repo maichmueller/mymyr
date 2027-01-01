@@ -158,7 +158,9 @@ Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its insta
 row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none
 of them waits, except for goals over axioms that only the host can evaluate.
 
-Probabilistic effects: over a table of ``task.determinized()`` an expansion has one row per outcome of an action;
+Probabilistic effects: the environments on the CPU step a table of probabilistic tasks, whose schemas are the actions;
+each move draws the outcome of its action (``drawn`` in the step's results). What plans or enumerates refuses the table.
+Over a table of ``task.determinized()`` an expansion has one row per outcome of an action;
 :func:`outcomes` says which action each row belongs to and with which probability, and :func:`outcome_mean` gives the
 expected value of each action from values of the reached states.
 

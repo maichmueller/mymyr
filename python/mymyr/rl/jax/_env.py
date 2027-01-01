@@ -309,6 +309,11 @@ class Env:
     ``env_ids`` entry and its draw counter only, not on the batch, the device or ``vmap``. Passing the same key to every
     step reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
 
+    Probabilistic tasks (``env.probabilistic``; on the CPU): actions are the task's, and every move draws the outcome of
+    its action from the same (seed, env id, draw counter), so the key of a step matters with actions given too;
+    ``info["drawn"]`` and ``Rollout.drawn`` report the outcome (-1: no move). A state stepped twice under one key draws
+    the same outcome.
+
     ``device``: None (JAX's default device: that of ``jax.default_device``, else the first device of this process), a
     ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or a CUDA index, which count the devices of this process; the arrays of a
     jitted rollout must live there, and in ``jax.shard_map`` over several GPUs the environment is used on all of them.
@@ -434,6 +439,8 @@ class Env:
         self.num_starts: int = self.native.num_starts  # the entries of the bank of starts, 0 without one
         self.autoreset = bool(autoreset)
         self.costs: bool = self.native.costs
+        #: whether the tasks are probabilistic: every step draws the outcome of its action (``info["drawn"]``)
+        self.probabilistic: bool = self.native.probabilistic
         self.words: int = self.native.words
         self.row_words: int = self.native.row_words
         self.label_width: int = self.native.label_width
@@ -1113,7 +1120,7 @@ class Env:
     def step_path(
         self, state: EnvState, schema: Any, binding: Any, index: Any, length: Any, *, gamma: float = 1.0,
         next_task_ids: Optional[Any] = None, instance_thresholds: Optional[Any] = None, final: bool = False,
-        starts: Optional[StartBank] = None, next_start_ids: Optional[Any] = None,
+        starts: Optional[StartBank] = None, next_start_ids: Optional[Any] = None, key: Any = None,
     ) -> tuple[EnvState, PathStep]:
         """Steps along a path of actions: ``(state, path)``, where environment i has taken ``min(length[i], T)`` steps
         with the successor indices ``index[i, k]`` (int [N, T], as the actions of :meth:`step`) or, with
@@ -1129,18 +1136,19 @@ class Env:
         autoreset. ``next_task_ids``, ``instance_thresholds``, ``starts`` and ``next_start_ids``: as for :meth:`step`;
         ``gamma`` is a Python number.
         No observation is encoded: :meth:`observation` gives the one after the paths. The actions are given, so no key
-        is needed.
+        is needed, except for probabilistic tasks: their steps draw the outcomes under ``key``, as :meth:`step` does
+        (``path.drawn``: the last outcome drawn). Their paths are labels, or of one successor index (T = 1).
 
         It makes T steps of all N environments, whatever the lengths, so it costs as much as T steps and T copies of
         the state. It waits for nothing that a step does not wait for, and runs under ``jit``, ``vmap`` and
         ``lax.scan``; inside a trace its steps are themselves a ``lax.scan``."""
         with self._reading("Env.step_path", state, schema, binding, index, length, next_task_ids, instance_thresholds,
-                           starts, next_start_ids):
+                           starts, next_start_ids, key):
             bank = self._bank("Env.step_path", starts, self.native.autoreset)
             named, name = self._named("Env.step_path", next_task_ids, next_start_ids, "next_task_ids",
                                       "next_start_ids")
             return step_path(self, state, schema, binding, index, length, gamma, named, instance_thresholds, final,
-                             bank, name)
+                             bank, name, key)
 
     def _step(self, key: Any, state: EnvState, action: Any, next_ids: Any, instance_thresholds: Any, inputs: Any,
               final: bool, encode: bool = True, encode_final: bool = True, observe: bool = True,
@@ -1173,10 +1181,12 @@ class Env:
                 *(() if self._inputs is None else (
                     self._inputs.operands(state.inputs), self._inputs.capacities,
                     self._inputs.results(n, final_views))),
+                probabilistic=self.probabilistic,
             )  # fmt: skip
         own = len(_STEPPED) + _ffi.STEP_OUTPUTS
         (reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited, outcome, final_task_ids,
-         final_steps, final_return, cost, final_cost, final_start_ids, final_start_length) = outs[len(_STEPPED):own]
+         final_steps, final_return, cost, final_cost, final_start_ids, final_start_length, drawn) = (
+             outs[len(_STEPPED):own])
         s = self._updated(state, _STEPPED, outs)
         info: dict[str, Any] = {"goal": goal, "invalid": invalid, "schema": schema, "revisited": revisited,
                                 "outcome": outcome, "final_task_ids": final_task_ids, "final_steps": final_steps,
@@ -1185,6 +1195,8 @@ class Env:
             info.update(cost=cost, final_cost=final_cost)
         if self.num_starts:
             info.update(final_start_ids=final_start_ids, final_start_length=final_start_length)
+        if self.probabilistic:
+            info["drawn"] = drawn
         if self.labels:
             info["binding"] = binding
         if final:

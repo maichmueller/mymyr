@@ -71,6 +71,9 @@ void StepCosts::actions(const StateBatchView& states, const i32* ids, const Acti
 {
     if (!labels.count)
         return;
+    for (const TaskPtr& task : m_tasks)
+        task->require_deterministic("action_costs (the cost of an action is that of the outcome drawn; the steps of "
+                                    "an environment with costs=True give it)");
     if (!labels.parent && (!states.rows || labels.count % states.rows != 0))
         throw std::invalid_argument("mymyr: action costs: " + std::to_string(labels.count) + " actions of " +
                                     std::to_string(states.rows) + " states without parents");

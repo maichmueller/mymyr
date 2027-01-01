@@ -865,6 +865,7 @@ HostBatchSearch::HostBatchSearch(TaskSuitePtr suite, const BatchSearchConfig& co
 {
     if (!suite)
         refuse("no table");
+    suite->require_deterministic("batch and tree searches");
     BatchSearchConfig own = config;
     const bool tree = own.algorithm == Algorithm::Tree;
     if (tree)

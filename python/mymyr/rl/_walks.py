@@ -24,6 +24,15 @@ def walk_table(table: Any) -> Any:
     return table if isinstance(table, TaskSuite) else as_table(table)
 
 
+def walker_table(table: Any) -> Any:
+    """:func:`walk_table` of a walker: ValueError for probabilistic tasks, whose walks the walkers do not make."""
+    table = walk_table(table)
+    if table.probabilistic:
+        raise ValueError("mymyr: RandomWalks: the tasks are probabilistic: walk in task.determinized(), whose states "
+                         "are those that some outcomes reach, or step the environments with their random policy")
+    return table
+
+
 def predicate_atoms(table: Any, predicates: Any, task_ids: Optional[Any] = None) -> np.ndarray:
     """The atoms of the named fluent ``predicates`` as masks over the state words: uint64 [n, words], row i those of
     instance ``task_ids[i]`` (None: of every instance of ``table``, row g instance g). ``table``: a TaskTable, a
@@ -190,7 +199,7 @@ class RandomWalks:
 
     def __init__(self, table: Any, rows: int, max_prefix: int, max_length: int, seed: int = 7, *,
                  threads: int = 1, first_row: Optional[int] = None, total_rows: Optional[int] = None) -> None:
-        self.table = walk_table(table)
+        self.table = walker_table(table)
         self.rows, self.max_prefix, self.max_length = walk_sizes(rows, max_prefix, max_length)
         self.first_row, self.total_rows = walk_part(first_row, total_rows, self.rows)
         self.seed = operator.index(seed)

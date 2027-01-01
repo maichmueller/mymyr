@@ -34,7 +34,8 @@
 //                      start_ids, start_length, env_id, seed, sampling_seed, action, binding, next_task_ids, bank)
 //                      -> states, task_ids, steps, draws, count, counts, views, goal_pos, goal_neg, reset_counts,
 //                         start_ids, start_length, reward, terminated, truncated, goal, invalid, schema, binding,
-//                         final_states, ..., final_start_ids, final_start_length (empty without a bank)
+//                         final_states, ..., final_start_ids, final_start_length (empty without a bank), drawn
+//                         (empty unless the tasks are probabilistic)
 //                      action int32 [N] indexes the canonical successor order; an empty action array is the random
 //                      policy (Philox of (seed[i], env_id[i], draws[i]), rl/rng.hpp). An environment with
 //                      actions="label" takes the labels instead: action holds the schemas, binding int32 [N, L] their
@@ -44,7 +45,7 @@
 //                      reset_counts[i]), rl/sampling.hpp); every autoreset advances its row's reset_counts (uint32
 //                      [N]). binding [0, L] and final_states [0, 2 RW] are not written (the caller asked for neither)
 //                      Input providers (mymyr.rl.jax's InputState; attr capacities: the recorders'): their arrays
-//                      follow the bank and alias results after final_start_length, then final_previous and per recorder
+//                      follow the bank and alias results after drawn, then final_previous and per recorder
 //                      final_count, final_head; rl::apply_inputs (CPU) or one kernel after the step (CUDA) updates them
 //   mymyr_instance_thresholds (weights float32 or float64 [I], previous uint32 [I]) -> thresholds [I]: the sampling
 //                      table (rl/sampling.hpp) of weights over the table's instances (or the bank's entries). previous
@@ -361,6 +362,8 @@ public:
     explicit PyExpander(SuiteArg table) : m_entry(std::make_shared<Successors>())
     {
         m_entry->suite = suite_of(table).suite;
+        m_entry->suite->require_deterministic("expand (rl.outcomes gives the rows of the determinization their actions "
+                                              "and probabilities)");
         m_handle = ffi_registry().add(m_entry);
     }
     ~PyExpander() { ffi_registry().remove(m_handle); }
@@ -1090,7 +1093,7 @@ ffi::Error env_refresh_cpu(i64 handle, ffi::AnyBuffer states, ffi::AnyBuffer tas
 
 /// The operands and results of a step by position: the environment state's arrays, each result updated in place from
 /// its operand (state_results); the operands of step_inputs and the results of step_results; those of step_providers.
-constexpr usize k_step_state = 19, k_step_rows = 6, k_step_inputs = k_step_rows + k_bank, k_step_outputs = 17;
+constexpr usize k_step_state = 19, k_step_rows = 6, k_step_inputs = k_step_rows + k_bank, k_step_outputs = 18;
 
 /// The outputs of a step, checked against N rows.
 struct StepBufs
@@ -1098,6 +1101,7 @@ struct StepBufs
     View reward, terminated, truncated, goal, invalid, schema, binding, final_states, revisited;
     View outcome, final_task_ids, final_steps, final_return, cost, final_cost;
     View final_start_ids, final_start_length;  // empty without a bank of starts
+    View drawn;                                // empty unless the tasks are probabilistic
 };
 
 StepBufs step_results(const Entry& e, u64 N, const ffi::Result<ffi::AnyBuffer>* res)
@@ -1131,6 +1135,7 @@ StepBufs step_results(const Entry& e, u64 N, const ffi::Result<ffi::AnyBuffer>* 
     o.final_cost = rows("final_cost", ffi::DataType::F32, e.cfg.costs);
     o.final_start_ids = rows("final_start_ids", ffi::DataType::S32, e.cfg.starts != 0);
     o.final_start_length = rows("final_start_length", ffi::DataType::S32, e.cfg.starts != 0);
+    o.drawn = rows("drawn", ffi::DataType::S32, e.suite->probabilistic());
     if (o.binding.count && o.binding.cols < e.L)
         fail("'binding' needs at least " + std::to_string(e.L) + " columns (the largest schema arity)");
     return o;
@@ -1158,6 +1163,7 @@ rl::StepOutputs make_outputs(const StepBufs& o)
     out.final_cost = o.final_cost.as<f32>();
     out.final_start_ids = o.final_start_ids.as<i32>();
     out.final_start_length = o.final_start_length.as<i32>();
+    out.drawn = o.drawn.as<i32>();
     return out;
 }
 
@@ -2743,7 +2749,7 @@ void bind_rl_jax(nb::module_& parent)
                      "u64 columns of a bank's views (a JAX row is 2 bank_view_words uint32).")
         .def("initial_starts", &PyJaxEnv::initial_starts,
              "The entries a bank begins with: states, task_ids, goal_pos, goal_neg as flat uint32 lists.")
-        .def_prop_ro("num_schemas", [](const PyJaxEnv& e) { return e.entry().suite->max_schemas(); })
+        .def_prop_ro("num_schemas", [](const PyJaxEnv& e) { return e.entry().suite->max_actions(); })
         .def_prop_ro("max_steps", [](const PyJaxEnv& e) { return step_limits_value(e.entry().cfg.max_steps); },
                      "The steps after which an episode is truncated: an int, int32 [num_instances] for limits per "
                      "instance, or None (never).")
@@ -2756,6 +2762,8 @@ void bind_rl_jax(nb::module_& parent)
         .def_prop_ro("canonical_order", [](const PyJaxEnv& e) { return e.entry().cfg.canonical_order; })
         .def_prop_ro("witness_pruning", [](const PyJaxEnv& e) { return e.entry().cfg.witness_pruning; })
         .def_prop_ro("costs", [](const PyJaxEnv& e) { return e.entry().cfg.costs; }, "Whether the steps have costs.")
+        .def_prop_ro("probabilistic", [](const PyJaxEnv& e) { return e.entry().suite->probabilistic(); },
+                     "Whether the steps draw outcomes (TaskSuite.probabilistic).")
         .def("initial_states", &PyJaxEnv::initial_states,
              "The instances' initial states as uint32 halves, row-major [I * 2 row_words] (low word first).")
         .def("set_launch", &PyJaxEnv::set_launch, "launch"_a,

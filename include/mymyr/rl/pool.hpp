@@ -122,6 +122,7 @@ struct PoolBatch
     PoolArray<i32> final_task_ids, final_steps;  // [B]
     PoolArray<f32> final_return;               // [B]
     PoolArray<f32> cost, final_cost;           // [B] with costs, else empty
+    PoolArray<i32> drawn;                      // [B] over a probabilistic suite (StepOutputs::drawn), else empty
     // with a bank of starts, else empty: the entry each env's episode began from and its length, and (a step) those of
     // the episode up to and including it
     PoolArray<i32> start_ids, start_length;              // [B]

@@ -34,7 +34,8 @@ an instance sampler, ``reset_counts`` [N] int32 (the sampler's per-env counters,
   one step of every environment in place (autoresetting rows restart in next_task_ids[i] where given, else, with
   ``reset_counts``, in their next sampled instances; every autoreset advances its row's counter); returns (reward,
   terminated, truncated, goal, invalid, schema, binding, final_states, outcome, final_task_ids, final_steps,
-  final_return, cost, final_cost), the last two of shape [0] without ``episode_cost``. ``inputs``: the buffers of the
+  final_return, cost, final_cost, final_start_ids, final_start_length, drawn), cost and final_cost of shape [0] without
+  ``episode_cost``, the next two without ``start_ids`` and drawn for deterministic tasks. ``inputs``: the buffers of the
   environment's input providers (``TorchInputs.tensors()``; empty without), which the step updates in place too.
 - ``mymyr::refresh_sync`` / ``mymyr::step_sync``: ``refresh`` / ``step`` of environments whose calls synchronize (the
   device's general path), tagged ``cudagraph_unsafe``.
@@ -559,17 +560,30 @@ def _no_starts(device: torch.device) -> tuple[Tensor, Tensor]:
         return _start_outputs(torch.empty(0, device=device), False)
 
 
+def _drawn_outputs(states: Tensor, probabilistic: bool) -> tuple[Tensor]:
+    """A new tensor for the output ``drawn`` of a step, of shape [0] for deterministic tasks."""
+    return (states.new_empty(states.shape[0] if probabilistic else 0, dtype=torch.int32),)
+
+
+@functools.lru_cache(maxsize=None)
+def _no_drawn(device: torch.device) -> tuple[Tensor]:
+    """The output ``drawn`` of all steps of deterministic tasks on a device."""
+    with torch.inference_mode(False):
+        return _drawn_outputs(torch.empty(0, device=device), False)
+
+
 def check_step_outputs(env: int, states: Tensor, final: bool, costs: bool, starts: bool,
                        out: tuple[Tensor, ...]) -> None:
     """Raises ValueError unless ``out`` can take the outputs of :func:`step_impl`: contiguous tensors of
     :func:`_step_outputs`' shapes and dtypes, with costs of :func:`_cost_outputs`' and with a bank of starts of
-    :func:`_start_outputs`'."""
+    :func:`_start_outputs`'; for probabilistic tasks ``drawn``, of :func:`_drawn_outputs`', comes last."""
+    probabilistic = _env_info(env)[0].probabilistic
     n, L = states.shape[0], _env_info(env)[1][5]
     shapes = ([(n,)] * 6 + [(n, L), (n if final else 0, states.shape[1])] + [(n,)] * (6 if costs else 4)
-              + [(n,)] * (2 if starts else 0))
+              + [(n,)] * (2 if starts else 0) + [(n,)] * probabilistic)
     dtypes = [torch.float32] + [torch.bool] * 4 + [torch.int32] * 2 + [
         states.dtype, torch.uint8, torch.int32, torch.int32] + [torch.float32] * (3 if costs else 1) + [
-        torch.int32] * (2 if starts else 0)
+        torch.int32] * (2 if starts else 0) + [torch.int32] * probabilistic
     for x, shape, dtype in zip(out, shapes, dtypes, strict=True):
         if tuple(x.shape) != shape or x.dtype != dtype or x.device != states.device or not x.is_contiguous():
             raise ValueError("mymyr: a step's output destinations must match its outputs")
@@ -609,7 +623,8 @@ def step_impl(
 ) -> tuple[Tensor, ...]:
     """The body of ``mymyr::step``; ``out``: the outputs' destinations (a rollout's slices of its stacked outputs, which
     :func:`check_step_outputs` accepts; without cost and final_cost where the environment has none, and without
-    final_start_ids and final_start_length where it has no bank of starts), else new tensors."""
+    final_start_ids and final_start_length where it has no bank of starts, and with drawn last for probabilistic tasks
+    only), else new tensors."""
     e, info = _env_info(env)
     dev, L = info[0], info[5]
     n, costs, starts = states.shape[0], episode_cost is not None, start_ids is not None
@@ -622,7 +637,8 @@ def step_impl(
         stride = action_binding.shape[1]
     if out is None:
         out = (_step_outputs(L, states, final) + (_cost_outputs(states, True) if costs else _no_costs(dev))
-               + (_start_outputs(states, True) if starts else _no_starts(dev)))
+               + (_start_outputs(states, True) if starts else _no_starts(dev))
+               + (_drawn_outputs(states, True) if e.probabilistic else _no_drawn(dev)))
         start_at = 14
     else:
         start_at = 14 if costs else 12
@@ -657,7 +673,8 @@ def step_impl(
         # start_ids, start_length, final_start_ids, final_start_length
         *((_ptr(start_ids, "start_ids", torch.int32, (n,), dev),
            _ptr(start_length, "start_length", torch.int32, (n,), dev),
-           *(x.data_ptr() for x in out[start_at:])) if starts else (0, 0, 0, 0)),
+           *(x.data_ptr() for x in out[start_at:start_at + 2])) if starts else (0, 0, 0, 0)),
+        out[-1].data_ptr() if e.probabilistic else 0,  # drawn
     ]
     ip = _input_ptrs(env, inputs, dev) if inputs or env in _input_forms else []
     e._step_ptrs(n, p, L, ip, first_env, _stream(states), stride, H)
@@ -1010,7 +1027,7 @@ def step(
     start_length: Optional[Tensor] = None,
 ) -> tuple[
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,
-    Tensor, Tensor
+    Tensor, Tensor, Tensor
 ]:
     """``mymyr::step``: one step of every environment in place, ``action`` [N] int64 (None: the random policy);
     label mode instead takes ``action_schema`` int32 [N] and ``action_binding`` int32 [N, L] with action=None.
@@ -1025,7 +1042,8 @@ def step(
     action, and ``final_cost`` [N] float32, the sum of the episode's; without it both are of shape [0]. With a bank of
     starts, ``next_task_ids`` names its entries, ``start_ids`` and ``start_length`` int32 [N] follow the autoresets, and
     the two last results ``final_start_ids`` and ``final_start_length`` int32 [N] are those of the episode up to this
-    step; without a bank both are of shape [0]."""
+    step; without a bank both are of shape [0]. The last result ``drawn`` int32 [N] of probabilistic tasks is the
+    outcome of the row's action that the step drew (-1: no move); for deterministic tasks it is of shape [0]."""
     return step_impl(
         env, states, task_ids, steps, episode_return, episode_cost, episode_over, draws, counts, views, count, at_goal,
         goal_pos, goal_neg, action, next_task_ids, first_env, final, inputs, action_schema, action_binding, visited,
@@ -1041,7 +1059,7 @@ def _(
     start_ids=None, start_length=None,
 ):  # fmt: skip
     return (_step_outputs(lookup(env).label_width, states, final) + _cost_outputs(states, episode_cost is not None)
-            + _start_outputs(states, start_ids is not None))
+            + _start_outputs(states, start_ids is not None) + _drawn_outputs(states, lookup(env).probabilistic))
 
 
 @_op(
@@ -1085,7 +1103,7 @@ def step_sync(
     start_length: Optional[Tensor] = None,
 ) -> tuple[
     Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor,
-    Tensor, Tensor
+    Tensor, Tensor, Tensor
 ]:
     """``mymyr::step_sync``: :func:`step` for environments whose calls synchronize (the device's general path);
     tagged ``cudagraph_unsafe``."""
@@ -1104,7 +1122,7 @@ def _(
     start_ids=None, start_length=None,
 ):  # fmt: skip
     return (_step_outputs(lookup(env).label_width, states, final) + _cost_outputs(states, episode_cost is not None)
-            + _start_outputs(states, start_ids is not None))
+            + _start_outputs(states, start_ids is not None) + _drawn_outputs(states, lookup(env).probabilistic))
 
 
 @_op("mymyr::random_actions", mutates_args=())

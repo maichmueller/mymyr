@@ -40,6 +40,7 @@ class PathStep(NamedTuple):
     batch: Any = None  #: CpuEnvPool: the observations after the paths, a PoolBatch (None elsewhere)
     final_start_ids: Any = None  #: int32: the entry of the bank of starts the episode began from (starts=, else None)
     final_start_length: Any = None  #: int32: that entry's length, as it was when the episode began
+    drawn: Any = None  #: int32: the outcome the last step drew, -1: no step (probabilistic tasks, else None)
 
 
 def check_gamma(call: str, gamma: Any) -> float:

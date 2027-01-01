@@ -64,8 +64,9 @@ inline bool mask_goal(const u64* s, const u64* gpos, const u64* gneg, u32 W)
     return true;
 }
 
-/// Successors of the prepared state of `succ`.
-inline u32 count_prepared(Successors& succ, const EnvConfig& c)
+/// Successors of the prepared state of `succ` under the schemas below `actions` (of a probabilistic task its actions; an
+/// action is applicable whatever its outcome).
+inline u32 count_prepared(Successors& succ, const EnvConfig& c, u32 actions)
 {
     if (c.actions == ActionSpace::Label)
         return succ.any() ? 1 : 0;
@@ -76,7 +77,7 @@ inline u32 count_prepared(Successors& succ, const EnvConfig& c)
             ++n;
             return true;
         },
-        c.witness_pruning, c.canonical_order);
+        c.witness_pruning, c.canonical_order, 0, actions);
     return n;
 }
 
@@ -256,6 +257,9 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
 {
     if (!m_suite)
         throw std::invalid_argument("mymyr: HostEnv: null task suite");
+    if (!m_config.canonical_order && m_suite->probabilistic())
+        throw std::invalid_argument("mymyr: env: canonical_order=False is not available for probabilistic tasks (an "
+                                    "action's index means the same in every outcome of the task): leave it True");
     if (m_config.starts > static_cast<u32>(std::numeric_limits<i32>::max()))
         throw std::invalid_argument("mymyr: env: a bank of more than 2^31 - 1 starts");
     const usize want = m_config.starts ? m_config.starts : m_suite->size();
@@ -273,6 +277,8 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
     m_init_goal.resize(m_suite->size());
     m_init_hash.resize(m_suite->size());
     m_tasks.resize(m_suite->size());
+    m_actions.assign(m_suite->size(), ~u32{0});
+    m_probabilistic.assign(m_suite->size(), nullptr);
     m_label_width = m_suite->label_width();
     if (m_config.costs)
         m_costs = std::make_unique<const StepCosts>(m_suite);
@@ -280,11 +286,16 @@ HostEnv::HostEnv(TaskSuitePtr suite, const EnvConfig& config) : m_suite(std::mov
     {
         const Task& task = *m_suite->task(i);
         m_tasks[i] = &task;
+        if (const TaskTable& table = m_suite->table_of(i); table.probabilistic())
+        {
+            m_actions[i] = table.num_actions();
+            m_probabilistic[i] = &table;
+        }
         const WorkspaceLease lease = task.workspace();
         Successors& succ = lease->successors();
         succ.prepare(view_of(m_suite->instance(i).init.data(), m_suite->table_of(i).words(), task.numeric_words()));
         m_init_hash[i] = view_of(m_suite->instance(i).init.data(), m_suite->table_of(i).words(), task.numeric_words()).hash();
-        m_init_count[i] = count_prepared(succ, m_config);
+        m_init_count[i] = count_prepared(succ, m_config, m_actions[i]);
         m_init_goal[i] = succ.goal_holds() ? 1 : 0;
     }
     if (!m_config.starts)
@@ -367,7 +378,7 @@ void HostEnv::write_starts(const BankOut& bank, const StartsView& s, const u8* m
             const WorkspaceLease lease = task.workspace();
             Successors& succ = lease->successors();
             succ.prepare(state);
-            bank.counts[k] = count_prepared(succ, m_config);
+            bank.counts[k] = count_prepared(succ, m_config, m_actions[g]);
             bank.hashes[k] = state.hash();
         }
     };
@@ -589,7 +600,7 @@ u32 HostEnv::count_row(const EnvBatch& b, u64 i) const
     const WorkspaceLease lease = task.workspace();
     Successors& succ = lease->successors();
     succ.prepare(row_view(b, i, task));
-    return count_prepared(succ, m_config);
+    return count_prepared(succ, m_config, m_actions[b.instance(i)]);
 }
 
 void HostEnv::count(const EnvBatch& b, i32* count, ThreadPool* pool)
@@ -620,6 +631,9 @@ void HostEnv::check_step(const EnvBatch& b, const StepOutputs& out, Actions acti
         throw std::invalid_argument("mymyr: env: actions given as int64 and as int32");
     if (m_config.actions == ActionSpace::Index && !action.given() && b.rows && !b.draws)
         throw std::invalid_argument("mymyr: env: the random policy needs the draw counters");
+    if (m_suite->probabilistic() && b.rows && !b.draws)
+        throw std::invalid_argument("mymyr: env: the steps of a probabilistic task draw outcomes: they need the draw "
+                                    "counters");
     check_records(m_config, b, out);
     check_bank(*m_suite, m_config, b.bank);
     if (const BankView bank = bank_of(b); bank.entries)
@@ -680,12 +694,14 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     S.succ.clear();
     S.schema.clear();
     S.binding.clear();
+    const u32 actions = m_actions[inst];
+    const TaskTable* const chance = m_probabilistic[inst];
     u32 c = 0;
     if (given)
     {
-        c = count_prepared(succ, m_config);
+        c = count_prepared(succ, m_config, actions);
         const i32 schema = given->schema;
-        if (!already_goal && c && schema >= 0 && static_cast<u32>(schema) < succ.num_schemas())
+        if (!already_goal && c && schema >= 0 && static_cast<u32>(schema) < std::min(actions, succ.num_schemas()))
         {
             const u32 arity = succ.arity(static_cast<u32>(schema));
             S.label.resize(arity);
@@ -719,14 +735,14 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
                 ++c;
                 return true;
             },
-            m_config.witness_pruning, m_config.canonical_order);
+            m_config.witness_pruning, m_config.canonical_order, 0, actions);
     }
 
     // 2. the choice
     u8 st = already_goal ? k_goal : k_ok;
     u64 a = 0;
     if (already_goal && !given)
-        c = count_prepared(succ, m_config);
+        c = count_prepared(succ, m_config, actions);
     else if (!already_goal && c == 0)
         st = k_stuck;
     else if (!already_goal && given)
@@ -744,10 +760,34 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     else if (!already_goal)
         a = rng::successor_index(b.seeds ? b.seeds[i] : m_config.seed, b.env_ids ? u64{b.env_ids[i]} : b.first_env + i,
                                  b.draws[i], c);
+    // the action's schema, the schema of the drawn outcome, and that outcome's successor (the binding is the action's)
+    const i32 chosen = st == k_ok ? S.schema[a] : -1;
+    i32 applied = chosen, drawn = st == k_ok ? 0 : -1;
+    if (chance && st == k_ok)
+    {
+        const u32 action_schema = static_cast<u32>(chosen);
+        drawn = static_cast<i32>(rng::outcome_draw(b.seeds ? b.seeds[i] : m_config.seed,
+                                                   b.env_ids ? u64{b.env_ids[i]} : b.first_env + i, b.draws[i],
+                                                   chance->outcome_thresholds(action_schema),
+                                                   chance->num_outcomes(action_schema)));
+        if (drawn)
+        {
+            applied = static_cast<i32>(chance->outcome_schemas(action_schema)[drawn]);
+            S.label.resize(succ.arity(static_cast<u32>(applied)));
+            for (usize k = 0; k < S.label.size(); ++k)
+                S.label[k] = ObjectId{static_cast<u32>(S.binding[a * L + k])};
+            const StateView current{row, nw, nn ? row + W : nullptr, nn};
+            const Delta d = succ.apply_with_delta(
+                current, ActionLabel{SchemaId{static_cast<u32>(applied)}, S.label}, S.next);
+            write_row(S.succ.data() + a * SW, w, NN, row, nw, d);
+        }
+    }
     if (b.draws)
         ++b.draws[i];
     if (out.schema)
-        out.schema[o] = st == k_ok ? S.schema[a] : -1;
+        out.schema[o] = chosen;
+    if (out.drawn)
+        out.drawn[o] = drawn;
     if (out.binding)
     {
         i32* dst = out.binding + o * out.label_width;
@@ -757,7 +797,7 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     if (out.invalid)
         out.invalid[o] = st == k_invalid ? 1 : 0;
     const f32 cost = m_costs && st == k_ok
-                         ? m_costs->step(inst, row, W, S.schema[a], S.binding.data() + a * L, succ, S.label, S.next)
+                         ? m_costs->step(inst, row, W, applied, S.binding.data() + a * L, succ, S.label, S.next)
                          : 0.0f;
 
     // 3. goal and successor count of the reached state (s' = s without a move): its w atom words at s2, its numeric
@@ -770,7 +810,7 @@ void HostEnv::step_row_impl(EnvBatch& b, u64 i, const StepOutputs& out, u64 o, i
     {
         succ.prepare(StateView{s2, bits::trimmed_size(s2, w), nn ? s2n : nullptr, nn});
         g = b.goals() ? mask_goal(s2, b.goal_pos + i * W, b.goal_neg + i * W, w) : succ.goal_holds();
-        c2 = count_prepared(succ, m_config);
+        c2 = count_prepared(succ, m_config, actions);
     }
 
     // 4. rewards, termination, truncation, the episode's record

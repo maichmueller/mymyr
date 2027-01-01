@@ -64,14 +64,15 @@ void each_row(const TaskSuite& suite, StateBatchView rows, const i32* ids, Threa
 
 void schema_masks(const TaskSuite& suite, StateBatchView rows, const i32* ids, u8* out, ThreadPool* pool)
 {
-    const u32 S = suite.max_schemas();
+    const u32 S = suite.max_actions();
     if (rows.rows && S && !out)
         throw std::invalid_argument("mymyr: schema_masks: null output buffer");
     each_row(suite, rows, ids, pool, [&](u64 i, Successors& succ, StateView state, auto&, auto&)
     {
         succ.prepare_masks(state);
+        const u32 actions = suite.task_of(ids, i).num_actions();  // a domain may have fewer than S
         for (u32 s = 0; s < S; ++s)
-            out[i * S + s] = succ.schema_applicable(s);
+            out[i * S + s] = s < actions && succ.schema_applicable(s);
     });
 }
 
@@ -88,7 +89,8 @@ void parameter_masks(const TaskSuite& suite, StateBatchView rows, const i32* ids
     {
         if (O)
             std::fill_n(out + i * O, O, u8{0});
-        if (schema[i] < 0 || static_cast<u32>(schema[i]) >= succ.num_schemas() ||
+        const u32 actions = suite.task_of(ids, i).num_actions();
+        if (schema[i] < 0 || static_cast<u32>(schema[i]) >= actions ||
             depth >= succ.arity(static_cast<u32>(schema[i])))
             return;
         objects.resize(depth);
@@ -108,8 +110,9 @@ void check_mask_depth(const TaskSuite& suite, const i32* ids, u64 rows, const i3
         return;  // the mask functions refuse the batch
     for (u64 i = 0; i < rows; ++i)
     {
-        const auto& plans = suite.task_of(ids, i).compiled().schemas;
-        if (schema[i] >= 0 && static_cast<u32>(schema[i]) < plans.size() && depth >= plans[schema[i]].arity)
+        const Task& task = suite.task_of(ids, i);
+        const auto& plans = task.compiled().schemas;
+        if (schema[i] >= 0 && static_cast<u32>(schema[i]) < task.num_actions() && depth >= plans[schema[i]].arity)
             throw std::invalid_argument("mymyr: depth must be below the schema arity");
     }
 }
@@ -122,7 +125,7 @@ void is_applicable(const TaskSuite& suite, StateBatchView rows, const i32* ids, 
     each_row(suite, rows, ids, pool, [&](u64 i, Successors& succ, StateView state, auto& objects, auto&)
     {
         out[i] = 0;
-        if (schema[i] < 0 || static_cast<u32>(schema[i]) >= succ.num_schemas())
+        if (schema[i] < 0 || static_cast<u32>(schema[i]) >= suite.task_of(ids, i).num_actions())
             return;
         const u32 s = static_cast<u32>(schema[i]), arity = succ.arity(s);
         if (width < arity)

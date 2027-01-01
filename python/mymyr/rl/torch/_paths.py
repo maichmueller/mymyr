@@ -43,6 +43,12 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
     start_ids, start_length = (env.start_ids.clone(), env.start_length.clone()) if banked else (None, None)
     # on the CPU, reading whether a row still moves costs nothing
     reads = device.type == "cpu" and not torch.compiler.is_compiling()
+    drawn = None
+    if env.probabilistic:
+        if not labels and T > 1:  # an index would name a successor of a state that chance decides
+            raise ValueError(f"mymyr: {call}: the tasks are probabilistic: a path of successor indices has one step "
+                             "(T = 1); actions='label' takes the actions of longer paths")
+        drawn = torch.full((n,), -1, dtype=torch.int32, device=device)
     kept = None
     for k in range(T):
         moving = ~stopped & (length > k)
@@ -56,7 +62,7 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
             action = torch.where(moving, index[:, k], -1)
         args = env._step_args(action, next_ids, final)
         (r_reward, r_terminated, r_truncated, r_goal, r_invalid, _, _, r_final_states, r_outcome, r_task_ids, r_steps,
-         r_return, r_cost, r_final_cost, r_start_ids, r_start_length) = (
+         r_return, r_cost, r_final_cost, r_start_ids, r_start_length, r_drawn) = (
             _ops.step if env.capturable else _ops.step_sync)(*args)  # fmt: skip
         env.restore(kept, mask=~moving)
 
@@ -69,6 +75,8 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
         invalid = torch.where(moving, r_invalid, invalid)
         stopped = stopped | (moving & (r_terminated | r_truncated | r_invalid))
         outcome = torch.where(moving, r_outcome, outcome)
+        if drawn is not None:
+            drawn = torch.where(moving, r_drawn, drawn)
         task_ids = torch.where(moving, r_task_ids, task_ids)
         if banked:
             start_ids = torch.where(moving, r_start_ids, start_ids)
@@ -81,4 +89,4 @@ def step_path(env: "BatchedEnv", schema: Any, binding: Any, index: Any, length: 
         if final:
             final_states = torch.where(moving[:, None], r_final_states, final_states)
     return PathStep(reward, steps, terminated, truncated, goal, invalid, final_states, cost, outcome, task_ids,
-                    episode_steps, returns, episode_cost, None, start_ids, start_length)
+                    episode_steps, returns, episode_cost, None, start_ids, start_length, drawn)

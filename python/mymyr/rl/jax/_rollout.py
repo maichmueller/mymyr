@@ -79,6 +79,7 @@ class Rollout(NamedTuple):
     obs_sizes: Any = None  # uint32 [K + 1, 6 + ..., 2]: the observations' size words (a tuple per domain of a suite)
     final_start_ids: Any = None  # int32 [K, N]: the bank entry each step's episode began from (starts=, else None)
     final_start_length: Any = None  # int32 [K, N]: that entry's length (likewise)
+    drawn: Any = None  # int32 [K, N]: the drawn outcomes (probabilistic tasks, else None; -1: no move)
 
     @renews_empty_results
     @where_its_arrays_are
@@ -248,5 +249,5 @@ def rollout(env: "Env", key: Any, state: "EnvState", steps: int, policy: Optiona
         out["action"], *(out.get(name) for name in fields), obs.count, obs.states, obs.task_ids, obs.goal_pos,
         obs.goal_neg, obs.at_goal, obs.encoding, out.get("final_obs"), out["revisited"], out.get("action_schema"),
         out.get("action_binding"), obs.actions, obs.action_visited, first, obs.inputs, out.get("final_inputs"),
-        out["extras"], value, sizes, out.get("final_start_ids"), out.get("final_start_length"),
+        out["extras"], value, sizes, out.get("final_start_ids"), out.get("final_start_length"), out.get("drawn"),
     )  # fmt: skip

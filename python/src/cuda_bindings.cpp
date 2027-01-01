@@ -688,6 +688,9 @@ PyContextPtr task_context(PyTaskCore& core, nb::handle ctx, int device)
 
 PyContextPtr table_context(const SuiteRef& ref, nb::handle ctx, int device)
 {
+    if (ref.suite->probabilistic())
+        throw nb::value_error("mymyr: the task is probabilistic and the CUDA backend does not run it: use the CPU "
+                              "(device=None, host arrays), or task.determinized()");
     return slot_context(ref.cuda_mutex(), ref.cuda(), ctx, device);
 }
 

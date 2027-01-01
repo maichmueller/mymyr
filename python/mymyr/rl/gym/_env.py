@@ -27,6 +27,7 @@ from ._core import (
     make_observer,
     render_text,
     save_state,
+    seed_outcomes,
 )
 
 __all__ = ["Env"]
@@ -84,8 +85,10 @@ class Env(gymnasium.Env):
 
     Seeding: ``reset(seed=s)`` seeds ``np_random`` and the instance draws: episode k after it starts in the sampler's
     draw for (s, ``env_id``, k), as env ``env_id`` of a ``CpuEnvPool(seed=s)`` or a torch ``BatchedEnv(seed=s)``,
-    whose construction starts episode 0. The transitions themselves are deterministic, so a seed fixes the
-    trajectory of a sequence of actions in every process.
+    whose construction starts episode 0. The transitions of a deterministic task are deterministic, so a seed fixes
+    the trajectory of a sequence of actions in every process. Of a probabilistic task every step draws the outcome of
+    its action (``info["drawn"]``, -1 for no move and for a reset): the draws are those of (the seed, ``env_id``, the
+    steps made since the seed was set), so a seed fixes the trajectory there too.
 
     ``info``: ``task_id`` (the instance), ``num_actions`` (applicable actions of the observed state), ``is_goal``
     (the observed state is a goal), ``steps`` (the episode's steps), ``episode_return`` (the sum of its rewards), with
@@ -149,6 +152,7 @@ class Env(gymnasium.Env):
         words = self._problems.words or None
         self._pool: Optional[CpuEnvPool] = CpuEnvPool(
             self._problems.table, 1, threads=1, autoreset=False, sampler=None, words=words,
+            first_env=self._env_id,  # of the outcome draws of probabilistic tasks
             **env_config(max_steps, step_reward, goal_reward, dead_end, dead_end_reward, dead_end_terminal, costs),
         )  # fmt: skip
         self._inputs: Optional[HostInputs] = None
@@ -172,6 +176,8 @@ class Env(gymnasium.Env):
         self._return = 0.0
         self._costs = bool(costs)
         self._cost = self._episode_cost = 0.0  # of the last step (0 after a reset), of the episode
+        # of probabilistic tasks: the outcome the last step drew (-1 after a reset and for no move), else None
+        self._drawn = -1 if any(task.is_probabilistic for task in self._problems.tasks) else None
         self._at_goal = False
         self._state: Optional[State] = None
         self._actions: Optional[list[Action]] = None
@@ -252,6 +258,7 @@ class Env(gymnasium.Env):
             if options.get("task_id") is not None:
                 task_id = self._problems.check_task_id(options["task_id"])
         envs = np.zeros(1, np.int64)
+        seeded = seed is not None or not self._draws.seeded
         if seed is not None:
             self._draws.seed(envs, check_seed(seed))
         elif not self._draws.seeded:
@@ -261,6 +268,8 @@ class Env(gymnasium.Env):
             ids[0] = task_id
         self._draws.start(envs, ids)
         batch = self._open_pool().reset(task_ids=ids)
+        if seeded and self._drawn is not None:
+            seed_outcomes(self._open_pool(), envs, self._draws.seeds[envs])
         terminal = bool(batch.terminated[0])
         self._capture(batch)
         info = self._info()
@@ -289,16 +298,20 @@ class Env(gymnasium.Env):
         in it: the arrays of external inputs, the random generators ``np_random`` and of the action space, and the
         options of the constructor. Raises RuntimeError before the first reset."""
         self._require_reset("state_dict()")
-        return save_state(self._open_pool(), self._draws, self._inputs, {}, cost=self._cost if self._costs else None)
+        return save_state(self._open_pool(), self._draws, self._inputs, {}, cost=self._cost if self._costs else None,
+                          **({} if self._drawn is None else {"drawn": self._drawn}))
 
     def load_state_dict(self, state: Mapping[str, Any]) -> tuple[Any, dict]:
         """Continues from the :meth:`state_dict` of an environment over the same problems, also before the first reset,
         and returns the current (observation, info), as reset does. ``env_id`` and the options of the constructor are
         no state. ValueError, and nothing changes, for a state of another environment."""
-        cost, = load_state("Env.load_state_dict", state, self._open_pool(), self._draws, self._inputs, {}, ("cost",),
-                           self._capture)
+        own = ("cost",) if self._drawn is None else ("cost", "drawn")
+        cost, *drawn = load_state("Env.load_state_dict", state, self._open_pool(), self._draws, self._inputs, {}, own,
+                                  self._capture)
         if self._costs:
             self._cost = float(cost)
+        if drawn:
+            self._drawn = int(drawn[0])
         return self._observe(), self._info()
 
     def render(self) -> Optional[str]:
@@ -338,6 +351,8 @@ class Env(gymnasium.Env):
         if self._costs:
             self._cost = float(batch.cost[0]) if batch.stepped else 0.0
             self._episode_cost = float(batch.episode_cost[0])
+        if self._drawn is not None:
+            self._drawn = int(batch.drawn[0]) if batch.stepped else -1
         self._at_goal = bool(batch.at_goal[0])
         self._state = None
         self._actions = None
@@ -377,6 +392,8 @@ class Env(gymnasium.Env):
                 "episode_return": self._return}
         if self._costs:
             info.update(cost=self._cost, episode_cost=self._episode_cost)
+        if self._drawn is not None:
+            info["drawn"] = self._drawn
         if self.max_actions is not None:
             info["action_mask"] = (np.arange(self.max_actions) < self._count).astype(np.int8)
         return info

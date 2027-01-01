@@ -1,0 +1,111 @@
+"""The JAX environments of probabilistic tasks on the CPU: the draws of a CpuEnvPool, which test_probabilistic_env.py
+compares with the task."""
+
+import numpy as np
+import pytest
+
+from probabilistic_steps import load
+
+jax = pytest.importorskip("jax")
+mymyr = pytest.importorskip("mymyr")
+from mymyr import rl  # noqa: E402
+from mymyr.rl import jax as rj  # noqa: E402
+
+N, LIMIT, STEPS, SEED = 8, 6, 20, 3
+FIELDS = ["drawn", "schema", "terminated", "truncated", "cost"]
+
+
+def reference(table):
+    pool = rl.CpuEnvPool(table, N, seed=SEED, max_steps=LIMIT, costs=True)
+    pool.reset()
+    return [pool.step() for _ in range(STEPS)]
+
+
+def env_of(table, **options):
+    env = rj.Env(table, device=None, max_steps=LIMIT, costs=True, **options)
+    return env, env.reset(SEED, np.zeros(N, np.int32))[0]
+
+
+def words(states):
+    return np.asarray(states).copy().view(np.uint64)
+
+
+def same(reward, terminated, truncated, info, batch, states):
+    got = {**info, "terminated": terminated, "truncated": truncated}
+    for name in FIELDS:
+        np.testing.assert_array_equal(np.asarray(got[name]), np.asarray(getattr(batch, name)), err_msg=name)
+    np.testing.assert_array_equal(np.asarray(reward), np.asarray(batch.reward))
+    np.testing.assert_array_equal(words(states), np.asarray(batch.states))
+
+
+@pytest.mark.parametrize("name", ["tires", "courier"])
+def test_steps_and_rollouts(name):
+    table = rl.TaskTable([load(name)])
+    batches = reference(table)
+    env, state = env_of(table)
+    assert env.probabilistic
+    for batch in batches:
+        state, _, reward, terminated, truncated, info = env.step(SEED, state)
+        same(reward, terminated, truncated, info, batch, state.states)
+    env, state = env_of(table)
+    _, rollout = env.rollout(SEED, state, STEPS)
+    for name in ["drawn", "schema", "terminated", "reward", "cost"]:
+        want = np.stack([np.asarray(getattr(b, name)) for b in batches])
+        np.testing.assert_array_equal(np.asarray(getattr(rollout, name)), want, err_msg=name)
+    np.testing.assert_array_equal(words(rollout.states), np.stack([np.asarray(b.states) for b in batches]))
+
+
+def test_under_jit_and_old_states():
+    table = rl.TaskTable([load("tires")])
+    batches = reference(table)
+    env, state = env_of(table)
+    step = jax.jit(lambda s: env.step(SEED, s))
+    for batch in batches[:5]:
+        again = step(state)
+        state, _, reward, terminated, truncated, info = step(state)
+        np.testing.assert_array_equal(np.asarray(info["drawn"]), np.asarray(again[5]["drawn"]))
+        same(reward, terminated, truncated, info, batch, state.states)
+
+
+def test_deterministic_tasks_report_none():
+    env, state = env_of(rl.TaskTable([load("tires").determinized()]))
+    assert not env.probabilistic and "drawn" not in env.step(SEED, state)[5]
+    assert env.rollout(SEED, state, 3)[1].drawn is None
+
+
+def test_step_path():
+    table = rl.TaskTable([load("tires")])
+    batches = reference(table)
+    env, state = env_of(table, actions="label")
+    schema = np.stack([np.array(b.schema) for b in batches[:3]], axis=1)
+    binding = np.stack([np.array(b.binding) for b in batches[:3]], axis=1)
+    after, path = env.step_path(state, schema, binding, None, np.full(N, 3, np.int32), key=SEED)
+    # a path stops where its episode ends, and these batches go on with the next one
+    going = ~np.any([np.asarray(b.terminated) | np.asarray(b.truncated) for b in batches[:2]], axis=0)
+    assert going.any()
+    np.testing.assert_array_equal(np.asarray(path.drawn)[going], np.asarray(batches[2].drawn)[going])
+    np.testing.assert_array_equal(words(after.states)[going], np.asarray(batches[2].states)[going])
+    env, state = env_of(table)
+    one = env.step_path(state, None, None, np.zeros((N, 1), np.int32), np.ones(N, np.int32), key=SEED)[1]
+    assert (np.asarray(one.drawn) >= 0).all()
+    with pytest.raises(ValueError, match="key="):
+        env.step_path(state, None, None, np.zeros((N, 1), np.int32), np.ones(N, np.int32))
+    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
+        env.step_path(state, None, None, np.zeros((N, 2), np.int32), np.full(N, 2, np.int32), key=SEED)
+
+
+def test_refusals():
+    table = rl.TaskTable([load("tires")])
+    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
+        rj.expand(table, env_of(table)[1].states, 4, capacity=64)
+    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
+        rj.RandomWalks(table, 1, 1)
+    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
+        rj.evaluate(table, None, max_steps=3)
+    with pytest.raises(ValueError, match="canonical_order"):
+        rj.Env(table, device=None, canonical_order=False)
+    pytest.importorskip("mctx")
+    env = rj.Env(table, device=None, autoreset=False)
+    state = env.reset(SEED, np.zeros(2, np.int32))[0]
+    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
+        rj.mctx_root(env, state, lambda params, obs: obs.count, num_actions=3)

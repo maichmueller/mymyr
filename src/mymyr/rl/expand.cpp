@@ -74,6 +74,13 @@ void check_numeric(const Table& suite, u32 numeric_words, const char* what)
 template<class Table>
 void check_batch(const Table& table, StateBatchView in, const i32* ids, const ExpandOptions& opt)
 {
+    // the rows of a probabilistic task would be outcomes, not actions
+    if constexpr (std::is_same_v<Table, TaskSuite>)
+        table.require_deterministic("expand (rl.outcomes gives the rows of the determinization their actions and "
+                                    "probabilities)");
+    else
+        table.task(0)->require_deterministic("expand (rl.outcomes gives the rows of the determinization their actions "
+                                             "and probabilities)");
     if (in.rows && !in.data)
         throw std::invalid_argument("mymyr: expand: null state buffer");
     if (in.stride && in.stride < static_cast<u64>(in.words) + in.numeric_words)

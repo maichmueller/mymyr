@@ -509,7 +509,8 @@ def trajectories_equal(task, dev, n=256, steps=40, **cfg):
         a = cpu.step(action, final=True)
         b = gpu_env.step(None if action is None else action.to(dev), final=True)
         skipped = ("obs", "final_obs", "actions", "action_visited", "inputs", "final_inputs", "final_start_ids",
-                   "final_start_length")  # (the last two: with a bank of starts)
+                   "final_start_length",  # (with a bank of starts)
+                   "drawn")  # (probabilistic tasks)
         for field in (f for f in a._fields if f not in skipped):
             assert torch.equal(getattr(a, field), getattr(b, field).cpu()), (t, field)
         assert torch.equal(cpu.states, gpu_env.states.cpu()) and torch.equal(cpu.draws, gpu_env.draws.cpu())

@@ -325,6 +325,10 @@ class Pairs:
             if name in options:
                 raise ValueError(f"mymyr: evaluate: {name} is chosen by evaluate and cannot be given")
         self.table = table if isinstance(table, (TaskSuite, TaskTable)) else as_table(table)
+        if self.table.probabilistic:
+            raise ValueError("mymyr: evaluate: the tasks are probabilistic: step the environments yourself (their draws "
+                             "give each row its outcomes), or evaluate task.determinized(), where the policy chooses "
+                             "the outcomes")
         self.instances = len(self.table)
         self.episodes = operator.index(episodes)
         if self.episodes < 1:

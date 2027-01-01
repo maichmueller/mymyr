@@ -16,7 +16,7 @@ from mymyr.rl._walks import (
     walk_moves,
     walk_part,
     walk_sizes,
-    walk_table,
+    walker_table,
 )
 
 from . import rng
@@ -66,7 +66,7 @@ class RandomWalks:
 
     def __init__(self, table: Any, max_prefix: int = 32, max_length: int = 16, device: Any = None, *,
                  path: str = "auto", ctx: Any = None) -> None:
-        self.table = walk_table(table)
+        self.table = walker_table(table)
         _, self.max_prefix, self.max_length = walk_sizes(1, max_prefix, max_length)
         check_atom_slots(self.table)
         # no episode of the walkers ends: no autoreset, a dead end is only a state without moves, and the goal (the same

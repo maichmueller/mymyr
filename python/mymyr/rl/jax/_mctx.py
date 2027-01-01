@@ -41,6 +41,9 @@ NEG = -1e9
 
 
 def _check(env: Env) -> None:
+    if env.probabilistic:  # a copied EnvState carries its future draws: the search would see the real future
+        raise ValueError("mymyr: the mctx adapter searches with deterministic dynamics and these tasks are "
+                         "probabilistic: its embedding would foresee the drawn outcomes")
     if env.actions != "index":
         raise ValueError("mymyr: the mctx adapter searches over successor slots: use an environment with "
                          'actions="index"')

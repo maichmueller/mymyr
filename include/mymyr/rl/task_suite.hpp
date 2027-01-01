@@ -115,6 +115,13 @@ public:
     [[nodiscard]] u32 max_objects() const noexcept { return m_max_objects; }
     /// The most schemas of any domain (segments per state of the device's count cache).
     [[nodiscard]] u32 max_schemas() const noexcept { return m_max_schemas; }
+    /// The most actions of a domain (TaskTable::num_actions): max_schemas() unless a domain is probabilistic. What the
+    /// schemas mean to a caller: mask columns, schema_offsets().
+    [[nodiscard]] u32 max_actions() const noexcept { return m_max_actions; }
+    /// Whether some domain is probabilistic.
+    [[nodiscard]] bool probabilistic() const noexcept { return m_probabilistic; }
+    /// TaskTable::require_deterministic for every domain.
+    void require_deterministic(std::string_view caller) const;
     /// Whether some domain has numeric fluents.
     [[nodiscard]] bool numeric() const noexcept { return m_numeric; }
     /// [D + 1]: domain d's schemas are flat schema ids [schema_offsets[d], schema_offsets[d + 1]).
@@ -149,6 +156,8 @@ private:
     std::vector<u32> m_schema_offsets;
     std::vector<u32> m_instance_words;  // [I] each global instance's words
     u32 m_size = 0, m_words = 1, m_numeric_words = 0, m_derived_words = 0, m_label_width = 0, m_max_objects = 0, m_max_schemas = 0;
+    u32 m_max_actions = 0;
+    bool m_probabilistic = false;
     bool m_numeric = false;
 };
 

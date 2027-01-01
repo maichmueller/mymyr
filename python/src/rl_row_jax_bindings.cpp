@@ -775,8 +775,8 @@ MasksArrays masks_arrays(const MasksEntry& e, MaskKind kind, const ffi::Remainin
         static_cast<u64>((**mask).dimensions()[0]) != rows)
         refuse("the result 'mask' has the wrong type or shape");
     a.columns = ndim == 2 ? static_cast<u32>((**mask).dimensions()[1]) : 1;
-    if (kind == MaskKind::Schemas && a.columns != e.suite->max_schemas())
-        refuse("the schema masks have " + std::to_string(e.suite->max_schemas()) + " columns");
+    if (kind == MaskKind::Schemas && a.columns != e.suite->max_actions())
+        refuse("the schema masks have " + std::to_string(e.suite->max_actions()) + " columns");
     a.mask = static_cast<u8*>((**mask).untyped_data());
     if (!status.has_value() || (**status).element_type() != ffi::DataType::S32 || (**status).element_count() != 1)
         refuse("the result 'status' must be an int32 scalar");
@@ -1267,7 +1267,7 @@ void bind_rl_rows_jax(nb::module_& parent)
         .def_prop_ro("handle", &PyActionMasks::handle, "The FFI attribute `handle` of this table's calls.")
         .def_prop_ro("instances", [](const PyActionMasks& r) { return r.entry().suite->size(); })
         .def_prop_ro("numeric_words", [](const PyActionMasks& r) { return r.entry().suite->numeric_words(); })
-        .def_prop_ro("num_schemas", [](const PyActionMasks& r) { return r.entry().suite->max_schemas(); })
+        .def_prop_ro("num_schemas", [](const PyActionMasks& r) { return r.entry().suite->max_actions(); })
         .def_prop_ro("max_objects", [](const PyActionMasks& r) { return r.entry().suite->max_objects(); })
         .def_prop_ro("view_words", [](const PyActionMasks& r) { return r.entry().view_words; },
                      "u64 words per row of the device scratch of the schema and object masks.")

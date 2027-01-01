@@ -18,6 +18,11 @@
 //      masks, by the mask test (s' & goal_pos) == goal_pos and (s' & goal_neg) == 0;
 //   4. dead end (EnvConfig::dead_end): under DeadEnd::NoSuccessors a non-goal s' without successors is a dead end, and
 //      so is a state without successors that cannot move (stuck: s' = s); under DeadEnd::None nothing is;
+// Probabilistic tasks (TaskTable::probabilistic()): the actions of 1 and 2 are the task's actions, and the successors,
+// counts and labels are about them. A move draws the outcome of the chosen action from the row's RNG stream (the draw
+// counter of 1, purpose k_outcome; rng::outcome_draw with the table's thresholds) and s' is that outcome's successor
+// (StepOutputs::drawn). The draw does not depend on the action: two actions tried from one saved row see the same
+// random number. Every rule below is about the reached state, and the step needs the draw counters, with actions too.
 //   5. rewards and termination: reward = step_reward, plus goal_reward at a goal, plus dead_end_reward
 //      at a dead end; terminated = goal, or dead end when dead_end_terminal; truncated = not terminated and
 //      the episode's step count reaches the limit of instance t (EnvConfig::max_steps);
@@ -215,6 +220,9 @@ struct StepOutputs
     f32* final_return = nullptr;    // [rows]: the sum of the episode's rewards
     f32* final_cost = nullptr;      // [rows]: the sum of the episode's costs (EnvConfig::costs)
     f32* cost = nullptr;            // [rows]: the cost of the step's action (EnvConfig::costs; 0: no move)
+    // [rows]: the index of the drawn outcome among those of the step's action (-1: no move; 0 in the rows of
+    // deterministic instances)
+    i32* drawn = nullptr;
     // with a bank of starts: the entry and length that the episode began with (EnvBatch::start_ids, start_length)
     i32* final_start_ids = nullptr;     // [rows]
     i32* final_start_length = nullptr;  // [rows]
@@ -419,6 +427,9 @@ private:
     std::vector<u8> m_init_goal;
     std::vector<u64> m_init_hash;        // per instance
     std::vector<const Task*> m_tasks;    // per instance: its task (the rows' lookup without the suite's indirections)
+    // per instance: the schemas that are its actions are those below this; the table of a probabilistic one (else null)
+    std::vector<u32> m_actions;
+    std::vector<const TaskTable*> m_probabilistic;
     std::unique_ptr<const StepCosts> m_costs;  // EnvConfig::costs
     u32 m_label_width = 0;               // the suite's label width (0: every schema is nullary)
     std::vector<Scratch> m_scratch;      // per pool member

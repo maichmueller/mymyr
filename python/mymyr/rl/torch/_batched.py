@@ -97,6 +97,8 @@ class StepResult(NamedTuple):
     # with a bank of starts (starts=), else None: the entry the episode began from and that entry's length then
     final_start_ids: Optional[Tensor] = None  # int32
     final_start_length: Optional[Tensor] = None  # int32
+    # of probabilistic tasks, else None: the outcome of the action that the step drew (-1: no move)
+    drawn: Optional[Tensor] = None  # int32
 
 
 def _mark_static(t: Tensor) -> None:
@@ -233,6 +235,9 @@ class BatchedEnv:
     ``reset(mask)``. ``step(action=None)`` is the random policy: a uniform successor from the counter-based RNG (seed,
     env id ``first_env + i``, draw counter), the same on the CPU and on any device and batch split.
 
+    Probabilistic tasks (``probabilistic``; on the CPU): actions are the task's, and every move draws the outcome of its
+    action from (seed, env id, draw counter), reported as ``StepResult.drawn`` (-1: no move).
+
     ``actions="label"`` takes ``step((schema, binding))`` with int32 tensors [N] and [N, L] on the environments'
     device, where L is at least the largest schema arity. It validates and applies the label directly, without
     enumerating successors. ``count`` is then 0/1 (whether an applicable action exists); ``step(None)`` and
@@ -360,6 +365,7 @@ class BatchedEnv:
         self.handle = _ops.register(self.core)
         self.multi = self.core.num_instances > 1
         self.num_starts = self.core.num_starts  # the entries of the bank of starts, 0 without one
+        self._probabilistic = self.core.probabilistic
         self._autoreset = bool(autoreset)
         n, d = self.num_envs, self.device
         self.states = torch.zeros((n, self.core.row_words), dtype=torch.int64, device=d)
@@ -466,6 +472,11 @@ class BatchedEnv:
     def costs(self) -> bool:
         """Whether the steps have costs (``costs=True``)."""
         return self.episode_cost is not None
+
+    @property
+    def probabilistic(self) -> bool:
+        """Whether the tasks are probabilistic: every step draws the outcome of its action (``StepResult.drawn``)."""
+        return self._probabilistic
 
     def _ids(self) -> Optional[Tensor]:
         return self.task_ids if self.multi else None
@@ -818,11 +829,12 @@ class BatchedEnv:
         if final and not self._autoreset:  # without autoreset the reached states are the next observation
             final_obs, final_inputs = observation.encoding, observation.inputs
         priced = r[12:14] if self.costs else (None, None)
-        started = r[14:] if self.num_starts else ()
+        started = r[14:16] if self.num_starts else (None, None)
+        drawn = r[16] if self.probabilistic else None
         return StepResult(*r[:12], *priced, observation.count, observation.states, observation.task_ids,
                           observation.goal_pos, observation.goal_neg, observation.at_goal, observation.encoding,
                           final_obs, args[_REVISITED], observation.actions, observation.action_visited,
-                          observation.inputs, final_inputs, *started)
+                          observation.inputs, final_inputs, *started, drawn)
 
     def _step_args(self, action: Tensor | tuple[Tensor, Tensor] | None, next_ids: Optional[Tensor], final: bool,
                    revisited: Optional[Tensor] = None) -> tuple:
@@ -868,6 +880,8 @@ class BatchedEnv:
         written = tuple(out)[:_WRITTEN if self.costs else 12]
         if self.num_starts:
             written += (out.final_start_ids, out.final_start_length)
+        if self.probabilistic:
+            written += (out.drawn,)
         # As mymyr::step does for its mutated arguments: invalidate saved tensors before the step writes them in place
         # (the copies below bump their destinations themselves).
         torch.autograd.graph.increment_version(mutated + list(written))

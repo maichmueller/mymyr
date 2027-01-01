@@ -3597,12 +3597,59 @@ padded = np.where(pad.mask, scores[pad.index], -np.inf)
 assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_argmax(scores, offsets))
 ```
 
+## Probabilistic tasks
+
+A `TaskTable` or `TaskSuite` takes tasks with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects), and
+the environments on the CPU step them: `CpuEnvPool`, `mymyr.rl.torch.BatchedEnv` and `PlanningEnv`,
+`mymyr.rl.jax.Env` and the Gymnasium environments. A policy chooses an **action** of the task; chance chooses its
+outcome. (The CUDA environments refuse such a table.)
+
+```python
+import numpy as np
+
+import mymyr
+from mymyr import rl
+
+data = "tests/data/probabilistic/"
+chance = mymyr.Task.from_pddl(data + "tires.pddl", data + "tires-p1.pddl")
+table = rl.TaskTable([chance])
+assert table.probabilistic and table.schema_names == chance.schemas      # actions, not outcomes
+
+pool = rl.CpuEnvPool(table, 256, seed=0, max_steps=20)
+pool.reset()
+batch = pool.step()                                   # the random policy: a uniform action
+assert batch.schema.max() < table.num_schemas         # the action's label
+assert set(np.unique(batch.drawn)) <= {0, 1}          # which of its outcomes the step drew
+```
+
+- **Actions.** Successor indices, counts, labels, action masks, `applicable_objects` and `is_applicable` are about the
+  actions, in the order of `task.applicable_actions`; `table.num_schemas` and `schema_names` name the actions, and a
+  label of another schema is `invalid`. `successor_bounds` bounds the actions of a state. Encoders take the table too:
+  their action relations are the actions.
+- **The draw.** A move draws the outcome with the probabilities of `task.outcomes`, from Philox of (seed, env id, draw
+  counter), the counter of the random policy. It is reported as `drawn`: int32, the index of the outcome within the
+  action, -1 for no move (`PoolBatch.drawn`, `StepResult.drawn`, `Rollout.drawn`, `PathStep.drawn`, `info["drawn"]` in
+  JAX and Gymnasium; None, or no entry, for deterministic tasks). The reward, the cost, the goal test and the episode's
+  end are those of the state reached.
+- **Reproducing and branching.** Every step advances the draw counters, also with actions given, so a seed and the
+  actions fix a trajectory. A saved state holds the counters: rows restored from it repeat its outcomes, and two actions
+  tried from it see the same random number. For independent samples, change the seed (`set_seed`, or the key in JAX, of
+  which an `EnvState` is a snapshot).
+- **Paths.** `step_path` takes labels (`actions="label"`), or one successor index (T = 1): a later index would name a
+  successor of a state that chance decides. A label that is not applicable in the reached state ends the path as
+  `invalid`. The JAX `step_path` needs `key=`, as `step` does.
+- **Gymnasium.** `reset(seed=s)` also starts the outcome draws of the reset environments afresh under `s`.
+- **Goals** are per instance or per environment as for other tasks. With hindsight relabelling, note that relabelled
+  goals favour states that luck reached.
+- **Refused**, with a `ValueError`: what plans or enumerates (`rl.expand`, `BatchSearch`, `TreeSearch` and the mctx
+  adapter, `action_costs`, heuristics of rows), `rl.evaluate`, `RandomWalks` and `canonical_order=False`. Where the
+  expected value of an action is wanted, expand the determinization (next section).
+
 ## Expected values over outcomes
 
-An action of a task with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects) has several outcomes. The
-tables and environments of `mymyr.rl` take `task.determinized()`, in which each outcome is an action of its own, so an
-expansion over it has one row per outcome: every successor of every action. Two calls turn values of these rows into the
-exact expected value of each action, with no sampling:
+An action of a task with probabilistic effects has several outcomes. `rl.expand` takes `task.determinized()`, in which
+each outcome is an action of its own, so an expansion over it has one row per outcome: every successor of every action.
+Two calls turn values of these rows into the exact expected value of each action, with no sampling:
 
 - `o = rl.outcomes(table, x, task_ids=None)` says what each row of the expansion `x` is: `o.action_row` `[T]`, the row
   of the action it is an outcome of (an action's own row points to itself), `o.probability` `[T]` and `o.is_action`
@@ -3708,7 +3755,8 @@ assert not jnp.isnan(q_jax).any() and is_action.sum() > 0
 
 For exact values over a whole state space, as a teacher or a reference, there is
 [`datasets.action_values`](datasets.md#values-over-outcomes). The environments take the determinization too: there the
-index of an outcome's row chooses that outcome, so they play the optimistic task, not the probabilistic one.
+index of an outcome's row chooses that outcome, so they play the optimistic task; those of the probabilistic task
+([above](#probabilistic-tasks)) draw it.
 
 ## Rollout inputs of relation definitions
 

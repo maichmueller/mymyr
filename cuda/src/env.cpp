@@ -1612,6 +1612,9 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
 {
     if (!ctx || !suite)
         throw std::invalid_argument("mymyr: DeviceEnv: null context or suite");
+    if (suite->probabilistic())
+        throw std::invalid_argument("mymyr: DeviceEnv: the task is probabilistic and the CUDA backend does not step it: "
+                                    "use the CPU environments, or the environments of task.determinized()");
     Impl& I = *m;
     I.ctx = std::move(ctx);
     I.suite = std::move(suite);

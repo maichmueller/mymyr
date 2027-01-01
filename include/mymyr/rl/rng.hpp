@@ -27,6 +27,7 @@ enum Purpose : u32
     k_templates = 2,  // the component samples of lifted goal templates (rl/goal_templates.hpp; env = the instance)
     k_policy = 3,     // the entry a policy draws from its scores (mymyr.rl.segment_sample, in Python)
     k_tree = 4,       // the noise of a tree search's root (rl/tree_search.hpp); the upper 24 bits hold the action
+    k_outcome = 5,    // the outcome of the action a step takes in a probabilistic task (rl/env.hpp)
 };
 
 /// The four 32-bit outputs of one Philox block.
@@ -83,6 +84,24 @@ MYMYR_HD u32 below(u64 x, u32 n)
 MYMYR_HD u32 successor_index(u64 seed, u64 env, u64 draw, u32 count)
 {
     return below(bits64(seed, env, draw, k_successor), count);
+}
+
+/// The outcome that the 64 random bits `x` draw among `count` >= 1 outcomes with the cumulative probabilities
+/// c_1 <= ... <= c_count = 1: the number of j < count with thresholds[j - 1] = floor(c_j * 2^64) <= x. Only integers are
+/// compared, and an outcome's probability is off by less than 2^-64. `thresholds` [count - 1] are read.
+MYMYR_HD u32 outcome_index(u64 x, const u64* thresholds, u32 count)
+{
+    u32 k = 0;
+    while (k + 1 < count && thresholds[k] <= x)
+        ++k;
+    return k;
+}
+
+/// The outcome of environment `env`'s draw `draw` (the draw of the successor index, with another purpose: it does not
+/// depend on the action).
+MYMYR_HD u32 outcome_draw(u64 seed, u64 env, u64 draw, const u64* thresholds, u32 count)
+{
+    return outcome_index(bits64(seed, env, draw, k_outcome), thresholds, count);
 }
 
 /// The 32-bit finalizer of MurmurHash3 (fmix32), the mixing of the instance draws.

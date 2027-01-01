@@ -840,7 +840,6 @@ ArrayBundle atom_metadata(const Task& task)
 
 GoalMasks goal_masks(const Task& task)
 {
-    task.require_deterministic("goal_masks");
     GoalMasks g;
     const plan::Goal& goal = task.compiled().goal;
     u32 unreachable = 0;  // the positive literals over atoms without a slot
