@@ -45,7 +45,8 @@ of one):
   ``applicable_schemas`` / ``applicable_objects`` / ``is_applicable`` (:mod:`mymyr.rl.torch._masks`) are the action
   masks of mymyr.rl on a table handle, with a status scalar in place of errors on a device;
   ``is_goal`` / ``num_unsatisfied_goals`` / ``row_status`` / ``numeric_values`` / ``instance_rows``
-  (:mod:`mymyr.rl.torch._rows`) are its functions of rows, and ``action_costs`` there the costs of actions
+  (:mod:`mymyr.rl.torch._rows`) are its functions of rows, ``outcomes`` (:mod:`mymyr.rl.torch._outcomes`) the actions
+  and probabilities of the rows of an expansion of a determinized task (:func:`mymyr.rl.outcomes`), and ``action_costs`` there the costs of actions
   (:func:`mymyr.rl.action_costs`).
   These Python entry points call their implementations directly in eager mode, keeping torch's compiler modules
   unloaded. Compilation and fake or meta tensors use the registered ``torch.ops.mymyr`` ops.
@@ -106,6 +107,7 @@ from ._episodes import EpisodeStats
 from ._evaluate import evaluate
 from ._graph import CapturedRollout, Rollout
 from ._masks import applicable_objects, applicable_schemas, is_applicable
+from ._outcomes import outcomes
 from ._ops import (
     encode_flat_v2,
     expand,
@@ -147,6 +149,7 @@ __all__ = [
     "applicable_objects",
     "applicable_schemas",
     "is_applicable",
+    "outcomes",
     "goal_masks_of",
     "literal_keys",
     "literal_masks",

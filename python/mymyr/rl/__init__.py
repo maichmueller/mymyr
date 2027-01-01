@@ -158,6 +158,10 @@ Goals of rows: :func:`is_goal` (whether each row satisfies the goal of its insta
 row has no value), for NumPy arrays, torch tensors on any device and JAX arrays, and in their traces. On a device none
 of them waits, except for goals over axioms that only the host can evaluate.
 
+Probabilistic effects: over a table of ``task.determinized()`` an expansion has one row per outcome of an action;
+:func:`outcomes` says which action each row belongs to and with which probability, and :func:`outcome_mean` gives the
+expected value of each action from values of the reached states.
+
 Costs of actions: :func:`action_costs` gives the step cost of each action of an expansion, or of one that a policy chose,
 and ``expand(..., costs=True)`` those of its rows.
 
@@ -225,6 +229,7 @@ from mymyr.rl._paths import PathStep
 from mymyr.rl._episodes import EpisodeStats, EpisodeTotals, Outcome
 from mymyr.rl._evaluate import Evaluation, PoolObservation, evaluate
 from mymyr.rl._heuristic import HeuristicValues, RowHeuristic
+from mymyr.rl._outcomes import OutcomeRows, outcome_mean, outcomes
 from mymyr.rl._ops import HerBatch, her_relabel, novelty_update, prefix_masks, schema_masks, visited_mask
 from mymyr.rl._ops import host_array as _host_array
 from mymyr.rl._ops import require_memory as _require_memory
@@ -295,6 +300,9 @@ __all__ = [
     "IwTrees",
     "PaddedExpansion",
     "Outcome",
+    "OutcomeRows",
+    "outcome_mean",
+    "outcomes",
     "PathStep",
     "PaddedSegments",
     "UniqueEntries",

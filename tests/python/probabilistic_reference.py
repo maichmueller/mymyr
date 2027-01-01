@@ -59,6 +59,7 @@ class Reference:
         atoms = {tuple(a) for a in init if a[0] != "="}
         self.static = frozenset(a for a in atoms if a[0] not in fluent)
         self.initial = frozenset(atoms - self.static)
+        self.goal = sections(p, ":goal")[0][0]
 
     def _effect_predicates(self, e, out):
         head = e[0] if e else "and"
@@ -164,3 +165,42 @@ class Reference:
                 key = (frozenset((state - deletes) | adds), cost)
                 out[key] = out.get(key, 0) + p
         return out
+
+    def is_goal(self, state):
+        return self.holds(self.goal, self.closure(state), {})
+
+    def transitions(self):
+        """{state: {(name, objects): {next state: probability}}} of every state reachable by some outcomes."""
+        out, queue = {}, [self.initial]
+        while queue:
+            state = queue.pop()
+            if state in out:
+                continue
+            out[state] = {}
+            for label in self.applicable(state):
+                after = out[state][label] = {}
+                for (successor, _), p in self.successors(state, *label).items():
+                    after[successor] = after.get(successor, 0) + p
+                queue.extend(after)
+        return out
+
+    def optimal_values(self, discount, tolerance=1e-13):
+        """({state: value}, {state: {(name, objects): value}}) by value iteration: a transition into a goal state is
+        worth 1, another one `discount` times the value of the state it reaches."""
+        transitions = self.transitions()
+        goal = {state: self.is_goal(state) for state in transitions}
+        value = {state: float(goal[state]) for state in transitions}
+        numbers = {state: {label: [(float(p), after) for after, p in found.items()]
+                           for label, found in actions.items()} for state, actions in transitions.items()}
+        while True:
+            reached = {state: 1.0 if goal[state] else discount * value[state] for state in transitions}
+            q = {state: {label: sum(p * reached[after] for p, after in found) for label, found in actions.items()}
+                 for state, actions in numbers.items()}
+            change = 0.0
+            for state, actions in q.items():
+                if not goal[state]:
+                    best = max(actions.values(), default=0.0)
+                    change = max(change, abs(best - value[state]))
+                    value[state] = best
+            if change <= tolerance:
+                return value, q

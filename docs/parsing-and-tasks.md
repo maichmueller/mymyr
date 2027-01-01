@@ -369,7 +369,9 @@ assert mymyr.search.brfs(det).solved
 - Everything that plans or enumerates refuses a probabilistic task with a `ValueError`: successors and `apply`, the
   searches, heuristics, landmarks, state spaces, `validate_plan` and the plan text, `mymyr.rl`, and what runs on a GPU.
   They take `determinized()`. What they find there is **optimistic**: a plan, a cost, a heuristic value or a distance
-  assumes that one may choose the outcome.
+  assumes that one may choose the outcome. Exact expected values are the exception:
+  [`rl.outcomes`](rl.md#expected-values-over-outcomes) and
+  [`datasets.action_values`](datasets.md#values-over-outcomes) take the determinization and weigh its outcomes.
 - The text format, pickling and `write_pddl` keep the outcomes; `write_pddl` writes the determinization with `--o` for
   the `@` of the names.
 

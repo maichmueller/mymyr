@@ -56,6 +56,8 @@
 - :func:`match_first`, :func:`her_relabel_lifted`: lifted matching and lifted hindsight relabelling with the templates
   of :func:`mymyr.rl.lifted_goal_templates`, under ``jit``, ``vmap`` and ``scan``; :mod:`mymyr.rl` calls them for JAX
   arrays.
+- :func:`mymyr.rl.outcomes` and :func:`mymyr.rl.outcome_mean` take JAX arrays too: the actions, probabilities and
+  expected values of an expansion over a determinized probabilistic task, under ``jit`` and ``scan``.
 - The policy helpers of :mod:`mymyr.rl` (``segment_log_softmax``, ``segment_sample``, ``segment_take``,
   ``segment_pad``, ``gae``, ...) take JAX arrays, under ``jit``, ``vmap`` and ``scan`` too; ``segment_sample`` takes an
   environment's key, ``state.env_ids`` and ``state.draws``.

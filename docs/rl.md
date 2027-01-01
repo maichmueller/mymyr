@@ -3597,6 +3597,115 @@ padded = np.where(pad.mask, scores[pad.index], -np.inf)
 assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_argmax(scores, offsets))
 ```
 
+## Expected values over outcomes
+
+An action of a task with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects) has several outcomes. The
+tables and environments of `mymyr.rl` take `task.determinized()`, in which each outcome is an action of its own, so an
+expansion over it has one row per outcome: every successor of every action. Two calls turn values of these rows into the
+exact expected value of each action, with no sampling:
+
+- `o = rl.outcomes(table, x, task_ids=None)` says what each row of the expansion `x` is: `o.action_row` `[T]`, the row
+  of the action it is an outcome of (an action's own row points to itself), `o.probability` `[T]` and `o.is_action`
+  `[T]`. Of a state's rows the first are its actions, in the order of the actions of the probabilistic task, so the
+  position of such a row within its state is the index of the action there. `task_ids` are the instances of the expanded
+  states; they are needed only where instances differ in their outcomes, as in a suite of several domains.
+- `q = rl.outcome_mean(value, o)` takes one value per row, of the state that the row reaches, and returns `[T]`: the sum
+  of `probability * value` over an action's outcomes in the action's row, and `-inf` in every other row. So
+  `rl.segment_argmax(q, x.offsets)` is the best action of each state.
+
+```python
+import numpy as np
+
+import mymyr
+from mymyr import datasets, rl
+
+data = "tests/data/probabilistic/"
+chance = mymyr.Task.from_pddl(data + "tires.pddl", data + "tires-p1.pddl")
+det = chance.determinized()
+chance_table = rl.TaskTable([det])
+
+x = rl.expand(chance_table, [det.initial_state], goal=True)    # one row per outcome
+o = rl.outcomes(chance_table, x)
+assert o.is_action.sum() == len(chance.applicable_actions(chance.initial_state)) < len(x.parent)
+assert np.allclose(np.bincount(o.action_row, o.probability, minlength=len(x.parent))[o.is_action], 1)
+
+# here the teacher's exact values stand for the network: 1 for a goal, else the discounted value of the state
+space = datasets.state_space(det, remove_if_unsolvable=False)
+v = datasets.action_values(space, discount=0.95)
+reached = v.state[[space.find(s) for s in det.decode(x.succ)]]
+value = np.where(x.goal, 1.0, 0.95 * reached).astype(np.float32)
+q = rl.outcome_mean(value, o)
+best = rl.segment_argmax(q, x.offsets)                          # the action's index in the probabilistic task
+assert np.allclose(q[o.is_action], v.action[: o.is_action.sum()], atol=1e-6)   # state 0 is the initial state
+```
+
+The expansion must hold all successors of its states in canonical order, as `rl.expand`, `expand_flat` and
+`Env.expand_flat` give them by default. `drop_noops=True` is refused. Where rows of an action are missing, because the
+capacity of the expansion is below the number of successors, or out of order, its probabilities and its value are NaN.
+Padding rows have `action_row` -1 and probability 0, and their values are not read. `probability` is float64 (float32
+in JAX without x64); `q` has the dtype of `value`, at least float32, and frameworks agree up to rounding. In a suite,
+the rows of a domain without probabilistic effects are actions of their own with probability 1. In JAX without 64-bit
+integers, the number of states times the number of schemas must stay below `2**31`.
+
+**With `segment_improve`.** The [improved policy](#improved-policies) over the actions, with exact chance, is the
+one-step lookahead with `q = rl.outcome_mean(...)` instead of the values of successors. The further outcomes are rows of
+the same segments, so mask them with a logit of `-inf`; their `q` is then not read, but keep it finite:
+
+```python
+logits = np.where(o.is_action, x.schema.astype(np.float32) / 8, -np.inf)    # a score by the schema stands for a policy
+dead = ~x.goal & ~rl.applicable_schemas(chance_table, x.succ).any(axis=1)
+value = np.where(x.goal, 1.0, np.where(dead, 0.0, 0.95 * reached)).astype(np.float32)
+q = rl.outcome_mean(value, o)
+target = rl.segment_improve(logits, np.where(o.is_action, q, 0.0), x.offsets)
+assert np.isneginf(target[~o.is_action]).all() and np.isclose(np.exp(target).sum(), 1)
+```
+
+Both calls take NumPy arrays, torch tensors and JAX arrays, on the CPU and on CUDA, and wait for nothing on a device;
+the first call for a table on a CUDA device uploads its outcomes, so make it before a CUDA graph capture. With torch's
+`expand_flat`, `mymyr.rl.torch.outcomes` takes its handle and arrays. Both trace under `torch.compile`:
+
+```python needs-torch
+import torch
+
+from mymyr.rl.torch import expand_flat, outcomes, register
+
+chance_handle = register(chance_table)
+states = torch.from_numpy(np.array(space.arrays()["state_words"])[:8].view(np.int64))
+ids = torch.zeros(8, dtype=torch.int32)
+
+succ, parent, schema, binding, goal, offsets, *_, status = expand_flat(chance_handle, states, ids, 256)
+rows = outcomes(chance_handle, parent, schema, binding, offsets)
+heuristic = 0.95 ** rl.num_unsatisfied_goals(chance_table, succ, ids[parent.long()]).float()
+q_torch = rl.outcome_mean(torch.where(goal, 1.0, 0.95 * heuristic), rows)
+assert rl.segment_argmax(q_torch, offsets).shape == (8,) and not status.any()
+```
+
+In JAX the call stands in the jitted function with the expansion:
+
+```python needs-jax
+import jax
+import jax.numpy as jnp
+
+import mymyr.rl.jax as rj
+
+
+@jax.jit
+def expected_values(states, task_ids):
+    x = rj.expand_flat(chance_table, states, task_ids, capacity=256)
+    o = rl.outcomes(chance_table, x)
+    value = 0.95 ** rl.num_unsatisfied_goals(chance_table, x.succ, task_ids[x.parent])
+    return rl.outcome_mean(jnp.where(x.goal, 1.0, 0.95 * value), o), o.is_action
+
+
+words = jnp.asarray(np.array(space.arrays()["state_words"])[:8].view(np.uint32))
+q_jax, is_action = expected_values(words, jnp.zeros(8, jnp.int32))
+assert not jnp.isnan(q_jax).any() and is_action.sum() > 0
+```
+
+For exact values over a whole state space, as a teacher or a reference, there is
+[`datasets.action_values`](datasets.md#values-over-outcomes). The environments take the determinization too: there the
+index of an outcome's row chooses that outcome, so they play the optimistic task, not the probabilistic one.
+
 ## Rollout inputs of relation definitions
 
 A [relation definition](encoding.md#relation-definitions) can read inputs beside the states: state words aligned

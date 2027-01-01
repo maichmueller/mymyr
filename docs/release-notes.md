@@ -10,6 +10,11 @@ the library as it is.
 - [Probabilistic effects](parsing-and-tasks.md#probabilistic-effects) (PPDDL's `probabilistic`) are read. The task
   knows the outcomes of its actions and their probabilities; `task.determinized()` is the all-outcomes determinization,
   which everything that plans takes. Everything that plans or enumerates refuses the probabilistic task itself.
+- [Expected values over outcomes](rl.md#expected-values-over-outcomes): `rl.outcomes` gives each row of an expansion of
+  a determinized task its action and its probability, and `rl.outcome_mean` the expected value of each action, for NumPy,
+  torch and JAX arrays, on the CPU and on CUDA, captured, compiled and jitted.
+  [`datasets.action_values`](datasets.md#values-over-outcomes) gives the exact values of all states and actions of a
+  state space by value iteration.
 - [`rl.TreeSearch`](search.md#tree-searches-with-a-network): Monte Carlo tree searches (Gumbel MuZero) from many states
   at once on the host, with a policy and values of a function of yours. It returns the action to take, the improved
   policy over the ragged action set of each state, and the path to a goal that the tree holds.
