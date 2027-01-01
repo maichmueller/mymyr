@@ -592,7 +592,7 @@ public:
         {
             o << t.str(s.name) << " " << s.arity();
             // the copies of an action that a disjunction splits: the parameters a disjunct added are not the action's
-            if (s.original_arity != s.arity() &&
+            if (m_sections.original_arities && s.original_arity != s.arity() &&
                 std::ranges::count_if(t.schemas, [&](const Schema& x) { return t.str(x.name) == t.str(s.name); }) > 1)
                 o << " " << s.original_arity;
             o << "\n";

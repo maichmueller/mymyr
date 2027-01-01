@@ -35,6 +35,10 @@ struct TextSections
     /// "EG <complete> <k>", then k ground literals (predicate, sign, objects): the encoding goal. Without it, reading
     /// derives the encoding goal from the planner's goal (set_encoding_goal_from_normalized).
     bool encoding_goal = false;
+    /// The number of parameters a disjunct of a precondition did not add, after the arity of each of the copies into
+    /// which the disjunction splits an action (TaskData::original_arity). Without it, reading takes all of them as the
+    /// action's own.
+    bool original_arities = true;
 };
 
 /// Writes the task in this text format: the numeric variant iff the task has functions or a metric.
