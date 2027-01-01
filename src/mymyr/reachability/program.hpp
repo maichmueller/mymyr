@@ -7,6 +7,7 @@
 #include "mymyr/reachability/relaxed_reachability.hpp"
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace mymyr::reachability::detail
@@ -61,6 +62,16 @@ struct Anchor
     std::vector<u32> free_vars;  // the anchor-only variables (tested against their domain before the dedup)
 };
 
+/// The anchors of one predicate (a list in Program::anchors), found by a constant of their literal: an atom is only
+/// unified with the anchors that have no constant in the literal (`open`) and those whose first constant it has, which
+/// are the only ones that can unify with it. All are indices into the list, which stays the order of trying them.
+struct AnchorKeys
+{
+    std::vector<u32> open;
+    std::vector<u32> positions;                                   // the argument positions that some anchor's first constant is at
+    std::vector<std::unordered_map<u32, std::vector<u32>>> at;    // per position: object -> the anchors with it there
+};
+
 struct Program
 {
     u64 id = 0;  // process-unique (keys the per-thread fixpoint scratch)
@@ -72,6 +83,7 @@ struct Program
     std::vector<Rule> rules;
     std::vector<std::vector<Anchor>> anchors;  // per predicate
     std::vector<std::vector<Anchor>> seed_anchors;  // per predicate: rules seeded from its initial atoms (Rule::seed_slot)
+    std::vector<AnchorKeys> anchor_keys, seed_keys;  // of anchors and seed_anchors, per predicate
     std::vector<u32> seed_rules;               // rules without relation literals (round 0 only)
     std::vector<u64> initial;                  // canonical ids of the initial fluent atoms
     bool static_goal = true;

@@ -309,6 +309,33 @@ std::shared_ptr<Program> build_program(const Task& task, const Options& o, Stati
         if (r.seed_slot != k_none && !r.plans.back().never && !r.rel[r.seed_slot].never)
             p->seed_anchors[r.rel[r.seed_slot].pred].push_back(make_anchor(r, ri, r.seed_slot, k_none));
     }
+    const auto keyed = [&](const std::vector<std::vector<detail::Anchor>>& lists, std::vector<detail::AnchorKeys>& out)
+    {
+        out.resize(lists.size());
+        for (u32 pred = 0; pred < lists.size(); ++pred)
+            for (u32 i = 0; i < lists[pred].size(); ++i)
+            {
+                const std::vector<i32>& terms = p->rules[lists[pred][i].rule].body[lists[pred][i].lit].terms;
+                const auto c = std::ranges::find_if(terms, [](i32 t) { return !reach::is_var(t); });
+                detail::AnchorKeys& k = out[pred];
+                if (c == terms.end())
+                {
+                    k.open.push_back(i);
+                    continue;
+                }
+                const u32 pos = static_cast<u32>(c - terms.begin());
+                auto at = std::ranges::find(k.positions, pos);
+                if (at == k.positions.end())
+                {
+                    k.positions.push_back(pos);
+                    k.at.emplace_back();
+                    at = k.positions.end() - 1;
+                }
+                k.at[at - k.positions.begin()][reach::term_obj(*c)].push_back(i);
+            }
+    };
+    keyed(p->anchors, p->anchor_keys);
+    keyed(p->seed_anchors, p->seed_keys);
     // the dedup keys: obj_bits per key variable, then the anchor id in the low id_bits
     p->id_bits = static_cast<u32>(std::bit_width(std::max<u32>(anchor_ids, 1)));
     for (auto& per_pred : p->anchors)
@@ -475,15 +502,11 @@ public:
                     if (m_halt)
                         break;
                     const u32* args = m_delta_args.data() + a.args;
-                    for (const detail::Anchor& an : P.seed_anchors[a.pred])
+                    anchored(P.seed_anchors[a.pred], P.seed_keys[a.pred], args, [&](const detail::Anchor& an)
                     {
-                        m_exec.charge(1);
                         const Rule& r = P.rules[an.rule];
-                        if (!unify(r.body[an.lit], args))
-                            continue;
-                        if (!run_plan(an.rule, static_cast<u32>(r.plans.size() - 1)))
-                            break;
-                    }
+                        return !unify(r.body[an.lit], args) || run_plan(an.rule, static_cast<u32>(r.plans.size() - 1));
+                    });
                 }
             }
             else
@@ -492,16 +515,11 @@ public:
                 for (const Pending& a : m_delta)
                 {
                     const u32* args = m_delta_args.data() + a.args;
-                    for (const detail::Anchor& an : P.anchors[a.pred])
+                    anchored(P.anchors[a.pred], P.anchor_keys[a.pred], args, [&](const detail::Anchor& an)
                     {
-                        m_exec.charge(1);
-                        if (!unify(P.rules[an.rule].body[an.lit], args))
-                            continue;
-                        if (an.dedup && !first_run(an))
-                            continue;
-                        if (!run_plan(an.rule, 1 + an.slot))
-                            break;
-                    }
+                        return !unify(P.rules[an.rule].body[an.lit], args) || (an.dedup && !first_run(an)) ||
+                               run_plan(an.rule, 1 + an.slot);
+                    });
                     if (m_halt)
                         break;
                 }
@@ -597,6 +615,28 @@ private:
         }
     }
 
+    /// Calls `f` on the anchors of `list` that can unify with the atom `args`, in the order of the list, until it
+    /// returns false. Every anchor of the list is charged as a step, as when each is tried, and the bound of steps is
+    /// reached at the same anchor.
+    template<class F>
+    void anchored(const std::vector<detail::Anchor>& list, const detail::AnchorKeys& keys, const u32* args, F&& f)
+    {
+        m_candidates.assign(keys.open.begin(), keys.open.end());
+        for (usize q = 0; q < keys.positions.size(); ++q)
+            if (const auto it = keys.at[q].find(args[keys.positions[q]]); it != keys.at[q].end())
+                m_candidates.insert(m_candidates.end(), it->second.begin(), it->second.end());
+        std::ranges::sort(m_candidates);
+        i64 done = -1;  // the last anchor charged
+        for (const u32 i : m_candidates)
+        {
+            m_exec.charge(static_cast<u64>(i - done));
+            done = i;
+            if (!f(list[i]))
+                return;
+        }
+        m_exec.charge(static_cast<u64>(static_cast<i64>(list.size()) - 1 - done));
+    }
+
     /// Whether this round has not yet run the anchored plan for the anchor variables' values (Anchor::dedup), after
     /// testing the anchor-only variables against their domain (the plan would stop there).
     bool first_run(const detail::Anchor& an)
@@ -651,10 +691,12 @@ private:
     }
     u32 m_max_vars()
     {
-        if (!m_maxv)
+        if (!m_maxv)  // 0: not yet computed; the result is at least 1, also for rules without variables
             for (const Rule& r : P.rules)
                 m_maxv = std::max(m_maxv, r.num_vars);
-        return std::max<u32>(m_maxv, 1);
+        if (!m_maxv)
+            m_maxv = 1;
+        return m_maxv;
     }
 
     bool run_plan(u32 ri, u32 plan)
@@ -679,6 +721,7 @@ private:
     bool m_used = false;
     reach::View m_old;
     reach::Executor m_exec;
+    std::vector<u32> m_candidates;  // anchored(): the anchors to try
     reach::KeyMap<u8> m_seen;  // this round's dedup keys (Anchor::dedup)
     std::vector<Pending> m_pending, m_delta;
     std::vector<u32> m_pending_args, m_delta_args, m_args;
