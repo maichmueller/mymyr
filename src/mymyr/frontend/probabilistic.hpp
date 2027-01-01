@@ -48,6 +48,11 @@ struct Choices
 /// above 1.
 [[nodiscard]] std::string prepare_domain(std::string text, const std::string& path, bool ignore_rewards, Choices& found);
 
+/// The problem of `text`, which may be a domain and then its problem if `lenient` (a domain that prepare_domain
+/// completes): the domain is blanked, so that the lines stay. A text that starts with a domain and is not such a file
+/// is refused with a PddlError.
+[[nodiscard]] std::string problem_part(std::string text, const std::string& path, bool lenient);
+
 /// The problem's PDDL as loki gets it (the rewards of a problem of a PPDDL domain). Throws PddlError for a
 /// probabilistic initial state.
 [[nodiscard]] std::string prepare_problem(std::string text, const std::string& path, bool ignore_rewards,

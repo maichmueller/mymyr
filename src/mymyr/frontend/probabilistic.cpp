@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <optional>
@@ -212,7 +213,7 @@ std::string complete(std::string text)
     if (balance == 1 && define == &top.back() &&
         std::ranges::none_of(define->list, [](const Node& s) { return holds_section(s); }))
         edits.push_back({text.size(), text.size(), "\n)"});
-    return edits.empty() ? std::move(text) : apply(text, std::move(edits));
+    return edits.empty() ? std::move(text) : with_edits(text, std::move(edits));
 }
 
 /// The sections of the domain in the order loki reads them, if they are not (`lines` then says, for each line of the
@@ -512,6 +513,33 @@ std::string prepare_domain(std::string text, const std::string& path, bool ignor
             edits.push_back({name->end, name->end, " (:requirements :strips :non-deterministic)"});
     }
     return edits.empty() ? std::move(text) : with_edits(text, std::move(edits));
+}
+
+std::string problem_part(std::string text, const std::string& path, bool lenient)
+{
+    const auto starts_with_domain = [&]
+    {
+        size_t i = 0;
+        for (const std::string_view word : {"(", "define", "(", "domain"})
+        {
+            while (i < text.size() && (std::isspace(static_cast<unsigned char>(text[i])) || text[i] == ';'))
+                i = text[i] == ';' ? std::min(text.find('\n', i), text.size()) : i + 1;
+            if (i >= text.size() || text.compare(i, word.size(), word) != 0)
+                return false;
+            i += word.size();
+        }
+        return true;
+    };
+    if (!starts_with_domain())
+        return text;
+    const std::vector<Token> tk = tokenize(text);
+    size_t i = 0;
+    const std::vector<Node> top = nodes(tk, i, 0);
+    const bool problem = top.size() > 1 && top[0].end != std::string_view::npos &&
+                         std::ranges::any_of(top, [](const Node& n) { return n.head() == "define" && n.list.size() > 1 && n.list[1].head() == "problem"; });
+    if (!lenient || !problem)
+        throw PddlError("this is a PDDL domain, where a problem belongs (the domain comes first, then the problem)", path);
+    return with_edits(text, {{top[0].pos, top[0].end, ""}});  // the domain is blanked, its lines stay
 }
 
 std::string prepare_problem(std::string text, const std::string& path, bool ignore_rewards, const Choices& domain)

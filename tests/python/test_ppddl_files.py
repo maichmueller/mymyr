@@ -37,6 +37,7 @@ def task(text, problem=PROBLEM, **options):
 def same(lax, strict):
     assert lax.to_text() == strict.to_text() and lax.fingerprint == strict.fingerprint
     assert lax.schemas == strict.schemas and lax.is_probabilistic
+    assert sorted(lax.formalism.requirements) == sorted(strict.formalism.requirements)
     assert [lax.outcomes(a) for a in lax.schemas] == [strict.outcomes(a) for a in strict.schemas]
 
 
@@ -72,14 +73,22 @@ def strict():
 def test_an_irregular_domain_gives_the_task_of_the_strict_one(name, strict):
     lax = task(IRREGULAR[name])
     same(lax, strict)
-    assert requirements(lax) <= requirements(strict)
 
 
-def test_what_the_pass_adds_is_not_in_the_task(strict):
+def test_the_requirements_of_the_pass_are_the_tasks(strict):
     lax = task(domain(requirements=""))
-    flags = {"negative-preconditions", "equality", "typing", "disjunctive-preconditions", "conditional-effects",
-             "action-costs", "non-deterministic"}
-    assert flags - {"non-deterministic"} <= requirements(strict) and not flags & requirements(lax)
+    assert requirements(lax) == requirements(strict) >= {"negative-preconditions", "equality", "typing", "action-costs"}
+    assert "non-deterministic" not in requirements(lax)
+
+
+def test_goal_templates_see_the_equality_the_pass_declared():
+    import numpy as np
+    from mymyr import rl
+    problem = PROBLEM.replace("(:goal (q a))", "(:goal (and (q a) (q b)))")
+    lax, strict = (task(domain(requirements=r), problem).determinized() for r in ("", REQUIREMENTS))
+    got, want = (rl.lifted_goal_templates(t, distinct="equality").arrays() for t in (lax, strict))
+    assert got.keys() == want.keys() and all(np.array_equal(got[k], want[k]) for k in got)
+    assert got["distinct"].any()
 
 
 def test_a_problem_gets_the_requirements_it_uses():
@@ -90,7 +99,7 @@ def test_a_problem_gets_the_requirements_it_uses():
     declared = "(define (problem e) (:domain d) (:requirements :negative-preconditions :disjunctive-preconditions) " \
                + problem.split("(:domain d) ")[1]
     lax = task(plain % "", problem)
-    assert not requirements(lax) & {"negative-preconditions", "disjunctive-preconditions"}
+    assert {"negative-preconditions", "disjunctive-preconditions"} <= requirements(lax)
     same(lax, task(plain % "", declared))
     same(lax, task(plain % ":negative-preconditions :disjunctive-preconditions", problem))
     with pytest.raises(mymyr.PddlError, match=":equality is used but not declared"):  # the domain's to declare
@@ -166,3 +175,25 @@ def test_a_domain_that_declares_probabilistic_effects_is_completed_without_a_cho
         .replace("(probabilistic 0.5 (q k))", "(q k)").replace(REQUIREMENTS, "").replace(":parameters () ", "")
     assert "(probabilistic" not in text and ":probabilistic-effects" in text
     assert not task(text).is_probabilistic
+
+
+def test_a_file_with_the_domain_and_then_the_problem(tmp_path):
+    both = tmp_path / "both.pddl"
+    both.write_text(domain(requirements="") + "\n;; the problem\n" + PROBLEM)
+    same(mymyr.Task.from_pddl(both, both), task(domain()))
+    same(task(domain(), both.read_text()), task(domain()))
+    # an error in the problem part keeps its line of the file
+    both.write_text(domain(requirements="") + "\n\n" + PROBLEM.replace("(q a)", "(nosuch a)"))
+    with pytest.raises(mymyr.PddlError, match="undefined predicate 'nosuch'") as error:
+        mymyr.Task.from_pddl(both, both)
+    assert error.value.line == both.read_text().count("\n", 0, both.read_text().index("(define (problem")) + 1
+
+
+def test_a_domain_without_choices_still_refuses_a_file_with_both(tmp_path):
+    text = domain().replace(":probabilistic-effects", "").replace("(probabilistic 1/2 (q ?x) 1/4 (when (p ?y) (q ?y)))", "(q ?x)")\
+        .replace("(probabilistic 0.5 (q k))", "(q k)")
+    both = tmp_path / "both.pddl"
+    both.write_text(text + "\n" + PROBLEM)
+    for call in (lambda: mymyr.Task.from_pddl(both, both), lambda: mymyr.Domain.from_string(text).instantiate_string(both.read_text())):
+        with pytest.raises(mymyr.PddlError, match="this is a PDDL domain, where a problem belongs"):
+            call()

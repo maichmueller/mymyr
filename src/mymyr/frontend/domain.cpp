@@ -108,8 +108,8 @@ struct Domain::Impl
             {
                 detail::order_outcomes(state->data, normalized.probability);
                 // the translation writes a requirement as "::name"
-                for (const std::string& flag : choices.declared)
-                    std::erase(state->data.requirements, ":" + flag);
+                if (std::ranges::contains(choices.declared, std::string(":non-deterministic")))
+                    std::erase(state->data.requirements, "::non-deterministic");
                 if (std::ranges::find(state->data.requirements, std::string("::probabilistic-effects")) ==
                     state->data.requirements.end())
                     state->data.requirements.push_back("::probabilistic-effects");
@@ -127,7 +127,8 @@ struct Domain::Impl
         return reading(problem, problem_path, text, choices, nullptr, [&] {
             detail::reject_dropped_constructs(problem, problem_path.string());
             std::string prepared =
-                detail::prepare_problem(problem, problem_path.string(), this->options.rewards == Rewards::Ignore, choices);
+                detail::prepare_problem(detail::problem_part(problem, problem_path.string(), choices.lenient),
+                                        problem_path.string(), this->options.rewards == Rewards::Ignore, choices);
             std::vector<std::string> declared = choices.declared;  // the domain's, and then the problem's own
             for (;;)
                 try
@@ -146,7 +147,7 @@ struct Domain::Impl
         });
     }
 
-    /// `declared`: the requirements that the text pass added, which the task does not list
+    /// `declared`: the requirements that the text pass added (only :non-deterministic is not the task's)
     TaskPtr instantiate_unchecked(const std::string& text, const std::filesystem::path& problem_path,
                                   const InstantiateOptions& options, const std::vector<std::string>& declared) const
     {
@@ -184,8 +185,8 @@ struct Domain::Impl
             problem_origin.declared.insert(pred->get_name());
         formalism::TaskData data = detail::translate_problem(*state, translated, init, objects, problem_origin);
         lap("translate");
-        for (const std::string& flag : declared)  // the problem's requirements include the domain's
-            std::erase(data.requirements, ":" + flag);
+        if (std::ranges::contains(declared, std::string(":non-deterministic")))  // the problem's requirements include the domain's
+            std::erase(data.requirements, "::non-deterministic");
         detail::record_encoding_goal(*state, parsed, data);
         lap("encoding goal");
         if (options.collapse_unused_parameters)
