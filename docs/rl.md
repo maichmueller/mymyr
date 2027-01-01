@@ -4118,8 +4118,8 @@ steps the environments, encodes their states with an entity per action and runs 
 minibatches of the recorded rows again. Host memory is read every ten updates, for the report and the length of the
 walks. `torchrun --nproc-per-node=2` runs it on two GPUs.
 
-With 1024 environments an NVIDIA L4 trains at about 39 thousand steps per second. After 100 updates, 1.6 million steps in
-some 40 seconds, the greedy policy solves nearly all test problems; the untrained network and the random policy solve
+With 1024 environments an NVIDIA L4 trains at about 29 thousand steps per second. After 100 updates, 1.6 million steps in
+some 55 seconds, the greedy policy solves nearly all test problems; the untrained network and the random policy solve
 none. The network takes most of the time, not the environments, so two choices decide the speed:
 
 - **Capacities.** A network computes on all entries of a batch, used or not. `encoder.capacity_bounds` never overflow, but
