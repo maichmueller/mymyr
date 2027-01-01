@@ -121,8 +121,10 @@ def outcomes(table: Any, x: Any, task_ids: Optional[Any] = None) -> OutcomeRows:
     ``expand_flat``, the op :func:`mymyr.rl.torch.outcomes`) and ``task_ids`` [N] the instances of the expanded states (None
     if all instances have the same outcomes, as those of one domain do). The expansion must hold all successors in
     canonical order, as it does by default: ``drop_noops=True`` is refused, and an action of which rows are missing (a
-    capacity below the number of successors) or out of order has the probability NaN in all its rows. In a suite, an
-    instance that is no determinization has one outcome per action, of probability 1.
+    capacity below the number of successors) or out of order has the probability NaN in all its rows.
+    ``witness_pruning=True`` keeps all outcomes of the actions it keeps: its rows of actions are those of the pruned
+    expansion, which leaves out actions that repeat another's outcomes. In a suite, an instance that is no
+    determinization has one outcome per action, of probability 1.
 
     NumPy, torch and JAX arrays, on the CPU and on CUDA; nothing waits for a device (the first call on a CUDA device
     uploads the table's outcomes, which does: make it before a CUDA graph capture), and the call traces under

@@ -51,6 +51,39 @@ def test_rows_of_an_expansion_against_the_reference(name):
     assert (q[~o.is_action] == -np.inf).all()
 
 
+def distributions(task, x, o, offsets, i):
+    """One {(successor, probability) ...} per action of the i-th state of an expansion, with the action's name."""
+    successors = task.decode(np.asarray(x.succ))
+    schema = np.asarray(x.schema)
+    out = []
+    for row in range(offsets[i], offsets[i + 1]):
+        if not o.is_action[row]:
+            continue
+        found = {}
+        for r in np.flatnonzero(o.action_row == row):
+            key = atoms(successors[r])
+            found[key] = found.get(key, 0.0) + float(o.probability[r])
+        out.append((int(schema[row]), frozenset((k, round(v, 12)) for k, v in found.items())))
+    return out
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_witness_pruning_keeps_or_drops_an_action_with_all_its_outcomes(name):
+    task = det(name)
+    rows = state_rows(task, 200)
+    full, pruned = rl.expand(task, rows), rl.expand(task, rows, witness_pruning=True)
+    o, p = rl.outcomes(task, full), rl.outcomes(task, pruned)
+    assert not np.isnan(p.probability).any()
+    assert (p.action_row >= 0).all()
+    mass = np.bincount(p.action_row, p.probability, minlength=len(p.action_row))
+    np.testing.assert_allclose(mass[p.is_action], 1)
+    for i in range(len(rows)):
+        # pruning drops repetitions only: the same actions with the same chances remain
+        before = distributions(task, full, o, np.asarray(full.offsets), i)
+        after = distributions(task, pruned, p, np.asarray(pruned.offsets), i)
+        assert set(after) == set(before) and len(after) <= len(before)
+
+
 # discount 1 takes the reference long to converge on arms
 @pytest.mark.parametrize("name, discount", [(n, d) for n in NAMES for d in (0.95, 1.0) if (n, d) != ("arms", 1.0)])
 def test_action_values_against_the_reference(name, discount):

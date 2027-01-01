@@ -3640,7 +3640,9 @@ assert np.allclose(q[o.is_action], v.action[: o.is_action.sum()], atol=1e-6)   #
 ```
 
 The expansion must hold all successors of its states in canonical order, as `rl.expand`, `expand_flat` and
-`Env.expand_flat` give them by default. `drop_noops=True` is refused. Where rows of an action are missing, because the
+`Env.expand_flat` give them by default. `drop_noops=True` is refused. `witness_pruning=True` keeps or drops an action
+with all its outcomes, because the outcomes of an action share the parameters that the pruning looks at; the actions'
+rows are then those of the pruned expansion, without the actions that only repeat another one. Where rows of an action are missing, because the
 capacity of the expansion is below the number of successors, or out of order, its probabilities and its value are NaN.
 Padding rows have `action_row` -1 and probability 0, and their values are not read. `probability` is float64 (float32
 in JAX without x64); `q` has the dtype of `value`, at least float32, and frameworks agree up to rounding. In a suite,

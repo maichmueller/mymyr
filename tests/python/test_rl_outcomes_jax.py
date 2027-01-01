@@ -172,3 +172,19 @@ def test_under_vmap(device):
 
     mapped = jax.vmap(values)(rows.reshape(2, 4, -1))
     np.testing.assert_array_equal(np.asarray(mapped), np.stack([values(rows[:4]), values(rows[4:])]))
+
+
+
+@pytest.mark.parametrize("name", ["arms", "relay"])
+def test_witness_pruned_expansions_are_complete(device, name):
+    task = det(name)
+    rows = np.array(space(name).arrays()["state_words"])[:100]
+    want = rl.expand(task, rows, witness_pruning=True)
+    theirs = rl.outcomes(task, want)
+    table = rl.TaskTable([task])
+    states, ids = arrays(rows, np.zeros(len(rows), np.int32))
+    x = rj.expand_flat(table, states, ids, capacity=len(want.parent), witness_pruning=True)
+    o = rl.outcomes(table, x, ids)
+    assert not np.isnan(np.asarray(o.probability)).any()
+    np.testing.assert_array_equal(np.asarray(o.action_row), theirs.action_row)
+    np.testing.assert_allclose(np.asarray(o.probability), theirs.probability, rtol=1e-7)

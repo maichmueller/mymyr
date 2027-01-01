@@ -1398,24 +1398,22 @@ private:
                 refuse("an axiom of " + std::string(T.str(T.predicates[a.head.pred.v].name)), a.params.count);
     }
 
-    void compile_schemas()
+    /// Per schema, or per action of a task with outcomes (the other entries are empty): the parameters in literal
+    /// effects, conditions of conditional effects (literals and numeric constraints), numeric effects (targets and
+    /// values) and total-cost effects. Bindings that differ only in the other (witness) parameters must not differ in any
+    /// effect, applicability rule or cost.
+    std::vector<std::vector<u8>> relevant_parameters() const
     {
-        std::vector<CostRules> cost_rules_of = schema_cost_rules();
+        std::vector<std::vector<u8>> out(T.schemas.size());
         for (u32 si = 0; si < T.schemas.size(); ++si)
         {
             const Schema& s = T.schemas[si];
-            plan::Schema c;
-            c.arity = s.arity();
-            c.masks = std::make_unique<plan::MaskMatcher[]>(c.arity + 1);
-            c.bind_size = c.arity;
-            // Effect-relevant parameters: in literal effects, conditions of conditional effects (literals and numeric
-            // constraints), numeric effects (targets and values) and total-cost effects: bindings that differ only in
-            // witness parameters must not differ in any effect, applicability rule or cost.
-            std::vector<u8> relevant(c.arity, 0);
+            std::vector<u8>& relevant = out[T.outcomes.empty() ? si : T.outcomes[si].action];
+            relevant.resize(s.arity(), 0);
             auto mark = [&](const std::vector<u32>& ps)
             {
                 for (u32 x : ps)
-                    if (x < c.arity)
+                    if (x < s.arity())
                         relevant[x] = 1;
             };
             for (const auto& ce : T.effects_of(s))
@@ -1423,7 +1421,7 @@ private:
                 for (Range r : {ce.condition.literals, ce.effects})
                     for (const Literal& l : TaskData::slice(T.literals, r))
                         for (Term x : T.terms_of(l))
-                            if (x >= 0 && static_cast<u32>(x) < c.arity)
+                            if (x >= 0 && static_cast<u32>(x) < s.arity())
                                 relevant[x] = 1;
                 for (const NumericConstraint& nc : T.constraints_of(ce.condition))
                     mark(constraint_params(nc));
@@ -1434,6 +1432,24 @@ private:
                     effect_params(*ce.auxiliary, ps);
                 mark(ps);
             }
+        }
+        return out;
+    }
+
+    void compile_schemas()
+    {
+        std::vector<CostRules> cost_rules_of = schema_cost_rules();
+        const std::vector<std::vector<u8>> relevance = relevant_parameters();
+        for (u32 si = 0; si < T.schemas.size(); ++si)
+        {
+            const Schema& s = T.schemas[si];
+            plan::Schema c;
+            c.arity = s.arity();
+            c.masks = std::make_unique<plan::MaskMatcher[]>(c.arity + 1);
+            c.bind_size = c.arity;
+            // Effect-relevant parameters (relevant_parameters). The outcomes of a probabilistic action share theirs, so
+            // that witness pruning keeps the same bindings for each of them.
+            const std::vector<u8>& relevant = relevance[T.outcomes.empty() ? si : T.outcomes[si].action];
             const CostRules costs = T.outcomes.empty() ? cost_rules(s) : cost_rules_of[si];
             c.cost_decides = costs.open;
             std::vector<Literal> pre(std::from_range, T.literals_of(s.precondition));

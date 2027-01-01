@@ -209,6 +209,8 @@ as the PDDL is written. `Domain.formalism` is the domain as parsed, without coll
 
 Witness pruning (`witness_pruning=True` of the searches and environments) is a different, broader reduction: it keeps
 one witness among the bindings of the parameters that the effects do not mention, also when the precondition does.
+On a determinization of [probabilistic effects](#probabilistic-effects), a parameter that any outcome of an action
+mentions counts for all of them, so that every outcome keeps the same bindings.
 
 ```python
 import mymyr

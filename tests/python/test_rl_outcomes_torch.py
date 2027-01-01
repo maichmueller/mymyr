@@ -201,3 +201,23 @@ def test_compiled_steps_serve_batches_of_any_size(device):
             torch.testing.assert_close(compiled(states[:n]), step(states[:n]), rtol=0, atol=0)
     finally:
         torch.compiler.reset()
+
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["arms", "relay"])
+def test_witness_pruned_expansions_are_complete(device, name):
+    device = on(device)
+    task = det(name)
+    rows = np.array(space(name).arrays()["state_words"])[:100]
+    want = rl.expand(task, rows, witness_pruning=True)
+    theirs = rl.outcomes(task, want)
+    states = torch.from_numpy(rows.view(np.int64)).to(device)
+    handle = rlt.register(rl.TaskTable([task]))
+    flat = rlt.expand_flat(handle, states, None, len(want.parent), witness_pruning=True)
+    forms = (rl.outcomes(task, rl.expand(task, states, witness_pruning=True)),
+             rl.OutcomeRows(*rlt.outcomes(handle, flat[1], flat[2], flat[3], flat[5])))
+    for o in forms:
+        assert not o.probability.isnan().any()
+        np.testing.assert_array_equal(o.action_row.cpu().numpy(), theirs.action_row)
+        np.testing.assert_array_equal(o.probability.cpu().numpy(), theirs.probability)
