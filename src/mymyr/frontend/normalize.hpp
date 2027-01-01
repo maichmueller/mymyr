@@ -19,7 +19,7 @@
 // through a universal quantifier depends on itself through negation after the compilation and is refused as not
 // stratifiable.
 //
-// Three parts complete it:
+// These parts complete it:
 //   - translate_loki_domain (here): loki keeps no scope for the variables of `forall` effects, so it cannot compile a
 //     universal quantifier over such a variable inside an effect condition. The condition of such a conditional
 //     effect becomes a derived helper predicate over its free variables first, whose rule loki compiles like any
@@ -33,7 +33,11 @@
 //   - probabilistic effects (probabilistic.hpp): the choices of an action are multiplied out into one action per
 //     outcome, each with the action's precondition, before loki::translate. A conditional effect around a choice holds
 //     for each of its outcomes, and equal outcomes are merged.
-// A domain without such effect conditions and choices goes to loki as parsed.
+//   - conditions with two disjunctions in one conjunction (here): loki's disjunctive normal form loses one of them, so
+//     such a condition is distributed before loki::translate, in preconditions, effect conditions, rules and goals;
+//   - numeric effects that add up (here): a conditional effect whose condition has disjunctions or existential
+//     quantifiers would fire once per disjunct or witness, so its condition becomes a derived predicate.
+// A domain or problem that none of these concerns goes to loki as parsed.
 
 #include "mymyr/formalism/fraction.hpp"
 
@@ -55,6 +59,9 @@ struct NormalizedDomain
     /// With choices, per action of the parsed domain the probabilities of its outcomes; empty without.
     std::vector<std::vector<formalism::Fraction>> probability;
 };
+
+/// `parsed`, or a copy of it with its goal and rules distributed where loki::translate would lose a disjunction.
+[[nodiscard]] loki::Problem normalize_problem(const loki::Problem& parsed);
 
 /// loki::translate(domain), after lifting the effect conditions loki cannot scope into derived predicates and, with
 /// `probability` (the values of the probability codes), multiplying the choices out (see above). The result's

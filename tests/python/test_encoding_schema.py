@@ -118,7 +118,7 @@ def test_helper_predicates_are_stable_with_quantified_actions_in_other_domains()
     ids = [schemas[0].relation_id(f"stop#{k}") for k in (1, 2, 3)]
     assert [schemas[0].relation_arities[i] for i in ids] == [2, 3, 4]  # action slot + parameters
     assert all(schemas[0].schema_relations.count(i) > 1 for i in ids) and len(schemas[0].schema_relations) == 38
-    assert [schemas[0].relation_schemas[i] for i in ids] == [6, 0, 1]
+    assert [schemas[0].relation_schemas[i] for i in ids] == [0, 1, 4]
     for other in schemas[1:]:
         assert other.relation_names == schemas[0].relation_names
         assert other.schema_fingerprint == schemas[0].schema_fingerprint

@@ -128,6 +128,12 @@ the library as it is.
 
 ### What is fixed
 
+- A conjunction with two disjunctions, such as `(and (or (a) (b)) (or (c) (e)))`, lost one of them: actions applied,
+  effects fired, derived atoms held and goals were reached where they must not. Preconditions, effect conditions,
+  rule bodies and quantified goal parts were affected, also through negations and universal quantifiers. Stored
+  plans, heuristic values and state spaces of such domains are to be computed again.
+- A conditional numeric effect, such as an increase of `total-cost`, was added once per disjunct or witness of its
+  condition that held; it is added once.
 - PDDL with a goal atom or a constant in an action of a wrong type raised `vector::_M_range_check`; the
   `PddlError` now names the object, the predicate and the line.
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path

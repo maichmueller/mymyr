@@ -11,10 +11,14 @@
 #include <loki/details/pddl/function.hpp>
 #include <loki/details/pddl/function_expressions.hpp>
 #include <loki/details/pddl/function_skeleton.hpp>
+#include <loki/details/pddl/function_value.hpp>
 #include <loki/details/pddl/literal.hpp>
 #include <loki/details/pddl/object.hpp>
 #include <loki/details/pddl/parameter.hpp>
+#include <loki/details/pddl/metric.hpp>
 #include <loki/details/pddl/predicate.hpp>
+#include <loki/details/pddl/problem.hpp>
+#include <loki/details/pddl/problem_builder.hpp>
 #include <loki/details/pddl/repositories.hpp>
 #include <loki/details/pddl/requirements.hpp>
 #include <loki/details/pddl/term.hpp>
@@ -23,6 +27,8 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <variant>
@@ -148,8 +154,165 @@ bool has_unscoped_universal(const loki::Condition& c, bool positive, const VarLi
         c->get_condition());
 }
 
+// ------------------------------------------------------------------------------------------------ conditions
+
+// loki's disjunctive normal form loses a disjunction of a conjunction that has two of them (and reads past the end of
+// the list), so such a condition is brought into that form before loki sees it.
+
+/// A condition at a polarity: `false` stands for its negation.
+using Signed = std::pair<loki::Condition, bool>;
+
+/// The condition under its negations.
+Signed without_not(loki::Condition c, bool positive)
+{
+    while (const auto* n = std::get_if<loki::ConditionNot>(&c->get_condition()))
+    {
+        c = (*n)->get_condition();
+        positive = !positive;
+    }
+    return {c, positive};
+}
+
+/// The operands of a condition that is a conjunction (`conjunction`) or a disjunction in negation normal form;
+/// nothing for any other condition.
+std::optional<std::vector<Signed>> operands(const Signed& s, bool conjunction)
+{
+    const auto& [c, positive] = s;
+    std::vector<Signed> out;
+    if (const auto* a = std::get_if<loki::ConditionAnd>(&c->get_condition()); a && positive == conjunction)
+        for (const auto& part : (*a)->get_conditions())
+            out.push_back(without_not(part, positive));
+    else if (const auto* o = std::get_if<loki::ConditionOr>(&c->get_condition()); o && positive != conjunction)
+        for (const auto& part : (*o)->get_conditions())
+            out.push_back(without_not(part, positive));
+    else if (const auto* i = std::get_if<loki::ConditionImply>(&c->get_condition()); i && positive != conjunction)
+        out = {without_not((*i)->get_left_condition(), !positive), without_not((*i)->get_right_condition(), positive)};
+    else
+        return std::nullopt;
+    return out;
+}
+
+/// The operands of a conjunction with those of nested conjunctions in their place, without repeats.
+void conjuncts_of(const Signed& s, std::vector<Signed>& out)
+{
+    if (const auto parts = operands(s, true))
+        for (const Signed& part : *parts)
+            conjuncts_of(part, out);
+    else if (std::ranges::find(out, s) == out.end())
+        out.push_back(s);
+}
+
+/// The body of a quantifier and whether the quantifier is existential at this polarity; nothing for other conditions.
+std::optional<std::pair<Signed, bool>> quantified(const Signed& s)
+{
+    const auto& [c, positive] = s;
+    if (const auto* e = std::get_if<loki::ConditionExists>(&c->get_condition()))
+        return std::pair{without_not((*e)->get_condition(), positive), positive};
+    if (const auto* f = std::get_if<loki::ConditionForall>(&c->get_condition()))
+        return std::pair{without_not((*f)->get_condition(), positive), !positive};
+    return std::nullopt;
+}
+
+/// Whether loki's negation normal form of `s` is a disjunction at the top. Sets `lost` when some conjunction in it,
+/// also one in the rule of a universal quantifier, has two disjunctions.
+bool disjunctive(const Signed& s, bool& lost)
+{
+    if (operands(s, true))
+    {
+        std::vector<Signed> parts;
+        conjuncts_of(s, parts);
+        u32 disjunctions = 0;
+        for (const Signed& part : parts)
+            disjunctions += disjunctive(part, lost);
+        lost |= disjunctions > 1;
+        return disjunctions > 0;
+    }
+    if (const auto parts = operands(s, false))
+    {
+        for (const Signed& part : *parts)
+            disjunctive(part, lost);
+        return true;
+    }
+    if (const auto q = quantified(s))
+    {
+        if (q->second)
+            return disjunctive(q->first, lost);
+        // not (exists x. body): loki makes a predicate whose rule is exists x. body
+        disjunctive(without_not(q->first.first, !q->first.second), lost);
+    }
+    return false;
+}
+
+bool needs_distribution(const loki::Condition& c)
+{
+    bool lost = false;
+    disjunctive(without_not(c, true), lost);
+    return lost;
+}
+
+/// Whether a conditional effect under `s` fires once per disjunct or per witness after loki's translation.
+bool has_alternatives(const Signed& s)
+{
+    for (const bool conjunction : {true, false})
+        if (const auto parts = operands(s, conjunction))
+            return (!conjunction && parts->size() > 1) || std::ranges::any_of(*parts, has_alternatives);
+    const auto q = quantified(s);
+    return q && q->second;
+}
+
+/// Whether `e` has a numeric effect that counts each time it fires.
+bool accumulates(const loki::Effect& e)
+{
+    return std::visit(
+        [](auto&& x) -> bool
+        {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, loki::EffectNumeric>)
+                return x->get_assign_operator() != loki::AssignOperatorEnum::ASSIGN;
+            else if constexpr (std::is_same_v<T, loki::EffectAnd> || std::is_same_v<T, loki::EffectCompositeOneof>)
+                return std::ranges::any_of(x->get_effects(), [](const loki::Effect& part) { return accumulates(part); });
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeProbabilistic>)
+                return std::ranges::any_of(x->get_effect_distribution(),
+                                           [](const auto& part) { return accumulates(part.second); });
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeForall> || std::is_same_v<T, loki::EffectCompositeWhen>)
+                return accumulates(x->get_effect());
+            else
+                return false;
+        },
+        e->get_effect());
+}
+
+/// Whether the condition of the conditional effect of `x` must become a derived predicate, so that the effect counts
+/// once however many disjuncts or witnesses make it hold.
+bool counts_once(const loki::Condition& condition, const loki::Effect& effect)
+{
+    return accumulates(effect) && has_alternatives(without_not(condition, true));
+}
+
+/// Whether some condition of `e` needs distribution.
+bool needs_distribution(const loki::Effect& e)
+{
+    return std::visit(
+        [](auto&& x) -> bool
+        {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, loki::EffectAnd> || std::is_same_v<T, loki::EffectCompositeOneof>)
+                return std::ranges::any_of(x->get_effects(), [](const loki::Effect& p) { return needs_distribution(p); });
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeProbabilistic>)
+                return std::ranges::any_of(x->get_effect_distribution(),
+                                           [](const auto& p) { return needs_distribution(p.second); });
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeForall>)
+                return needs_distribution(x->get_effect());
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeWhen>)
+                return needs_distribution(x->get_condition()) || needs_distribution(x->get_effect());
+            else
+                return false;
+        },
+        e->get_effect());
+}
+
 /// Whether some conditional effect of `e` needs lifting: inside a forall effect, its condition has a universal
-/// quantifier over a variable of an enclosing forall effect.
+/// quantifier over a variable of an enclosing forall effect, or its effect must count once (counts_once).
 bool needs_lifting(const loki::Effect& e, VarList& effect_vars)
 {
     return std::visit(
@@ -173,7 +336,7 @@ bool needs_lifting(const loki::Effect& e, VarList& effect_vars)
             }
             else if constexpr (std::is_same_v<T, loki::EffectCompositeWhen>)
                 return (!effect_vars.empty() && has_unscoped_universal(x->get_condition(), true, effect_vars))
-                       || needs_lifting(x->get_effect(), effect_vars);
+                       || counts_once(x->get_condition(), x->get_effect()) || needs_lifting(x->get_effect(), effect_vars);
             else
                 return false;
         },
@@ -211,6 +374,23 @@ bool has_choice(const loki::Effect& e)
                 return std::ranges::any_of(x->get_effects(), [](const loki::Effect& part) { return has_choice(part); });
             else if constexpr (std::is_same_v<T, loki::EffectCompositeForall> || std::is_same_v<T, loki::EffectCompositeWhen>)
                 return has_choice(x->get_effect());
+            else
+                return false;
+        },
+        e->get_effect());
+}
+
+/// Whether `e` changes nothing however its quantifiers are instantiated.
+bool is_empty(const loki::Effect& e)
+{
+    return std::visit(
+        [](auto&& x) -> bool
+        {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, loki::EffectAnd>)
+                return std::ranges::all_of(x->get_effects(), [](const loki::Effect& p) { return is_empty(p); });
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeForall> || std::is_same_v<T, loki::EffectCompositeWhen>)
+                return is_empty(x->get_effect());
             else
                 return false;
         },
@@ -332,7 +512,7 @@ private:
                     items_of(x->get_effect(), when, out);
                     when.pop_back();
                 }
-                else
+                else if (!is_empty(e))
                     out.push_back({when, e});
             },
             e->get_effect());
@@ -483,7 +663,12 @@ private:
 class Lifter
 {
 public:
-    Lifter(loki::DomainBuilder& b, std::unordered_set<std::string> names) : m_b(b), r(b.get_repositories()), m_names(std::move(names)) {}
+    Lifter(loki::DomainBuilder& b, std::unordered_set<std::string> names)
+        : m_b(&b), r(b.get_repositories()), m_names(std::move(names))
+    {
+    }
+    /// For a problem, which has no conditional effects: nothing is lifted.
+    explicit Lifter(loki::Repositories& repositories) : r(repositories) {}
 
     loki::Type type(const loki::Type& t) { return r.get_or_create_type(t->get_name(), types(t->get_bases())); }
     loki::TypeList types(const loki::TypeList& ts)
@@ -596,6 +781,89 @@ public:
             },
             c->get_condition());
     }
+    /// The disjuncts of a condition, each the list of its conjuncts: literals, comparisons and quantifiers.
+    using Dnf = std::vector<loki::ConditionList>;
+
+    Dnf distribute(const Signed& s)
+    {
+        if (const auto parts = operands(s, true))
+        {
+            Dnf out{{}};
+            for (const Signed& part : *parts)
+            {
+                const Dnf next = distribute(part);
+                if (out.size() * next.size() > (usize{1} << 16))
+                    throw std::runtime_error("mymyr frontend: a condition has more than 65536 disjuncts");
+                Dnf product;
+                for (const auto& a : out)
+                    for (const auto& b : next)
+                    {
+                        loki::ConditionList both = a;
+                        for (const auto& c : b)
+                            if (std::ranges::find(both, c) == both.end())
+                                both.push_back(c);
+                        product.push_back(std::move(both));
+                    }
+                out = std::move(product);
+            }
+            return out;
+        }
+        if (const auto parts = operands(s, false))
+        {
+            Dnf out;
+            for (const Signed& part : *parts)
+                for (auto& disjunct : distribute(part))
+                    out.push_back(std::move(disjunct));
+            return out;
+        }
+        const auto& [c, positive] = s;
+        if (const auto q = quantified(s))
+        {
+            const auto& [body, existential] = *q;
+            const auto* e = std::get_if<loki::ConditionExists>(&c->get_condition());
+            const loki::ParameterList ps =
+                params(e ? (*e)->get_parameters() : std::get<loki::ConditionForall>(c->get_condition())->get_parameters());
+            const auto exists = [&](const loki::Condition& x)
+            { return r.get_or_create_condition(r.get_or_create_condition_exists(ps, x)); };
+            if (existential)
+            {
+                Dnf out;
+                for (const auto& disjunct : distribute(body))
+                    out.push_back({exists(formula(Dnf{disjunct}))});
+                return out;
+            }
+            // not (exists x. D), with D the disjunctive normal form of the negated body
+            const loki::Condition negated = formula(distribute(without_not(body.first, !body.second)));
+            if (e)
+                return {{negation(exists(negated))}};
+            return {{r.get_or_create_condition(r.get_or_create_condition_forall(ps, negation(negated)))}};
+        }
+        const loki::Condition copy = condition(c);
+        return {{positive ? copy : negation(copy)}};
+    }
+
+    loki::Condition negation(const loki::Condition& c)
+    {
+        return r.get_or_create_condition(r.get_or_create_condition_not(c));
+    }
+
+    loki::Condition formula(const Dnf& d)
+    {
+        loki::ConditionList parts;
+        for (const auto& disjunct : d)
+            parts.push_back(disjunct.size() == 1 ? disjunct[0]
+                                                 : r.get_or_create_condition(r.get_or_create_condition_and(disjunct)));
+        if (parts.size() == 1)
+            return parts[0];
+        return r.get_or_create_condition(r.get_or_create_condition_or(parts));
+    }
+
+    /// The condition as loki translates it correctly: distributed where it would lose a disjunction, else a copy.
+    loki::Condition normalized(const loki::Condition& c)
+    {
+        return needs_distribution(c) ? formula(distribute(without_not(c, true))) : condition(c);
+    }
+
     loki::ConditionList conditions(const loki::ConditionList& cs)
     {
         loki::ConditionList out;
@@ -643,9 +911,10 @@ public:
                     VarList effect_vars;
                     for (size_t i = num_action_params; i < scope.size(); ++i)
                         effect_vars.push_back(scope[i]->get_variable());
-                    const loki::Condition c = !effect_vars.empty() && has_unscoped_universal(x->get_condition(), true, effect_vars)
-                                                  ? lift(x->get_condition(), scope)
-                                                  : condition(x->get_condition());
+                    const bool lifted = (!effect_vars.empty()
+                                         && has_unscoped_universal(x->get_condition(), true, effect_vars))
+                                        || counts_once(x->get_condition(), x->get_effect());
+                    const loki::Condition c = lifted ? lift(x->get_condition(), scope) : normalized(x->get_condition());
                     return r.get_or_create_effect(r.get_or_create_effect_composite_when(c, effect(x->get_effect(), scope, num_action_params)));
                 }
                 else
@@ -680,8 +949,9 @@ public:
         m_names.insert(name);
         const auto pred = r.get_or_create_predicate(name, ps);
         const auto head = r.get_or_create_literal(true, r.get_or_create_atom(pred, ts));
-        m_b.get_predicates().push_back(pred);
-        m_b.get_axioms().push_back(r.get_or_create_axiom(ps, head, condition(c)));
+        m_b->get_predicates().push_back(pred);
+        const loki::Condition body = normalized(c);
+        m_b->get_axioms().push_back(r.get_or_create_axiom(ps, head, body));
         return r.get_or_create_condition(r.get_or_create_condition_literal(head));
     }
 
@@ -690,7 +960,7 @@ public:
         const auto ps = params(a->get_parameters());
         std::optional<loki::Condition> c;
         if (a->get_condition())
-            c = condition(*a->get_condition());
+            c = normalized(*a->get_condition());
         std::optional<loki::Effect> e;
         if (a->get_effect())
         {
@@ -748,7 +1018,7 @@ public:
             }
             for (auto c = item.when.rbegin(); c != item.when.rend(); ++c)
             {
-                const loki::Condition copied = condition(*c);
+                const loki::Condition copied = counts_once(*c, item.effect) ? lift(*c, action_params) : normalized(*c);
                 e = r.get_or_create_effect(r.get_or_create_effect_composite_when(copied, e));
             }
             parts.push_back(e);
@@ -764,7 +1034,7 @@ public:
         const auto ps = params(a->get_parameters());
         std::optional<loki::Condition> c;
         if (a->get_condition())
-            c = condition(*a->get_condition());
+            c = normalized(*a->get_condition());
         std::optional<loki::Effect> e;
         if (items)
             e = outcome_effect(*items, a->get_parameters());
@@ -780,29 +1050,89 @@ public:
     {
         const auto ps = params(x->get_parameters());
         const auto head = literal(x->get_literal());
-        return r.get_or_create_axiom(ps, head, condition(x->get_condition()));
+        return r.get_or_create_axiom(ps, head, normalized(x->get_condition()));
     }
 
 private:
-    loki::DomainBuilder& m_b;
+    loki::DomainBuilder* m_b = nullptr;
     loki::Repositories& r;
     std::unordered_set<std::string> m_names;  // predicate names in use
     size_t m_next = 0;                        // as loki's create_unique_axiom_name
 };
 }  // namespace
 
+loki::Problem normalize_problem(const loki::Problem& parsed)
+{
+    // the goal's conjuncts are translated one by one, so that a disjunction in one cannot displace that of another
+    std::vector<Signed> goal;
+    if (parsed->get_goal_condition())
+        conjuncts_of(without_not(*parsed->get_goal_condition(), true), goal);
+    const bool in_goal = std::ranges::any_of(goal,
+                                             [](const Signed& s)
+                                             {
+                                                 bool lost = false;
+                                                 disjunctive(s, lost);
+                                                 return lost;
+                                             });
+    if (!in_goal
+        && std::ranges::none_of(parsed->get_axioms(),
+                                [](const loki::Axiom& a) { return needs_distribution(a->get_condition()); }))
+        return parsed;
+
+    loki::ProblemBuilder b(parsed->get_domain());
+    auto& r = b.get_repositories();
+    Lifter copy(r);
+    b.get_filepath() = parsed->get_filepath();
+    b.get_name() = parsed->get_name();
+    loki::RequirementEnumSet requirements = parsed->get_requirements()->get_requirements();
+    b.get_requirements() = r.get_or_create_requirements(std::move(requirements));
+    for (const auto& o : parsed->get_objects())
+        b.get_objects().push_back(copy.object(o));
+    for (const auto& p : parsed->get_predicates())
+        b.get_predicates().push_back(copy.predicate(p));
+    for (const auto& l : parsed->get_initial_literals())
+        b.get_initial_literals().push_back(copy.literal(l));
+    for (const auto& v : parsed->get_initial_function_values())
+        b.get_initial_function_values().push_back(
+            r.get_or_create_function_value(copy.function(v->get_function()), v->get_number()));
+    if (const auto& goal_condition = parsed->get_goal_condition())
+    {
+        if (!in_goal)
+            b.get_goal_condition() = copy.condition(*goal_condition);
+        else
+        {
+            loki::ConditionList parts;
+            for (const Signed& s : goal)
+                parts.push_back(copy.formula(copy.distribute(s)));
+            b.get_goal_condition() = r.get_or_create_condition(r.get_or_create_condition_and(parts));
+        }
+    }
+    if (const auto& metric = parsed->get_optimization_metric())
+        b.get_optimization_metric() = r.get_or_create_optimization_metric(
+            (*metric)->get_optimization_metric(), copy.expression((*metric)->get_function_expression()));
+    for (const auto& a : parsed->get_axioms())
+        b.get_axioms().push_back(copy.axiom(a));
+    return b.get_result(parsed->get_index());
+}
+
 NormalizedDomain translate_loki_domain(const loki::Domain& parsed,
                                        const std::vector<formalism::Fraction>* probability,
                                        const std::function<void(const std::string&, const std::string&)>& error)
 {
-    const bool lifting = std::any_of(parsed->get_actions().begin(), parsed->get_actions().end(),
-                                     [](const loki::Action& a)
-                                     {
-                                         VarList effect_vars;
-                                         return a->get_effect() && needs_lifting(*a->get_effect(), effect_vars);
-                                     });
+    const bool rewriting =
+        std::ranges::any_of(parsed->get_actions(),
+                            [](const loki::Action& a)
+                            {
+                                VarList effect_vars;
+                                return (a->get_condition() && needs_distribution(*a->get_condition()))
+                                       || (a->get_effect()
+                                           && (needs_lifting(*a->get_effect(), effect_vars)
+                                               || needs_distribution(*a->get_effect())));
+                            })
+        || std::ranges::any_of(parsed->get_axioms(),
+                               [](const loki::Axiom& a) { return needs_distribution(a->get_condition()); });
     const bool choices = probability != nullptr;
-    if (!lifting && !choices)
+    if (!rewriting && !choices)
         return {loki::translate(parsed), {}};
 
     // the domain in a builder's repositories: the parsed one's in their order (each list is sorted by index), then the

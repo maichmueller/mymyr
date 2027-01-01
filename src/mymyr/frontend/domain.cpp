@@ -136,7 +136,7 @@ struct Domain::Impl
                                      : parser->parse_problem(detail::without_section(text, section), problem_path, loki::ParserOptions());
         }
         lap("loki parse");
-        const loki::Problem translated = loki::translate(parsed, *translation);
+        const loki::Problem translated = loki::translate(detail::normalize_problem(parsed), *translation);
         lap("loki translate");
         const detail::ObjectMap objects = detail::map_objects(*state, translated);
         const detail::GroundInit init =

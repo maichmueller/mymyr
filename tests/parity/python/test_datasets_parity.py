@@ -24,7 +24,9 @@ def fork_task(d, p, **options):
 FORK = [
     ("spanner", "p15-easy.pddl", 662, 1722, 40, 153, 14, None),
     ("barman", "test_problem.pddl", 406, 1298, 28, 70, 17, 5136.0),  # action costs
-    ("miconic-fulladl", "test_problem.pddl", 87, 229, 6, 0, 8, None),  # derived predicates, conditional effects
+    # derived predicates, conditional effects. The fork loses one of the disjunctions that stop's precondition conjoins
+    # (which another one implies here) and lists 229 transitions: the same successors in fewer copies of stop.
+    ("miconic-fulladl", "test_problem.pddl", 87, 281, 6, 0, 8, None),
     ("gripper", "p-2-0.pddl", 28, 104, 2, 0, 6, None),
 ]
 
