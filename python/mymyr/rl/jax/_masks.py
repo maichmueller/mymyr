@@ -14,9 +14,9 @@ import numpy as np
 
 from mymyr._core import _rl_rows_jax
 
-from .._ops import host_array, is_probabilistic
+from .._ops import host_array
 from . import _ffi
-from ._expand import _cuda_index, _place_of, where_its_arrays_are
+from ._expand import where_its_arrays_are
 
 __all__ = ["applicable_objects", "applicable_schemas", "is_applicable"]
 
@@ -48,16 +48,6 @@ def _rows_of(call: str, masks: _Masks, states: Any, task_ids: Any) -> tuple[Any,
     from ._rows import _rows_and_ids  # (it imports mymyr.encoding.jax, which imports this package)
 
     return _rows_and_ids(call, masks.native, states, task_ids)
-
-
-def _refuse_cuda(table: Any, states: Any) -> None:
-    """The device masks do not run probabilistic tasks. A traced call cannot know its device: there the CUDA target
-    raises when it runs."""
-    if is_probabilistic(table):
-        place = _place_of((states,))
-        if place is not None and _cuda_index(place) is not None:
-            raise ValueError("mymyr: the task is probabilistic and the CUDA backend does not run it: pass rows in host "
-                             "memory (the masks are those of the actions), or a table of task.determinized()")
 
 
 def _masks_of(table: Any) -> _Masks:
@@ -151,7 +141,6 @@ def applicable_schemas(table: Any, states: Any, task_ids: Optional[Any] = None) 
     host functions (status 0)."""
     masks = _masks_of(table)
     states, ids = _rows_of("applicable_schemas", masks, states, task_ids)
-    _refuse_cuda(table, states)
     rows, columns = states.shape[0], masks.native.num_schemas
     if not rows:
         return _zero((0, columns))
@@ -168,7 +157,6 @@ def applicable_objects(table: Any, states: Any, schema: Any, prefix: Optional[An
     static under ``jit``. Rows, task ids and status as in :func:`applicable_schemas`."""
     masks = _masks_of(table)
     states, ids = _rows_of("applicable_objects", masks, states, task_ids)
-    _refuse_cuda(table, states)
     rows, depth = states.shape[0], operator.index(depth)
     columns = masks.native.max_objects if num_objects is None else operator.index(num_objects)
     if columns < masks.native.max_objects:
@@ -189,7 +177,6 @@ def is_applicable(table: Any, states: Any, schema: Any, binding: Any,
     ``binding`` (int32 [N, L]). Rows, task ids and status as in :func:`applicable_schemas`."""
     masks = _masks_of(table)
     states, ids = _rows_of("is_applicable", masks, states, task_ids)
-    _refuse_cuda(table, states)
     rows = states.shape[0]
     schema, binding = _schemas(schema, rows), _labels(binding, "binding", rows)
     if not rows:

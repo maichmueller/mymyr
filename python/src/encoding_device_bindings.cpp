@@ -45,7 +45,7 @@ namespace mymyr::python
 using namespace nb::literals;
 
 std::shared_ptr<const encoding::FlatEncoder> flat_encoder_of(nb::handle obj);  // encoding_bindings.cpp
-cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device);  // cuda_bindings.cpp
+cuda::ContextPtr any_table_device_context(nb::handle table, nb::handle ctx, int device);  // cuda_bindings.cpp
 
 namespace
 {
@@ -475,7 +475,7 @@ public:
     {
         m_encoder = flat_encoder_of(encoder);
         m_instances = m_encoder->table().size();
-        cuda::ContextPtr c = table_device_context(nb::getattr(encoder, "table"), ctx, device);
+        cuda::ContextPtr c = any_table_device_context(nb::getattr(encoder, "table"), ctx, device);
         if (c->device() != device)
             refuse("the context is on cuda:" + std::to_string(c->device()) + ", not cuda:" + std::to_string(device));
         nb::gil_scoped_release release;
@@ -938,7 +938,7 @@ public:
         if (inputs.size() != shapes.size() || inputs.size() != encoders.size() || inputs.size() != collections.size() ||
             encoders.empty())
             refuse("collation needs one encoder, one graph count and the collections of each batch");
-        m_context = table_device_context(nb::getattr(encoders.front(), "table"), nb::none(), device);
+        m_context = any_table_device_context(nb::getattr(encoders.front(), "table"), nb::none(), device);
         m_numeric = flat_encoder_of(encoders.front())->schema().stores_numeric_values();
         m_program = collections_program(flat_encoder_of(encoders.front())->schema());
         std::vector<cuda::DeviceCollationBatch> batches;

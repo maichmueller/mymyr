@@ -202,16 +202,3 @@ def test_refusals():
         rt.RandomWalks(table, 2, 1, 1, device="cpu")
     with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
         rt.evaluate(table, None, max_steps=3, device="cpu")
-
-
-def test_the_gpu_environments_refuse():
-    cuda = pytest.importorskip("mymyr.cuda", exc_type=ImportError)
-    if not cuda.available() or cuda.device_count() == 0:
-        pytest.skip("no CUDA device")
-    table = rl.TaskTable([load("tires")])
-    with pytest.raises(ValueError, match=r"mymyr: .*probabilistic.*determinized\(\)"):
-        rt.BatchedEnv(table, 2, device="cuda")
-    rows = torch.as_tensor(np.array(rl.CpuEnvPool(table, 2).reset().states).astype(np.int64), device="cuda")
-    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
-        rl.applicable_schemas(table, rows)
-    assert rt.BatchedEnv(rl.TaskTable([load("tires").determinized()]), 2, device="cuda").num_envs == 2

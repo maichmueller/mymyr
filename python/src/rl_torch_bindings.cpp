@@ -59,7 +59,7 @@ namespace mymyr::python
 using namespace nb::literals;
 
 #if defined(MYMYR_HAS_CUDA)
-cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device);  // cuda_bindings.cpp
+cuda::ContextPtr any_table_device_context(nb::handle table, nb::handle ctx, int device);  // cuda_bindings.cpp
 #endif
 
 namespace
@@ -95,7 +95,7 @@ public:
             if (m_device < 0)
                 throw nb::value_error("mymyr: device must be a CUDA device index (>= 0) or None (the CPU)");
 #if defined(MYMYR_HAS_CUDA)
-            cuda::ContextPtr c = table_device_context(ref.obj, ctx, m_device);
+            cuda::ContextPtr c = any_table_device_context(ref.obj, ctx, m_device);
             const auto mode = p == "fast" ? cuda::DeviceEnv::Path::Fast
                               : p == "general" ? cuda::DeviceEnv::Path::General
                                                : cuda::DeviceEnv::Path::Auto;

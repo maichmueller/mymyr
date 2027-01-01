@@ -243,6 +243,17 @@ def env_paths_and_expansions():
 
 
 @case
+def env_probabilistic():
+    data = ROOT / "tests/data/probabilistic"
+    table = rl.TaskTable([mymyr.Task.from_pddl(data / "tires.pddl", data / "tires-p1.pddl")])
+    env = rj.Env(table, max_steps=5)
+    state, _ = env.reset(0, N)
+    same(lambda s: env.step(1, s)[:5], (state,), what="step of a probabilistic task")
+    same(lambda s: env.step(1, s, actions_of(s))[5]["drawn"], (state,), what="outcomes drawn")
+    same(lambda s: env.rollout(0, s, 24), (state,), what="rollout of a probabilistic task")
+
+
+@case
 def env_labels():
     table = table_of_blocks()
     env = rj.Env(table, max_steps=5, actions="label")

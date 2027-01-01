@@ -155,29 +155,6 @@ def test_action_observations_are_refused():
         encoding_jax.encode(encoder, state.states, state.task_ids, actions=True)
 
 
-def test_the_gpu_masks_refuse():
-    if not any(d.platform == "gpu" for d in jax.devices()):
-        pytest.skip("no CUDA device")
-    table = rl.TaskTable([load("tires")])
-    suite = rl.TaskSuite.group([load("tires"), load("relay")])
-    for masked, ids in ((table, None), (suite, np.zeros(2, np.int32))):
-        rows = jax.device_put(halves(np.array(rl.CpuEnvPool(table, 2).reset().states)), jax.devices("gpu")[0])
-        binding = np.zeros((2, 1), np.int32)
-        for call in (lambda: rj.applicable_schemas(masked, rows, ids),
-                     lambda: rj.applicable_objects(masked, rows, 0, None, 0, ids),
-                     lambda: rj.is_applicable(masked, rows, 0, binding, ids)):
-            with pytest.raises(ValueError, match=r"mymyr: .*probabilistic"):
-                call()
-    host = jax.device_put(halves(np.array(rl.CpuEnvPool(table, 2).reset().states)), jax.devices("cpu")[0])
-    assert rj.applicable_schemas(table, host)[0].shape == (2, table.num_schemas)
-    with pytest.raises(ValueError, match=r"mymyr: .*probabilistic"):  # a Task as the table
-        rj.applicable_schemas(load("tires"), jax.device_put(np.asarray(host), jax.devices("gpu")[0]))
-    assert rj.applicable_schemas(load("tires").determinized(), rows)[0].shape[0] == 2
-    det = rl.TaskTable([load("tires").determinized()])
-    rows = jax.device_put(halves(np.array(rl.CpuEnvPool(det, 2).reset().states)), jax.devices("gpu")[0])
-    assert rj.applicable_schemas(det, rows)[0].shape == (2, det.num_schemas)
-
-
 def test_refusals():
     table = rl.TaskTable([load("tires")])
     with pytest.raises(ValueError, match="mymyr: .*probabilistic"):

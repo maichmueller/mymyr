@@ -686,11 +686,14 @@ PyContextPtr task_context(PyTaskCore& core, nb::handle ctx, int device)
     return slot_context(core.cuda_mutex, core.cuda, ctx, device);
 }
 
-PyContextPtr table_context(const SuiteRef& ref, nb::handle ctx, int device)
+/// The context of a device operation on a table. `probabilistic`: the operation runs probabilistic tasks (the
+/// environments, action masks, goals and state encodings); every other one refuses their tables.
+PyContextPtr table_context(const SuiteRef& ref, nb::handle ctx, int device, bool probabilistic = false)
 {
-    if (ref.suite->probabilistic())
-        throw nb::value_error("mymyr: the task is probabilistic and the CUDA backend does not run it: use the CPU "
-                              "(device=None, host arrays), or task.determinized()");
+    if (ref.suite->probabilistic() && !probabilistic)
+        throw nb::value_error("mymyr: the task is probabilistic and this CUDA operation plans or enumerates over "
+                              "successors: use task.determinized(), whose rows rl.outcomes gives their actions and "
+                              "probabilities");
     return slot_context(ref.cuda_mutex(), ref.cuda(), ctx, device);
 }
 
@@ -1603,7 +1606,7 @@ nb::object device_action_masks(const MaskArgs& a)
     const cuda::WaitScope scope(mask_call(a.kind), "the errors; the ops of mymyr.rl.torch report them in a status");
     SuiteRef ref = suite_of(a.table);
     const rl::TaskSuite& tt = *ref.suite;
-    PyContextPtr c = table_context(ref, nb::none(), dl::dlpack_device(a.states).device_id);
+    PyContextPtr c = table_context(ref, nb::none(), dl::dlpack_device(a.states).device_id, true);
     c->drain();
     const OpStream os = c->stream_of(nb::none());
     ImportSync sync;
@@ -1678,7 +1681,7 @@ std::shared_ptr<const cuda::RowGoals> table_goals(const SuiteRef& ref, int devic
     if (capture != cudaStreamCaptureStatusNone)
         throw std::invalid_argument(std::string("mymyr: ") + call + ": the first call on a device uploads tables: make "
                                     "one before the CUDA graph capture");
-    const PyContextPtr c = table_context(ref, nb::none(), device);
+    const PyContextPtr c = table_context(ref, nb::none(), device, true);
     std::lock_guard lock(ref.cuda_mutex());
     std::shared_ptr<const cuda::RowGoals>& g = slot_cuda(ref.cuda()).goals[device];
     if (!g)
@@ -2058,6 +2061,12 @@ void bind_cuda_heuristics(nb::module_& m, cuda::ContextPtr (*lookup)(PyTaskCore&
 cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device)
 {
     return table_context(suite_of(table), ctx, device)->ctx;
+}
+
+/// table_device_context of an operation that runs probabilistic tasks (environments, state encodings).
+cuda::ContextPtr any_table_device_context(nb::handle table, nb::handle ctx, int device)
+{
+    return table_context(suite_of(table), ctx, device, true)->ctx;
 }
 
 /// The device context of what belongs to no table: the rules of encoding_wl_device_bindings.cpp.
@@ -2572,7 +2581,7 @@ void bind_cuda(nb::module_& parent)
         [](SuiteArg table, int device) {
             const SuiteRef ref = suite_of(table);
             std::string why;
-            const auto dm = table_masks(ref, table_context(ref, nb::none(), device), &why);
+            const auto dm = table_masks(ref, table_context(ref, nb::none(), device, true), &why);
             return std::make_tuple(dm ? dm->view_words() : u64{0}, why, ref.suite->max_schemas(),
                                    ref.suite->max_objects(), dm ? dm->applicable_view_words() : u64{0});
         },
@@ -2608,7 +2617,7 @@ void bind_cuda(nb::module_& parent)
             m.views = reinterpret_cast<u64*>(views);
             m.status = reinterpret_cast<u32*>(status);
             std::string why;
-            const auto dm = table_masks(ref, table_context(ref, nb::none(), device), &why);
+            const auto dm = table_masks(ref, table_context(ref, nb::none(), device, true), &why);
             nb::gil_scoped_release release;
             cuda::DeviceGuard g(device);
             run_masks(tt, dm.get(), why, m, cuda_stream(stream), false);

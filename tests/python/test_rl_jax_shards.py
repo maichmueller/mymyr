@@ -26,7 +26,8 @@ if not hasattr(mymyr, "Domain"):
 CASES = ROOT / "tests/python/jax_shard_cases.py"
 GROUPS = {
     "env": ("env_steps", "env_reset", "env_rollout", "env_visited_costs_goals", "env_numeric",
-            "env_paths_and_expansions", "env_labels", "handed_on", "without_jit", "own_policy", "devices"),
+            "env_paths_and_expansions", "env_labels", "env_probabilistic", "handed_on", "without_jit", "own_policy",
+            "devices"),
     "starts": ("bank_and_walks", "walks"),
     "encoders": ("encoder_relations", "encoder_actions", "encoder_graphs", "encoder_call", "wl"),
     "rows": ("rows", "relabelling", "lifted"),
