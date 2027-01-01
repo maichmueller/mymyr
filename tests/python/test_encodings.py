@@ -299,3 +299,33 @@ def test_fixed_slots_of_a_predicate_are_one_ascending_range(name, atoms):
     assert m["atom_pred"].shape[0] == task.num_atoms
     if task.has_axioms:
         assert m["derived_pred"].shape[0] > 0
+
+
+FIXPOINT_DOMAIN = """(define (domain grid) (:requirements :strips :typing :negative-preconditions)
+ (:types cell)
+ (:constants c0 c1 c2 - cell)
+ (:predicates (at ?x - cell) (link ?x ?y - cell) (key ?x - cell) (open ?x ?y - cell) (done))
+ (:action step :parameters (?x ?y - cell) :precondition (and (at ?x) (link ?x ?y)) :effect (and (at ?y) (not (at ?x))))
+ (:action from-c0 :parameters (?y - cell) :precondition (and (at c0) (link c0 ?y)) :effect (at ?y))
+ (:action to-c2 :parameters (?x - cell) :precondition (and (at ?x) (link ?x c2)) :effect (and (at c2) (key ?x)))
+ (:action unlock :parameters (?x - cell) :precondition (and (at c1) (key ?x)) :effect (open c1 ?x))
+ (:action unlock-back :parameters (?x - cell) :precondition (and (at ?x) (open ?x c1) (key c2)) :effect (open c1 c1))
+ (:action finish :parameters () :precondition (and (at c2) (open c1 c1)) :effect (done)))"""
+FIXPOINT_PROBLEM = """(define (problem g) (:domain grid) (:objects c3 c4 c5 - cell)
+ (:init (at c0) (link c0 c1) (link c1 c2) (link c2 c3) (link c3 c4) (link c4 c5) (link c0 c3) (link c1 c4) (link c5 c2)
+        (link c1 c1) (link c2 c0) (link c0 c5))
+ (:goal (done)))"""
+
+
+def test_the_reachability_analysis_of_actions_with_constants_does_a_fixed_amount_of_work():
+    """Constants in several argument positions of the action preconditions: the work of the fixpoint, in join steps,
+    and the budgets on either side of it."""
+    if not hasattr(mymyr, "Domain"):
+        pytest.skip("built without the PDDL front end")
+    data = mymyr.Domain.from_string(FIXPOINT_DOMAIN).instantiate_string(FIXPOINT_PROBLEM)
+    whole = mymyr.Task(data, reachability_budget=None)
+    assert whole.info["reachability_steps"] == 49 and whole.info["reachable_fluent"] == 11
+    enough = mymyr.Task(data, reachability_budget=49)
+    assert enough.info["reachability_complete"] and enough.info["reachable_fluent"] == 11
+    short = mymyr.Task(data, reachability_budget=48)
+    assert not short.info["reachability_complete"] and short.info["reachable_fluent"] == 0

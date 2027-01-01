@@ -6,8 +6,8 @@
 
 #include "mymyr/reachability/relaxed_reachability.hpp"
 
+#include <algorithm>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 namespace mymyr::reachability::detail
@@ -68,8 +68,21 @@ struct Anchor
 struct AnchorKeys
 {
     std::vector<u32> open;
-    std::vector<u32> positions;                                   // the argument positions that some anchor's first constant is at
-    std::vector<std::unordered_map<u32, std::vector<u32>>> at;    // per position: object -> the anchors with it there
+    struct Bucket
+    {
+        u32 object;
+        std::vector<u32> anchors;  // ascending
+    };
+    std::vector<u32> positions;  // the argument positions that some anchor's first constant is at
+    std::vector<std::vector<Bucket>> at;  // per position: the buckets by ascending object
+
+    /// The anchors with `object` at the position `q` (an index of `positions`), or none.
+    [[nodiscard]] const std::vector<u32>* find(usize q, u32 object) const noexcept
+    {
+        const std::vector<Bucket>& b = at[q];
+        const auto it = std::ranges::lower_bound(b, object, {}, &Bucket::object);
+        return it != b.end() && it->object == object ? &it->anchors : nullptr;
+    }
 };
 
 struct Program
@@ -84,6 +97,7 @@ struct Program
     std::vector<std::vector<Anchor>> anchors;  // per predicate
     std::vector<std::vector<Anchor>> seed_anchors;  // per predicate: rules seeded from its initial atoms (Rule::seed_slot)
     std::vector<AnchorKeys> anchor_keys, seed_keys;  // of anchors and seed_anchors, per predicate
+    bool keyed = false;                              // some anchor has a constant in its literal
     std::vector<u32> seed_rules;               // rules without relation literals (round 0 only)
     std::vector<u64> initial;                  // canonical ids of the initial fluent atoms
     bool static_goal = true;
