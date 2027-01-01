@@ -653,7 +653,8 @@ private:
     /// returns false. Every anchor of the list is charged as a step, as when each is tried, and the bound of steps is
     /// reached at the same anchor.
     template<class F>
-    [[gnu::noinline]] void anchored(const std::vector<detail::Anchor>& list, const detail::AnchorKeys& keys, const u32* args, F&& f)
+    [[gnu::noinline]] void anchored(const std::vector<detail::Anchor>& list, const detail::AnchorKeys& keys,
+                                    const u32* args, F&& f)
     {
         // the anchors that can match, ascending: a single run is used where it is, several are merged
         const std::vector<u32>* run = keys.open.empty() ? nullptr : &keys.open;
