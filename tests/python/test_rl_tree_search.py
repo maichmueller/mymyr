@@ -767,7 +767,7 @@ def gripper(balls):
     return from_strings((PDDL / "gripper/domain.pddl").read_text(), problem)
 
 
-def test_the_default_max_edges_holds_the_simulations_of_a_wide_task():
+def test_the_default_max_edges_holds_the_simulations_of_a_wide_task(monkeypatch):
     narrow, wide = gripper(2), gripper(100)
     degree = len(ordered_successors(wide.initial_state))
     assert degree == 202
@@ -778,7 +778,8 @@ def test_the_default_max_edges_holds_the_simulations_of_a_wide_task():
         result.check()
         assert (result.simulations == 32).all()
     assert rl.TreeSearch(narrow, searches=2, simulations=32).max_edges == 1024
-    # (searches * max_edges stays an int32)
+    # searches * max_edges stays an int32 (of a search without its arrays, which would take 100 GiB)
+    monkeypatch.setattr(rl.TreeSearch._engine_class, "_setup", lambda *_: None)
     assert rl.TreeSearch(wide, searches=2**16, simulations=2**12, successors=1).max_edges == (2**31 - 1) // 2**16
 
 
