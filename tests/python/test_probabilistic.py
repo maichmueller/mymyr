@@ -268,3 +268,29 @@ def test_round_trips(tmp_path):
             if t is task:
                 for a in t.schemas:
                     assert [o.probability for o in again.outcomes(a)] == [o.probability for o in t.outcomes(a)]
+
+
+def test_the_gpu_backend_refuses():
+    cuda = pytest.importorskip("mymyr.cuda")
+    if not cuda.available() or cuda.device_count() == 0:
+        pytest.skip("no CUDA device")
+    task = load("tires")
+    calls = [
+        lambda: cuda.brfs(task),
+        lambda: cuda.astar(task),
+        lambda: cuda.gbfs(task),
+        lambda: cuda.ehc(task),
+        lambda: cuda.anytime_astar(task),
+        lambda: cuda.state_space(task),
+        lambda: cuda.generate_state_space(task),
+        lambda: cuda.multi_iw(task, [task.initial_state]),
+        lambda: cuda.liw(task, [task.initial_state], landmarks=None),
+        lambda: cuda.batched_iw1(task, [task.initial_state]),
+        lambda: cuda.rollouts(task, [0, 1]),
+        lambda: cuda.DeviceTask(task),
+        lambda: mymyr.rl.TaskTable([task]),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError, match=r"mymyr: .*probabilistic.*determinized\(\)"):
+            call()
+    assert cuda.brfs(task.determinized()).solved

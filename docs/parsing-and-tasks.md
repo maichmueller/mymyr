@@ -329,20 +329,20 @@ of its effect are multiplied out when the domain is read, one schema per outcome
 ```python
 import mymyr
 
-domain = mymyr.Domain.from_string("""(define (domain tires)
+tires_domain = mymyr.Domain.from_string("""(define (domain tires)
   (:requirements :typing :negative-preconditions :probabilistic-effects)
   (:types place)
   (:predicates (at ?p - place) (road ?a ?b - place) (flat))
   (:action drive :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b) (not (flat)))
     :effect (and (not (at ?a)) (at ?b) (probabilistic 2/5 (flat)))))""")
-task = mymyr.Task(domain.instantiate_string("""(define (problem p) (:domain tires) (:objects a b c - place)
+tires = mymyr.Task(tires_domain.instantiate_string("""(define (problem p) (:domain tires) (:objects a b c - place)
   (:init (at a) (road a b) (road b c)) (:goal (at c)))"""))
 
-assert task.is_probabilistic and task.schemas == ["drive"]
-assert [str(o.probability) for o in task.outcomes("drive")] == ["2/5", "3/5"]
-assert [str(a) for a in task.applicable_actions(task.initial_state)] == ["(drive a b)"]
+assert tires.is_probabilistic and tires.schemas == ["drive"]
+assert [str(o.probability) for o in tires.outcomes("drive")] == ["2/5", "3/5"]
+assert [str(a) for a in tires.applicable_actions(tires.initial_state)] == ["(drive a b)"]
 
-det = task.determinized()
+det = tires.determinized()
 assert det.schemas == ["drive", "drive@1"]
 assert det.determinization.action.tolist() == [0, 0]
 assert mymyr.search.brfs(det).solved
