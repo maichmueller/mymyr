@@ -592,14 +592,19 @@ private:
         return e.extra_params.count == 0 && e.condition.literals.count == 0 && e.condition.constraints.count == 0;
     }
 
-    std::string effect(const ConditionalEffect& e, Vars vars) const
+    /// `sorted`: the parts of every conjunction in sorted order (for comparing, not for writing).
+    std::string effect(const ConditionalEffect& e, Vars vars, bool sorted) const
     {
         const u32 from = static_cast<u32>(vars.size());
         for (u32 j = 0; j < e.extra_params.count; ++j)
             vars.push_back(var_name(e.extra_params.begin + j, from + j));
-        const std::vector<std::string> parts = effect_parts(e, vars);
+        std::vector<std::string> parts = effect_parts(e, vars);
+        if (sorted)
+            std::ranges::sort(parts);
         std::string o = parts.empty() ? "(and)" : conjunction(parts);
-        const std::vector<std::string> cond = condition(e.condition, vars, from, static_cast<u32>(vars.size()));
+        std::vector<std::string> cond = condition(e.condition, vars, from, static_cast<u32>(vars.size()));
+        if (sorted)
+            std::ranges::sort(cond);
         if (!cond.empty())
             o = "(when " + conjunction(cond) + " " + o + ")";
         if (e.extra_params.count > 0)
@@ -661,7 +666,7 @@ private:
         return o;
     }
 
-    std::string effects(const Schema& s) const
+    std::vector<std::string> effect_list(const Schema& s, bool sorted = false) const
     {
         const Vars vars = schema_vars(s);
         // In reverse order: the front end lists an action's effects in the reverse of their order in the PDDL, so
@@ -676,9 +681,30 @@ private:
                     parts.push_back(std::move(x));
             }
             else
-                parts.push_back(effect(e, vars));
+                parts.push_back(effect(e, vars, sorted));
         }
+        return parts;
+    }
+
+    std::string effects(const Schema& s) const
+    {
+        const std::vector<std::string> parts = effect_list(s);
         return parts.empty() ? "(and)" : conjunction(parts);
+    }
+
+    /// The effects of the action of schema `a`, of each outcome, in no order: the copies of a split action have the
+    /// same, though a parameter that a disjunct of its precondition added can change the order of their literals.
+    std::vector<std::vector<std::string>> effect_key(u32 a) const
+    {
+        std::vector<std::vector<std::string>> key;
+        for (const u32 s : T.is_probabilistic() ? outcomes_of(a) : std::vector<u32>{a})
+        {
+            std::vector<std::string>& parts = key.emplace_back(effect_list(T.schemas[s], true));
+            if (T.is_probabilistic())
+                parts.push_back(std::to_string(T.outcomes[s].numerator) + "/" + std::to_string(T.outcomes[s].denominator));
+            std::ranges::sort(parts);
+        }
+        return key;
     }
 
     std::string action(const std::vector<u32>& group) const
@@ -686,11 +712,12 @@ private:
         const Schema& s = T.schemas[group[0]];
         const std::string params = written_params(s);
         const std::string eff = action_effect(group[0]);
+        const auto key = effect_key(group[0]);
         std::vector<std::string> pre;
         for (const u32 x : group)
         {
             const Schema& o = T.schemas[x];
-            if (written_params(o) != params || action_effect(x) != eff)
+            if (written_params(o) != params || effect_key(x) != key)
                 throw std::invalid_argument("mymyr write_pddl: the schemas named '" + std::string(T.str(s.name)) +
                                             "' differ in their parameters or effects: they are no split action");
             pre.push_back(precondition(o));

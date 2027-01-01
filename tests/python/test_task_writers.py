@@ -189,3 +189,27 @@ def test_write_pddl_needs_tasks_of_one_domain(blocks):
         mymyr.write_pddl([blocks, other])
     with pytest.raises(ValueError):
         mymyr.write_pddl([])
+
+
+@pytest.mark.parametrize("choice", ["", "(probabilistic 1/2 (w u))"])
+@pytest.mark.parametrize("collapse", [True, False])
+def test_a_disjunct_that_adds_a_parameter_leaves_the_effect_as_it_was(choice, collapse):
+    """Only one disjunct of the precondition has a variable, so the action splits into copies of unequal arity; their
+    effects list the same literals, but not always in one order."""
+    domain = f"""(define (domain split) (:requirements :adl :probabilistic-effects)
+ (:types t s - object) (:constants k - t u - s)
+ (:predicates (r ?x - t ?y - object) (z) (st ?x - object) (w ?x - s))
+ (:action go :parameters ()
+   :precondition (or (= k u) (exists (?v - s) (not (st ?v))))
+   :effect (and (forall (?y - t) (and (not (r ?y k)) (z))) {choice})))"""
+    problem = "(define (problem p) (:domain split) (:objects a b - t c - s) (:init (z) (r a k)) (:goal (z)))"
+    task = mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem, collapse_unused_parameters=collapse))
+    assert task.schemas == ["go", "go"]
+    written, problems = mymyr.write_pddl([task])
+    assert written.count("(:action go") == 1
+    again = mymyr.Task(mymyr.Domain.from_string(written).instantiate_string(problems[0], collapse_unused_parameters=collapse))
+    assert again.schemas == task.schemas and again.is_probabilistic == task.is_probabilistic
+    if task.is_probabilistic:
+        assert [again.outcomes(a) for a in range(2)] == [task.outcomes(a) for a in range(2)]
+    else:
+        assert again.to_text() == task.to_text()
