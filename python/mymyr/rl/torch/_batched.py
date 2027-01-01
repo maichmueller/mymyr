@@ -236,7 +236,7 @@ class BatchedEnv:
     ``reset(mask)``. ``step(action=None)`` is the random policy: a uniform successor from the counter-based RNG (seed,
     env id ``first_env + i``, draw counter), the same on the CPU and on any device and batch split.
 
-    Probabilistic tasks (``probabilistic``; on the CPU): actions are the task's, and every move draws the outcome of its
+    Probabilistic tasks (``probabilistic``): actions are the task's, and every move draws the outcome of its
     action from (seed, env id, draw counter), reported as ``StepResult.drawn`` (-1: no move).
 
     ``actions="label"`` takes ``step((schema, binding))`` with int32 tensors [N] and [N, L] on the environments'

@@ -10,8 +10,9 @@ the library as it is.
 - [Probabilistic effects](parsing-and-tasks.md#probabilistic-effects) (PPDDL's `probabilistic`) are read. The task
   knows the outcomes of its actions and their probabilities; `task.determinized()` is the all-outcomes determinization,
   which everything that plans takes. Everything that plans or enumerates refuses the probabilistic task itself.
-- [Environments of probabilistic tasks](rl.md#probabilistic-tasks) on the CPU: `CpuEnvPool`, the torch, TorchRL, JAX
-  and Gymnasium environments step them, drawing the outcome of each action and reporting it as `drawn`.
+- [Environments of probabilistic tasks](rl.md#probabilistic-tasks): `CpuEnvPool` and the torch, TorchRL, JAX and
+  Gymnasium environments step them, drawing the outcome of each action and reporting it as `drawn`. The torch and JAX
+  environments do so on the CPU and on CUDA, with the same arrays.
 - [Expected values over outcomes](rl.md#expected-values-over-outcomes): `rl.outcomes` gives each row of an expansion of
   a determinized task its action and its probability, and `rl.outcome_mean` the expected value of each action, for NumPy,
   torch and JAX arrays, on the CPU and on CUDA, captured, compiled and jitted.

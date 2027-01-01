@@ -3604,9 +3604,11 @@ assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_a
 ## Probabilistic tasks
 
 A `TaskTable` or `TaskSuite` takes tasks with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects), and
-the environments on the CPU step them: `CpuEnvPool`, `mymyr.rl.torch.BatchedEnv` and `PlanningEnv`, `mymyr.rl.jax.Env`
-and the Gymnasium environments. A policy chooses an **action** of the task; chance chooses its outcome. (The CUDA
-backend refuses such a table: its environments, and the action masks of rows in device memory.)
+the environments step them: `CpuEnvPool` and the Gymnasium environments on the CPU, `mymyr.rl.torch.BatchedEnv` and
+`PlanningEnv` and `mymyr.rl.jax.Env` on the CPU and on CUDA. A policy chooses an **action** of the task; chance chooses
+its outcome. On CUDA a step draws on the device, on the fast and on the general path, and the same seed and actions give
+the CPU's arrays bit for bit; captures and jitted steps hold it as they hold a deterministic step. Action masks and
+encoders take the rows in device memory too.
 
 ```python
 import numpy as np
@@ -3652,9 +3654,9 @@ assert set(np.unique(batch.drawn)) <= {0, 1}          # which of its outcomes th
 - **Goals** are per instance or per environment as for other tasks. With hindsight relabelling, note that relabelled
   goals favour states that luck reached.
 - **Refused**, with a `ValueError`: what plans or enumerates (`rl.expand`, `BatchSearch`, `TreeSearch` and the mctx
-  adapter, `action_costs`, heuristics of rows), `rl.evaluate`, `RandomWalks`, `canonical_order=False`, and the action
-  relations of an observation, `obs_actions=True` and `encode(actions=True)`. Where the expected value of an action is
-  wanted, expand the determinization (next section).
+  adapter, `action_costs`, heuristics of rows, the state spaces and searches of `mymyr.cuda`), `rl.evaluate`,
+  `RandomWalks`, `canonical_order=False`, and the action relations of an observation, `obs_actions=True` and
+  `encode(actions=True)`. Where the expected value of an action is wanted, expand the determinization (next section).
 
 ## Expected values over outcomes
 

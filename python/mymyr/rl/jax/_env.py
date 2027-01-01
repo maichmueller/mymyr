@@ -309,7 +309,7 @@ class Env:
     ``env_ids`` entry and its draw counter only, not on the batch, the device or ``vmap``. Passing the same key to every
     step reproduces ``rl::HostEnv`` / ``cuda::DeviceEnv`` with that seed; per-step keys are fine too.
 
-    Probabilistic tasks (``env.probabilistic``; on the CPU): actions are the task's, and every move draws the outcome of
+    Probabilistic tasks (``env.probabilistic``): actions are the task's, and every move draws the outcome of
     its action from the same (seed, env id, draw counter), so the key of a step matters with actions given too;
     ``info["drawn"]`` and ``Rollout.drawn`` report the outcome (-1: no move). A state stepped twice under one key draws
     the same outcome.
