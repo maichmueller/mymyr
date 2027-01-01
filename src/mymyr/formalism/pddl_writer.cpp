@@ -62,6 +62,7 @@ public:
             if (t.predicates[p].helper == HelperKind::Problem)
                 m_problem_pred[p] = true;
         name_helpers();
+        name_schemas();
         for (const Type& ty : t.types)
             if (const std::string_view n = t.str(ty.name); n != "object" && n != "number")
                 m_typing = true;
@@ -121,14 +122,16 @@ public:
         for (const Axiom& a : T.axioms)
             if (!problem_axiom(a))
                 o += axiom(a);
-        // the schemas of one name are one action (normalization splits a disjunctive precondition)
+        // the schemas of one name are one action (normalization splits a disjunctive precondition); of a probabilistic
+        // task the actions alone, their outcomes in their effects
+        const u32 actions = T.num_actions();
         std::vector<bool> done(T.schemas.size(), false);
-        for (u32 s = 0; s < T.schemas.size(); ++s)
+        for (u32 s = 0; s < actions; ++s)
         {
             if (done[s])
                 continue;
             std::vector<u32> group;
-            for (u32 x = s; x < T.schemas.size(); ++x)
+            for (u32 x = s; x < actions; ++x)
                 if (!done[x] && T.str(T.schemas[x].name) == T.str(T.schemas[s].name))
                 {
                     group.push_back(x);
@@ -226,7 +229,10 @@ public:
                 req.push_back(std::move(r));
         };
         for (const std::string& r : T.requirements)
-            add(requirement(r));
+            if (!T.determinized || r != ":probabilistic-effects")
+                add(requirement(r));
+        if (T.is_probabilistic())
+            add("probabilistic-effects");
         add("strips");
         if (m_typing)
             add("typing");
@@ -271,6 +277,7 @@ private:
     const TaskData& T;
     std::vector<bool> m_type_pred, m_problem_pred;
     std::vector<std::string> m_pred_name;  // per predicate: the name written (helper_pddl_name for a helper)
+    std::vector<std::string> m_schema_name;
     u32 m_eq = ~u32{0};
     bool m_typing = false;
     mutable u32 m_fresh = 0;  // fresh variables of inlined goal axioms
@@ -279,6 +286,57 @@ private:
 
     /// Whether the rule defines a predicate of the problem (written into the goal, not into the domain).
     bool problem_axiom(const Axiom& a) const { return m_problem_pred[a.head.pred.v]; }
+
+    /// m_schema_name: the schemas keep their names; those of a determinized task's outcomes (with '@', not a PDDL
+    /// name) are written with "--o" in its place ("drive@1" -> "drive--o1"), with more '-' if that name is taken.
+    void name_schemas()
+    {
+        m_schema_name.resize(T.schemas.size());
+        std::set<std::string_view> taken;
+        for (u32 s = 0; s < T.schemas.size(); ++s)
+            taken.insert(T.str(T.schemas[s].name));
+        for (u32 s = 0; s < T.schemas.size(); ++s)
+        {
+            const std::string_view name = T.str(T.schemas[s].name);
+            m_schema_name[s] = name;
+            const usize at = name.find('@');
+            if (at == std::string_view::npos || !T.determinized)
+                continue;
+            for (std::string dashes = "--";; dashes += '-')
+            {
+                m_schema_name[s] = std::string(name.substr(0, at)) + dashes + "o" + std::string(name.substr(at + 1));
+                if (!taken.contains(m_schema_name[s]))
+                    break;
+            }
+        }
+    }
+
+    /// The schemas that are the outcomes of the action at schema `a`, in order.
+    std::vector<u32> outcomes_of(u32 a) const
+    {
+        std::vector<u32> out{a};
+        for (u32 s = T.num_actions(); s < T.schemas.size(); ++s)
+            if (T.outcomes[s].action == a)
+                out.push_back(s);
+        return out;
+    }
+
+    /// The effect of the action at schema `a`: of a probabilistic task, the choice among its outcomes.
+    std::string action_effect(u32 a) const
+    {
+        if (!T.is_probabilistic())
+            return effects(T.schemas[a]);
+        const std::vector<u32> outcomes = outcomes_of(a);
+        if (outcomes.size() == 1)
+            return effects(T.schemas[a]);
+        std::string o = "(probabilistic";
+        for (const u32 s : outcomes)
+        {
+            const SchemaOutcome& x = T.outcomes[s];
+            o += " " + std::to_string(x.numerator) + "/" + std::to_string(x.denominator) + " " + effects(T.schemas[s]);
+        }
+        return o + ")";
+    }
 
     /// m_pred_name: the declared predicates keep their names; a helper (a name with '@', not a PDDL name) is written
     /// as `helper-` followed by its name without the '@' and with every other character that PDDL names cannot
@@ -619,12 +677,12 @@ private:
     {
         const Schema& s = T.schemas[group[0]];
         const std::string params = written_params(s);
-        const std::string eff = effects(s);
+        const std::string eff = action_effect(group[0]);
         std::vector<std::string> pre;
         for (const u32 x : group)
         {
             const Schema& o = T.schemas[x];
-            if (written_params(o) != params || effects(o) != eff)
+            if (written_params(o) != params || action_effect(x) != eff)
                 throw std::invalid_argument("mymyr write_pddl: the schemas named '" + std::string(T.str(s.name)) +
                                             "' differ in their parameters or effects: they are no split action");
             pre.push_back(precondition(o));
@@ -639,7 +697,7 @@ private:
                 p += " " + x;
             p += ")";
         }
-        return "  (:action " + std::string(T.str(s.name)) + "\n    :parameters (" + params + ")\n    :precondition " + p +
+        return "  (:action " + m_schema_name[group[0]] + "\n    :parameters (" + params + ")\n    :precondition " + p +
                "\n    :effect " + eff + ")\n";
     }
 

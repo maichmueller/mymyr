@@ -752,6 +752,92 @@ private:
         return r;
     }
 
+    /// The cost rules of every schema. Applicability does not depend on the outcome of an action of a probabilistic
+    /// domain: the outcomes of one action share the rules of all of them.
+    std::vector<CostRules> schema_cost_rules()
+    {
+        std::vector<CostRules> rules;
+        if (T.outcomes.empty())
+            return rules;
+        for (const Schema& s : T.schemas)
+            rules.push_back(cost_rules(s));
+        std::vector<CostRules> all(T.schemas.size());
+        for (u32 s = 0; s < T.schemas.size(); ++s)
+        {
+            CostRules& a = all[T.outcomes[s].action];
+            a.never = a.never || rules[s].never;
+            a.open = a.open || rules[s].open;
+            for (const Literal& l : rules[s].pre)
+                if (std::ranges::none_of(a.pre, [&](const Literal& k)
+                                         { return k.pred == l.pred && std::ranges::equal(T.terms_of(k), T.terms_of(l)); }))
+                    a.pre.push_back(l);
+        }
+        // a cost that is decided when the action is applied must be the same in every outcome
+        for (u32 s = 0; s < T.schemas.size(); ++s)
+        {
+            const u32 a = T.outcomes[s].action;
+            if (all[a].open && cost_key(T.schemas[s]) != cost_key(T.schemas[a]))
+                throw std::invalid_argument(
+                    "mymyr: action " + std::string(T.str(T.schemas[a].name)) +
+                    ": the outcomes have different total-cost effects, and one of them may make the action inapplicable "
+                    "(an undefined value, or effects that conflict); give every amount a value");
+        }
+        for (u32 s = 0; s < T.schemas.size(); ++s)
+            rules[s] = all[T.outcomes[s].action];
+        return rules;
+    }
+
+    /// The total-cost effects of a schema, as text that equal effects share.
+    std::string cost_key(const Schema& s) const
+    {
+        std::string out;
+        auto terms = [&](Range r)
+        {
+            for (const formalism::Term t : TaskData::slice(T.terms, r))
+                out += std::to_string(t) + ",";
+        };
+        auto expr = [&](this auto&& self, u32 e) -> void
+        {
+            const formalism::Expr& x = T.exprs[e];
+            out += std::to_string(static_cast<int>(x.op)) + ":";
+            if (x.op == formalism::ExprOp::Number)
+                out += std::to_string(std::bit_cast<u64>(x.value));
+            else if (x.op == formalism::ExprOp::Function)
+            {
+                out += std::to_string(x.func.v) + "(";
+                terms(x.terms);
+                out += ")";
+            }
+            else
+            {
+                self(x.a);
+                if (x.op != formalism::ExprOp::Neg)
+                    self(x.b);
+            }
+        };
+        for (const ConditionalEffect& ce : T.effects_of(s))
+        {
+            if (!ce.auxiliary)
+                continue;
+            out += "[" + std::to_string(ce.extra_params.count);
+            for (const Literal& l : T.literals_of(ce.condition))
+            {
+                out += " " + std::to_string(l.pred.v) + (l.positive ? "+" : "-");
+                terms(l.terms);
+            }
+            for (const NumericConstraint& c : T.constraints_of(ce.condition))
+            {
+                out += " " + std::to_string(static_cast<int>(c.cmp));
+                expr(c.lhs);
+                expr(c.rhs);
+            }
+            out += " " + std::to_string(static_cast<int>(ce.auxiliary->op));
+            expr(ce.auxiliary->expr);
+            out += "]";
+        }
+        return out;
+    }
+
     void emit_const(f64 v)
     {
         N.code.push_back({plan::NumOp::Const, 0, static_cast<u32>(N.consts.size()), 0});
@@ -1311,8 +1397,10 @@ private:
 
     void compile_schemas()
     {
-        for (const Schema& s : T.schemas)
+        std::vector<CostRules> cost_rules_of = schema_cost_rules();
+        for (u32 si = 0; si < T.schemas.size(); ++si)
         {
+            const Schema& s = T.schemas[si];
             plan::Schema c;
             c.arity = s.arity();
             c.masks = std::make_unique<plan::MaskMatcher[]>(c.arity + 1);
@@ -1343,7 +1431,7 @@ private:
                     effect_params(*ce.auxiliary, ps);
                 mark(ps);
             }
-            const CostRules costs = cost_rules(s);
+            const CostRules costs = T.outcomes.empty() ? cost_rules(s) : cost_rules_of[si];
             c.cost_decides = costs.open;
             std::vector<Literal> pre(std::from_range, T.literals_of(s.precondition));
             pre.insert(pre.end(), costs.pre.begin(), costs.pre.end());

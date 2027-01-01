@@ -4,12 +4,14 @@
 #include "diagnose.hpp"
 #include "init_reader.hpp"
 #include "normalize.hpp"
+#include "probabilistic.hpp"
 #include "translate.hpp"
 
 #include <loki/details/pddl/parser.hpp>
 #include <loki/details/pddl/translator.hpp>
 #include <loki/details/utils/filesystem.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -58,19 +60,39 @@ struct Domain::Impl
     detail::InitOrderTables init_tables;
     DomainOptions options;
     detail::PredicateOrigin origin;  // declared: the predicates of the parsed domain (the others are loki's)
+    detail::Choices choices;         // probabilistic effects and rewards (probabilistic.hpp)
     mutable std::mutex parse_mutex;
 
     Impl(std::string pddl, std::filesystem::path p, DomainOptions o)
         : path(std::move(p)), text(std::move(pddl)), options(std::move(o))
     {
-        reading(text, path, {}, [&] {
+        std::string prepared = reading(text, path, {}, [&] {
             detail::reject_dropped_constructs(text, path.string());
+            return detail::prepare_domain(text, path.string(), options.rewards == Rewards::Ignore, choices);
+        });
+        text = std::move(prepared);
+        reading(text, path, {}, [&] {
             parser = std::make_unique<loki::Parser>(text, path, loki::ParserOptions());
-            translation = std::make_unique<loki::DomainTranslationResult>(detail::translate_loki_domain(parser->get_domain()));
+            detail::NormalizedDomain normalized = detail::translate_loki_domain(
+                parser->get_domain(), choices.probabilistic ? &choices.probability : nullptr,
+                [&](const std::string& message, const std::string& action)
+                {
+                    const size_t at = text.find("(:action " + action);
+                    throw PddlError(message, path.string(), at == std::string::npos ? 0 : detail::line_of(text, at), action);
+                });
+            translation = std::make_unique<loki::DomainTranslationResult>(std::move(normalized.translation));
             for (const auto& pred : parser->get_domain()->get_predicates())
                 origin.declared.insert(pred->get_name());
             origin.argument_order = &options.generated_argument_order;
             state = detail::translate_domain(translation->get_translated_domain(), origin);
+            if (choices.probabilistic)
+            {
+                detail::order_outcomes(state->data, normalized.probability);
+                if (choices.added_requirement)
+                    std::erase(state->data.requirements, ":non-deterministic");
+                if (std::ranges::find(state->data.requirements, std::string(":probabilistic-effects")) == state->data.requirements.end())
+                    state->data.requirements.push_back(":probabilistic-effects");
+            }
             formalism::TaskData v = state->data;
             if (detail::apply_union_types(*state, v, false))
                 view = std::move(v);
@@ -83,7 +105,9 @@ struct Domain::Impl
     {
         return reading(problem, problem_path, text, [&] {
             detail::reject_dropped_constructs(problem, problem_path.string());
-            return instantiate_unchecked(problem, problem_path, options);
+            return instantiate_unchecked(
+                detail::prepare_problem(problem, problem_path.string(), this->options.rewards == Rewards::Ignore, choices),
+                problem_path, options);
         });
     }
 
@@ -176,6 +200,8 @@ bool Domain::declares_predicate(std::string_view name) const
 const formalism::TaskData& Domain::domain_data() const { return m_impl->view ? *m_impl->view : m_impl->state->data; }
 const std::string& Domain::name() const { return m_impl->state->data.domain_name; }
 const std::filesystem::path& Domain::path() const { return m_impl->path; }
+
+const DomainOptions& Domain::options() const { return m_impl->options; }
 
 TaskPtr load_task(const std::filesystem::path& domain_path, const std::filesystem::path& problem_path, const InstantiateOptions& options)
 {

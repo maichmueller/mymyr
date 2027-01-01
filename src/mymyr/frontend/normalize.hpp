@@ -30,14 +30,36 @@
 //   - effect_conjuncts (translate.cpp): loki merges the conditions of nested conditional effects after it moved the
 //     existential quantifiers out of them, so an existential condition can arrive inside the conjunction of a
 //     conditional effect; its variables become parameters of the conditional effect.
-// A domain without such effect conditions goes to loki as parsed.
+//   - probabilistic effects (probabilistic.hpp): the choices of an action are multiplied out into one action per
+//     outcome, each with the action's precondition, before loki::translate. A conditional effect around a choice holds
+//     for each of its outcomes, and equal outcomes are merged.
+// A domain without such effect conditions and choices goes to loki as parsed.
+
+#include "mymyr/formalism/fraction.hpp"
 
 #include <loki/details/pddl/domain.hpp>
 #include <loki/details/pddl/translator.hpp>
 
+#include <functional>
+#include <string>
+#include <vector>
+
 namespace mymyr::frontend::detail
 {
-/// loki::translate(domain), after lifting the effect conditions loki cannot scope into derived predicates (see
-/// above). The result's original domain is `parsed`, so problems parsed against it translate with it.
-loki::DomainTranslationResult translate_loki_domain(const loki::Domain& parsed);
+/// Reports what is wrong with an action; does not return.
+using ActionError = std::function<void(const std::string&)>;
+
+struct NormalizedDomain
+{
+    loki::DomainTranslationResult translation;
+    /// With choices, per action of the parsed domain the probabilities of its outcomes; empty without.
+    std::vector<std::vector<formalism::Fraction>> probability;
+};
+
+/// loki::translate(domain), after lifting the effect conditions loki cannot scope into derived predicates and, with
+/// `probability` (the values of the probability codes), multiplying the choices out (see above). The result's
+/// original domain is `parsed`, so problems parsed against it translate with it. `error(message, action)` reports a
+/// refused construct and does not return.
+NormalizedDomain translate_loki_domain(const loki::Domain& parsed, const std::vector<formalism::Fraction>* probability,
+                                       const std::function<void(const std::string&, const std::string&)>& error);
 }  // namespace mymyr::frontend::detail

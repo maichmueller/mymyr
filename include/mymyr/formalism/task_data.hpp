@@ -221,6 +221,18 @@ struct Schema
     [[nodiscard]] u32 arity() const { return params.count; }
 };
 
+/// What one schema of a probabilistic domain stands for. The domain's PDDL gives an action one or more outcomes, each
+/// with a probability; the schemas are the actions' outcomes. See TaskData::outcomes.
+struct SchemaOutcome
+{
+    u32 action = 0;  // the action this schema is an outcome of: a schema index below TaskData::num_actions()
+    u32 index = 0;   // the outcome's index among its action's outcomes
+    u64 numerator = 1, denominator = 1;  // its probability, reduced; positive, at most 1
+};
+
+/// The most outcomes of an action.
+inline constexpr u32 k_max_outcomes = 256;
+
 struct Axiom
 {
     Range params;  // into params
@@ -282,6 +294,16 @@ struct TaskData
     /// it set and one without are different tasks even when no schema has such a parameter: their fingerprints differ.
     bool unused_parameters_collapsed = false;
 
+    /// Probabilistic effects: one entry per schema, or empty when every action has one outcome (every task of a
+    /// domain without probabilistic effects). The schemas are ordered actions first: the schemas [0, num_actions())
+    /// are the actions, each with its outcome 0, and the other outcomes follow, by action and then by outcome. The
+    /// schemas of one action have the same parameters and precondition, so the r-th applicable binding of an action is
+    /// the r-th of each of its outcomes. The probabilities of an action's outcomes sum to 1.
+    std::vector<SchemaOutcome> outcomes;
+    /// With `outcomes`: the task is the all-outcomes determinization, an ordinary task in which every schema is an
+    /// action of its own and the probabilities are information only (Task::determinized()).
+    bool determinized = false;
+
     // problem
     std::vector<GroundAtom> static_init, fluent_init;
     std::vector<GroundFunctionValue> static_values, fluent_values;
@@ -334,6 +356,10 @@ struct TaskData
     [[nodiscard]] const Predicate& predicate(PredicateId p) const { return predicates[p.v]; }
     [[nodiscard]] u32 num_objects() const { return static_cast<u32>(objects.size()); }
     [[nodiscard]] bool has_numerics() const { return !functions.empty(); }
+    /// Whether actions have several outcomes that chance chooses among.
+    [[nodiscard]] bool is_probabilistic() const { return !outcomes.empty() && !determinized; }
+    /// The schemas that are actions: the first num_actions(). All of them unless is_probabilistic().
+    [[nodiscard]] u32 num_actions() const;
 
     // ------------------------------------------------------------------ building helpers
     Str intern_string(std::string_view s)

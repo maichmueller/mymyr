@@ -64,12 +64,7 @@ bool is_number(std::string_view s)
     return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) || c == '.'; });
 }
 
-/// "(", ")" or a word, at byte offset `pos`. Comments (from ';' to the end of the line) are skipped.
-struct Token
-{
-    std::string_view text;
-    size_t pos;
-};
+}  // namespace
 
 std::vector<Token> tokenize(std::string_view t)
 {
@@ -103,6 +98,8 @@ std::vector<Token> tokenize(std::string_view t)
     return out;
 }
 
+namespace
+{
 bool is_word(const Token& t) { return t.text != "(" && t.text != ")"; }
 
 struct Finding
@@ -112,7 +109,7 @@ struct Finding
 };
 
 /// Requirement flags mymyr does not support, with what they declare.
-constexpr std::array<std::pair<std::string_view, std::string_view>, 10> k_unsupported_requirements{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 9> k_unsupported_requirements{{
     {":durative-actions", "durative actions"},
     {":duration-inequalities", "duration inequalities"},
     {":continuous-effects", "continuous effects"},
@@ -122,14 +119,13 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 10> k_unsupp
     {":constraints", "trajectory constraints"},
     {":object-fluents", "object fluents"},
     {":non-deterministic", "non-deterministic effects"},
-    {":probabilistic-effects", "probabilistic effects"},
 }};
 
 /// Requirement flags mymyr reads.
-constexpr std::array<std::string_view, 14> k_supported_requirements{
+constexpr std::array<std::string_view, 15> k_supported_requirements{
     ":strips", ":typing", ":negative-preconditions", ":disjunctive-preconditions", ":equality",
     ":existential-preconditions", ":universal-preconditions", ":quantified-preconditions", ":conditional-effects",
-    ":fluents", ":numeric-fluents", ":adl", ":derived-predicates", ":action-costs",
+    ":fluents", ":numeric-fluents", ":adl", ":derived-predicates", ":action-costs", ":probabilistic-effects",
 };
 
 /// The first construct of `text` mymyr does not support (by position), else the first requirement flag it does not
@@ -167,9 +163,7 @@ std::optional<Finding> unsupported_construct(std::string_view text)
             if (is(head, ":constraints"))
                 return Finding{"trajectory constraints are not supported (:constraints)", t.pos};
             if (is(head, "oneof"))
-                return Finding{"non-deterministic effects are not supported (oneof)", t.pos};
-            if (is(head, "probabilistic"))
-                return Finding{"probabilistic effects are not supported (probabilistic)", t.pos};
+                return Finding{std::string(k_oneof), t.pos};
             if (is(parent, ":init") && is(head, "at") && is_number(name))
                 return Finding{"timed initial literals are not supported (at " + std::string(name) + " ...)", t.pos};
             if (is(parent, ":functions"))
@@ -183,9 +177,10 @@ std::optional<Finding> unsupported_construct(std::string_view text)
             const std::string f = lower(t.text);
             const auto u = std::ranges::find(k_unsupported_requirements, std::string_view(f),
                                              &std::pair<std::string_view, std::string_view>::first);
-            if (u != k_unsupported_requirements.end())
+            if (u != k_unsupported_requirements.end() && !(f == ":non-deterministic" && text.find("(probablistic") != std::string_view::npos))
                 flag = Finding{"requirement " + f + " is not supported (" + std::string(u->second) + ")", t.pos};
-            else if (std::ranges::find(k_supported_requirements, std::string_view(f)) == k_supported_requirements.end())
+            else if (f != ":non-deterministic" &&
+                     std::ranges::find(k_supported_requirements, std::string_view(f)) == k_supported_requirements.end())
                 flag = Finding{"unknown requirement " + f, t.pos};
         }
         if (is(parent, ":functions") && t.text == "-")
@@ -200,16 +195,8 @@ std::optional<Finding> unsupported_construct(std::string_view text)
     return flag;
 }
 
-/// A word, or a parenthesized list of nodes, at byte offset `pos`.
-struct Node
-{
-    std::string_view word;  // empty for a list
-    size_t pos = 0;
-    std::vector<Node> list;
-    [[nodiscard]] std::string_view head() const { return list.empty() ? std::string_view{} : list.front().word; }
-};
+}  // namespace
 
-/// The nodes of the tokens from `i` up to the closing parenthesis of the list they are in.
 std::vector<Node> nodes(const std::vector<Token>& tk, size_t& i, u32 depth)
 {
     std::vector<Node> out;
@@ -219,13 +206,19 @@ std::vector<Node> nodes(const std::vector<Token>& tk, size_t& i, u32 depth)
         if (t.text == ")")
             return out;
         if (t.text != "(")
-            out.push_back({t.text, t.pos, {}});
+            out.push_back({t.text, t.pos, t.pos + t.text.size(), {}});
         else if (depth < 1000)  // loki accepts nothing nested this deeply
-            out.push_back({{}, t.pos, nodes(tk, i, depth + 1)});
+        {
+            std::vector<Node> inner = nodes(tk, i, depth + 1);
+            const size_t end = i <= tk.size() && i > 0 && tk[i - 1].text == ")" ? tk[i - 1].pos + 1 : std::string_view::npos;
+            out.push_back({{}, t.pos, end, std::move(inner)});
+        }
     }
     return out;
 }
 
+namespace
+{
 using TypedNames = std::vector<std::pair<std::string_view, std::vector<std::string_view>>>;
 
 /// A typed list "a b - t c - (either t u) d" from `list[from]` on: every name with its types (none for untyped ones).

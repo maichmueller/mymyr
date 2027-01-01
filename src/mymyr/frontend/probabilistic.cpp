@@ -1,0 +1,486 @@
+#include "probabilistic.hpp"
+
+#include "diagnose.hpp"
+
+#include <loki/details/pddl/parser.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+
+namespace mymyr::frontend::detail
+{
+using formalism::Fraction;
+
+namespace
+{
+/// The spelling of "probabilistic" that loki reads: its grammar has a typo, which this finds out, so that a corrected
+/// loki is read as well.
+const std::string& loki_keyword()
+{
+    static const std::string keyword = []
+    {
+        try
+        {
+            loki::Parser parser("(define (domain d) (:requirements :strips :non-deterministic) (:predicates (p)) "
+                                "(:action a :parameters () :precondition (and) :effect (probabilistic 1 (p))))",
+                                "", loki::ParserOptions());
+            return std::string("probabilistic");
+        }
+        catch (const std::exception&)
+        {
+            return std::string("probablistic");
+        }
+    }();
+    return keyword;
+}
+
+bool is_choice(const Node& n) { return n.head() == "probabilistic" || n.head() == "probablistic"; }
+
+/// A replacement of [begin, end) of the text; equal positions insert.
+struct Edit
+{
+    size_t begin, end;
+    std::string with;
+};
+
+/// The text with the edits applied. A replacement by nothing blanks the range, keeping its line breaks.
+std::string apply(const std::string& text, std::vector<Edit> edits)
+{
+    std::ranges::stable_sort(edits, {}, &Edit::begin);
+    std::string out;
+    out.reserve(text.size() + 64);
+    size_t at = 0;
+    for (const Edit& e : edits)
+    {
+        out.append(text, at, e.begin - at);
+        out += e.with;
+        for (size_t i = e.begin; i < e.end; ++i)
+            if (text[i] == '\n')
+                out += '\n';
+        at = e.end;
+    }
+    out.append(text, at, std::string::npos);
+    return out;
+}
+
+[[noreturn]] void fail(const std::string& text, const std::string& path, size_t pos, std::string message)
+{
+    throw PddlError(std::move(message), path, line_of(text, pos), action_at(text, pos));
+}
+
+bool is_decimal_digit(char c) { return c >= '0' && c <= '9'; }
+
+/// A PPDDL probability: "0.9", ".8", "1.", "1e-1" or "9/10", exactly. Nothing when `s` is no non-negative number or
+/// its reduced terms exceed 2^63.
+std::optional<Fraction> parse_number(std::string_view s)
+{
+    if (!s.empty() && s.front() == '+')
+        s.remove_prefix(1);
+    const auto integer = [](std::string_view digits) -> std::optional<u64>
+    {
+        u64 v = 0;
+        const auto [p, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), v);
+        if (digits.empty() || ec != std::errc{} || p != digits.data() + digits.size())
+            return std::nullopt;
+        return v;
+    };
+    if (const size_t slash = s.find('/'); slash != std::string_view::npos)
+    {
+        const auto n = integer(s.substr(0, slash)), d = integer(s.substr(slash + 1));
+        if (!n || !d || *d == 0)
+            return std::nullopt;
+        return formalism::detail::reduced(*n, *d);
+    }
+    i64 exponent = 0;
+    if (const size_t e = s.find('e'); e != std::string_view::npos)
+    {
+        std::string_view x = s.substr(e + 1);
+        if (!x.empty() && x.front() == '+')
+            x.remove_prefix(1);
+        const auto [p, ec] = std::from_chars(x.data(), x.data() + x.size(), exponent);
+        if (x.empty() || ec != std::errc{} || p != x.data() + x.size() || std::abs(exponent) > 1000)
+            return std::nullopt;
+        s = s.substr(0, e);
+    }
+    std::string digits;
+    bool point = false;
+    for (const char c : s)
+    {
+        if (c == '.' && !point)
+            point = true;
+        else if (is_decimal_digit(c))
+        {
+            digits += c;
+            exponent -= point ? 1 : 0;
+        }
+        else
+            return std::nullopt;
+    }
+    if (digits.empty())
+        return std::nullopt;
+    while (digits.size() > 1 && digits.back() == '0')
+    {
+        digits.pop_back();
+        ++exponent;
+    }
+    digits.erase(0, std::min(digits.find_first_not_of('0'), digits.size() - 1));
+    const auto mantissa = integer(digits);
+    if (!mantissa)
+        return std::nullopt;
+    if (*mantissa == 0)
+        return Fraction{};
+    u128 n = *mantissa, d = 1;
+    for (i64 k = 0; k < std::abs(exponent); ++k)
+    {
+        u128& x = exponent > 0 ? n : d;
+        x *= 10;
+        if (x > (u128{1} << 96))  // far beyond what reducing can bring into 63 bits
+            return std::nullopt;
+    }
+    return formalism::detail::reduced(n, d);
+}
+
+bool is_reward(const Node& n) { return n.word == "reward" || (n.list.size() == 1 && n.list[0].word == "reward"); }
+
+constexpr std::string_view k_rewards_hint = "; load with rewards=\"ignore\" to drop them (mymyr's environments set their "
+                                            "own reward)";
+
+/// Walks the effect of an action, writing its choices as loki reads them.
+struct Effects
+{
+    const std::string &text, &path;
+    bool ignore_rewards;
+    bool ppddl;  // the domain is PPDDL: (increase (reward) ...) is its reward, not a numeric fluent of that name
+    Choices& found;
+    std::vector<Edit>& edits;
+
+    void walk(const Node& n)
+    {
+        const std::string_view head = n.head();
+        if (head == "and")
+        {
+            for (size_t i = 1; i < n.list.size(); ++i)
+                walk(n.list[i]);
+        }
+        else if ((head == "when" || head == "forall") && n.list.size() == 3)
+            walk(n.list[2]);
+        else if (head == "oneof" && found.probabilistic)
+            fail(text, path, n.pos, std::string(k_oneof));
+        else if (is_choice(n))
+            choice(n);
+        else if (ppddl && (head == "increase" || head == "decrease") && n.list.size() == 3 && is_reward(n.list[1]) &&
+                 n.end != std::string_view::npos)
+        {
+            if (!ignore_rewards)
+                fail(text, path, n.pos,
+                     "PPDDL rewards are not supported (" + std::string(head) + " (reward))" + std::string(k_rewards_hint));
+            edits.push_back({n.pos, n.end, "(and)"});
+        }
+    }
+
+    void choice(const Node& n)
+    {
+        edits.push_back({n.list[0].pos, n.list[0].end, loki_keyword()});
+        Fraction sum;
+        for (size_t i = 1; i < n.list.size(); i += 2)
+        {
+            const Node& p = n.list[i];
+            if (p.word.empty())
+                fail(text, path, p.pos, "a probability is a number; expressions are not PPDDL");
+            if (i + 1 >= n.list.size())
+                fail(text, path, p.pos, "expected an effect after the probability " + std::string(p.word));
+            if (p.word.starts_with('-'))
+                fail(text, path, p.pos, "negative probability " + std::string(p.word));
+            const std::optional<Fraction> value = parse_number(p.word);
+            if (!value)
+                fail(text, path, p.pos,
+                     "'" + std::string(p.word) +
+                         "' is not a probability: a number such as 0.9, 9/10 or 1e-1, with terms below 2^63 "
+                         "(expressions are not PPDDL)");
+            const std::optional<Fraction> next = formalism::add(sum, *value);
+            if (!next)
+                fail(text, path, p.pos, "the probabilities need a denominator above 2^63; write them with fewer digits");
+            sum = *next;
+            if (formalism::greater(sum, {1, 1}))
+                fail(text, path, p.pos, "the probabilities of a probabilistic effect sum to more than 1");
+            edits.push_back({p.pos, p.end, std::to_string(found.probability.size())});
+            found.probability.push_back(*value);
+            walk(n.list[i + 1]);
+        }
+    }
+};
+
+bool has_choice(const Node& n) { return is_choice(n) || std::ranges::any_of(n.list, has_choice); }
+
+/// The sections of the (define ...) of a text.
+std::vector<const Node*> sections(const std::vector<Node>& top)
+{
+    std::vector<const Node*> out;
+    for (const Node& define : top)
+        for (const Node& s : define.list)
+            if (!s.list.empty())
+                out.push_back(&s);
+    return out;
+}
+
+bool mentions(std::string_view text, std::string_view word) { return text.find(word) != std::string_view::npos; }
+
+/// Blanks the PPDDL requirements of rewards, or refuses them.
+void requirements(const std::string& text, const std::string& path, const Node& section, bool ignore_rewards,
+                  std::vector<Edit>& edits)
+{
+    for (size_t i = 1; i < section.list.size(); ++i)
+    {
+        const Node& flag = section.list[i];
+        if (flag.word != ":rewards" && flag.word != ":mdp")
+            continue;
+        if (!ignore_rewards)
+            fail(text, path, flag.pos,
+                 "PPDDL rewards are not supported (requirement " + std::string(flag.word) + ")" +
+                     std::string(k_rewards_hint));
+        edits.push_back({flag.pos, flag.end, ""});
+    }
+}
+}  // namespace
+
+std::string prepare_domain(std::string text, const std::string& path, bool ignore_rewards, Choices& found)
+{
+    found = {};
+    found.probability.resize(1);
+    if (!mentions(text, "probab") && !mentions(text, ":rewards") && !mentions(text, ":mdp"))
+        return text;
+    const std::vector<Token> tk = tokenize(text);
+    size_t i = 0;
+    const std::vector<Node> top = nodes(tk, i, 0);
+    const std::vector<const Node*> parts = sections(top);
+    const Node* declared = nullptr;  // (:requirements ...)
+    const Node* name = nullptr;      // (domain <name>)
+    std::vector<const Node*> effects;
+    bool ppddl_requirement = false;
+    for (const Node* s : parts)
+    {
+        if (s->head() == "domain")
+            name = s;
+        else if (s->head() == ":requirements")
+        {
+            declared = s;
+            for (const Node& flag : s->list)
+                ppddl_requirement |= flag.word == ":rewards" || flag.word == ":mdp";
+        }
+        else if (s->head() == ":action")
+            for (size_t k = 1; k + 1 < s->list.size(); ++k)
+                if (s->list[k].word == ":effect")
+                {
+                    effects.push_back(&s->list[k + 1]);
+                    found.probabilistic |= has_choice(s->list[k + 1]);
+                }
+    }
+    found.rewards = found.probabilistic || ppddl_requirement;
+    std::vector<Edit> edits;
+    if (declared)
+        requirements(text, path, *declared, ignore_rewards, edits);
+    Effects walker{text, path, ignore_rewards, found.rewards, found, edits};
+    for (const Node* e : effects)
+        walker.walk(*e);
+    // (reward) among the functions
+    if (found.rewards)
+        for (const Node* s : parts)
+        {
+            if (s->head() != ":functions")
+                continue;
+            size_t others = 0;
+            std::vector<const Node*> reward;
+            for (size_t k = 1; k < s->list.size(); ++k)
+                if (s->list[k].list.empty())
+                    continue;  // a type annotation
+                else if (is_reward(s->list[k]))
+                    reward.push_back(&s->list[k]);
+                else
+                    ++others;
+            if (reward.empty())
+                continue;
+            if (!ignore_rewards)
+                fail(text, path, reward[0]->pos,
+                     "PPDDL rewards are not supported (function (reward))" + std::string(k_rewards_hint));
+            if (others == 0 && s->end != std::string_view::npos)
+                edits.push_back({s->pos, s->end, ""});
+            else
+                for (const Node* r : reward)
+                    edits.push_back({r->pos, r->end, ""});
+        }
+    // loki asks for :non-deterministic
+    if (found.probabilistic &&
+        !(declared && std::ranges::any_of(declared->list, [](const Node& f) { return f.word == ":non-deterministic"; })))
+    {
+        found.added_requirement = true;
+        if (declared && declared->end != std::string_view::npos)
+            edits.push_back({declared->end - 1, declared->end - 1, " :non-deterministic"});
+        else if (name && name->end != std::string_view::npos)
+            edits.push_back({name->end, name->end, " (:requirements :strips :non-deterministic)"});
+    }
+    return edits.empty() ? std::move(text) : apply(text, std::move(edits));
+}
+
+std::string prepare_problem(std::string text, const std::string& path, bool ignore_rewards, const Choices& domain)
+{
+    const bool rewards = domain.rewards || mentions(text, ":goal-reward") || mentions(text, ":rewards") ||
+                         mentions(text, ":mdp");
+    if (!rewards && !mentions(text, "probab"))
+        return text;
+    const std::vector<Token> tk = tokenize(text);
+    size_t i = 0;
+    const std::vector<Node> top = nodes(tk, i, 0);
+    std::vector<Edit> edits;
+    for (const Node* s : sections(top))
+    {
+        const std::string_view head = s->head();
+        if (head == ":init")
+            for (const Node& entry : s->list)
+            {
+                if (is_choice(entry))
+                    fail(text, path, entry.pos,
+                         "probabilistic initial states are not supported; give the initial states as a bank of starts "
+                         "(the starts= of the environments)");
+                if (rewards && entry.head() == "=" && entry.list.size() == 3 && is_reward(entry.list[1]) &&
+                    entry.end != std::string_view::npos)
+                {
+                    if (!ignore_rewards)
+                        fail(text, path, entry.pos,
+                             "PPDDL rewards are not supported (= (reward))" + std::string(k_rewards_hint));
+                    edits.push_back({entry.pos, entry.end, ""});
+                }
+            }
+        if (!rewards || s->end == std::string_view::npos)
+            continue;
+        if (head == ":requirements")
+            requirements(text, path, *s, ignore_rewards, edits);
+        const bool metric = head == ":metric" && s->list.size() == 3 && s->list[1].word == "maximize" && is_reward(s->list[2]);
+        if (head == ":goal-reward" || metric)
+        {
+            if (!ignore_rewards)
+                fail(text, path, s->pos,
+                     std::string("PPDDL rewards are not supported (") +
+                         (metric ? ":metric maximize (reward)" : ":goal-reward") + ")" + std::string(k_rewards_hint));
+            edits.push_back({s->pos, s->end, ""});
+        }
+    }
+    return edits.empty() ? std::move(text) : apply(text, std::move(edits));
+}
+
+namespace
+{
+std::string name_of(const formalism::TaskData& t, formalism::Str s) { return std::string(t.str(s)); }
+
+bool same_expr(const formalism::TaskData& t, u32 a, u32 b)
+{
+    const formalism::Expr &x = t.exprs[a], &y = t.exprs[b];
+    if (x.op != y.op)
+        return false;
+    switch (x.op)
+    {
+        case formalism::ExprOp::Number: return x.value == y.value;
+        case formalism::ExprOp::Function:
+            return x.func == y.func && std::ranges::equal(formalism::TaskData::slice(t.terms, x.terms),
+                                                          formalism::TaskData::slice(t.terms, y.terms));
+        case formalism::ExprOp::Neg: return same_expr(t, x.a, y.a);
+        default: return same_expr(t, x.a, y.a) && same_expr(t, x.b, y.b);
+    }
+}
+
+/// Whether two schemas have the same parameters and precondition, literal for literal.
+bool same_applicability(const formalism::TaskData& t, const formalism::Schema& a, const formalism::Schema& b)
+{
+    if (a.arity() != b.arity() || a.precondition.literals.count != b.precondition.literals.count ||
+        a.precondition.constraints.count != b.precondition.constraints.count)
+        return false;
+    for (u32 i = 0; i < a.precondition.literals.count; ++i)
+    {
+        const formalism::Literal &x = t.literals[a.precondition.literals.begin + i],
+                                 &y = t.literals[b.precondition.literals.begin + i];
+        if (x.pred != y.pred || x.positive != y.positive || !std::ranges::equal(t.terms_of(x), t.terms_of(y)))
+            return false;
+    }
+    for (u32 i = 0; i < a.precondition.constraints.count; ++i)
+    {
+        const formalism::NumericConstraint &x = t.constraints[a.precondition.constraints.begin + i],
+                                           &y = t.constraints[b.precondition.constraints.begin + i];
+        if (x.cmp != y.cmp || !same_expr(t, x.lhs, y.lhs) || !same_expr(t, x.rhs, y.rhs))
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
+void order_outcomes(formalism::TaskData& t, const std::vector<std::vector<Fraction>>& probability)
+{
+    const u32 S = static_cast<u32>(t.schemas.size());
+    // copies[i][j]: the schemas of outcome j of the PDDL's action i, in order: one, or the copies that a disjunctive
+    // precondition splits it into
+    std::vector<std::vector<std::vector<u32>>> copies(probability.size());
+    for (u32 i = 0; i < probability.size(); ++i)
+        copies[i].resize(probability[i].size());
+    std::vector<std::string> base(S);
+    std::vector<std::pair<u32, u32>> tag(S);
+    for (u32 s = 0; s < S; ++s)
+    {
+        const std::string name = name_of(t, t.schemas[s].name);
+        const size_t at = name.rfind('@'), dot = name.rfind('.');
+        if (at == std::string::npos || dot == std::string::npos || dot < at)
+            throw std::logic_error("mymyr frontend: an outcome without its tag: " + name);
+        base[s] = name.substr(0, at);
+        const u32 i = static_cast<u32>(std::stoul(name.substr(at + 1, dot - at - 1)));
+        const u32 j = static_cast<u32>(std::stoul(name.substr(dot + 1)));
+        tag[s] = {i, j};
+        copies.at(i).at(j).push_back(s);
+    }
+    // the actions: every copy of every first outcome, in schema order
+    std::vector<u32> order;
+    std::vector<u32> copy_of(S, 0), action_of(S, 0);
+    std::vector<u32> actions;  // the schemas that are first outcomes
+    for (u32 s = 0; s < S; ++s)
+        if (tag[s].second == 0)
+        {
+            action_of[s] = static_cast<u32>(actions.size());
+            actions.push_back(s);
+        }
+    const u32 A = static_cast<u32>(actions.size());
+    std::vector<formalism::Schema> schemas;
+    std::vector<formalism::SchemaOutcome> outcomes;
+    std::vector<std::string> names;
+    for (u32 a = 0; a < A; ++a)
+    {
+        const u32 s = actions[a];
+        const Fraction p = probability[tag[s].first][0];
+        schemas.push_back(t.schemas[s]);
+        outcomes.push_back({a, 0, p.numerator, p.denominator});
+        names.push_back(base[s]);
+    }
+    for (u32 a = 0; a < A; ++a)
+    {
+        const u32 first = actions[a], i = tag[first].first;
+        const auto& firsts = copies[i][0];
+        const size_t c = static_cast<size_t>(std::ranges::find(firsts, first) - firsts.begin());
+        for (u32 j = 1; j < probability[i].size(); ++j)
+        {
+            if (copies[i][j].size() != firsts.size() ||
+                !same_applicability(t, t.schemas[first], t.schemas[copies[i][j][c]]))
+                throw std::logic_error("mymyr frontend: the outcomes of action " + base[first] +
+                                       " differ in their preconditions");
+            const Fraction p = probability[i][j];
+            schemas.push_back(t.schemas[copies[i][j][c]]);
+            outcomes.push_back({a, j, p.numerator, p.denominator});
+            names.push_back(base[first] + "@" + std::to_string(j));
+        }
+    }
+    for (u32 s = 0; s < schemas.size(); ++s)
+        schemas[s].name = t.intern_string(names[s]);
+    const bool choices = schemas.size() > A;
+    t.schemas = std::move(schemas);
+    if (choices)
+        t.outcomes = std::move(outcomes);
+}
+}  // namespace mymyr::frontend::detail

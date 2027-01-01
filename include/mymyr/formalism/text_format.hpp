@@ -16,8 +16,10 @@
 
 namespace mymyr::formalism
 {
-/// Reads either the plain lifted format (O P SI FI G A [X] [C] [K] [EG]) or the numeric one (O P N SI FI NI G NG M A X
-/// [C] [K] [EG], with NC / NE / NA blocks per condition and effect). A section "C <k>" marks a task whose unused
+/// Reads either the plain lifted format (O P SI FI G A [X] [C] [PR] [K] [EG]) or the numeric one (O P N SI FI NI G NG M
+/// A X [C] [PR] [K] [EG], with NC / NE / NA blocks per condition and effect). A section "PR <determinized> <k>" gives
+/// what each of the k schemas of a probabilistic domain stands for (TaskData::outcomes): its action, outcome index and
+/// probability as numerator and denominator. A section "C <k>" marks a task whose unused
 /// parameters were collapsed and lists its k collapsed parameters (schema, position, written, representative or -1). A
 /// section "K <k> <name>..." names the k constants of the domain, the first k objects (TaskData::constants_recorded);
 /// an object that is not a constant and whose "o<i>" is the name of one gets underscores behind it. A text without the

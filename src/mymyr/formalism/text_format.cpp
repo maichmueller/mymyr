@@ -166,6 +166,24 @@ public:
                 t.schemas[s].collapsed = TaskData::append<CollapsedParameter>(t.collapsed_params, per[s]);
             more = static_cast<bool>(m_in >> tag);
         }
+        if (more && tag == "PR")
+        {
+            // probabilistic effects: "PR <determinized> <k>", then "<action> <index> <numerator> <denominator>" per schema
+            t.determinized = u() != 0;
+            const u32 k = u();
+            if (k != t.schemas.size())
+                fail("one outcome entry per schema");
+            for (u32 i = 0; i < k; ++i)
+            {
+                SchemaOutcome o;
+                o.action = u();
+                o.index = u();
+                o.numerator = u64v();
+                o.denominator = u64v();
+                t.outcomes.push_back(o);
+            }
+            more = static_cast<bool>(m_in >> tag);
+        }
         if (more && tag == "K")
         {
             constants();
@@ -248,6 +266,15 @@ private:
     {
         const std::string w = word();
         u32 v = 0;
+        auto [p, ec] = std::from_chars(w.data(), w.data() + w.size(), v);
+        if (ec != std::errc{} || p != w.data() + w.size())
+            fail("expected unsigned integer, got '" + w + "'");
+        return v;
+    }
+    u64 u64v()
+    {
+        const std::string w = word();
+        u64 v = 0;
         auto [p, ec] = std::from_chars(w.data(), w.data() + w.size(), v);
         if (ec != std::errc{} || p != w.data() + w.size())
             fail("expected unsigned integer, got '" + w + "'");
@@ -608,6 +635,12 @@ public:
                 for (const auto& c : t.collapsed_of(t.schemas[s]))
                     o << s << " " << c.position << " " << (c.written ? 1 : 0) << " "
                       << (c.representative.valid() ? static_cast<i64>(c.representative.v) : i64{-1}) << "\n";
+        }
+        if (!t.outcomes.empty())
+        {
+            o << "PR " << (t.determinized ? 1 : 0) << " " << t.outcomes.size() << "\n";
+            for (const SchemaOutcome& x : t.outcomes)
+                o << x.action << " " << x.index << " " << x.numerator << " " << x.denominator << "\n";
         }
         if (m_sections.constants && t.constants_recorded)
         {

@@ -51,8 +51,15 @@
 // Errors. Every PDDL input mymyr cannot read raises PddlError, which names the file, the line (when known), the action
 // the error is in (when it is in one) and what is wrong: a syntax error, an undefined or mismatched name, a wrong
 // number of arguments, or a construct mymyr does not support (durative actions, processes and events, preferences,
-// trajectory constraints, object fluents, timed initial literals, non-deterministic or probabilistic effects, an
-// unknown requirement flag). A file that cannot be opened raises std::filesystem::filesystem_error.
+// trajectory constraints, object fluents, timed initial literals, non-deterministic effects (oneof), PPDDL's rewards
+// unless DomainOptions::rewards drops them, an unknown requirement flag). A file that cannot be opened raises
+// std::filesystem::filesystem_error.
+//
+// Probabilistic effects (PPDDL's `probabilistic`) are multiplied out into one schema per outcome, actions first, with
+// the table TaskData::outcomes. Probabilities are exact fractions (0.9, 9/10, 1e-1); the mass missing to 1 is the
+// outcome that changes nothing; several and nested choices and choices inside `when` are supported, `when` and `forall`
+// inside a choice too. Refused: a choice inside `forall`, more than 256 outcomes of an action, numeric effects inside a
+// choice other than total-cost amounts that depend on no fluent, and probabilistic initial states.
 //
 // Text preprocessing. Files and strings alike are read with their comments stripped and lower-cased, so names are
 // compared without regard to case.
@@ -96,13 +103,23 @@ private:
     std::string m_action;
 };
 
+/// What to do with PPDDL's rewards: (reward), (:goal-reward f), (:metric maximize (reward)) and the requirements
+/// :rewards and :mdp.
+enum class Rewards : u8
+{
+    Refuse,  // PddlError
+    Ignore,  // drop them
+};
+
 struct DomainOptions
 {
     /// Argument order of the helper predicates that normalization generates for universal quantifiers
     /// ("@domain-<k>", "@problem-<k>"; formalism::HelperKind), as variable names (with or without '?'), by predicate
     /// name. The default sorts their arguments by variable name;
     /// naming an order here overrides it for the predicate. Predicates not listed keep the default.
-    std::map<std::string, std::vector<std::string>> generated_argument_order;
+    std::map<std::string, std::vector<std::string>> generated_argument_order {};
+    /// PPDDL's rewards, of the domain and of its problems. mymyr's environments set their own reward.
+    Rewards rewards = Rewards::Refuse;
 };
 
 struct InstantiateOptions
@@ -143,6 +160,8 @@ public:
     [[nodiscard]] const formalism::TaskData& domain_data() const;
     [[nodiscard]] const std::string& name() const;
     [[nodiscard]] const std::filesystem::path& path() const;
+    /// The options the domain was read with.
+    [[nodiscard]] const DomainOptions& options() const;
 
     ~Domain();
     Domain(const Domain&) = delete;

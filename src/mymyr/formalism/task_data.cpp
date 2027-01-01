@@ -1,5 +1,7 @@
 #include "mymyr/formalism/task_data.hpp"
 
+#include "mymyr/formalism/fraction.hpp"
+
 #include <algorithm>
 #include <set>
 #include <stdexcept>
@@ -105,6 +107,46 @@ std::string helper_name(HelperKind kind, u32 k)
     return (kind == HelperKind::Domain ? "@domain-" : "@problem-") + std::to_string(k);
 }
 
+namespace
+{
+/// The table of TaskData::outcomes: actions first, and per action outcomes 0, 1, ... with probabilities that sum to 1.
+void check_outcomes(const TaskData& t)
+{
+    if (t.outcomes.empty())
+    {
+        if (t.determinized)
+            invalid("a determinized task needs the outcomes of its actions");
+        return;
+    }
+    const u32 S = static_cast<u32>(t.schemas.size());
+    if (t.outcomes.size() != S)
+        invalid("one outcome entry per schema");
+    u32 actions = 0;
+    while (actions < S && t.outcomes[actions].index == 0)
+        ++actions;
+    std::vector<u32> count(actions, 0);
+    std::vector<Fraction> mass(actions);
+    for (u32 s = 0; s < S; ++s)
+    {
+        const SchemaOutcome& o = t.outcomes[s];
+        if (o.action >= actions || (s < actions && o.action != s) || o.index != count[o.action])
+            invalid("the outcomes are not ordered actions first");
+        if (o.numerator == 0 || o.denominator == 0 || o.numerator > o.denominator)
+            invalid("an outcome's probability is not in (0, 1]");
+        if (t.schemas[s].arity() != t.schemas[o.action].arity())
+            invalid("the outcomes of an action differ in their parameters");
+        ++count[o.action];
+        const std::optional<Fraction> sum = add(mass[o.action], {o.numerator, o.denominator});
+        if (!sum)
+            invalid("the probabilities of an action need a denominator above 2^63");
+        mass[o.action] = *sum;
+    }
+    for (u32 a = 0; a < actions; ++a)
+        if (count[a] > k_max_outcomes || mass[a].numerator != mass[a].denominator)
+            invalid("the probabilities of an action's outcomes do not sum to 1, or it has too many outcomes");
+}
+}  // namespace
+
 void validate(const TaskData& t)
 {
     for (const auto& p : t.predicates)
@@ -177,6 +219,17 @@ void validate(const TaskData& t)
     }
     if (t.metric)
         check_expr(t, t.metric->expr, 0, "metric");
+    check_outcomes(t);
+}
+
+u32 TaskData::num_actions() const
+{
+    if (!is_probabilistic())
+        return static_cast<u32>(schemas.size());
+    u32 n = 0;
+    while (n < outcomes.size() && outcomes[n].index == 0)
+        ++n;
+    return n;
 }
 
 namespace
@@ -465,14 +518,13 @@ void collapse_unused_parameters(TaskData& t, std::span<const u8> type_predicate)
         return l.positive && l.terms.count == 1 && !is_object(t.terms[l.terms.begin]) && l.pred.v < type_predicate.size() &&
                type_predicate[l.pred.v] && t.predicates[l.pred.v].kind == PredKind::Static;
     };
-    for (u32 si = 0; si < t.schemas.size(); ++si)
+    // The parameters that a schema mentions. The outcomes of an action are schemas with the same parameters and
+    // precondition, and a parameter stays in all of them when any of them mentions it.
+    auto mentions = [&](const Schema& s, std::vector<u8>& used, std::vector<u8>& is_type)
     {
-        const Schema s = t.schemas[si];
         const u32 n = s.arity();
-        if (n == 0)
-            continue;
         Mentions m{t, n, std::vector<u8>(n, 0)};
-        std::vector<u8> is_type(s.precondition.literals.count, 0);
+        is_type.assign(s.precondition.literals.count, 0);
         for (u32 i = 0; i < s.precondition.literals.count; ++i)
         {
             const Literal& l = t.literals[s.precondition.literals.begin + i];
@@ -486,10 +538,8 @@ void collapse_unused_parameters(TaskData& t, std::span<const u8> type_predicate)
             m.expr(c.lhs);
             m.expr(c.rhs);
         }
-        u32 max_extra = 0;
         for (const ConditionalEffect& ce : t.effects_of(s))
         {
-            max_extra = std::max(max_extra, ce.extra_params.count);
             m.condition(ce.condition);
             for (const Literal& l : TaskData::slice(t.literals, ce.effects))
                 m.terms(l.terms);
@@ -498,7 +548,29 @@ void collapse_unused_parameters(TaskData& t, std::span<const u8> type_predicate)
             if (ce.auxiliary)
                 m.numeric_effect(*ce.auxiliary);
         }
-        const u32 n_collapsed = static_cast<u32>(std::count(m.used.begin(), m.used.end(), u8{0}));
+        used.resize(n, 0);
+        for (u32 i = 0; i < n; ++i)
+            used[i] |= m.used[i];
+    };
+    std::vector<std::vector<u8>> used_by_action(t.schemas.size());
+    {
+        std::vector<u8> scratch;
+        for (u32 si = 0; si < t.schemas.size(); ++si)
+            mentions(t.schemas[si], used_by_action[t.outcomes.empty() ? si : t.outcomes[si].action], scratch);
+    }
+    for (u32 si = 0; si < t.schemas.size(); ++si)
+    {
+        const Schema s = t.schemas[si];
+        const u32 n = s.arity();
+        if (n == 0)
+            continue;
+        const std::vector<u8>& used = used_by_action[t.outcomes.empty() ? si : t.outcomes[si].action];
+        std::vector<u8> is_type, own;
+        mentions(s, own, is_type);
+        u32 max_extra = 0;
+        for (const ConditionalEffect& ce : t.effects_of(s))
+            max_extra = std::max(max_extra, ce.extra_params.count);
+        const u32 n_collapsed = static_cast<u32>(std::count(used.begin(), used.end(), u8{0}));
         if (n_collapsed == 0)
             continue;
 
@@ -509,7 +581,7 @@ void collapse_unused_parameters(TaskData& t, std::span<const u8> type_predicate)
         for (u32 i = 0, next = 0; i < n; ++i)
         {
             const Parameter& param = t.params[s.params.begin + i];
-            if (m.used[i])
+            if (used[i])
             {
                 r.map[i] = static_cast<Term>(next++);
                 kept.push_back(param);
@@ -540,7 +612,7 @@ void collapse_unused_parameters(TaskData& t, std::span<const u8> type_predicate)
         // the type literals of the collapsed parameters leave the precondition
         std::vector<u8> drop(is_type.size(), 0);
         for (u32 k = 0; k < is_type.size(); ++k)
-            drop[k] = is_type[k] && !m.used[term_parameter(t.terms[t.literals[s.precondition.literals.begin + k].terms.begin])];
+            drop[k] = is_type[k] && !used[term_parameter(t.terms[t.literals[s.precondition.literals.begin + k].terms.begin])];
 
         Schema out = s;
         out.original_arity = original_arity;

@@ -1,5 +1,7 @@
 #include "normalize.hpp"
 
+#include "diagnose.hpp"
+
 #include <loki/details/pddl/action.hpp>
 #include <loki/details/pddl/atom.hpp>
 #include <loki/details/pddl/axiom.hpp>
@@ -20,6 +22,7 @@
 #include <loki/details/pddl/variable.hpp>
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <variant>
@@ -176,6 +179,304 @@ bool needs_lifting(const loki::Effect& e, VarList& effect_vars)
         },
         e->get_effect());
 }
+
+// ------------------------------------------------------------------------------------------------ choices
+
+/// One effect of an outcome: a choice-free effect of the parsed domain under the conditions of the conditional effects
+/// around it, outermost first.
+struct Item
+{
+    std::vector<loki::Condition> when;
+    loki::Effect effect;
+};
+
+struct Outcome
+{
+    formalism::Fraction probability{1, 1};
+    std::vector<Item> items;
+};
+
+/// The most outcomes that an action may have while its choices are multiplied out, before equal ones are merged.
+constexpr usize k_max_partial = usize{1} << 16;
+
+bool has_choice(const loki::Effect& e)
+{
+    return std::visit(
+        [](auto&& x) -> bool
+        {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, loki::EffectCompositeProbabilistic>)
+                return true;
+            else if constexpr (std::is_same_v<T, loki::EffectAnd> || std::is_same_v<T, loki::EffectCompositeOneof>)
+                return std::ranges::any_of(x->get_effects(), [](const loki::Effect& part) { return has_choice(part); });
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeForall> || std::is_same_v<T, loki::EffectCompositeWhen>)
+                return has_choice(x->get_effect());
+            else
+                return false;
+        },
+        e->get_effect());
+}
+
+/// The smallest code of a probability in `e`, which orders choices as the text does; ~0 without one.
+f64 first_code(const loki::Effect& e)
+{
+    return std::visit(
+        [](auto&& x) -> f64
+        {
+            using T = std::decay_t<decltype(x)>;
+            f64 out = std::numeric_limits<f64>::infinity();
+            if constexpr (std::is_same_v<T, loki::EffectCompositeProbabilistic>)
+                for (const auto& [code, part] : x->get_effect_distribution())
+                    out = std::min(out, code);
+            else if constexpr (std::is_same_v<T, loki::EffectAnd>)
+                for (const auto& part : x->get_effects())
+                    out = std::min(out, first_code(part));
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeForall> || std::is_same_v<T, loki::EffectCompositeWhen>)
+                out = first_code(x->get_effect());
+            return out;
+        },
+        e->get_effect());
+}
+
+void function_names(const loki::FunctionExpression& e, std::vector<std::string>& out)
+{
+    std::visit(
+        [&](auto&& x)
+        {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, loki::FunctionExpressionBinaryOperator>)
+            {
+                function_names(x->get_left_function_expression(), out);
+                function_names(x->get_right_function_expression(), out);
+            }
+            else if constexpr (std::is_same_v<T, loki::FunctionExpressionMultiOperator>)
+                for (const auto& y : x->get_function_expressions())
+                    function_names(y, out);
+            else if constexpr (std::is_same_v<T, loki::FunctionExpressionMinus>)
+                function_names(x->get_function_expression(), out);
+            else if constexpr (std::is_same_v<T, loki::FunctionExpressionFunction>)
+                out.push_back(x->get_function()->get_function_skeleton()->get_name());
+        },
+        e->get_function_expression());
+}
+
+/// The functions that some effect changes.
+void effect_targets(const loki::Effect& e, std::unordered_set<std::string>& out)
+{
+    std::visit(
+        [&](auto&& x)
+        {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, loki::EffectNumeric>)
+                out.insert(x->get_function()->get_function_skeleton()->get_name());
+            else if constexpr (std::is_same_v<T, loki::EffectAnd> || std::is_same_v<T, loki::EffectCompositeOneof>)
+                for (const auto& part : x->get_effects())
+                    effect_targets(part, out);
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeProbabilistic>)
+                for (const auto& [code, part] : x->get_effect_distribution())
+                    effect_targets(part, out);
+            else if constexpr (std::is_same_v<T, loki::EffectCompositeForall> || std::is_same_v<T, loki::EffectCompositeWhen>)
+                effect_targets(x->get_effect(), out);
+        },
+        e->get_effect());
+}
+
+/// Multiplies the choices of one action's effect out.
+class Multiplier
+{
+public:
+    Multiplier(const std::vector<formalism::Fraction>& probability, const std::unordered_set<std::string>& changed,
+               const ActionError& error)
+        : m_probability(probability), m_changed(changed), m_error(error)
+    {
+    }
+
+    /// The outcomes of `e`: merged, in the order of the text's choices.
+    std::vector<Outcome> outcomes(const loki::Effect& e)
+    {
+        std::vector<loki::Condition> when;
+        return expand(e, when);
+    }
+
+private:
+    const std::vector<formalism::Fraction>& m_probability;
+    const std::unordered_set<std::string>& m_changed;
+    const ActionError& m_error;
+
+    [[noreturn]] void fail(const std::string& message) const
+    {
+        m_error(message);
+        std::abort();  // ActionError does not return
+    }
+
+    formalism::Fraction checked(std::optional<formalism::Fraction> f) const
+    {
+        if (!f)
+            fail("the probability of an outcome needs a denominator above 2^63; write the probabilities with fewer "
+                    "digits");
+        return *f;
+    }
+
+    static void items_of(const loki::Effect& e, std::vector<loki::Condition>& when, std::vector<Item>& out)
+    {
+        std::visit(
+            [&](auto&& x)
+            {
+                using T = std::decay_t<decltype(x)>;
+                if constexpr (std::is_same_v<T, loki::EffectAnd>)
+                    for (const auto& part : x->get_effects())
+                        items_of(part, when, out);
+                else if constexpr (std::is_same_v<T, loki::EffectCompositeWhen>)
+                {
+                    when.push_back(x->get_condition());
+                    items_of(x->get_effect(), when, out);
+                    when.pop_back();
+                }
+                else
+                    out.push_back({when, e});
+            },
+            e->get_effect());
+    }
+
+    /// Adds `o` to `out`, or its probability to an equal outcome there.
+    void merge(std::vector<Outcome>& out, std::map<std::vector<std::vector<const void*>>, usize>& index, Outcome&& o) const
+    {
+        if (o.probability.numerator == 0)
+            return;
+        // the items as a multiset; a literal effect twice is the effect once
+        std::vector<std::vector<const void*>> key;
+        std::vector<std::pair<std::vector<const void*>, const Item*>> keyed;
+        for (const Item& item : o.items)
+        {
+            std::vector<const void*> k;
+            for (const auto& c : item.when)
+                k.push_back(&*c);
+            k.push_back(&*item.effect);
+            key.push_back(std::move(k));
+        }
+        std::ranges::sort(key);
+        std::vector<std::vector<const void*>> unique;
+        for (usize i = 0; i < key.size(); ++i)
+        {
+            const auto* effect = static_cast<const loki::EffectImpl*>(key[i].back());
+            if (i > 0 && key[i] == key[i - 1] && std::holds_alternative<loki::EffectLiteral>(effect->get_effect()))
+                continue;
+            unique.push_back(key[i]);
+        }
+        const auto [it, fresh] = index.try_emplace(std::move(unique), out.size());
+        if (fresh)
+            out.push_back(std::move(o));
+        else
+            out[it->second].probability = checked(formalism::add(out[it->second].probability, o.probability));
+        if (out.size() > k_max_partial)
+            fail("more than " + std::to_string(k_max_partial) + " outcomes");
+    }
+
+    /// The choices of `a` and then `b`, independent of each other.
+    std::vector<Outcome> product(const std::vector<Outcome>& a, const std::vector<Outcome>& b) const
+    {
+        if (a.size() * b.size() > (usize{1} << 20))
+            fail("more than " + std::to_string(k_max_partial) + " outcomes");
+        std::vector<Outcome> out;
+        std::map<std::vector<std::vector<const void*>>, usize> index;
+        for (const Outcome& x : a)
+            for (const Outcome& y : b)
+            {
+                Outcome o{checked(formalism::multiply(x.probability, y.probability)), x.items};
+                o.items.insert(o.items.end(), y.items.begin(), y.items.end());
+                merge(out, index, std::move(o));
+            }
+        return out;
+    }
+
+    /// Refuses the numeric effects inside a choice that applicability could depend on.
+    void check_numerics(const loki::Effect& e) const
+    {
+        std::visit(
+            [&](auto&& x)
+            {
+                using T = std::decay_t<decltype(x)>;
+                if constexpr (std::is_same_v<T, loki::EffectNumeric>)
+                {
+                    const std::string& name = x->get_function()->get_function_skeleton()->get_name();
+                    if (name != "total-cost")
+                        fail("a numeric effect on '" + name +
+                                "' inside a probabilistic effect is not supported; only total-cost may differ between "
+                                "outcomes");
+                    std::vector<std::string> used;
+                    function_names(x->get_function_expression(), used);
+                    for (const std::string& f : used)
+                        if (m_changed.contains(f))
+                            fail("a total-cost inside a probabilistic effect that depends on the fluent '" + f +
+                                    "' is not supported; use a constant or a static function");
+                }
+                else if constexpr (std::is_same_v<T, loki::EffectAnd>)
+                    for (const auto& part : x->get_effects())
+                        check_numerics(part);
+                else if constexpr (std::is_same_v<T, loki::EffectCompositeForall> || std::is_same_v<T, loki::EffectCompositeWhen>)
+                    check_numerics(x->get_effect());
+            },
+            e->get_effect());
+    }
+
+    std::vector<Outcome> expand(const loki::Effect& e, std::vector<loki::Condition>& when)
+    {
+        if (!has_choice(e))
+        {
+            Outcome o;
+            items_of(e, when, o.items);
+            return {std::move(o)};
+        }
+        return std::visit(
+            [&](auto&& x) -> std::vector<Outcome>
+            {
+                using T = std::decay_t<decltype(x)>;
+                if constexpr (std::is_same_v<T, loki::EffectAnd>)
+                {
+                    loki::EffectList parts = x->get_effects();
+                    std::ranges::stable_sort(parts, {}, [](const loki::Effect& p) { return first_code(p); });
+                    std::vector<Outcome> out{Outcome{}};
+                    for (const auto& part : parts)
+                        out = product(out, expand(part, when));
+                    return out;
+                }
+                else if constexpr (std::is_same_v<T, loki::EffectCompositeWhen>)
+                {
+                    when.push_back(x->get_condition());
+                    std::vector<Outcome> out = expand(x->get_effect(), when);
+                    when.pop_back();
+                    return out;
+                }
+                else if constexpr (std::is_same_v<T, loki::EffectCompositeProbabilistic>)
+                {
+                    loki::EffectDistribution branches = x->get_effect_distribution();
+                    std::ranges::stable_sort(branches, {}, [](const auto& b) { return b.first; });
+                    std::vector<Outcome> out;
+                    std::map<std::vector<std::vector<const void*>>, usize> index;
+                    formalism::Fraction mass;
+                    for (const auto& [code, part] : branches)
+                    {
+                        const formalism::Fraction p = m_probability.at(static_cast<usize>(code));
+                        mass = checked(formalism::add(mass, p));
+                        check_numerics(part);
+                        for (Outcome& o : expand(part, when))
+                        {
+                            o.probability = checked(formalism::multiply(p, o.probability));
+                            merge(out, index, std::move(o));
+                        }
+                    }
+                    merge(out, index, Outcome{checked(formalism::subtract({1, 1}, mass)), {}});
+                    return out;
+                }
+                else if constexpr (std::is_same_v<T, loki::EffectCompositeForall>)
+                    fail("a probabilistic effect inside forall has exponentially many outcomes; write one action per "
+                            "object");
+                else
+                    fail(std::string(k_oneof));
+            },
+            e->get_effect());
+    }
+};
 
 /// Copies a domain into the repositories of a DomainBuilder, lifting the conditions of the conditional effects that
 /// need it (needs_lifting) into derived predicates.
@@ -399,6 +700,82 @@ public:
         return r.get_or_create_action(a->get_name(), a->get_original_arity(), ps, c, e);
     }
 
+    /// The effect of an outcome. Several increases (or decreases) of total-cost under the same conditions become one
+    /// with their sum: equal effects would otherwise count once.
+    loki::Effect outcome_effect(const std::vector<Item>& items, const loki::ParameterList& action_params)
+    {
+        std::vector<std::vector<loki::EffectNumeric>> sums;  // by first item
+        std::vector<usize> sum_of(items.size(), ~usize{0});
+        std::map<std::pair<std::vector<const void*>, int>, usize> sum_index;
+        for (usize i = 0; i < items.size(); ++i)
+        {
+            const auto* n = std::get_if<loki::EffectNumeric>(&items[i].effect->get_effect());
+            if (!n || (*n)->get_function()->get_function_skeleton()->get_name() != "total-cost" ||
+                ((*n)->get_assign_operator() != loki::AssignOperatorEnum::INCREASE &&
+                 (*n)->get_assign_operator() != loki::AssignOperatorEnum::DECREASE))
+                continue;
+            std::vector<const void*> conditions;
+            for (const auto& c : items[i].when)
+                conditions.push_back(&*c);
+            const auto [it, fresh] = sum_index.try_emplace(
+                {std::move(conditions), static_cast<int>((*n)->get_assign_operator())}, sums.size());
+            if (fresh)
+                sums.emplace_back();
+            sums[it->second].push_back(*n);
+            sum_of[i] = it->second;
+        }
+        std::vector<u8> written(sums.size(), 0);
+        loki::EffectList parts;
+        for (usize i = 0; i < items.size(); ++i)
+        {
+            const Item& item = items[i];
+            const usize k = sum_of[i];
+            loki::ParameterList scope = action_params;
+            loki::Effect e = nullptr;
+            if (k == ~usize{0} || sums[k].size() == 1)
+                e = effect(item.effect, scope, scope.size());
+            else
+            {
+                if (written[k]++)
+                    continue;
+                loki::FunctionExpressionList amounts;
+                for (const auto& n : sums[k])
+                    amounts.push_back(expression(n->get_function_expression()));
+                const auto sum = r.get_or_create_function_expression(
+                    r.get_or_create_function_expression_multi_operator(loki::MultiOperatorEnum::PLUS, amounts));
+                const auto f = function(sums[k][0]->get_function());
+                e = r.get_or_create_effect(r.get_or_create_effect_numeric(sums[k][0]->get_assign_operator(), f, sum));
+            }
+            for (auto c = item.when.rbegin(); c != item.when.rend(); ++c)
+            {
+                const loki::Condition copied = condition(*c);
+                e = r.get_or_create_effect(r.get_or_create_effect_composite_when(copied, e));
+            }
+            parts.push_back(e);
+        }
+        if (parts.size() == 1)
+            return parts[0];
+        return r.get_or_create_effect(r.get_or_create_effect_and(parts));
+    }
+
+    /// `a` under the name `name`, with the effect of one of its outcomes (none: its own effect).
+    loki::Action outcome_action(const loki::Action& a, const std::string& name, const std::vector<Item>* items)
+    {
+        const auto ps = params(a->get_parameters());
+        std::optional<loki::Condition> c;
+        if (a->get_condition())
+            c = condition(*a->get_condition());
+        std::optional<loki::Effect> e;
+        if (items)
+            e = outcome_effect(*items, a->get_parameters());
+        else if (a->get_effect())
+        {
+            loki::ParameterList scope = a->get_parameters();
+            e = effect(*a->get_effect(), scope, scope.size());
+        }
+        return r.get_or_create_action(name, a->get_original_arity(), ps, c, e);
+    }
+
     loki::Axiom axiom(const loki::Axiom& x)
     {
         const auto ps = params(x->get_parameters());
@@ -414,7 +791,9 @@ private:
 };
 }  // namespace
 
-loki::DomainTranslationResult translate_loki_domain(const loki::Domain& parsed)
+NormalizedDomain translate_loki_domain(const loki::Domain& parsed,
+                                       const std::vector<formalism::Fraction>* probability,
+                                       const std::function<void(const std::string&, const std::string&)>& error)
 {
     const bool lifting = std::any_of(parsed->get_actions().begin(), parsed->get_actions().end(),
                                      [](const loki::Action& a)
@@ -422,8 +801,9 @@ loki::DomainTranslationResult translate_loki_domain(const loki::Domain& parsed)
                                          VarList effect_vars;
                                          return a->get_effect() && needs_lifting(*a->get_effect(), effect_vars);
                                      });
-    if (!lifting)
-        return loki::translate(parsed);
+    const bool choices = probability != nullptr;
+    if (!lifting && !choices)
+        return {loki::translate(parsed), {}};
 
     // the domain in a builder's repositories: the parsed one's in their order (each list is sorted by index), then the
     // helper predicates and their rules in the order of the effects
@@ -450,9 +830,40 @@ loki::DomainTranslationResult translate_loki_domain(const loki::Domain& parsed)
         b.get_static_initial_literals().push_back(copy.literal(l));
     for (const auto& x : parsed->get_axioms())
         b.get_axioms().push_back(copy.axiom(x));
-    for (const auto& a : parsed->get_actions())
-        b.get_actions().push_back(copy.action(a));
+    std::vector<std::vector<formalism::Fraction>> outcome_probability;
+    if (!choices)
+        for (const auto& a : parsed->get_actions())
+            b.get_actions().push_back(copy.action(a));
+    else
+    {
+        std::unordered_set<std::string> changed;
+        for (const auto& a : parsed->get_actions())
+            if (a->get_effect())
+                effect_targets(*a->get_effect(), changed);
+        // one action per outcome, named "<name>@<action>.<outcome>" for order_outcomes; '@' occurs in no PDDL name
+        for (const auto& a : parsed->get_actions())
+        {
+            const usize i = outcome_probability.size();
+            const ActionError fail = [&](const std::string& message) { error(message, a->get_name()); std::abort(); };
+            std::vector<Outcome> outcomes{Outcome{}};
+            const bool chosen = a->get_effect() && has_choice(*a->get_effect());
+            if (chosen)
+                outcomes = Multiplier(*probability, changed, fail).outcomes(*a->get_effect());
+            if (outcomes.size() > formalism::k_max_outcomes)
+                fail(std::to_string(outcomes.size()) + " outcomes; at most " + std::to_string(formalism::k_max_outcomes) +
+                     " per action are supported");
+            auto& p = outcome_probability.emplace_back();
+            for (usize j = 0; j < outcomes.size(); ++j)
+            {
+                p.push_back(outcomes[j].probability);
+                b.get_actions().push_back(copy.outcome_action(
+                    a, a->get_name() + "@" + std::to_string(i) + "." + std::to_string(j),
+                    chosen ? &outcomes[j].items : nullptr));
+            }
+        }
+    }
     const loki::Domain lifted = b.get_result();
-    return loki::DomainTranslationResult(parsed, loki::translate(lifted).get_translated_domain());
+    return {loki::DomainTranslationResult(parsed, loki::translate(lifted).get_translated_domain()),
+            std::move(outcome_probability)};
 }
 }  // namespace mymyr::frontend::detail
