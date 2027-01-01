@@ -304,7 +304,13 @@ def test_fixed_slots_of_a_predicate_are_one_ascending_range(name, atoms):
 FIXPOINT_DOMAIN = """(define (domain grid) (:requirements :strips :typing :negative-preconditions)
  (:types cell)
  (:constants c0 c1 c2 - cell)
- (:predicates (at ?x - cell) (link ?x ?y - cell) (key ?x - cell) (open ?x ?y - cell) (done))
+ (:predicates (at ?x - cell) (link ?x ?y - cell) (key ?x - cell) (open ?x ?y - cell) (done)
+  (lone ?x ?y - cell) (m ?x ?y - cell) (res ?x ?y - cell))
+ (:action make :parameters () :precondition (at c0) :effect (and (m c0 c1) (lone c1 c2) (lone c0 c0)))
+ (:action use-lone :parameters (?y - cell) :precondition (and (lone c0 ?y) (at c0)) :effect (done))
+ (:action by-second :parameters (?x - cell) :precondition (m ?x c1) :effect (res ?x c2))
+ (:action by-first :parameters (?y - cell) :precondition (m c0 ?y) :effect (res c0 ?y))
+ (:action by-any :parameters (?x ?y - cell) :precondition (m ?x ?y) :effect (res ?y ?x))
  (:action step :parameters (?x ?y - cell) :precondition (and (at ?x) (link ?x ?y)) :effect (and (at ?y) (not (at ?x))))
  (:action from-c0 :parameters (?y - cell) :precondition (and (at c0) (link c0 ?y)) :effect (at ?y))
  (:action to-c2 :parameters (?x - cell) :precondition (and (at ?x) (link ?x c2)) :effect (and (at c2) (key ?x)))
@@ -324,8 +330,12 @@ def test_the_reachability_analysis_of_actions_with_constants_does_a_fixed_amount
         pytest.skip("built without the PDDL front end")
     data = mymyr.Domain.from_string(FIXPOINT_DOMAIN).instantiate_string(FIXPOINT_PROBLEM)
     whole = mymyr.Task(data, reachability_budget=None)
-    assert whole.info["reachability_steps"] == 49 and whole.info["reachable_fluent"] == 11
-    enough = mymyr.Task(data, reachability_budget=49)
-    assert enough.info["reachability_complete"] and enough.info["reachable_fluent"] == 11
-    short = mymyr.Task(data, reachability_budget=48)
+    assert whole.info["reachability_steps"] == 80 and whole.info["reachable_fluent"] == 17
+    enough = mymyr.Task(data, reachability_budget=80)
+    assert enough.info["reachability_complete"] and enough.info["reachable_fluent"] == 17
+    short = mymyr.Task(data, reachability_budget=79)
     assert not short.info["reachability_complete"] and short.info["reachable_fluent"] == 0
+    # an atom that three actions match (by its first constant, its second, and neither) derives their atoms in the order
+    # of the actions
+    table = search.RelaxedReachability(whole, record_witnesses=False).table
+    assert [str(a) for a in table.atoms("res")] == ["(res c0 c2)", "(res c0 c1)", "(res c1 c0)"]

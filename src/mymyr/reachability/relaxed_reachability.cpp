@@ -6,6 +6,7 @@
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -313,31 +314,31 @@ std::shared_ptr<Program> build_program(const Task& task, const Options& o, Stati
     {
         out.resize(lists.size());
         for (u32 pred = 0; pred < lists.size(); ++pred)
+        {
+            detail::AnchorKeys& k = out[pred];
+            std::vector<std::array<u32, 3>> entries;  // (position, object, anchor) of each anchor's first constant
             for (u32 i = 0; i < lists[pred].size(); ++i)
             {
                 const std::vector<i32>& terms = p->rules[lists[pred][i].rule].body[lists[pred][i].lit].terms;
                 const auto c = std::ranges::find_if(terms, [](i32 t) { return !reach::is_var(t); });
-                detail::AnchorKeys& k = out[pred];
                 if (c == terms.end())
-                {
                     k.open.push_back(i);
-                    continue;
-                }
-                const u32 pos = static_cast<u32>(c - terms.begin());
-                auto at = std::ranges::find(k.positions, pos);
-                if (at == k.positions.end())
-                {
-                    k.positions.push_back(pos);
-                    k.at.emplace_back();
-                    at = k.positions.end() - 1;
-                }
-                std::vector<detail::AnchorKeys::Bucket>& buckets = k.at[at - k.positions.begin()];
-                const u32 object = reach::term_obj(*c);
-                auto bucket = std::ranges::lower_bound(buckets, object, {}, &detail::AnchorKeys::Bucket::object);
-                if (bucket == buckets.end() || bucket->object != object)
-                    bucket = buckets.insert(bucket, {object, {}});
-                bucket->anchors.push_back(i);
+                else
+                    entries.push_back({static_cast<u32>(c - terms.begin()), reach::term_obj(*c), i});
             }
+            std::ranges::sort(entries);
+            for (usize e = 0; e < entries.size(); ++e)
+            {
+                if (e == 0 || entries[e][0] != entries[e - 1][0])
+                {
+                    k.positions.push_back(entries[e][0]);
+                    k.at.emplace_back();
+                }
+                if (e == 0 || entries[e][0] != entries[e - 1][0] || entries[e][1] != entries[e - 1][1])
+                    k.at.back().push_back({entries[e][1], {}});
+                k.at.back().back().anchors.push_back(entries[e][2]);
+            }
+        }
     };
     keyed(p->anchors, p->anchor_keys);
     keyed(p->seed_anchors, p->seed_keys);
