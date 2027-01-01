@@ -225,6 +225,11 @@ struct DeviceEnv::Impl
     rl::TaskSuitePtr suite;
     rl::EnvConfig cfg;
     bool fast = false;
+    // probabilistic tasks: every step draws the outcome of its action (envk::Outcomes), whose schema moves the row;
+    // counts, actions and labels are the actions'
+    bool chance = false;
+    DeviceBuffer oc_domain, oc_actions, oc_begin, oc_schema, oc_threshold;
+    DeviceBuffer oc_applied, oc_counts;  // scratch: [rows] the label step's outcome schemas; [rows] action counts
     // label mode (rl::ActionSpace::Label): the existence matchers and the instances' views, and the matcher views of a
     // step's reached states (scratch); the count cache is one column, the 0/1 count, and the batch has no views
     bool label = false;
@@ -332,7 +337,8 @@ struct DeviceEnv::Impl
                                      &closure_of.records, &closure_of.reads, &ax_der, &ax_views, &num_rows,
                                      &zero_ids, &num_dynamic, &num_metrics, &bank_states, &bank_inst,
                                      &bank_goal_pos, &bank_goal_neg, &bank_length, &bank_counts, &bank_hash,
-                                     &bank_cache, &bank_view};
+                                     &bank_cache, &bank_view, &oc_domain, &oc_actions, &oc_begin, &oc_schema,
+                                     &oc_threshold, &oc_applied, &oc_counts};
         for (Part& P : parts)
             for (DeviceBuffer* b : {&P.region, &P.rank, &P.rank_table, &P.sets, &P.fc_of})
                 v.push_back(b);
@@ -484,9 +490,10 @@ struct DeviceEnv::Impl
 
     /// A domain's multi-instance launch over rows with its instance ids `inst`; `counts` (rows C apart) holds the
     /// cached launch order, or null (batch order).
-    [[nodiscard]] lifted::Multi multi_of(const Part& P, const u32* inst, const u32* counts)
+    [[nodiscard]] lifted::Multi multi_of(const Part& P, const u32* inst, const u32* counts, bool pick = false)
     {
-        lifted::Multi m = P.plan.multi(*P.dt, cfg.witness_pruning, cfg.canonical_order, reinterpret_cast<const i32*>(inst));
+        lifted::Multi m = P.plan.multi(*P.dt, cfg.witness_pruning, cfg.canonical_order,
+                                       reinterpret_cast<const i32*>(inst), pick);
         if (counts)
         {
             m.order = counts + C0;
@@ -563,6 +570,11 @@ struct DeviceEnv::Impl
             const u64 m = std::min(per, n - b);
             if (!P.multi)
             {
+                // the columns of the outcomes past their actions' first stay zero: a row's count is its actions'
+                if (const u32 A = P.table->num_actions(); A < S)
+                    check(cudaMemset2DAsync(counts + b * stride + A, stride * sizeof(u32), 0, (S - A) * sizeof(u32), m,
+                                            ls),
+                          "cudaMemset2DAsync");
                 const rl::dev::TaskView& t = P.dt->view(0);
                 const lifted::Parents p{states + b * W, W, W, static_cast<u32>(m), ax ? der() + b * DW : nullptr, dw()};
                 const lifted::Views v{views + b * V, V};
@@ -682,7 +694,7 @@ struct DeviceEnv::Impl
     {
         Part& P = parts[0];
         numeric::Pick pk;
-        pk.m = multi_of(P, ids, nullptr);
+        pk.m = multi_of(P, ids, nullptr, true);
         pk.parents = lifted::Parents{rows, RD, W, static_cast<u32>(b.rows), der(), dw()};
         pk.views = lifted::Views{b.views, V};
         pk.schema = sel.pick_schema;
@@ -816,7 +828,7 @@ struct DeviceEnv::Impl
         for (u32 li = 0; li < n; ++li)
         {
             const detail::TableLaunch::Launch& l = launches[li];
-            lifted::Multi mm = multi_of(P, inst, b.counts);
+            lifted::Multi mm = multi_of(P, inst, b.counts, true);
             mm.ow = l.ow;
             mm.words_lo = l.lo;
             mm.words_hi = l.hi;
@@ -847,6 +859,109 @@ struct DeviceEnv::Impl
             check(lifted::launch_pick(t, p, v, fixed, pk, lab, rows, s), "launch_pick");
         if (fc.count)
             check(lifted::launch_pick(t, p, v, fc, pk, lab, rows, s), "launch_pick (fc)");
+    }
+
+    /// The outcomes of the rows with task ids `inst`.
+    [[nodiscard]] envk::Outcomes outcomes_of(const i32* inst) const
+    {
+        envk::Outcomes o;
+        o.inst = inst;
+        o.instances = I;
+        o.domain_of = several() ? static_cast<const u32*>(oc_domain.data()) : nullptr;
+        o.stride = suite->max_schemas();
+        o.actions = static_cast<const u32*>(oc_actions.data());
+        o.begin = static_cast<const u32*>(oc_begin.data());
+        o.schema = static_cast<const u32*>(oc_schema.data());
+        o.threshold = static_cast<const u64*>(oc_threshold.data());
+        return o;
+    }
+
+    /// The outcome draws of a step of the batch; `advanced`: its draw counters are advanced already.
+    [[nodiscard]] envk::Draws draws_of(const rl::EnvBatch& b, bool advanced) const
+    {
+        envk::Draws d;
+        d.rows = b.rows;
+        d.seed = cfg.seed;
+        d.seed_dev = dseed();
+        d.seeds = b.seeds;
+        d.env_ids = b.env_ids;
+        d.first_env = b.first_env;
+        d.draws = b.draws;
+        d.advanced = advanced ? 1 : 0;
+        return d;
+    }
+
+    /// The outcome tables of a probabilistic suite (envk::Outcomes).
+    void setup_outcomes()
+    {
+        const u32 width = suite->max_schemas();
+        std::vector<u32> actions(D), begin(u64{D} * (width + 1), 0), schema(u64{D} * width, 0), domain(I);
+        std::vector<u64> threshold(u64{D} * width, 0);
+        for (u32 d = 0; d < D; ++d)
+        {
+            const rl::TaskTable& t = *suite->table(d);
+            actions[d] = t.num_actions();
+            u32* from = begin.data() + u64{d} * (width + 1);
+            u32* sc = schema.data() + u64{d} * width;
+            u64* th = threshold.data() + u64{d} * width;
+            u32 at = 0;
+            for (u32 a = 0; a < t.num_actions(); ++a)
+            {
+                from[a] = at;
+                if (!t.probabilistic())
+                {
+                    sc[at++] = a;
+                    continue;
+                }
+                for (u32 j = 0; j < t.num_outcomes(a); ++j, ++at)
+                {
+                    sc[at] = t.outcome_schemas(a)[j];
+                    th[at] = t.outcome_thresholds(a)[j];
+                }
+            }
+            from[t.num_actions()] = at;
+        }
+        for (u32 g = 0; g < I; ++g)
+            domain[g] = suite->ref(g).domain;
+        oc_domain = upload(ctx, domain, s);
+        oc_actions = upload(ctx, actions, s);
+        oc_begin = upload(ctx, begin, s);
+        oc_schema = upload(ctx, schema, s);
+        oc_threshold = upload(ctx, threshold, s);
+        wait(s, "the outcome tables' upload");  // the pageable sources
+    }
+
+    /// General path: the successors under actions of the rows of a probabilistic task (the expansion has one row per
+    /// outcome), into scratch.
+    [[nodiscard]] const u32* action_counts(const u64* states, const i32* inst, u64 rows)
+    {
+        auto* off = grow<i32>(f_offsets2, rows + 1);
+        const u64 total = x->count(rl::StateBatchView{states, rows, W, W + NN, NN}, inst, expand_options(cfg));
+        rl::Expansion e;
+        e.words = W;
+        e.numeric_words = NN;
+        e.label_width = L;
+        e.offsets = off;
+        e.capacity = total;
+        e.schema = grow<i32>(f_schema, total);
+        x->write(e);
+        auto* counts = grow<u32>(oc_counts, rows);
+        check(envk::launch_action_counts(outcomes_of(inst), off, e.schema, rows, counts, s), "launch_action_counts");
+        return counts;
+    }
+
+    /// General path: the successor counts of `rows` states into count (rows of i32).
+    void general_counts(const u64* states, const i32* inst, u64 rows, i32* count)
+    {
+        if (chance)
+        {
+            const u32* counts = action_counts(states, inst, rows);
+            check(envk::launch_row_counts(counts, 1, 1, nullptr, rows, count, s), "launch_row_counts");
+            return;
+        }
+        auto* off = grow<i32>(f_offsets2, rows + 1);
+        (void)expand(states, inst, rows, false, off);
+        check(envk::launch_row_counts(nullptr, 0, 0, off, rows, count, s), "launch_row_counts");
     }
 
     /// The env's own bank of starts (entries 0: none).
@@ -963,9 +1078,7 @@ struct DeviceEnv::Impl
         auto* counts = reinterpret_cast<i32*>(bank.counts);
         if (!fast)
         {
-            auto* off = grow<i32>(f_offsets2, u64{B} + 1);
-            (void)expand(states, ids, B, false, off);
-            check(envk::launch_row_counts(nullptr, 0, 0, off, B, counts, s), "launch_row_counts");
+            general_counts(states, ids, B, counts);
             return;
         }
         u32* cache = bank.cache;
@@ -1077,7 +1190,8 @@ struct DeviceEnv::Impl
 
     [[nodiscard]] MoveLabels move_labels(const rl::StepOutputs& out, u64 rows)
     {
-        MoveLabels l{out.schema, out.binding, out.binding ? out.label_width : L};
+        // (probabilistic: the moves' schema is the outcome's, which the costs read; out.schema is the action)
+        MoveLabels l{chance ? nullptr : out.schema, out.binding, out.binding ? out.label_width : L};
         if (cfg.costs && !l.schema)
             l.schema = grow<i32>(move_schema, rows);
         if (cfg.costs && !l.binding && L)
@@ -1461,7 +1575,7 @@ struct DeviceEnv::Impl
                 const plan::Compiled& CC = P.table->task(i)->compiled();
                 const rl::dev::TaskView tv = rl::task_view(P.dt->bundle(i));
                 u32 n = 0;
-                for (u32 k = 0; k < S && k < CC.schemas.size(); ++k)
+                for (u32 k = 0; k < P.table->num_actions() && k < CC.schemas.size(); ++k)
                 {
                     const plan::Schema& ps = CC.schemas[k];
                     const plan::Matcher& m = ps.pre[wi];
@@ -1505,7 +1619,7 @@ struct DeviceEnv::Impl
             if (P.multi)
             {
                 // a suite's domains lay their caches out with the suite's S (their schemas past their own: count 0)
-                P.plan = detail::plan_launches(ctx, *P.dt, s, several() ? S : 0);
+                P.plan = detail::plan_launches(ctx, *P.dt, s, several() ? S : 0, true);
                 // the auxiliary streams of the launch groups exist before any capture
                 P.fan.reserve(static_cast<u32>(std::max({P.plan.ows.size(), P.plan.widest.size(), P.plan.per_bucket.size()})));
                 continue;
@@ -1513,14 +1627,19 @@ struct DeviceEnv::Impl
             // the device's matcher per schema (rl::dev::device_fc)
             const SchemaPlacement pl = ChunkGenerator::place(*P.table->task(0), cfg.witness_pruning);
             const rl::dev::TaskView tv = rl::task_view(P.dt->bundle(0));
+            // the counts' schemas are the actions; the picks run any outcome's schema (fc_of)
             std::vector<u32> sv, fcs;
+            std::vector<u8> fc(std::max<u32>(S, 1), 0);
             for (const u32 k : pl.device)
-                (rl::dev::device_fc(rl::dev::schema_matcher_flags(tv, k, cfg.witness_pruning), order) ? fcs : sv).push_back(k);
+            {
+                const bool forward =
+                    rl::dev::device_fc(rl::dev::schema_matcher_flags(tv, k, cfg.witness_pruning), order);
+                fc[k] = forward ? 1 : 0;
+                if (k < P.table->num_actions())
+                    (forward ? fcs : sv).push_back(k);
+            }
             P.n_fixed = static_cast<u32>(sv.size());
             P.n_fc = static_cast<u32>(fcs.size());
-            std::vector<u8> fc(std::max<u32>(S, 1), 0);
-            for (const u32 k : fcs)
-                fc[k] = 1;
             sv.insert(sv.end(), fcs.begin(), fcs.end());
             P.sets = upload(ctx, sv, s);
             P.fc_of = upload(ctx, fc, s);
@@ -1612,9 +1731,6 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
 {
     if (!ctx || !suite)
         throw std::invalid_argument("mymyr: DeviceEnv: null context or suite");
-    if (suite->probabilistic())
-        throw std::invalid_argument("mymyr: DeviceEnv: the task is probabilistic and the CUDA backend does not step it: "
-                                    "use the CPU environments, or the environments of task.determinized()");
     Impl& I = *m;
     I.ctx = std::move(ctx);
     I.suite = std::move(suite);
@@ -1627,6 +1743,7 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
     I.W = I.suite->words();
     I.NN = I.suite->numeric_words();
     I.L = I.suite->label_width();
+    I.chance = I.suite->probabilistic();
     const std::string why = fast_unsupported(*I.suite, I.cfg);
     I.label = I.cfg.actions == rl::ActionSpace::Label;
     if (I.label && (path == Path::General || !why.empty()))
@@ -1702,6 +1819,8 @@ DeviceEnv::DeviceEnv(ContextPtr ctx, rl::TaskSuitePtr suite, const rl::EnvConfig
         }
         wait(I.s, "the environment's upload");  // the pageable sources
     }
+    if (I.chance)
+        I.setup_outcomes();
     if (!I.fast)
         I.x = std::make_unique<SuiteExpander>(I.ctx, I.suite, I.s);
     else if (I.label)
@@ -1962,6 +2081,8 @@ void DeviceEnv::reserve(u64 rows)
     (void)I.grow_restarts(rows);
     if (I.cfg.costs && !I.label)
         (void)I.move_labels({}, rows);
+    if (I.chance && I.label)
+        (void)I.grow<i32>(I.oc_applied, rows);
     if (I.numeric)
     {
         (void)I.grow<u64>(I.num_rows, rows * I.RD);
@@ -2096,10 +2217,8 @@ void DeviceEnv::refresh(rl::EnvBatch& b, i32* count)
     I.no_capture("refresh");
     const WaitScope scope("DeviceEnv::refresh", "the general path reads the successor count");
     I.raise_errors(true);  // the general path synchronizes: task ids an earlier call flagged
-    auto* off = I.grow<i32>(I.f_offsets2, b.rows + 1);
-    (void)I.expand(b.states, b.task_ids, b.rows, false, off);
     if (count)
-        check(envk::launch_row_counts(nullptr, 0, 0, off, b.rows, count, I.s), "launch_row_counts");
+        I.general_counts(b.states, b.task_ids, b.rows, count);
     I.goals(b, b.at_goal);
 }
 
@@ -2113,6 +2232,9 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
         throw std::invalid_argument("mymyr: env: actions given as int64 and as int32");
     if (!action.given() && b.rows && !b.draws)
         throw std::invalid_argument("mymyr: env: the random policy needs the draw counters");
+    if (I.chance && b.rows && !b.draws)
+        throw std::invalid_argument("mymyr: env: the steps of a probabilistic task draw outcomes: they need the draw "
+                                    "counters");
     rl::check_records(I.cfg, b, out);
     const u64 N = b.rows;
     if (N == 0)
@@ -2166,6 +2288,13 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
             }
         }
         check(envk::launch_select(sel, s), "launch_select");
+        // probabilistic: the outcome of the chosen action, whose schema the pick runs (the rank stays)
+        if (I.chance)
+            check(envk::launch_outcome_picks(I.outcomes_of(b.task_ids), I.draws_of(b, true), sel.pick_schema,
+                                             out.schema, out.drawn, s),
+                  "launch_outcome_picks");
+        else if (out.drawn)
+            check(envk::launch_drawn(status, out.drawn, N, s), "launch_drawn");
         if (I.numeric)
         {
             // 2. the picked successors over the rows (in the device's format and in the batch), with their labels and
@@ -2254,9 +2383,31 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
     auto* off = I.grow<i32>(I.f_offsets, N + 1);
     const rl::Expansion e = I.expand(b.states, b.task_ids, N, true, off);
     // 2. choose and move
-    sel.offsets = off;
-    sel.pick_row = I.grow<i64>(I.pick_row, N);
-    check(envk::launch_select(sel, s), "launch_select");
+    if (I.chance)
+    {
+        // an action among the row's actions, then the row of its drawn outcome
+        auto* counts = I.grow<u32>(I.oc_counts, N);
+        const envk::Outcomes o = I.outcomes_of(b.task_ids);
+        check(envk::launch_action_counts(o, off, e.schema, N, counts, s), "launch_action_counts");
+        sel.counts = counts;
+        sel.num_schemas = 1;
+        sel.count_stride = 1;
+        sel.pick_schema = I.grow<u32>(I.pick_schema, N);
+        sel.pick_rank = I.grow<u32>(I.pick_rank, N);
+        check(envk::launch_select(sel, s), "launch_select");
+        sel.pick_row = I.grow<i64>(I.pick_row, N);
+        check(envk::launch_outcome_rows(o, I.draws_of(b, true), off, e.schema, status, sel.pick_rank, sel.pick_row,
+                                        out.schema, out.drawn, s),
+              "launch_outcome_rows");
+    }
+    else
+    {
+        sel.offsets = off;
+        sel.pick_row = I.grow<i64>(I.pick_row, N);
+        check(envk::launch_select(sel, s), "launch_select");
+        if (out.drawn)
+            check(envk::launch_drawn(status, out.drawn, N, s), "launch_drawn");
+    }
     auto* goal = I.grow<u8>(I.goal_flag, N);
     envk::Move mv;
     mv.rows = N;
@@ -2277,11 +2428,20 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Actions ac
         f.move_cost = I.host_costs(b, status, labels, move);
     else
         move();
-    // 3. the successor counts of the reached states
-    auto* off2 = I.grow<i32>(I.f_offsets2, N + 1);
-    (void)I.expand(b.states, b.task_ids, N, false, off2);
+    // 3. the successor counts of the reached states (probabilistic: under actions, which only `count` tells apart)
+    if (I.chance && out.count)
+    {
+        f.counts = I.action_counts(b.states, b.task_ids, N);
+        f.num_schemas = 1;
+        f.count_stride = 1;
+    }
+    else
+    {
+        auto* off2 = I.grow<i32>(I.f_offsets2, N + 1);
+        (void)I.expand(b.states, b.task_ids, N, false, off2);
+        f.offsets = off2;
+    }
     // 4. finish with the given goal flags
-    f.offsets = off2;
     f.goal_flag = goal;
     check(envk::launch_finish(rl::dev::TaskView{}, f, s), "launch_finish");
 }
@@ -2296,6 +2456,9 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
         throw std::invalid_argument("mymyr: env: label mode needs schema and binding arrays");
     if (labels.stride < I.suite->label_width())
         throw std::invalid_argument("mymyr: env: label binding stride is below the suite's largest schema arity");
+    if (I.chance && b.rows && !b.draws)
+        throw std::invalid_argument("mymyr: env: the steps of a probabilistic task draw outcomes: they need the draw "
+                                    "counters");
     rl::check_records(I.cfg, b, out);
     const u64 N = b.rows;
     if (N == 0)
@@ -2326,16 +2489,31 @@ void DeviceEnv::step(rl::EnvBatch& b, const rl::StepOutputs& out, rl::Labels lab
     ls.out_width = out.binding ? out.label_width : 0;
     ls.label_width = I.suite->label_width();
     ls.error = ctl + k_words_needed;
+    // probabilistic: the label is an action's; the row takes the drawn outcome's schema
+    const i32* applied = labels.schema;
+    if (I.chance)
+    {
+        auto* x = I.grow<i32>(I.oc_applied, N);
+        check(envk::launch_label_outcomes(I.outcomes_of(b.task_ids), I.draws_of(b, false), labels.schema, x,
+                                          out.drawn, s),
+              "launch_label_outcomes");
+        applied = ls.schema = x;
+        ls.out_schema = nullptr;
+    }
     f32* cost = nullptr;
     if (I.numeric)
         cost = I.numeric_label_moves(b, ls);
     else
         check(envk::launch_label_step(ls, s), "launch_label_step");
+    if (I.chance)
+        check(envk::launch_label_actions(status, labels.schema, out.schema, out.drawn, N, s), "launch_label_actions");
+    else if (out.drawn)
+        check(envk::launch_drawn(status, out.drawn, N, s), "launch_drawn");
     // 2. the reached states' 0/1 counts (the rows that moved)
     I.label_counts(b.states, N, b.task_ids, status, b.counts);
     // 3. finish: goal test of the goal words; autoresets copy their instance's initial count
     envk::Finish f = I.finish_of(b, out, status, next_task_ids);
-    f.move_schema = labels.schema;  // (a row that moved took the given label)
+    f.move_schema = applied;  // (a row that moved took the given label; probabilistic: its outcome's schema)
     f.move_binding = labels.binding;
     f.move_width = labels.binding ? labels.stride : 0;
     f.move_cost = cost;

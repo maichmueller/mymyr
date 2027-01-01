@@ -763,6 +763,138 @@ __global__ void k_label_step(LabelStep p)
     }
 }
 
+/// The domain of row i of a probabilistic table or suite.
+__device__ __forceinline__ u32 domain_of(const Outcomes& o, u64 i)
+{
+    u32 k = o.inst ? static_cast<u32>(o.inst[i]) : 0u;
+    if (k >= o.instances)
+        k = 0;  // launch_finish reports the task id
+    return o.domain_of ? o.domain_of[k] : 0u;
+}
+
+/// The drawn outcome j of action a of domain d in row i, and the outcome's schema.
+__device__ __forceinline__ u32 draw_outcome(const Outcomes& o, const Draws& r, u64 key, u64 i, u32 d, u32 a, u32& j)
+{
+    const u32* begin = o.begin + u64{d} * (o.stride + 1);
+    const u32 at = begin[a], count = begin[a + 1] - at;
+    const u64 row = u64{d} * o.stride + at;
+    j = count < 2 ? 0u
+                  : rl::rng::outcome_draw(r.seeds ? r.seeds[i] : key, r.env_ids ? u64{r.env_ids[i]} : r.first_env + i,
+                                          r.draws[i] - r.advanced, o.threshold + row, count);
+    return o.schema[row + j];
+}
+
+__global__ void k_outcome_picks(Outcomes o, Draws r, u32* pick_schema, i32* out_schema, i32* drawn)
+{
+    const u64 key = r.seed_dev ? __ldg(r.seed_dev) : r.seed;
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < r.rows; i += u64{gridDim.x} * blockDim.x)
+    {
+        const u32 a = pick_schema[i];
+        i32 action = -1, outcome = -1;
+        if (a != k_none)
+        {
+            u32 j = 0;
+            pick_schema[i] = draw_outcome(o, r, key, i, domain_of(o, i), a, j);
+            action = static_cast<i32>(a);
+            outcome = static_cast<i32>(j);
+        }
+        if (out_schema)
+            out_schema[i] = action;
+        if (drawn)
+            drawn[i] = outcome;
+    }
+}
+
+/// The first row of [lo, hi) whose schema is at least s (the rows are in schema order).
+__device__ __forceinline__ i32 first_of(const i32* schema, i32 lo, i32 hi, u32 s)
+{
+    while (lo < hi)
+    {
+        const i32 mid = lo + (hi - lo) / 2;
+        if (static_cast<u32>(schema[mid]) < s)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+__global__ void k_action_counts(Outcomes o, const i32* offsets, const i32* schema, u64 rows, u32* counts)
+{
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < rows; i += u64{gridDim.x} * blockDim.x)
+    {
+        const i32 lo = offsets[i];
+        counts[i] = static_cast<u32>(first_of(schema, lo, offsets[i + 1], o.actions[domain_of(o, i)]) - lo);
+    }
+}
+
+__global__ void k_outcome_rows(Outcomes o, Draws r, const i32* offsets, const i32* schema, const u8* status,
+                               const u32* rank, i64* pick_row, i32* out_schema, i32* drawn)
+{
+    const u64 key = r.seed_dev ? __ldg(r.seed_dev) : r.seed;
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < r.rows; i += u64{gridDim.x} * blockDim.x)
+    {
+        i64 row = -1;
+        i32 action = -1, outcome = -1;
+        if (status[i] == k_ok)
+        {
+            const i32 lo = offsets[i], hi = offsets[i + 1];
+            const i32 at = lo + static_cast<i32>(rank[i]);
+            const u32 a = static_cast<u32>(schema[at]);
+            u32 j = 0;
+            const u32 applied = draw_outcome(o, r, key, i, domain_of(o, i), a, j);
+            row = at;
+            if (applied != a)
+                row = first_of(schema, at, hi, applied) + (at - first_of(schema, lo, at, a));
+            action = static_cast<i32>(a);
+            outcome = static_cast<i32>(j);
+        }
+        pick_row[i] = row;
+        if (out_schema)
+            out_schema[i] = action;
+        if (drawn)
+            drawn[i] = outcome;
+    }
+}
+
+__global__ void k_label_outcomes(Outcomes o, Draws r, const i32* schema, i32* applied, i32* drawn)
+{
+    const u64 key = r.seed_dev ? __ldg(r.seed_dev) : r.seed;
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < r.rows; i += u64{gridDim.x} * blockDim.x)
+    {
+        const u32 d = domain_of(o, i);
+        const i32 a = schema[i];
+        i32 s = -1, outcome = -1;
+        if (a >= 0 && static_cast<u32>(a) < o.actions[d])
+        {
+            u32 j = 0;
+            s = static_cast<i32>(draw_outcome(o, r, key, i, d, static_cast<u32>(a), j));
+            outcome = static_cast<i32>(j);
+        }
+        applied[i] = s;
+        if (drawn)
+            drawn[i] = outcome;
+    }
+}
+
+__global__ void k_label_actions(const u8* status, const i32* schema, i32* out_schema, i32* drawn, u64 rows)
+{
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < rows; i += u64{gridDim.x} * blockDim.x)
+    {
+        const bool moved = status[i] == k_ok;
+        if (out_schema && moved)
+            out_schema[i] = schema[i];
+        if (drawn && !moved)
+            drawn[i] = -1;
+    }
+}
+
+__global__ void k_drawn(const u8* status, i32* drawn, u64 rows)
+{
+    for (u64 i = u64{blockIdx.x} * blockDim.x + threadIdx.x; i < rows; i += u64{gridDim.x} * blockDim.x)
+        drawn[i] = status[i] == k_ok ? 0 : -1;
+}
+
 bool visited_ok(const VisitedRows& v)
 {
     return !v.capacity || (v.table && v.count && v.status && v.capacity >= 2 && !(v.capacity & (v.capacity - 1)));
@@ -778,6 +910,73 @@ cudaError_t launch_label_step(const LabelStep& p, cudaStream_t s)
         (p.out_binding && p.out_width < p.label_width))
         return cudaErrorInvalidValue;
     k_label_step<<<grid_for(p.rows), k_block, 0, s>>>(p);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_outcome_picks(const Outcomes& o, const Draws& d, u32* pick_schema, i32* out_schema, i32* drawn,
+                                 cudaStream_t s)
+{
+    if (d.rows == 0)
+        return cudaSuccess;
+    if (!pick_schema || !d.draws || !o.begin || !o.schema || !o.threshold)
+        return cudaErrorInvalidValue;
+    k_outcome_picks<<<grid_for(d.rows), k_block, 0, s>>>(o, d, pick_schema, out_schema, drawn);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_action_counts(const Outcomes& o, const i32* offsets, const i32* schema, u64 rows, u32* counts,
+                                 cudaStream_t s)
+{
+    if (rows == 0)
+        return cudaSuccess;
+    if (!offsets || !counts || !o.actions)
+        return cudaErrorInvalidValue;
+    k_action_counts<<<grid_for(rows), k_block, 0, s>>>(o, offsets, schema, rows, counts);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_outcome_rows(const Outcomes& o, const Draws& d, const i32* offsets, const i32* schema,
+                                const u8* status, const u32* rank, i64* pick_row, i32* out_schema, i32* drawn,
+                                cudaStream_t s)
+{
+    if (d.rows == 0)
+        return cudaSuccess;
+    if (!offsets || !status || !rank || !pick_row || !d.draws || !o.begin || !o.schema || !o.threshold)
+        return cudaErrorInvalidValue;
+    k_outcome_rows<<<grid_for(d.rows), k_block, 0, s>>>(o, d, offsets, schema, status, rank, pick_row, out_schema,
+                                                        drawn);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_label_outcomes(const Outcomes& o, const Draws& d, const i32* schema, i32* applied, i32* drawn,
+                                  cudaStream_t s)
+{
+    if (d.rows == 0)
+        return cudaSuccess;
+    if (!schema || !applied || !d.draws || !o.actions || !o.begin || !o.schema || !o.threshold)
+        return cudaErrorInvalidValue;
+    k_label_outcomes<<<grid_for(d.rows), k_block, 0, s>>>(o, d, schema, applied, drawn);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_label_actions(const u8* status, const i32* schema, i32* out_schema, i32* drawn, u64 rows,
+                                 cudaStream_t s)
+{
+    if (rows == 0 || (!out_schema && !drawn))
+        return cudaSuccess;
+    if (!status || !schema)
+        return cudaErrorInvalidValue;
+    k_label_actions<<<grid_for(rows), k_block, 0, s>>>(status, schema, out_schema, drawn, rows);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_drawn(const u8* status, i32* drawn, u64 rows, cudaStream_t s)
+{
+    if (rows == 0)
+        return cudaSuccess;
+    if (!status || !drawn)
+        return cudaErrorInvalidValue;
+    k_drawn<<<grid_for(rows), k_block, 0, s>>>(status, drawn, rows);
     return cudaGetLastError();
 }
 

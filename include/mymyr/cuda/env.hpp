@@ -58,6 +58,12 @@
 // tasks (no axioms) whose schemas have no conditional effects, or a numeric table of them with a numeric value in every
 // instance, whose moves run the numeric successor writer (conditional effects included; fast_unsupported() says why
 // not). There is no general path in label mode.
+//
+// Probabilistic tasks: the schemas of actions, counts, masks and labels are the actions, and a move draws the outcome
+// of its action from (seed, env id, draw counter) as rl::HostEnv does. On the fast path a kernel replaces each row's
+// picked action by the drawn outcome's schema before the successor is written; the general path moves to the row of the
+// drawn outcome in the expansion, and counts the reached states' actions with one more expansion. step() needs the
+// batch's draw counters (std::invalid_argument without them).
 // Both paths keep the batch's at_goal flags (rl::EnvBatch::at_goal, required): reset() writes them, a step reads them
 // for its absorbing rows instead of testing the current states, and writes those of the reached states (the goal test
 // of its finish, or the flat expansion's goal flags) and of autoresets (the initial state's), so no step tests a state

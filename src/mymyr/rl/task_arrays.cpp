@@ -889,12 +889,10 @@ GoalMasks goal_masks(const Task& task)
     return g;
 }
 
-ArrayBundle device_arrays(const Task& task, u32 version)
+namespace
 {
-    task.require_deterministic("device_arrays");
-    if (version != 1 && version != 2)
-        throw std::invalid_argument("mymyr: device_arrays: unknown version " + std::to_string(version) +
-                                    " (this build provides version " + std::to_string(k_device_arrays_version) + ")");
+ArrayBundle export_arrays(const Task& task, u32 version)
+{
     const GoalMasks goal = goal_masks(task);  // first: it may assign slots
     ArrayBundle::Builder b;
     const Slots fluent = published(task, AtomKind::Fluent);
@@ -977,6 +975,21 @@ ArrayBundle device_arrays(const Task& task, u32 version)
         add_plan_section(b, task, fluent.count, derived.count);
     }
     return b.build();
+}
+}
+
+ArrayBundle device_arrays(const Task& task, u32 version)
+{
+    task.require_deterministic("device_arrays");
+    if (version != 1 && version != 2)
+        throw std::invalid_argument("mymyr: device_arrays: unknown version " + std::to_string(version) +
+                                    " (this build provides version " + std::to_string(k_device_arrays_version) + ")");
+    return export_arrays(task, version);
+}
+
+ArrayBundle device_table_arrays(const Task& task)
+{
+    return export_arrays(task, k_device_arrays_version);
 }
 
 dev::TaskView task_view(const ArrayBundle& bundle, const void* base)

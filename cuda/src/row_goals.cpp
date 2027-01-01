@@ -125,7 +125,7 @@ RowGoals::RowGoals(ContextPtr ctx, rl::TaskSuitePtr suite) : m_ctx(std::move(ctx
     for (u32 k = 0; k < I; ++k)
         if (needed(k))
         {
-            arrays[k].emplace(rl::device_arrays(*m_suite->task(k), rl::k_device_arrays_version));
+            arrays[k].emplace(rl::device_table_arrays(*m_suite->task(k)));
             at[k] = block.add(arrays[k]->block(), arrays[k]->bytes());
             closes = true;
         }

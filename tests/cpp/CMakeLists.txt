@@ -163,6 +163,11 @@ if(TARGET mymyr_cuda)
     add_executable(mymyr_device_env_tests ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_env.cpp)
     target_link_libraries(mymyr_device_env_tests PRIVATE mymyr::cuda mymyr_warnings GTest::gtest_main)
     target_compile_definitions(mymyr_device_env_tests PRIVATE MYMYR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+    if(TARGET mymyr_frontend)
+        target_sources(mymyr_device_env_tests
+                       PRIVATE ${PROJECT_SOURCE_DIR}/tests/cuda/test_device_env_probabilistic.cpp)
+        target_link_libraries(mymyr_device_env_tests PRIVATE mymyr::frontend)
+    endif()
     gtest_discover_tests(mymyr_device_env_tests DISCOVERY_TIMEOUT 60
         PROPERTIES TIMEOUT 1800 LABELS cuda ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
     # the device Philox against cuRAND's: needs the toolkit's cuRAND headers (a separate package in some distributions)

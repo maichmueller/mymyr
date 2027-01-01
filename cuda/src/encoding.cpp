@@ -503,7 +503,7 @@ std::shared_ptr<detail::EncodingFacts> context_facts(const encoding::EncodingCon
         facts.axiom_view_words = std::max(facts.axiom_view_words, axioms.view_words);
         if (!ctx)
             continue;
-        auto bundle = std::make_shared<const rl::ArrayBundle>(rl::device_arrays(task));
+        auto bundle = std::make_shared<const rl::ArrayBundle>(rl::device_table_arrays(task));
         const auto view = rl::task_view(*bundle);
         if (view.ow != axioms.ow || mul(view.view_rows, view.ow) != axioms.view_words)
             throw std::logic_error("mymyr: encoding: an instance's exported view differs from its sizing");

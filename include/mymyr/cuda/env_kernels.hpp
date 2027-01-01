@@ -396,6 +396,67 @@ cudaError_t launch_store(u64* dst, u64 value, cudaStream_t s);
 /// The rollout inputs of every environment after its step (rl::Inputs; rl::inputs_row by a warp per environment).
 cudaError_t launch_inputs(const rl::Inputs& p, cudaStream_t s);
 
+/// The outcomes of the actions of probabilistic tasks (rl::TaskTable::num_outcomes, outcome_schemas,
+/// outcome_thresholds), per domain: the actions of a domain are its first actions[d] schemas, and the outcomes of
+/// action a are the entries [begin[d * (stride + 1) + a], begin[d * (stride + 1) + a + 1]) of row d of `schema` and
+/// `threshold` (rows `stride` apart). A deterministic domain among them has one outcome per schema, the schema itself.
+struct Outcomes
+{
+    const i32* inst = nullptr;       // [rows] task ids (null: instance 0; an id outside the instances reads as 0)
+    u32 instances = 1;
+    const u32* domain_of = nullptr;  // [instances] (null: one domain)
+    u32 stride = 0;
+    const u32* actions = nullptr;    // [domains]
+    const u32* begin = nullptr;      // [domains, stride + 1]
+    const u32* schema = nullptr;     // [domains, stride]
+    const u64* threshold = nullptr;  // [domains, stride]
+};
+
+/// The RNG stream of the rows' outcome draws (rl::rng::outcome_draw): the key and env id of Select, and the draw
+/// counter of the step, draws[i] - advanced (1: the step's select has advanced it already).
+struct Draws
+{
+    u64 rows = 0;
+    u64 seed = 0;
+    const u64* seed_dev = nullptr;
+    const u64* seeds = nullptr;
+    const u32* env_ids = nullptr;
+    u64 first_env = 0;
+    const u64* draws = nullptr;
+    u32 advanced = 0;
+};
+
+/// After launch_select over the count cache: where pick_schema[i] is an action (not ~0), draws its outcome and replaces
+/// pick_schema[i] by the outcome's schema (the rank stays: the outcomes' successors are in the same order). out_schema
+/// [rows] (null: none) gets the action and drawn [rows] (null: none) the outcome's index, both -1 without a move.
+cudaError_t launch_outcome_picks(const Outcomes& o, const Draws& d, u32* pick_schema, i32* out_schema, i32* drawn,
+                                 cudaStream_t s);
+
+/// counts[i] = the successors of row i of a flat expansion under actions: the rows [offsets[i], offsets[i + 1]), in
+/// schema order, whose schema is below the number of actions of the row's domain.
+cudaError_t launch_action_counts(const Outcomes& o, const i32* offsets, const i32* schema, u64 rows, u32* counts,
+                                 cudaStream_t s);
+
+/// The general path's choice over a flat expansion of all outcomes: rank[i] is the action's index among the row's
+/// successors under actions (launch_select over launch_action_counts). pick_row[i] becomes the row of the drawn
+/// outcome of that action (-1 where status[i] is not k_ok); out_schema and drawn as launch_outcome_picks.
+cudaError_t launch_outcome_rows(const Outcomes& o, const Draws& d, const i32* offsets, const i32* schema,
+                                const u8* status, const u32* rank, i64* pick_row, i32* out_schema, i32* drawn,
+                                cudaStream_t s);
+
+/// Before the label step (d.advanced 0): applied[i] is the schema of the drawn outcome where schema[i] is an action,
+/// else -1 (a label of another schema is invalid); drawn[i] (null: none) is the outcome's index.
+cudaError_t launch_label_outcomes(const Outcomes& o, const Draws& d, const i32* schema, i32* applied, i32* drawn,
+                                  cudaStream_t s);
+
+/// After the label step: out_schema[i] (null: none) = schema[i] where status[i] is k_ok, and drawn[i] (null: none) is
+/// -1 where it is not.
+cudaError_t launch_label_actions(const u8* status, const i32* schema, i32* out_schema, i32* drawn, u64 rows,
+                                 cudaStream_t s);
+
+/// drawn[i] of the steps of deterministic tasks: 0 where status[i] is k_ok, else -1.
+cudaError_t launch_drawn(const u8* status, i32* drawn, u64 rows, cudaStream_t s);
+
 /// The Philox-4x32-10 block of each counter (tests: cuRAND and the host agree with rl/rng.hpp).
 cudaError_t launch_philox(const u32* counters, const u32* keys, u64 n, u32* out, cudaStream_t s);
 

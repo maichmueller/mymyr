@@ -97,6 +97,16 @@ DeviceMasks::DeviceMasks(ContextPtr ctx, rl::TaskSuitePtr suite) : m_ctx(std::mo
     }
     m_view0 = views.at(0);
     m_views = upload(m_ctx, views, s);
+    // probabilistic: the masks are those of the actions, the first schemas (the label step of the environment applies
+    // any outcome's schema, with m_views)
+    std::vector<rl::dev::TaskView> actions;
+    if (m_suite->probabilistic())
+    {
+        actions = views;
+        for (u32 k = 0; k < I; ++k)
+            actions[k].num_schemas = m_suite->task(k)->num_actions();
+        m_action_views = upload(m_ctx, actions, s);
+    }
     m_words = upload(m_ctx, words, s);
     m_slots = upload(m_ctx, slots, s);
     // the uploads are complete before any call: the calls need no wait (and may be captured)
@@ -106,6 +116,11 @@ DeviceMasks::DeviceMasks(ContextPtr ctx, rl::TaskSuitePtr suite) : m_ctx(std::mo
 const rl::dev::TaskView* DeviceMasks::device_views() const noexcept
 {
     return static_cast<const rl::dev::TaskView*>(m_views.data());
+}
+
+const rl::dev::TaskView* DeviceMasks::action_views() const noexcept
+{
+    return m_action_views.data() ? static_cast<const rl::dev::TaskView*>(m_action_views.data()) : device_views();
 }
 
 void DeviceMasks::use(cudaStream_t s) const
@@ -119,6 +134,8 @@ void DeviceMasks::use(cudaStream_t s) const
             t->acquire(s);
     for (const DeviceBuffer* b : {&m_views, &m_words, &m_slots})
         const_cast<DeviceBuffer*>(b)->record_stream(s);
+    if (m_action_views.data())
+        const_cast<DeviceBuffer&>(m_action_views).record_stream(s);
     m_streams.push_back(s);
 }
 
@@ -166,7 +183,7 @@ void DeviceMasks::schemas(const Batch& b, u8* out, u64* views, u32* status, cuda
     validate(*this, b, out, status, "schema masks");
     DeviceGuard g(m_ctx->device());
     use(s);
-    const u32 S = m_suite->max_schemas();
+    const u32 S = m_suite->max_actions();
     cuda::check(cudaMemsetAsync(status, 0, sizeof(u32), s), "cudaMemsetAsync");
     if (b.rows == 0)
         return;
@@ -174,7 +191,7 @@ void DeviceMasks::schemas(const Batch& b, u8* out, u64* views, u32* status, cuda
         cuda::check(cudaMemsetAsync(out, 0, b.rows * S, s), "cudaMemsetAsync");
     check_rows(b, status, s);
     views_of(b, views, s);
-    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, device_views(), m_suite->size()};
+    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, action_views(), m_suite->size()};
     for (const u32 ow : m_ows)
         cuda::check(maskk::launch_schema_masks(r, {views, m_view_words}, ow, S, out, s), "launch_schema_masks");
     for (const u32 ow : m_numeric_ows)
@@ -199,7 +216,7 @@ void DeviceMasks::objects(const Batch& b, Schemas schema, const i32* prefix, u32
         cuda::check(cudaMemsetAsync(out, 0, b.rows * num_objects, s), "cudaMemsetAsync");
     check_rows(b, status, s);
     views_of(b, views, s);
-    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, device_views(), m_suite->size()};
+    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, action_views(), m_suite->size()};
     const maskk::ObjectMasks m{{schema.schema, schema.value}, prefix, stride, depth, out, num_objects};
     for (const u32 ow : m_ows)
         cuda::check(maskk::launch_object_masks(r, {views, m_view_words}, ow, m, status, s), "launch_object_masks");
@@ -222,7 +239,7 @@ void DeviceMasks::applicable(const Batch& b, Schemas schema, const i32* binding,
     if (b.rows == 0)
         return;
     check_rows(b, status, s);
-    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, device_views(), m_suite->size()};
+    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, action_views(), m_suite->size()};
     cuda::check(maskk::launch_applicable(r, {schema.schema, schema.value}, binding, width, out, status, s),
                 "launch_applicable");
     if (m_applicable_views)
@@ -244,9 +261,9 @@ void DeviceMasks::any(const Batch& b, const u8* skip, u32* out, u64 out_stride, 
     use(s);
     views_of(b, views, s);
     cuda::check(maskk::launch_any_clear(b.rows, skip, out, out_stride, s), "launch_any_clear");
-    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, device_views(), m_suite->size()};
+    const maskk::Rows r{b.states, b.stride, b.words, b.rows, b.task_ids, action_views(), m_suite->size()};
     for (const u32 ow : m_ows)
-        cuda::check(maskk::launch_any(r, {views, m_view_words}, ow, m_suite->max_schemas(), skip, out, out_stride, s),
+        cuda::check(maskk::launch_any(r, {views, m_view_words}, ow, m_suite->max_actions(), skip, out, out_stride, s),
                     "launch_any");
     for (const u32 ow : m_numeric_ows)
         cuda::check(maskk::launch_numeric_any(r, {views, m_view_words}, ow, skip, out, out_stride, error, s),

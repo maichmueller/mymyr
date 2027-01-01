@@ -62,12 +62,14 @@ lifted::SchemaSet TableLaunch::set(bool witness, bool canonical, bool fc) const
                              canonical ? 1u : 0u, fc ? 1u : 0u};
 }
 
-lifted::Multi TableLaunch::multi(const DeviceTaskTable& dt, bool witness, bool canonical, const i32* inst) const
+lifted::Multi TableLaunch::multi(const DeviceTaskTable& dt, bool witness, bool canonical, const i32* inst,
+                                 bool pick) const
 {
     lifted::Multi m;
     m.views = dt.device_views();
     m.inst = reinterpret_cast<const u32*>(inst);
-    m.fc_of = static_cast<const u8*>(w[witness ? 0 : 1][canonical ? 0 : 1].kinds.data());
+    const Kinds& k = w[witness ? 0 : 1][canonical ? 0 : 1];
+    m.fc_of = static_cast<const u8*>(pick && k.picks.data() ? k.picks.data() : k.kinds.data());
     m.num_schemas = num_schemas;
     m.instances = instances;
     return m;
@@ -81,10 +83,13 @@ void TableLaunch::record_stream(cudaStream_t s)
         {
             k.kinds.record_stream(s);
             k.sets.record_stream(s);
+            if (k.picks.data())
+                k.picks.record_stream(s);
         }
 }
 
-TableLaunch plan_launches(const ContextPtr& ctx, const DeviceTaskTable& dt, cudaStream_t s, u32 num_schemas)
+TableLaunch plan_launches(const ContextPtr& ctx, const DeviceTaskTable& dt, cudaStream_t s, u32 num_schemas,
+                          bool actions_only)
 {
     TableLaunch p;
     const rl::TaskTable& table = *dt.table();
@@ -175,7 +180,20 @@ TableLaunch plan_launches(const ContextPtr& ctx, const DeviceTaskTable& dt, cuda
             if (any_fc[x])
                 sets.push_back(x);
         TableLaunch::Kinds& kd = p.w[wi][ci];
+        std::vector<u8> picks;
+        if (actions_only && table.probabilistic())
+        {
+            picks = kinds;
+            for (u32 i = 0; i < I; ++i)
+                for (u32 x = table.num_actions(); x < S; ++x)
+                    kinds[u64{i} * S + x] = 2;  // an outcome past its action's first: no count
+        }
         kd.kinds = upload(ctx, kinds, s);
+        if (!picks.empty())
+        {
+            kd.picks = upload(ctx, picks, s);
+            wait(s, "the launch plan's upload");  // the pageable source goes
+        }
         kd.sets = upload(ctx, sets, s);
         kd.n_fixed = n_fixed;
         kd.n_fc = static_cast<u32>(sets.size()) - n_fixed;

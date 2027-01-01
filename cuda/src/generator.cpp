@@ -306,8 +306,6 @@ ChunkGenerator::ChunkGenerator(ContextPtr ctx, TaskPtr task, cudaStream_t stream
     : m_ctx(std::move(ctx)), m_task(std::move(task)), m_s(stream ? stream : m_ctx->stream()),
       m_flag(m_ctx ? m_ctx->lease_pinned(1, sizeof(u32)) : PinnedLease{})
 {
-    if (task)
-        task->require_deterministic("device search");
     if (!m_ctx || !m_task)
         throw std::invalid_argument("mymyr: ChunkGenerator: null context or task");
     if (const std::string why = unsupported(*m_task); !why.empty())
@@ -368,7 +366,7 @@ ChunkGenerator::~ChunkGenerator() = default;
 
 void ChunkGenerator::upload()
 {
-    auto bundle = std::make_shared<const rl::ArrayBundle>(rl::device_arrays(*m_task, rl::k_device_arrays_version));
+    auto bundle = std::make_shared<const rl::ArrayBundle>(rl::device_table_arrays(*m_task));
     m_exported_fluent = static_cast<u32>(bundle->scalar("plan_fluent_slots", 0));
     m_exported_derived = static_cast<u32>(bundle->scalar("plan_derived_slots", 0));
     m_dt = DeviceTask::upload(m_ctx, std::move(bundle));  // the previous upload is freed after this stream's work

@@ -399,6 +399,8 @@ void SuiteExpander::write(rl::Expansion& out)
 
 void SuiteExpander::expand(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, const rl::ExpandOptions& options)
 {
+    m->suite->require_deterministic("expand (rl.outcomes gives the rows of the determinization their actions and "
+                                    "probabilities)");
     const WaitScope scope("SuiteExpander::expand", "the number of successors");
     count(in, task_ids, options);
     write(out);
@@ -414,6 +416,8 @@ std::string SuiteExpander::async_unsupported(u64 rows, const rl::ExpandOptions& 
 void SuiteExpander::expand_async(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, u32* status,
                                  const rl::ExpandOptions& options, const u32* rows_dev)
 {
+    m->suite->require_deterministic("expand (rl.outcomes gives the rows of the determinization their actions and "
+                                    "probabilities)");
     if (!m->one())
         throw std::invalid_argument("mymyr: device expand: the expansion needs the host: " +
                                     async_unsupported(in.rows, options, in.words));

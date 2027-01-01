@@ -260,6 +260,10 @@ inline constexpr u32 k_section_plan_version = 3;  // compiled plans (task_arrays
 /// The versioned POD export of the task. Throws std::invalid_argument for an unknown version, and
 /// std::length_error when a version-2 table outgrows its u32 offsets.
 [[nodiscard]] ArrayBundle device_arrays(const Task& task, u32 version = k_device_arrays_version);
+/// The export of the latest version as device task tables, environments and encoders upload it: every schema of the
+/// task, those of a probabilistic task's outcomes included (which device_arrays refuses, whose rows would be taken for
+/// actions). The caller tells actions from outcomes.
+[[nodiscard]] ArrayBundle device_table_arrays(const Task& task);
 /// The rows of the per-state view of device_arrays' plan section (plan_view_rows), without the export.
 [[nodiscard]] u32 device_view_rows(const Task& task);
 /// Whether device_arrays' plan section holds the mask matchers of the task's schemas (plan_schema k_sc_masks; else

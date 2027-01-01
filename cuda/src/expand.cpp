@@ -1713,6 +1713,9 @@ void DeviceExpander::write(rl::Expansion& out, const RowMap& map)
 
 void DeviceExpander::expand(rl::StateBatchView in, const i32* task_ids, rl::Expansion& out, const rl::ExpandOptions& options)
 {
+    // the rows of a probabilistic task would be outcomes, not actions (count() and write() serve the environments)
+    m->table->require_deterministic("expand (rl.outcomes gives the rows of the determinization their actions and "
+                                    "probabilities)");
     const WaitScope scope("DeviceExpander::expand", "the number of successors");
     count(in, task_ids, options);
     write(out);
@@ -1727,6 +1730,8 @@ void DeviceExpander::expand_async(rl::StateBatchView in, const i32* task_ids, rl
                                   const rl::ExpandOptions& options, const u32* rows_dev)
 {
     Impl& I = *m;
+    I.table->require_deterministic("expand (rl.outcomes gives the rows of the determinization their actions and "
+                                   "probabilities)");
     DeviceGuard guard(I.ctx->device());
     if (const std::string why = I.async_unsupported(in.rows, options, in.words); !why.empty())
         throw std::invalid_argument("mymyr: device expand: the expansion needs the host: " + why);

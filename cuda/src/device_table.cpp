@@ -44,7 +44,7 @@ void DeviceTaskTable::upload_all()
     u64 bytes = 0;
     for (u32 i = 0; i < I; ++i)
     {
-        auto b = std::make_shared<const rl::ArrayBundle>(rl::device_arrays(*m_table->task(i), rl::k_device_arrays_version));
+        auto b = std::make_shared<const rl::ArrayBundle>(rl::device_table_arrays(*m_table->task(i)));
         at[i] = bytes;
         bytes += (b->bytes() + 63) & ~u64{63};
         m_bundles.push_back(std::move(b));

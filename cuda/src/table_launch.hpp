@@ -52,6 +52,9 @@ struct TableLaunch
     {
         DeviceBuffer kinds;  // [I, S] u8: the device's matcher (rl::dev::device_fc) 0 fixed, 1 forward checking, 2 none
         DeviceBuffer sets;   // [fixed union | fc union] u32
+        // of a plan that counts actions only: `kinds` is what the counts read (the other outcomes of an action are
+        // 2, count 0) and this is what the picks read (every outcome's matcher); else empty: `kinds` for both
+        DeviceBuffer picks;
         u32 n_fixed = 0, n_fc = 0;
         bool sorts = false;  // some instance sorts segments under canonical order
     };
@@ -66,8 +69,9 @@ struct TableLaunch
     /// The union schema set of a kind (fc: forward checking).
     [[nodiscard]] lifted::SchemaSet set(bool witness, bool canonical, bool fc) const;
     /// The instances of a launch over rows with task ids `inst` (no order, every OW and bucket: set ow / words_lo /
-    /// words_hi / order per launch).
-    [[nodiscard]] lifted::Multi multi(const DeviceTaskTable& dt, bool witness, bool canonical, const i32* inst) const;
+    /// words_hi / order per launch). `pick`: of a pick launch (Kinds::picks).
+    [[nodiscard]] lifted::Multi multi(const DeviceTaskTable& dt, bool witness, bool canonical, const i32* inst,
+                                      bool pick = false) const;
     /// Declares stream `s` a user of the plan's device buffers.
     void record_stream(cudaStream_t s);
     /// The launch-order keys (lifted::launch_order).
@@ -80,8 +84,9 @@ struct TableLaunch
 /// The plan of a table the multi-instance kernels run (multi_unsupported empty); uploads on stream `s`. `num_schemas`
 /// (0: the table's): the segments per state of the launches; more than the table's lays the plan out for a task suite's
 /// count cache (S = the widest domain's), the schemas past the table's never applicable (kind 2, count 0).
+/// `actions_only`: the counts of a probabilistic table are its actions' (the environment's), its picks run any outcome.
 [[nodiscard]] TableLaunch plan_launches(const ContextPtr& ctx, const DeviceTaskTable& dt, cudaStream_t s,
-                                        u32 num_schemas = 0);
+                                        u32 num_schemas = 0, bool actions_only = false);
 
 /// True while stream s captures a CUDA graph (cudaStreamBeginCapture, torch.cuda.graph, XLA's command buffers).
 [[nodiscard]] bool capturing(cudaStream_t s);

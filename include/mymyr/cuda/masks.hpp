@@ -66,7 +66,7 @@ public:
         i32 value = -1;
     };
 
-    /// out [rows, suite.max_schemas()] u8: rl::schema_masks.
+    /// out [rows, suite.max_actions()] u8: rl::schema_masks.
     void schemas(const Batch& b, u8* out, u64* views, u32* status, cudaStream_t s) const;
     /// out [rows, num_objects] u8 (num_objects >= suite.max_objects()): rl::parameter_masks; prefix [rows, stride]
     /// (stride >= depth; may be null at depth 0). A depth at or past a selected schema's arity sets maskk::k_bad_depth.
@@ -95,6 +95,9 @@ private:
     std::vector<DeviceTaskTablePtr> m_tables;  // per domain
     rl::dev::TaskView m_view0{};               // instance 0's view (single-instance launches)
     DeviceBuffer m_views, m_words, m_slots;    // [I] device views, atom words, fluent slots
+    DeviceBuffer m_action_views;               // [I] probabilistic: the views with the actions as the schemas
+    /// The views the masks read: device_views(), or m_action_views.
+    [[nodiscard]] const rl::dev::TaskView* action_views() const noexcept;
     // the object-bitset width classes of the instances without and with numeric values
     std::vector<u32> m_ows, m_numeric_ows;
     u64 m_view_words = 1;
