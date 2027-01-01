@@ -95,6 +95,13 @@ def require_memory(x: Any, name: str) -> None:
                         "torch.ops.mymyr)")
 
 
+def is_probabilistic(table: Any) -> bool:
+    """Whether the tasks of a Task, a TaskHandle, a TaskTable, a TaskSuite or an environment are probabilistic."""
+    if hasattr(table, "probabilistic"):
+        return table.probabilistic
+    return getattr(table, "task", table).is_probabilistic
+
+
 def host_array(x: Any, name: str, dtype: Any = None, *, call: Optional[str] = None) -> np.ndarray:
     """The argument ``name``, an array in host memory (of any framework) or a sequence, as a NumPy array of ``dtype``;
     TypeError for a tensor without memory, whose elements NumPy would read all the same (one without elements is an

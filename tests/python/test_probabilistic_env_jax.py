@@ -170,6 +170,9 @@ def test_the_gpu_masks_refuse():
                 call()
     host = jax.device_put(halves(np.array(rl.CpuEnvPool(table, 2).reset().states)), jax.devices("cpu")[0])
     assert rj.applicable_schemas(table, host)[0].shape == (2, table.num_schemas)
+    with pytest.raises(ValueError, match=r"mymyr: .*probabilistic"):  # a Task as the table
+        rj.applicable_schemas(load("tires"), jax.device_put(np.asarray(host), jax.devices("gpu")[0]))
+    assert rj.applicable_schemas(load("tires").determinized(), rows)[0].shape[0] == 2
     det = rl.TaskTable([load("tires").determinized()])
     rows = jax.device_put(halves(np.array(rl.CpuEnvPool(det, 2).reset().states)), jax.devices("gpu")[0])
     assert rj.applicable_schemas(det, rows)[0].shape == (2, det.num_schemas)

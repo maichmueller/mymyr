@@ -14,7 +14,7 @@ import numpy as np
 
 from mymyr._core import _rl_rows_jax
 
-from .._ops import host_array
+from .._ops import host_array, is_probabilistic
 from . import _ffi
 from ._expand import _cuda_index, _place_of, where_its_arrays_are
 
@@ -53,7 +53,7 @@ def _rows_of(call: str, masks: _Masks, states: Any, task_ids: Any) -> tuple[Any,
 def _refuse_cuda(table: Any, states: Any) -> None:
     """The device masks do not run probabilistic tasks. A traced call cannot know its device: there the CUDA target
     raises when it runs."""
-    if table.probabilistic:
+    if is_probabilistic(table):
         place = _place_of((states,))
         if place is not None and _cuda_index(place) is not None:
             raise ValueError("mymyr: the task is probabilistic and the CUDA backend does not run it: pass rows in host "
