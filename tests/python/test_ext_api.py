@@ -366,3 +366,28 @@ def test_numeric_c_api_from_many_threads():
         t.join()
     reference = [consumer.successors_state(task, s, 0.0) for s in states[:6]]
     assert not errors and all(r == (expected, counts, reference) for r in results)
+
+
+# ------------------------------------------------------------------------------------------------ probabilistic tasks
+
+
+@pytest.mark.skipif(not hasattr(mymyr, "Domain"), reason="built without the loki front end")
+def test_a_probabilistic_task_has_no_successors():
+    data = ROOT / "tests/data/probabilistic"
+    task = mymyr.Task.from_pddl(data / "tires.pddl", data / "tires-p1.pddl")
+    assert consumer.task_info(task)[4] == task.num_schemas == 3
+    s = task.initial_state
+    action = task.applicable_actions(s)[0]
+    binding = list(action.binding)
+    for call in (consumer.successors, consumer.successors_state):
+        with pytest.raises(ValueError, match="failed"):
+            call(task, s, *([] if call is consumer.successors else [0.0]))
+    for schema in range(5):
+        assert consumer.apply(task, s, schema, binding) is None
+        assert consumer.apply_state(task, s, 0.0, schema, binding) is None
+    # the determinization has them
+    det = task.determinized()
+    start = det.initial_state
+    assert consumer.task_info(det)[4] == 5
+    assert len(consumer.successors(det, start)) == len(det.successors(start))
+    assert consumer.apply_state(det, start, 0.0, action.schema, binding) is not None

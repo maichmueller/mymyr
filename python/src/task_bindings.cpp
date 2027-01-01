@@ -1707,8 +1707,10 @@ void bind_task_api(nb::class_<C>& cls)
             "The outcomes of an action (name or index) of a probabilistic task: a tuple of mymyr.Outcome(index, "
             "probability, schema), probability a fractions.Fraction and schema the outcome's schema index in "
             "determinized(). "
-            "The probabilities sum to 1; an outcome that changes nothing, from the mass missing to 1, comes last. "
-            "Raises ValueError for a task that is not probabilistic.")
+            "The probabilities sum to 1. The outcome that changes nothing, from the mass missing to 1, comes last, unless "
+            "the choice already has such an outcome, to which the mass is then added. An action that a disjunctive "
+            "precondition splits has several schemas of one name: the name gives the outcomes of the first, the index "
+            "those of each. Raises ValueError for a task that is not probabilistic.")
         .def(
             "determinized",
             [](nb::handle self) { return Arg<PyTask>(determinized_task(self)); },

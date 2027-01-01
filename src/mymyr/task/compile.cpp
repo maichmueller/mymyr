@@ -779,8 +779,11 @@ private:
             if (all[a].open && cost_key(T.schemas[s]) != cost_key(T.schemas[a]))
                 throw std::invalid_argument(
                     "mymyr: action " + std::string(T.str(T.schemas[a].name)) +
-                    ": the outcomes have different total-cost effects, and one of them may make the action inapplicable "
-                    "(an undefined value, or effects that conflict); give every amount a value");
+                    ": the outcomes have different total-cost effects, while whether the action is applicable can only "
+                    "be told when it is applied: some total-cost amount reads a fluent or lacks a value under a "
+                    "conditional effect, or conditional effects on total-cost may conflict. Either give every outcome "
+                    "the same total-cost effects, or write all amounts with numbers and static functions, outside "
+                    "conditional effects");
         }
         for (u32 s = 0; s < T.schemas.size(); ++s)
             rules[s] = all[T.outcomes[s].action];

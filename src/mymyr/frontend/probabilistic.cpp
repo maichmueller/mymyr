@@ -286,31 +286,53 @@ std::string prepare_domain(std::string text, const std::string& path, bool ignor
     Effects walker{text, path, ignore_rewards, found.rewards, found, edits};
     for (const Node* e : effects)
         walker.walk(*e);
-    // (reward) among the functions
+    // (reward) among the functions. In a typed list "f g - number h" a type belongs to the functions since the last
+    // one, so the type of rewards alone goes with them.
     if (found.rewards)
         for (const Node* s : parts)
         {
             if (s->head() != ":functions")
                 continue;
-            size_t others = 0;
-            std::vector<const Node*> reward;
+            size_t others = 0;  // functions that stay
+            const Node* first = nullptr;
+            std::vector<Edit> blanked;
+            size_t rewards = 0, kept = 0;  // of the functions that wait for their type
             for (size_t k = 1; k < s->list.size(); ++k)
-                if (s->list[k].list.empty())
-                    continue;  // a type annotation
-                else if (is_reward(s->list[k]))
-                    reward.push_back(&s->list[k]);
+            {
+                const Node& x = s->list[k];
+                if (x.word == "-" && k + 1 < s->list.size())
+                {
+                    const Node& type = s->list[++k];
+                    if (rewards > 0 && kept == 0)
+                    {
+                        blanked.push_back({x.pos, x.end, ""});
+                        blanked.push_back({type.pos, type.end, ""});
+                    }
+                    rewards = kept = 0;
+                }
+                else if (x.list.empty())
+                    continue;
+                else if (is_reward(x))
+                {
+                    first = first ? first : &x;
+                    ++rewards;
+                    blanked.push_back({x.pos, x.end, ""});
+                }
                 else
+                {
+                    ++kept;
                     ++others;
-            if (reward.empty())
+                }
+            }
+            if (!first)
                 continue;
             if (!ignore_rewards)
-                fail(text, path, reward[0]->pos,
+                fail(text, path, first->pos,
                      "PPDDL rewards are not supported (function (reward))" + std::string(k_rewards_hint));
             if (others == 0 && s->end != std::string_view::npos)
                 edits.push_back({s->pos, s->end, ""});
             else
-                for (const Node* r : reward)
-                    edits.push_back({r->pos, r->end, ""});
+                edits.insert(edits.end(), blanked.begin(), blanked.end());
         }
     // loki asks for :non-deterministic
     if (found.probabilistic &&
@@ -374,45 +396,6 @@ std::string prepare_problem(std::string text, const std::string& path, bool igno
 namespace
 {
 std::string name_of(const formalism::TaskData& t, formalism::Str s) { return std::string(t.str(s)); }
-
-bool same_expr(const formalism::TaskData& t, u32 a, u32 b)
-{
-    const formalism::Expr &x = t.exprs[a], &y = t.exprs[b];
-    if (x.op != y.op)
-        return false;
-    switch (x.op)
-    {
-        case formalism::ExprOp::Number: return x.value == y.value;
-        case formalism::ExprOp::Function:
-            return x.func == y.func && std::ranges::equal(formalism::TaskData::slice(t.terms, x.terms),
-                                                          formalism::TaskData::slice(t.terms, y.terms));
-        case formalism::ExprOp::Neg: return same_expr(t, x.a, y.a);
-        default: return same_expr(t, x.a, y.a) && same_expr(t, x.b, y.b);
-    }
-}
-
-/// Whether two schemas have the same parameters and precondition, literal for literal.
-bool same_applicability(const formalism::TaskData& t, const formalism::Schema& a, const formalism::Schema& b)
-{
-    if (a.arity() != b.arity() || a.precondition.literals.count != b.precondition.literals.count ||
-        a.precondition.constraints.count != b.precondition.constraints.count)
-        return false;
-    for (u32 i = 0; i < a.precondition.literals.count; ++i)
-    {
-        const formalism::Literal &x = t.literals[a.precondition.literals.begin + i],
-                                 &y = t.literals[b.precondition.literals.begin + i];
-        if (x.pred != y.pred || x.positive != y.positive || !std::ranges::equal(t.terms_of(x), t.terms_of(y)))
-            return false;
-    }
-    for (u32 i = 0; i < a.precondition.constraints.count; ++i)
-    {
-        const formalism::NumericConstraint &x = t.constraints[a.precondition.constraints.begin + i],
-                                           &y = t.constraints[b.precondition.constraints.begin + i];
-        if (x.cmp != y.cmp || !same_expr(t, x.lhs, y.lhs) || !same_expr(t, x.rhs, y.rhs))
-            return false;
-    }
-    return true;
-}
 }  // namespace
 
 void order_outcomes(formalism::TaskData& t, const std::vector<std::vector<Fraction>>& probability)
@@ -467,7 +450,7 @@ void order_outcomes(formalism::TaskData& t, const std::vector<std::vector<Fracti
         for (u32 j = 1; j < probability[i].size(); ++j)
         {
             if (copies[i][j].size() != firsts.size() ||
-                !same_applicability(t, t.schemas[first], t.schemas[copies[i][j][c]]))
+                !formalism::same_applicability(t, t.schemas[first], t.schemas[copies[i][j][c]]))
                 throw std::logic_error("mymyr frontend: the outcomes of action " + base[first] +
                                        " differ in their preconditions");
             const Fraction p = probability[i][j];

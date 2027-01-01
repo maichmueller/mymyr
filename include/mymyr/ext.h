@@ -53,6 +53,9 @@ typedef struct mymyr_state_view
 typedef struct mymyr_task mymyr_task;
 typedef struct mymyr_store mymyr_store;
 
+/* A task with probabilistic effects (PPDDL) has no successor of an action, so successors, apply, successors_state and
+ * apply_state return -1 for it. Pass the task's determinization (mymyr.Task.determinized()) to enumerate and apply
+ * outcomes. */
 typedef struct mymyr_task_view
 {
     const mymyr_task* task;
@@ -60,7 +63,7 @@ typedef struct mymyr_task_view
     uint64_t fingerprint; /* content hash of the normalized task (equal across processes) */
     uint32_t num_objects;
     uint32_t num_predicates;
-    uint32_t num_schemas;
+    uint32_t num_schemas; /* of a probabilistic task: its actions (their outcomes are not counted) */
     uint32_t words;       /* current state width in u64 words (grows only under lazy slots) */
     uint32_t max_words;   /* largest width any state can have */
     uint32_t label_width; /* largest schema arity */

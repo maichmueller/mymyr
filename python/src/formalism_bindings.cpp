@@ -368,7 +368,9 @@ void bind_formalism(nb::module_& parent)
     {
         nb::class_<SchemaV> c(m, "Schema",
                               "An action schema of the normalized task (NormalizedTask.schemas); a PDDL action may "
-                              "become several (one per branch of a disjunctive precondition).");
+                              "become several (one per branch of a disjunctive precondition). Of a probabilistic task, and of its "
+                              "determinization, every schema is one outcome of an action: Task.outcomes() says which, and "
+                              "with what probability.");
         identity_protocol(c, "schema");
         ClassDescriptor<SchemaV>{c}
             .field("name", [](const SchemaV& v) { return std::string(v.d().str(v.d().schemas[v.i].name)); },
@@ -473,7 +475,9 @@ void bind_formalism(nb::module_& parent)
             .field("functions", [](const FormalismTask& v) { return views_of<FunctionV>(v.t, v.t->functions); },
                    "Every Function.")
             .field("schemas", [](const FormalismTask& v) { return views_of<SchemaV>(v.t, v.t->schemas); },
-                   "Every action Schema.")
+                   "Every action Schema. Of a probabilistic task the schemas are the outcomes of the actions, not the "
+                   "actions: the first len(Task.schemas) carry the first outcome of each action, the rest the others "
+                   "(see Task.outcomes()).")
             .field("axioms", [](const FormalismTask& v) { return views_of<AxiomV>(v.t, v.t->axioms); },
                    "Every Axiom.")
             .field("static_init", [](const FormalismTask& v) { return ground_atoms(v.t, v.t->static_init); }, "GroundAtoms")

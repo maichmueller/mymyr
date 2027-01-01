@@ -295,6 +295,7 @@ private:
         std::set<std::string_view> taken;
         for (u32 s = 0; s < T.schemas.size(); ++s)
             taken.insert(T.str(T.schemas[s].name));
+        std::map<std::string_view, u32> written;  // per name with '@': the first schema of it
         for (u32 s = 0; s < T.schemas.size(); ++s)
         {
             const std::string_view name = T.str(T.schemas[s].name);
@@ -302,12 +303,19 @@ private:
             const usize at = name.find('@');
             if (at == std::string_view::npos || !T.determinized)
                 continue;
+            // the parts of a split action share their name, in the written domain too
+            if (const auto [it, fresh] = written.try_emplace(name, s); !fresh)
+            {
+                m_schema_name[s] = m_schema_name[it->second];
+                continue;
+            }
             for (std::string dashes = "--";; dashes += '-')
             {
                 m_schema_name[s] = std::string(name.substr(0, at)) + dashes + "o" + std::string(name.substr(at + 1));
                 if (!taken.contains(m_schema_name[s]))
                     break;
             }
+            taken.insert(m_schema_name[s]);  // m_schema_name keeps its size, so the view stays valid
         }
     }
 

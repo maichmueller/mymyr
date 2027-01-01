@@ -28,7 +28,8 @@ namespace
 /// Runs `f`, which reads `text` (the PDDL of `path`), and turns its errors into PddlError (diagnose.hpp; `domain`
 /// is the domain's PDDL when `text` is a problem). Allocation failures and unreadable files propagate as they are.
 template<class F>
-auto reading(std::string_view text, const std::filesystem::path& path, std::string_view domain, F&& f)
+auto reading(std::string_view text, const std::filesystem::path& path, std::string_view domain,
+             const detail::Choices& choices, F&& f)
 {
     try
     {
@@ -44,7 +45,7 @@ auto reading(std::string_view text, const std::filesystem::path& path, std::stri
     }
     catch (const std::exception& e)
     {
-        throw detail::diagnose(e, text, path.string(), domain);
+        throw detail::diagnose(e, text, path.string(), domain, choices.probabilistic);
     }
 }
 }  // namespace
@@ -66,18 +67,18 @@ struct Domain::Impl
     Impl(std::string pddl, std::filesystem::path p, DomainOptions o)
         : path(std::move(p)), text(std::move(pddl)), options(std::move(o))
     {
-        std::string prepared = reading(text, path, {}, [&] {
+        std::string prepared = reading(text, path, {}, choices, [&] {
             detail::reject_dropped_constructs(text, path.string());
             return detail::prepare_domain(text, path.string(), options.rewards == Rewards::Ignore, choices);
         });
         text = std::move(prepared);
-        reading(text, path, {}, [&] {
+        reading(text, path, {}, choices, [&] {
             parser = std::make_unique<loki::Parser>(text, path, loki::ParserOptions());
             detail::NormalizedDomain normalized = detail::translate_loki_domain(
                 parser->get_domain(), choices.probabilistic ? &choices.probability : nullptr,
                 [&](const std::string& message, const std::string& action)
                 {
-                    const size_t at = text.find("(:action " + action);
+                    const size_t at = detail::action_position(text, action);
                     throw PddlError(message, path.string(), at == std::string::npos ? 0 : detail::line_of(text, at), action);
                 });
             translation = std::make_unique<loki::DomainTranslationResult>(std::move(normalized.translation));
@@ -105,7 +106,7 @@ struct Domain::Impl
     TaskPtr instantiate(const std::string& problem, const std::filesystem::path& problem_path,
                         const InstantiateOptions& options) const
     {
-        return reading(problem, problem_path, text, [&] {
+        return reading(problem, problem_path, text, choices, [&] {
             detail::reject_dropped_constructs(problem, problem_path.string());
             return instantiate_unchecked(
                 detail::prepare_problem(problem, problem_path.string(), this->options.rewards == Rewards::Ignore, choices),

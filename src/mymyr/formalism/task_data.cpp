@@ -109,6 +109,61 @@ std::string helper_name(HelperKind kind, u32 k)
 
 namespace
 {
+bool same_expr(const TaskData& t, u32 a, u32 b)
+{
+    const Expr &x = t.exprs[a], &y = t.exprs[b];
+    if (x.op != y.op)
+        return false;
+    switch (x.op)
+    {
+        case ExprOp::Number: return x.value == y.value;
+        case ExprOp::Function:
+            return x.func == y.func && std::ranges::equal(TaskData::slice(t.terms, x.terms), TaskData::slice(t.terms, y.terms));
+        case ExprOp::Neg: return same_expr(t, x.a, y.a);
+        default: return same_expr(t, x.a, y.a) && same_expr(t, x.b, y.b);
+    }
+}
+
+bool same_types(const TaskData& t, u32 a, u32 b)
+{
+    return std::ranges::equal(TaskData::slice(t.type_ids, t.params[a].types), TaskData::slice(t.type_ids, t.params[b].types));
+}
+}  // namespace
+
+bool same_applicability(const TaskData& t, const Schema& a, const Schema& b)
+{
+    if (a.arity() != b.arity() || a.original_arity != b.original_arity || a.collapsed.count != b.collapsed.count ||
+        a.precondition.literals.count != b.precondition.literals.count ||
+        a.precondition.constraints.count != b.precondition.constraints.count)
+        return false;
+    for (u32 i = 0; i < a.arity(); ++i)
+        if (!same_types(t, a.params.begin + i, b.params.begin + i))
+            return false;
+    for (u32 i = 0; i < a.collapsed.count; ++i)
+    {
+        const CollapsedParameter &x = t.collapsed_params[a.collapsed.begin + i], &y = t.collapsed_params[b.collapsed.begin + i];
+        if (x.position != y.position || x.written != y.written || x.representative != y.representative ||
+            !same_types(t, x.param, y.param))
+            return false;
+    }
+    for (u32 i = 0; i < a.precondition.literals.count; ++i)
+    {
+        const Literal &x = t.literals[a.precondition.literals.begin + i], &y = t.literals[b.precondition.literals.begin + i];
+        if (x.pred != y.pred || x.positive != y.positive || !std::ranges::equal(t.terms_of(x), t.terms_of(y)))
+            return false;
+    }
+    for (u32 i = 0; i < a.precondition.constraints.count; ++i)
+    {
+        const NumericConstraint &x = t.constraints[a.precondition.constraints.begin + i],
+                                &y = t.constraints[b.precondition.constraints.begin + i];
+        if (x.cmp != y.cmp || !same_expr(t, x.lhs, y.lhs) || !same_expr(t, x.rhs, y.rhs))
+            return false;
+    }
+    return true;
+}
+
+namespace
+{
 /// The table of TaskData::outcomes: actions first, and per action outcomes 0, 1, ... with probabilities that sum to 1.
 void check_outcomes(const TaskData& t)
 {
@@ -133,8 +188,8 @@ void check_outcomes(const TaskData& t)
             invalid("the outcomes are not ordered actions first");
         if (o.numerator == 0 || o.denominator == 0 || o.numerator > o.denominator)
             invalid("an outcome's probability is not in (0, 1]");
-        if (t.schemas[s].arity() != t.schemas[o.action].arity())
-            invalid("the outcomes of an action differ in their parameters");
+        if (!same_applicability(t, t.schemas[o.action], t.schemas[s]))
+            invalid("the outcomes of an action differ in their parameters or precondition");
         ++count[o.action];
         const std::optional<Fraction> sum = add(mass[o.action], {o.numerator, o.denominator});
         if (!sum)

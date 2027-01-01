@@ -130,7 +130,7 @@ constexpr std::array<std::string_view, 15> k_supported_requirements{
 
 /// The first construct of `text` mymyr does not support (by position), else the first requirement flag it does not
 /// support or know.
-std::optional<Finding> unsupported_construct(std::string_view text)
+std::optional<Finding> unsupported_construct(std::string_view text, bool choices)
 {
     const std::vector<Token> tk = tokenize(text);
     std::vector<std::string_view> heads;  // the head word of every open list ("" if it has none)
@@ -177,7 +177,7 @@ std::optional<Finding> unsupported_construct(std::string_view text)
             const std::string f = lower(t.text);
             const auto u = std::ranges::find(k_unsupported_requirements, std::string_view(f),
                                              &std::pair<std::string_view, std::string_view>::first);
-            if (u != k_unsupported_requirements.end() && !(f == ":non-deterministic" && text.find("(probablistic") != std::string_view::npos))
+            if (u != k_unsupported_requirements.end() && !(f == ":non-deterministic" && choices))
                 flag = Finding{"requirement " + f + " is not supported (" + std::string(u->second) + ")", t.pos};
             else if (f != ":non-deterministic" &&
                      std::ranges::find(k_supported_requirements, std::string_view(f)) == k_supported_requirements.end())
@@ -556,7 +556,17 @@ std::string action_at(std::string_view text, size_t pos)
     return std::string(name);
 }
 
-PddlError diagnose(const std::exception& e, std::string_view text, const std::string& path, std::string_view domain)
+size_t action_position(std::string_view text, std::string_view name)
+{
+    const std::vector<Token> tk = tokenize(text);
+    for (size_t i = 0; i + 2 < tk.size(); ++i)
+        if (tk[i].text == "(" && is(tk[i + 1].text, ":action") && tk[i + 2].text == name)
+            return tk[i].pos;
+    return std::string_view::npos;
+}
+
+PddlError diagnose(const std::exception& e, std::string_view text, const std::string& path, std::string_view domain,
+                   bool choices)
 {
     if (const auto* p = dynamic_cast<const PddlError*>(&e))
         return *p;
@@ -570,7 +580,7 @@ PddlError diagnose(const std::exception& e, std::string_view text, const std::st
     {
         const size_t pos = offset_of(text, m->line, m->column);
         if (m->syntax || m->head.starts_with("Unsupported requirement") || m->head.starts_with("Undefined requirement"))
-            if (std::optional<Finding> f = unsupported_construct(text))
+            if (std::optional<Finding> f = unsupported_construct(text, choices))
                 return PddlError(std::move(f->message), path, line_of(text, f->pos), action_at(text, f->pos));
         if (m->syntax)
         {
@@ -587,7 +597,7 @@ PddlError diagnose(const std::exception& e, std::string_view text, const std::st
         return PddlError(reword(*m), path, m->line, action_at(text, pos));
     }
     // an error of the translation into mymyr's formalism: an unsupported construct loki accepted explains it best
-    if (std::optional<Finding> f = unsupported_construct(text))
+    if (std::optional<Finding> f = unsupported_construct(text, choices))
         return PddlError(std::move(f->message), path, line_of(text, f->pos), action_at(text, f->pos));
     std::string msg(strip_prefix(what, "mymyr frontend: "));
     u32 line = 0;

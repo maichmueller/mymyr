@@ -424,4 +424,8 @@ void collapse_unused_parameters(TaskData& t, std::span<const u8> type_predicate)
 
 /// Structural validation (ranges in bounds, arities consistent, derived heads, ground goal). Throws on violation.
 void validate(const TaskData& t);
+
+/// Whether two schemas of `t` have the same parameters (their types, and the collapsed ones) and the same precondition,
+/// literal for literal: what the outcomes of one action share.
+[[nodiscard]] bool same_applicability(const TaskData& t, const Schema& a, const Schema& b);
 }  // namespace mymyr::formalism

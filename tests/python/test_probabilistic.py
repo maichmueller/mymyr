@@ -34,8 +34,9 @@ def pddl(effect, pre="(p ?x)", requirements="", functions="", init="(p a)", rewa
     return domain, problem
 
 
-def build(domain, problem, **options):
-    return mymyr.Task(mymyr.Domain.from_string(domain, **options).instantiate_string(problem))
+def build(domain, problem, collapse_unused_parameters=True, **options):
+    parsed = mymyr.Domain.from_string(domain, **options)
+    return mymyr.Task(parsed.instantiate_string(problem, collapse_unused_parameters=collapse_unused_parameters))
 
 
 def atoms(state):
@@ -44,8 +45,13 @@ def atoms(state):
 
 @pytest.mark.parametrize("collapse", [True, False])
 @pytest.mark.parametrize("name", NAMES)
-def test_against_the_reference(name, collapse):
+@pytest.mark.parametrize("written", [False, True], ids=["", "written"])
+def test_against_the_reference(written, name, collapse, tmp_path):
+    """`written`: mymyr reads the task back from what write_pddl writes of it; the reference reads the original."""
     task = load(name, collapse_unused_parameters=collapse)
+    if written:
+        domain, problems = mymyr.write_pddl([task])
+        task = build(domain, problems[0], collapse_unused_parameters=collapse)
     det = task.determinized()
     reference = Reference(DATA / f"{name}.pddl", DATA / f"{name}-p1.pddl")
     action = det.determinization.action.tolist()
@@ -166,7 +172,6 @@ def test_rewards_are_refused_or_ignored():
 
 REFUSED = {
     "forall": ("(forall (?y - t) (probabilistic 0.5 (q ?y)))", {"requirements": " :conditional-effects"}, "inside forall has exponentially many outcomes"),
-    "too_many": ("(and " + " ".join(f"(probabilistic 1/{k} (q ?x) 1/{k} (r ?x))" for k in (3, 5)) + ")", {}, None),
     "negative": ("(probabilistic -0.5 (q ?x))", {}, "probabilit"),
     "above_one": ("(probabilistic 0.75 (q ?x) 0.5 (r ?x))", {}, "more than 1"),
     "expression": ("(probabilistic (/ 1 2) (q ?x))", {}, "probabilit"),
@@ -181,7 +186,7 @@ REFUSED = {
 }
 
 
-@pytest.mark.parametrize("name", [n for n in REFUSED if n != "too_many"])
+@pytest.mark.parametrize("name", list(REFUSED))
 def test_refused_effects(name):
     effect, options, message = REFUSED[name]
     with pytest.raises(mymyr.PddlError, match=message):
@@ -317,3 +322,117 @@ def test_an_undefined_cost_in_one_outcome():
     # a value that only the successor state shows to be needed cannot be shared by the outcomes
     with pytest.raises(ValueError, match="mymyr: action go: the outcomes have different total-cost effects"):
         build(*problem("(and (r ?x) (probabilistic 0.5 (when (r ?x) (increase (total-cost) (w ?x)))))"))
+
+
+@pytest.mark.parametrize("functions", [
+    "(reward) (c ?x - t) - number",
+    "(reward) - number (c ?x - t) - number",
+    "(c ?x - t) - number (reward) - number",
+    "(c ?x - t) - number (reward) - number (e) - number",
+    "(c ?x - t) (reward) - number",
+    "(reward) - number",
+])
+def test_ignored_rewards_among_typed_functions(functions):
+    domain, problem = pddl("(probabilistic 0.5 (and (q ?x) (decrease (reward) 1)))", requirements=" :rewards :fluents",
+                           functions=f"(:functions {functions})")
+    assert [o.probability for o in build(domain, problem, rewards="ignore").outcomes("go")] == [Fraction(1, 2)] * 2
+
+
+@pytest.mark.parametrize("opening", ["(:action go ", "(:action\n   go ", "( :action  go\n"])
+def test_an_error_names_the_line_of_its_action(opening):
+    domain = f"""(define (domain d) (:requirements :probabilistic-effects :conditional-effects :typing)
+  (:types t)
+  (:predicates (p ?x - t))
+  (:action go-far :parameters (?x - t) :precondition (p ?x)
+    :effect (probabilistic 0.5 (p ?x)))
+  {opening} :parameters () :precondition (and)
+    :effect (forall (?y - t) (probabilistic 0.5 (p ?y)))))"""
+    with pytest.raises(mymyr.PddlError) as error:
+        mymyr.Domain.from_string(domain)
+    assert error.value.action == "go" and error.value.line == 6
+
+
+def test_a_spaced_choice_keeps_the_error_of_the_text():
+    domain, _ = pddl("( probabilistic 0.5 (q ?x))", extra="\n  (:action o :parameters () oops :effect (and))")
+    with pytest.raises(mymyr.PddlError, match="syntax error") as error:
+        mymyr.Domain.from_string(domain)
+    assert "non-deterministic" not in str(error.value)
+    domain, _ = pddl("(when (probabilistic 0.5 (q ?x)) (r ?x))", requirements=" :conditional-effects")
+    with pytest.raises(mymyr.PddlError, match="syntax error"):
+        mymyr.Domain.from_string(domain)
+
+
+def test_outcomes_that_change_nothing():
+    # an empty forall changes nothing, like (and): no second outcome
+    task = build(*pddl("(probabilistic 0.3 (forall (?y - t) (and)))", requirements=" :conditional-effects"))
+    assert not task.is_probabilistic
+    # the missing mass joins an outcome of the choice that already changes nothing
+    task = build(*pddl("(probabilistic 1/2 (probabilistic 0.5 (q ?x)) 1/4 (r ?x))"))
+    assert [o.probability for o in task.outcomes("go")] == [Fraction(1, 4), Fraction(1, 2), Fraction(1, 4)]
+    det = task.determinized()
+    successors = [atoms(s) for s in det.successor_states(det.initial_state)]
+    assert successors[1] == atoms(det.initial_state)
+
+
+def test_constants_in_a_domain_with_choices():
+    domain = """(define (domain d) (:requirements :typing :probabilistic-effects) (:types t) (:constants k - t)
+  (:predicates (p ?x - t) (q ?x - t))
+  (:action go :parameters (?x - t) :precondition (p k) :effect (probabilistic 0.5 (q k) 0.25 (q ?x))))"""
+    task = build(domain, "(define (problem e) (:domain d) (:objects a - t) (:init (p k)) (:goal (q a)))")
+    det = task.determinized()
+    before = atoms(det.initial_state)
+    added = {(a.objects[0].__str__(), tuple(sorted(atoms(s) - before))) for a, s in det.successors(det.initial_state)}
+    assert added == {(x, new) for x in ("a", "k") for new in [(), (("q", "k"),), (("q", x),)]}
+    assert [o.probability for o in task.outcomes("go")] == [Fraction(1, 2), Fraction(1, 4), Fraction(1, 4)]
+
+
+def test_the_parts_of_a_split_action():
+    domain = """(define (domain d) (:requirements :adl :probabilistic-effects) (:predicates (p) (r) (q))
+  (:action grasp :parameters () :precondition (or (p) (r)) :effect (probabilistic 0.5 (q))))"""
+    task = build(domain, "(define (problem e) (:domain d) (:init (p)) (:goal (q)))")
+    assert task.schemas == ["grasp", "grasp"]
+    first, second = task.outcomes(0), task.outcomes(1)
+    assert task.outcomes("grasp") == first and first != second
+    assert [o.probability for o in first] == [o.probability for o in second]
+
+
+def test_written_names_of_a_determinization_are_distinct():
+    actions = " ".join(f"(:action {n} :parameters () :precondition (p) :effect (probabilistic 0.5 (q)))"
+                       for n in ("a", "a--o1", "a-"))
+    domain = f"(define (domain d) (:requirements :probabilistic-effects) (:predicates (p) (q)) {actions})"
+    det = build(domain, "(define (problem e) (:domain d) (:init (p)) (:goal (q)))").determinized()
+    written, problems = mymyr.write_pddl([det])
+    again = build(written, problems[0])
+    assert len(set(again.schemas)) == again.num_schemas == det.num_schemas == 6
+
+
+def test_the_text_format_refuses_outcomes_with_other_preconditions(tmp_path):
+    lines = load("tires").to_text().split("\n")
+    # negate the first precondition literal ("<predicate> <positive> <terms>") of one outcome
+    i = lines.index("drive@1 2") + 2
+    assert lines[i - 1] == "L 8"
+    predicate, positive, *terms = lines[i].split()
+    lines[i] = " ".join([predicate, "0" if positive == "1" else "1", *terms])
+    path = tmp_path / "task.txt"
+    path.write_text("\n".join(lines))
+    with pytest.raises(ValueError, match="differ in their parameters or precondition"):
+        mymyr.Task.from_text(path)
+
+
+def costs_of(effect, pre="(p ?x)"):
+    return build(*pddl(effect, pre=pre, requirements=" :action-costs :fluents :conditional-effects",
+                       functions="(:functions (total-cost) (h) (w ?x - t))", init="(p a) (= (h) 3) (= (w a) 2) (= (total-cost) 0)",
+                       reward_metric=" (:metric minimize (total-cost))"))
+
+
+def test_costs_that_read_fluents_outside_a_choice():
+    # the same total-cost effects in every outcome: a fluent amount is accepted
+    task = costs_of("(and (increase (total-cost) (h)) (probabilistic 0.5 (q ?x)))")
+    det = task.determinized()
+    assert mymyr.rl.expand(det, [det.initial_state], costs=True).cost.tolist() == [3.0, 3.0]
+    # amounts of static functions may differ
+    det = costs_of("(probabilistic 0.5 (increase (total-cost) (w ?x)))").determinized()
+    assert mymyr.rl.expand(det, [det.initial_state], costs=True).cost.tolist() == [2.0, 0.0]
+    # a fluent amount and a choice that changes total-cost
+    with pytest.raises(ValueError, match="reads a fluent"):
+        costs_of("(and (increase (h) 1) (increase (total-cost) (h)) (probabilistic 0.5 (increase (total-cost) 2)))")

@@ -123,7 +123,7 @@ int api_task_from_py(PyObject* obj, mymyr_task_view* out)
         out->fingerprint = T.fingerprint();
         out->num_objects = T.num_objects();
         out->num_predicates = static_cast<uint32_t>(T.data().predicates.size());
-        out->num_schemas = T.num_schemas();
+        out->num_schemas = T.num_actions();  // of a probabilistic task the actions, not the outcomes
         out->words = T.words();
         out->max_words = T.max_words();
         out->label_width = core->label_width;
@@ -427,7 +427,7 @@ int64_t api_apply_state(const mymyr_task* t, const mymyr_state_view* st, double 
     {
         PyTaskCore& core = *core_of(t);
         const Task& T = *core.task;
-        if (!fits(T, st) || schema >= T.num_schemas() || arity != T.data().schemas[schema].arity() ||
+        if (T.is_probabilistic() || !fits(T, st) || schema >= T.num_schemas() || arity != T.data().schemas[schema].arity() ||
             (T.numeric_words() && !out_numeric))
             return -1;
         const WorkspaceLease lease = T.workspace();

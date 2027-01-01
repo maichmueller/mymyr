@@ -31,6 +31,12 @@
 
 namespace mymyr
 {
+/// The applicable actions of states and their successors, one action per schema of the task.
+///
+/// A schema of a probabilistic task (Task::is_probabilistic()) is one outcome of an action: the schemas below
+/// Task::num_actions() are the actions, each with its first outcome, and those above are the other outcomes. This class
+/// does not check for that; a caller that means actions must check is_probabilistic() and refuse the task, or take its
+/// determinization, in which choosing the outcome is part of choosing the action.
 class Successors
 {
 public:
