@@ -302,3 +302,18 @@ def test_the_gpu_backend_refuses():
         with pytest.raises(ValueError, match=r"mymyr: .*probabilistic.*determinized\(\)"):
             call()
     assert cuda.brfs(task.determinized()).solved
+
+
+def test_an_undefined_cost_in_one_outcome():
+    def problem(effect):
+        return pddl(effect, functions="(:functions (total-cost) - number (w ?x - t) - number)",
+                    requirements=" :action-costs :conditional-effects",
+                    init="(p a) (p b) (= (w a) 2) (= (total-cost) 0)",
+                    reward_metric=" (:metric minimize (total-cost))")
+
+    # applicability does not depend on the outcome: without a value of (w b) the action is not applicable to b at all
+    task = build(*problem("(probabilistic 0.5 (and (q ?x) (increase (total-cost) (w ?x))))"))
+    assert [str(a) for a in task.applicable_actions(task.initial_state)] == ["(go a)"]
+    # a value that only the successor state shows to be needed cannot be shared by the outcomes
+    with pytest.raises(ValueError, match="mymyr: action go: the outcomes have different total-cost effects"):
+        build(*problem("(and (r ?x) (probabilistic 0.5 (when (r ?x) (increase (total-cost) (w ?x)))))"))

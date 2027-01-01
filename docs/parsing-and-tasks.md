@@ -368,6 +368,10 @@ assert mymyr.search.brfs(det).solved
 - The text format, pickling and `write_pddl` keep the outcomes; `write_pddl` writes the determinization with `--o` for
   the `@` of the names.
 
+Applicability does not depend on the outcome: a `total-cost` amount without a value in one outcome makes the action
+inapplicable as a whole. Where that can only be told when a conditional effect fires, and the outcomes have different
+`total-cost` effects, the task is refused.
+
 Refused: a choice inside `forall` (it has exponentially many outcomes), more than 256 outcomes of one action, a numeric
 effect inside a choice other than an amount of `total-cost` that depends on no fluent, and a probabilistic initial state
 (the `starts=` of the environments draw problems). `oneof` has no probabilities and is refused.
