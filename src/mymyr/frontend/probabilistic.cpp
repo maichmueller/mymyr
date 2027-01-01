@@ -49,7 +49,7 @@ struct Edit
 };
 
 /// The text with the edits applied. A replacement by nothing blanks the range, keeping its line breaks.
-std::string apply(const std::string& text, std::vector<Edit> edits)
+std::string with_edits(const std::string& text, std::vector<Edit> edits)
 {
     std::ranges::stable_sort(edits, {}, &Edit::begin);
     std::string out;
@@ -511,7 +511,7 @@ std::string prepare_domain(std::string text, const std::string& path, bool ignor
         else if (name && name->end != std::string_view::npos)
             edits.push_back({name->end, name->end, " (:requirements :strips :non-deterministic)"});
     }
-    return edits.empty() ? std::move(text) : apply(text, std::move(edits));
+    return edits.empty() ? std::move(text) : with_edits(text, std::move(edits));
 }
 
 std::string prepare_problem(std::string text, const std::string& path, bool ignore_rewards, const Choices& domain)
@@ -557,7 +557,7 @@ std::string prepare_problem(std::string text, const std::string& path, bool igno
             edits.push_back({s->pos, s->end, ""});
         }
     }
-    return edits.empty() ? std::move(text) : apply(text, std::move(edits));
+    return edits.empty() ? std::move(text) : with_edits(text, std::move(edits));
 }
 
 std::string declare_requirement(std::string text, std::string_view flag, std::string_view kind)
