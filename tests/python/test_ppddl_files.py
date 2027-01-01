@@ -41,6 +41,12 @@ def same(lax, strict):
     assert [lax.outcomes(a) for a in lax.schemas] == [strict.outcomes(a) for a in strict.schemas]
 
 
+def deterministic(text):
+    """The domain written without its choices and its declaration of probabilistic effects."""
+    return (text.replace(":probabilistic-effects", "").replace("(probabilistic 0.5 (q k))", "(q k)")
+            .replace("(probabilistic 1/2 (q ?x) 1/4 (when (p ?y) (q ?y)))", "(q ?x)"))
+
+
 def requirements(t):
     return {r.lstrip(":") for r in t.formalism.requirements}
 
@@ -95,7 +101,8 @@ def test_a_problem_gets_the_requirements_it_uses():
     plain = """(define (domain d) (:requirements :typing %s)
   (:types t) (:predicates (p ?x - t) (q ?x - t))
   (:action go :parameters (?x - t) :precondition (p ?x) :effect (probabilistic 0.5 (q ?x))))"""
-    problem = "(define (problem e) (:domain d) (:objects a b - t) (:init (p a)) (:goal (and (q a) (not (p b)) (or (p a) (q b)))))"
+    problem = ("(define (problem e) (:domain d) (:objects a b - t) (:init (p a)) "
+               "(:goal (and (q a) (not (p b)) (or (p a) (q b)))))")
     declared = "(define (problem e) (:domain d) (:requirements :negative-preconditions :disjunctive-preconditions) " \
                + problem.split("(:domain d) ")[1]
     lax = task(plain % "", problem)
@@ -137,7 +144,8 @@ def test_errors_keep_the_lines_of_the_file_after_the_sections_moved():
     with pytest.raises(mymyr.PddlError, match="undefined type 'nosuch'") as error:
         mymyr.Domain.from_string(text)
     assert error.value.line == 3
-    text = text.replace("k - nosuch", "k - t").replace("(:types t))", "(:types t)\n  (:action b :parameters () :precondition (p k)\n"
+    text = text.replace("k - nosuch", "k - t").replace("(:types t))",
+                        "(:types t)\n  (:action b :parameters () :precondition (p k)\n"
                         "    :effect (probabilistic 0.7 (p k) 0.6 (p k))))")
     with pytest.raises(mymyr.PddlError, match="sum to more than 1") as error:
         mymyr.Domain.from_string(text)
@@ -190,10 +198,93 @@ def test_a_file_with_the_domain_and_then_the_problem(tmp_path):
 
 
 def test_a_domain_without_choices_still_refuses_a_file_with_both(tmp_path):
-    text = domain().replace(":probabilistic-effects", "").replace("(probabilistic 1/2 (q ?x) 1/4 (when (p ?y) (q ?y)))", "(q ?x)")\
-        .replace("(probabilistic 0.5 (q k))", "(q k)")
+    text = deterministic(domain())
     both = tmp_path / "both.pddl"
     both.write_text(text + "\n" + PROBLEM)
-    for call in (lambda: mymyr.Task.from_pddl(both, both), lambda: mymyr.Domain.from_string(text).instantiate_string(both.read_text())):
+    for call in (lambda: mymyr.Task.from_pddl(both, both),
+                 lambda: mymyr.Domain.from_string(text).instantiate_string(both.read_text())):
         with pytest.raises(mymyr.PddlError, match="this is a PDDL domain, where a problem belongs"):
             call()
+
+
+@pytest.mark.parametrize("later", [1, 4, 9])
+def test_an_error_in_a_later_action_names_it_after_requirements_were_declared(later):
+    actions = "\n".join(
+        f"  (:action a{i} :parameters (?x - t) :precondition (not (p ?x)) :effect (probabilistic 0.5 (q ?x)))"
+        for i in range(10)
+    )
+    lines = actions.split("\n")
+    lines[later] = lines[later].replace("(q ?x)", "(nosuch ?x)")
+    text = ("(define (domain d) (:requirements :probabilistic-effects)\n  (:types t)\n"
+            "  (:predicates (p ?x - t) (q ?x - t))\n")
+    text += "\n".join(lines) + ")"
+    with pytest.raises(mymyr.PddlError, match="undefined predicate 'nosuch'") as error:
+        mymyr.Domain.from_string(text)
+    assert (error.value.action, error.value.line) == (f"a{later}", 4 + later)
+
+
+def test_a_problem_that_declares_requirements_in_a_file_with_the_domain():
+    problem = PROBLEM.replace("(:domain d)", "(:domain d) (:requirements :strips :typing)")
+    both = domain(requirements="") + "\n" + problem
+    lax = task(both, both)
+    same(lax, task(domain()))
+    assert "non-deterministic" not in requirements(lax)
+
+
+def test_a_missing_parenthesis_behind_a_derived_predicate_stays_a_syntax_error():
+    derived = "\n  (:derived (r ?x - t) (p ?x))"
+    text = domain(requirements=REQUIREMENTS + " :derived-predicates", close=derived).replace(
+        "(:predicates (p ?x - t) (q ?x - t))", "(:predicates (p ?x - t) (q ?x - t) (r ?x - t))")
+    with pytest.raises(mymyr.PddlError):
+        mymyr.Domain.from_string(text)
+    mymyr.Domain.from_string(text + ")")  # closed, it is read
+
+
+def test_sections_that_share_a_line_keep_their_lines_when_moved():
+    text = """(define (domain d) (:requirements :probabilistic-effects)
+  (:predicates (p ?x - t)) (:constants k - nosuch)
+  (:types t)
+  (:action a :parameters (?x - t) :precondition (p ?x) :effect (probabilistic 0.5 (p ?x))))"""
+    with pytest.raises(mymyr.PddlError, match="undefined type 'nosuch'") as error:
+        mymyr.Domain.from_string(text)
+    assert error.value.line == 2
+    text = text.replace("k - nosuch", "k - t").replace("(p ?x - t))", "(p ?x - nosuch))")
+    with pytest.raises(mymyr.PddlError, match="nosuch") as error:
+        mymyr.Domain.from_string(text)
+    assert error.value.line == 2
+    text = text.replace("(p ?x - nosuch))", "(p ?x - t))").replace(":precondition (p ?x)", ":precondition (nosuch ?x)")
+    with pytest.raises(mymyr.PddlError, match="nosuch") as error:
+        mymyr.Domain.from_string(text)
+    assert (error.value.line, error.value.action) == (4, "a")
+
+
+def test_a_predicate_named_total_cost_is_not_the_cost():
+    text = domain(order=("types", "constants", "predicates")).replace("(q ?x - t))", "(q ?x - t) (total-cost))")
+    text = text.replace("(increase (total-cost) 1) ", "")
+    text = text.replace(":precondition (and (p ?x)", ":precondition (and (total-cost) (p ?x)")
+    t = task(text, PROBLEM.replace("(= (total-cost) 0)", "(total-cost)"))
+    assert "\nA 0 total-cost" not in t.to_text()
+    assert "action-costs" not in requirements(t) or "action-costs" in REQUIREMENTS
+
+
+def test_an_action_that_is_not_closed_is_a_syntax_error_with_its_line():
+    for tail in ("(:action (", "(:action", "(:action a (", "(:action a :parameters ("):
+        text = "(define (domain d) (:requirements :probabilistic-effects)\n (:predicates (p))\n" + tail
+        with pytest.raises(mymyr.PddlError) as error:
+            mymyr.Domain.from_string(text)
+        assert error.value.line >= 1, tail
+        assert "basic_string" not in str(error.value), tail
+
+
+def test_a_file_with_two_problems_is_refused():
+    both = domain(requirements="") + "\n" + PROBLEM + "\n" + PROBLEM.replace("problem e", "problem f")
+    with pytest.raises(mymyr.PddlError, match="more than one problem") as error:
+        task(both, both)
+    assert error.value.line == both.count("\n", 0, both.rindex("(define (problem")) + 1
+
+
+def test_a_domain_with_constraints_given_as_a_problem_says_so():
+    plain = deterministic(domain())
+    with pytest.raises(mymyr.PddlError, match="this is a PDDL domain, where a problem belongs"):
+        constrained = plain.replace("(:types t)", "(:types t)\n  (:constraints (and))")
+        mymyr.Domain.from_string(plain).instantiate_string(constrained)

@@ -26,7 +26,8 @@ namespace mymyr::frontend::detail
 struct Choices
 {
     bool probabilistic = false;      // some effect has a (probabilistic ...)
-    bool lenient = false;            // the domain has a choice or declares :probabilistic-effects: the pass completes it
+    // the domain has a choice or declares :probabilistic-effects: the pass completes it
+    bool lenient = false;
     bool rewards = false;            // PPDDL's rewards may occur in its problems
     std::vector<std::string> declared;  // the requirements the pass added to the text (":non-deterministic", ...)
     std::vector<u32> lines;  // for each line of the prepared text, the line of the file it came from; empty: the same

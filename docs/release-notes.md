@@ -132,9 +132,10 @@ the library as it is.
   scalar array, so that each device's rows get env ids of their own.
 
 - PPDDL files are read as published: a domain with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects)
-  and its problems no longer need the requirements they use, `:parameters` on every action, the sections in
-  the order of the grammar, `total-cost` declared, or the last parenthesis. What is read and what is refused is
-  listed there. Errors name the lines of the file as written. The task lists the requirements the reading declared
+  and its problems no longer need the requirements they use, and the domain no longer needs `:parameters` on every
+  action, its sections in the order of the grammar, `total-cost` declared, or its last parenthesis (a problem needs its
+  last parenthesis). What is read and what is refused is listed there. Errors name the lines of the file as written.
+  The task lists the requirements the reading declared
   (it equals the task of the file with them declared, so goal templates see `:equality`), and the file of such a
   domain may hold the problem behind the domain.
 
@@ -150,9 +151,9 @@ the library as it is.
   own, such as `(or (= k u) (exists (?v - s) ...))`, when the copies of the action listed the literals of an effect in
   another order. A task read with `Task.from_text` and `collapse_unused_parameters=False` raised it too, because the
   text did not say which parameters such a disjunct added; the text of an action split like that now does.
-- `mymyr.Task(...)` took time with the fifth power of the side of a grid for domains with hundreds of thousands of
-  actions that name constants (the 24 x 24 room of the IPC-2006 set took 27 s); the relaxed reachability now tries an atom only on
-  the rules that can match it (0.04 s, and 0.17 s at 44 x 44). Tasks are the same.
+- `mymyr.Task(...)` took time with the fifth power of the side of a grid for domains with tens of thousands of
+  schemas that name constants (the 24 x 24 room of the IPC-2006 set took 27 s); the relaxed reachability now tries an
+  atom only on the rules that can match it (0.04 s, and 0.17 s at 44 x 44). Tasks are the same.
 - PDDL with a goal atom or a constant in an action of a wrong type raised `vector::_M_range_check`; the
   `PddlError` now names the object, the predicate and the line.
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path

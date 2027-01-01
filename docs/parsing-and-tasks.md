@@ -419,8 +419,10 @@ Before loki reads such a file, mymyr
 - gives an action without `:parameters` an empty list;
 - reads the sections of the domain in the order `:requirements`, `:types`, `:constants`, `:predicates`, `:functions`,
   then the actions, wherever they stand, unless a section occurs twice;
-- declares `(total-cost) - number` if the actions use `total-cost` and no `:functions` declares it;
-- closes a `(define ...)` whose last parenthesis is missing, if every section in it is closed.
+- declares `(total-cost) - number` if the actions increase, decrease or assign `(total-cost)` and neither a
+  `:functions` section nor a predicate declares that name;
+- closes the domain's `(define ...)` if its last parenthesis is missing, the last section is an action with an
+  `:effect`, and every section in it is closed (a problem, and a domain that ends in a `:derived`, stay syntax errors).
 
 Errors keep the file, the line and the action of the file as written. Everything else is read as strictly as the PDDL of
 any other domain, and raises a `PddlError`: a type, object, predicate or function that is not declared (other than
@@ -434,7 +436,9 @@ with a domain is refused as a problem.
 
 `task.to_text()` writes the normalized task as plain text and `Task.from_text(path)` reads it back. The text names the
 predicates, functions, action schemas and the constants of the domain; the other objects become `o<i>` (`i` their
-index) and the parameters `x<i>`. The constants are a section of their own, `K <k> <name>...`: the first `k` objects of
+index) and the parameters `x<i>`. An action that a disjunction of its precondition splits into copies writes, behind
+its arity, how many of the parameters are its own (`go 2 1`: the second was added by a disjunct); an effect may not
+use the others. The constants are a section of their own, `K <k> <name>...`: the first `k` objects of
 the task. A text without that section does not say which objects are constants: `task.formalism.constants_recorded` is
 then `False`, `Object.is_constant` is `False` for every object, and what tells constants apart (`constant_labels=True`
 of the [encodings](encoding.md)) refuses the task. `NormalizedTask.to_text(constants=False)` leaves the section out.

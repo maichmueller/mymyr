@@ -30,7 +30,7 @@ namespace
 /// is the domain's PDDL when `text` is a problem; the lines of an error are those of the file if `lines` is the
 /// domain's choices, else those of `text`). Allocation failures and unreadable files propagate as they are.
 template<class F>
-auto reading(std::string_view text, const std::filesystem::path& path, std::string_view domain,
+auto reading(const std::string& text, const std::filesystem::path& path, std::string_view domain,
              const detail::Choices& choices, const detail::Choices* lines, F&& f)
 {
     try
@@ -125,10 +125,10 @@ struct Domain::Impl
                         const InstantiateOptions& options) const
     {
         return reading(problem, problem_path, text, choices, nullptr, [&] {
-            detail::reject_dropped_constructs(problem, problem_path.string());
-            std::string prepared =
-                detail::prepare_problem(detail::problem_part(problem, problem_path.string(), choices.lenient),
-                                        problem_path.string(), this->options.rewards == Rewards::Ignore, choices);
+            std::string part = detail::problem_part(problem, problem_path.string(), choices.lenient);
+            detail::reject_dropped_constructs(part, problem_path.string());
+            std::string prepared = detail::prepare_problem(std::move(part), problem_path.string(),
+                                                           this->options.rewards == Rewards::Ignore, choices);
             std::vector<std::string> declared = choices.declared;  // the domain's, and then the problem's own
             for (;;)
                 try
@@ -185,7 +185,8 @@ struct Domain::Impl
             problem_origin.declared.insert(pred->get_name());
         formalism::TaskData data = detail::translate_problem(*state, translated, init, objects, problem_origin);
         lap("translate");
-        if (std::ranges::contains(declared, std::string(":non-deterministic")))  // the problem's requirements include the domain's
+        // the problem's requirements include the domain's
+        if (std::ranges::contains(declared, std::string(":non-deterministic")))
             std::erase(data.requirements, "::non-deterministic");
         detail::record_encoding_goal(*state, parsed, data);
         lap("encoding goal");

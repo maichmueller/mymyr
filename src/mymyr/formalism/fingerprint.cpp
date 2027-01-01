@@ -43,7 +43,10 @@ u64 fingerprint(const TaskData& t)
     // the encoding goal counts when it is not the one the planner's goal gives (a task with a conjunctive goal hashes
     // as its text alone)
     if (!has_default_encoding_goal(t))
-        h = hash::combine(h, hash_bytes(write_task_text(t, {.constants = false, .encoding_goal = true, .original_arities = false}), 6));
+    {
+        const TextSections sections{.constants = false, .encoding_goal = true, .original_arities = false};
+        h = hash::combine(h, hash_bytes(write_task_text(t, sections), 6));
+    }
     return h;
 }
 }  // namespace mymyr::formalism

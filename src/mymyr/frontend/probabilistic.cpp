@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string_view>
 
@@ -164,7 +165,8 @@ size_t section_rank(std::string_view head)
     return static_cast<size_t>(std::ranges::find(order, head) - order.begin());
 }
 
-/// Whether a list inside `n` is a section of a domain: a parenthesis missing at the end of one section swallows the next.
+/// Whether a list inside `n` is a section of a domain: a parenthesis missing at the end of one section swallows the
+/// next.
 bool holds_section(const Node& n)
 {
     return std::ranges::any_of(n.list, [](const Node& x)
@@ -172,9 +174,31 @@ bool holds_section(const Node& n)
                                         x.head() == ":action" || x.head() == ":derived" || holds_section(x); });
 }
 
-bool uses_total_cost(const Node& n)
+/// Whether an effect changes (total-cost): an increase, decrease or assign of it.
+bool changes_total_cost(const Node& n)
 {
-    return n.head() == "total-cost" || std::ranges::any_of(n.list, uses_total_cost);
+    const std::string_view head = n.head();
+    if ((head == "increase" || head == "decrease" || head == "assign") && n.list.size() > 1 &&
+        n.list[1].head() == "total-cost")
+        return true;
+    return std::ranges::any_of(n.list, changes_total_cost);
+}
+
+/// Whether an action changes (total-cost) in its effect.
+bool uses_total_cost(const Node& action)
+{
+    for (size_t k = 1; k + 1 < action.list.size(); ++k)
+        if (action.list[k].word == ":effect")
+            return changes_total_cost(action.list[k + 1]);
+    return false;
+}
+
+/// Whether a :predicates section has a predicate of that name.
+bool names_predicate(const Node& define, std::string_view name)
+{
+    const auto named = [&](const Node& p) { return p.head() == name; };
+    return std::ranges::any_of(define.list, [&](const Node& s)
+                               { return s.head() == ":predicates" && std::ranges::any_of(s.list, named); });
 }
 
 /// Gives the actions that have no :parameters an empty list, declares (total-cost) if the actions use it and no
@@ -195,13 +219,14 @@ std::string complete(std::string text)
             bool parameters = false;
             for (size_t k = 2; k < s.list.size(); k += 2)
                 parameters |= s.list[k].word == ":parameters";
-            if (!parameters)
+            if (!parameters && !s.list[1].word.empty())
                 edits.push_back({s.list[1].end, s.list[1].end, " :parameters ()"});
         }
-    const auto declares = [](const Node& s)
-    { return s.head() == ":functions" && std::ranges::any_of(s.list, [](const Node& f) { return f.head() == "total-cost"; }); };
+    const auto cost = [](const Node& f) { return f.head() == "total-cost"; };
+    const auto declares = [&](const Node& s) { return s.head() == ":functions" && std::ranges::any_of(s.list, cost); };
     if (std::ranges::any_of(define->list, [](const Node& s) { return s.head() == ":action" && uses_total_cost(s); }) &&
-        std::ranges::none_of(define->list, declares))
+        std::ranges::none_of(define->list, declares) && !names_predicate(*define, "total-cost") &&
+        define->list[1].end != std::string_view::npos)
     {
         const auto functions = std::ranges::find(define->list, std::string_view(":functions"), &Node::head);
         if (functions != define->list.end() && functions->end != std::string_view::npos)
@@ -209,8 +234,13 @@ std::string complete(std::string text)
         else
             edits.push_back({define->list[1].end, define->list[1].end, " (:functions (total-cost) - number)"});
     }
-    const auto balance = std::ranges::count(tk, std::string_view("("), &Token::text) - std::ranges::count(tk, std::string_view(")"), &Token::text);
-    if (balance == 1 && define == &top.back() &&
+    const auto balance = std::ranges::count(tk, std::string_view("("), &Token::text) -
+                         std::ranges::count(tk, std::string_view(")"), &Token::text);
+    // only behind an action with an effect: after a :derived the parenthesis could close the rule or the domain
+    const Node& last = define->list.back();
+    const bool action_last =
+        last.head() == ":action" && std::ranges::any_of(last.list, [](const Node& x) { return x.word == ":effect"; });
+    if (balance == 1 && define == &top.back() && action_last &&
         std::ranges::none_of(define->list, [](const Node& s) { return holds_section(s); }))
         edits.push_back({text.size(), text.size(), "\n)"});
     return edits.empty() ? std::move(text) : with_edits(text, std::move(edits));
@@ -269,11 +299,22 @@ std::string in_order(std::string text, std::vector<u32>& lines)
             }
         }
     };
+    const auto line_break = [&]  // a section is alone on its lines, so that each line has one source line
+    {
+        if (seen)
+        {
+            out += '\n';
+            lines.push_back(0);
+            seen = false;
+        }
+    };
     size_t at = 0;
     for (size_t k = 0; k < slots.size(); ++k)
     {
         emit(at, slots[k]->pos);
+        line_break();
         emit(sorted[k]->pos, sorted[k]->end);
+        line_break();
         at = slots[k]->end;
     }
     emit(at, text.size());
@@ -354,14 +395,17 @@ struct Effects
 
 bool has_choice(const Node& n) { return is_choice(n) || std::ranges::any_of(n.list, has_choice); }
 
-/// The sections of the (define ...) of a text.
+/// The sections of the (define ...) of a text: of its domain, if it has one (a problem behind it is not read), else
+/// of every define.
 std::vector<const Node*> sections(const std::vector<Node>& top)
 {
     std::vector<const Node*> out;
+    const Node* domain = domain_define(top);
     for (const Node& define : top)
-        for (const Node& s : define.list)
-            if (!s.list.empty())
-                out.push_back(&s);
+        if (!domain || &define == domain)
+            for (const Node& s : define.list)
+                if (!s.list.empty())
+                    out.push_back(&s);
     return out;
 }
 
@@ -535,10 +579,16 @@ std::string problem_part(std::string text, const std::string& path, bool lenient
     const std::vector<Token> tk = tokenize(text);
     size_t i = 0;
     const std::vector<Node> top = nodes(tk, i, 0);
-    const bool problem = top.size() > 1 && top[0].end != std::string_view::npos &&
-                         std::ranges::any_of(top, [](const Node& n) { return n.head() == "define" && n.list.size() > 1 && n.list[1].head() == "problem"; });
+    const auto is_problem = [](const Node& n)
+    { return n.head() == "define" && n.list.size() > 1 && n.list[1].head() == "problem"; };
+    const bool problem = top.size() > 1 && top[0].end != std::string_view::npos && std::ranges::any_of(top, is_problem);
     if (!lenient || !problem)
-        throw PddlError("this is a PDDL domain, where a problem belongs (the domain comes first, then the problem)", path);
+        throw PddlError("this is a PDDL domain, where a problem belongs (the domain comes first, then the problem)",
+                        path);
+    const auto first = std::ranges::find_if(top, is_problem);
+    if (const auto second = std::find_if(first + 1, top.end(), is_problem); second != top.end())
+        throw PddlError("the file has more than one problem behind its domain; read each from a file of its own", path,
+                        line_of(text, second->pos));
     return with_edits(text, {{top[0].pos, top[0].end, ""}});  // the domain is blanked, its lines stay
 }
 
