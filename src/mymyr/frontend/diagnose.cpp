@@ -539,13 +539,22 @@ void reject_inconsistent_derived(std::string_view text, const std::string& path)
         return static_cast<size_t>(
             std::ranges::count_if(n.list, [](const Node& x) { return x.word.starts_with('?'); }));
     };
+    // a typed list whose "-" does not follow a variable is a syntax error, which loki reports
+    const auto well_formed = [](const Node& n)
+    {
+        for (size_t i = 1; i < n.list.size(); ++i)
+            if (n.list[i].word == "-" && (i < 2 || !n.list[i - 1].word.starts_with('?')))
+                return false;
+        return true;
+    };
     for (const Node& s : domain->list)
         if (s.head() == ":predicates")
             for (size_t i = 1; i < s.list.size(); ++i)
-                if (!s.list[i].list.empty())
+                if (!s.list[i].list.empty() && well_formed(s.list[i]))
                     arity.emplace(s.list[i].head(), variables(s.list[i]));
     for (const Node& s : domain->list)
-        if (s.head() == ":derived" && s.list.size() > 1 && !s.list[1].list.empty())
+        if (s.head() == ":derived" && s.list.size() == 3 && !s.list[1].list.empty() &&
+            well_formed(s.list[1]))
         {
             const Node& head = s.list[1];
             const auto declared = arity.find(head.head());
