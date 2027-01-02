@@ -1903,6 +1903,8 @@ datasets::StateSpacePtr DeviceStateSpace::to_host() const
 // ---------------------------------------------------------------------------------------------- entry points
 std::string state_space_unsupported(const Task& task)
 {
+    if (task.is_probabilistic())
+        return "probabilistic tasks (use task.determinized(), in which each outcome is an action of its own)";
     return ChunkGenerator::search_unsupported(task);
 }
 
@@ -1924,6 +1926,7 @@ DeviceStateSpaces state_spaces(ContextPtr ctx, rl::TaskTablePtr table, const Dev
 {
     if (!table)
         throw std::invalid_argument("mymyr: device state spaces: null table");
+    table->require_deterministic("state spaces");
     const WaitScope scope("state_spaces", "the generator's progress");
     std::vector<TaskPtr> tasks;
     for (u32 i = 0; i < table->size(); ++i)

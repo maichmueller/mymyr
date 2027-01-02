@@ -65,7 +65,7 @@ namespace mymyr::python
 using namespace nb::literals;
 
 /// The device context of an operation on a table (cuda_bindings.cpp): `ctx`, or the table's default context on `device`.
-cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device);
+cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device, const char* call);
 
 void bind_cuda_datasets(nb::module_& parent);
 
@@ -271,10 +271,10 @@ cuda::DeviceStateSpaceOptions options_of(const Common& a)
     return o;
 }
 
-cuda::ContextPtr context_for(nb::handle table, const Common& a)
+cuda::ContextPtr context_for(nb::handle table, const Common& a, const char* call)
 {
     const int device = a.device.is_none() ? 0 : int_arg<int>(a.device, "device", 0);
-    cuda::ContextPtr c = table_device_context(table, a.ctx, device);
+    cuda::ContextPtr c = table_device_context(table, a.ctx, device, call);
     if (!a.device.is_none() && c->device() != device)
         throw nb::value_error(("mymyr: device " + std::to_string(device) + " differs from the context's (cuda:" +
                                std::to_string(c->device()) + ")")
@@ -320,7 +320,7 @@ PyDeviceGeneration generate_one(nb::handle task, const Common& a, cuda::StateSpa
     if (!nb::isinstance<PyTask>(task) && !nb::isinstance<PyHandle>(task))
         throw nb::type_error("mymyr: task must be a Task or TaskHandle (state_spaces takes tables)");
     const Owner o = owner_of(task);
-    const cuda::ContextPtr c = context_for(task, a);
+    const cuda::ContextPtr c = context_for(task, a, "state_space");
     cuda::DeviceStateSpaceOptions opts = options_of(a);
     opts.output = output;
     cuda::DeviceStateSpaceResult r;
@@ -337,7 +337,7 @@ std::vector<PyDeviceGeneration> generate_many(nb::handle table, const Common& a,
 {
     const cuda::WaitScope scope("state_spaces", "the generation's progress");
     const TableRef ref = table_of(table);
-    const cuda::ContextPtr c = context_for(ref.obj, a);
+    const cuda::ContextPtr c = context_for(ref.obj, a, "state_spaces");
     cuda::DeviceStateSpaceOptions opts = options_of(a);
     opts.output = output;
     if (!wave_states.is_none())

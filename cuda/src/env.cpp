@@ -466,10 +466,11 @@ struct DeviceEnv::Impl
                                      : rl::dev::MatchOrder::Free;
     }
 
-    [[nodiscard]] lifted::SchemaSet set(const Part& P, bool fc) const
+    /// `pick`: the schemas of the picks (a probabilistic table's: every outcome's, TableLaunch::Kinds::pick_sets).
+    [[nodiscard]] lifted::SchemaSet set(const Part& P, bool fc, bool pick = false) const
     {
         if (P.multi)
-            return P.plan.set(cfg.witness_pruning, cfg.canonical_order, fc);
+            return P.plan.set(cfg.witness_pruning, cfg.canonical_order, fc, pick);
         const auto* base = static_cast<const u32*>(P.sets.data());
         return lifted::SchemaSet{fc ? base + P.n_fixed : base, fc ? P.n_fc : P.n_fixed, S, cfg.witness_pruning ? 1u : 0u,
                                  cfg.canonical_order ? 1u : 0u, fc ? 1u : 0u};
@@ -821,7 +822,7 @@ struct DeviceEnv::Impl
         const lifted::Views v{b.views, V};
         lifted::Picks pk = pk0;
         pk.cache = cache(P, b.counts, C);
-        const lifted::SchemaSet fixed = set(P, false), fc = set(P, true);
+        const lifted::SchemaSet fixed = set(P, false, true), fc = set(P, true, true);
         const auto& launches = P.plan.launches(launch);
         const auto n = static_cast<u32>(launches.size());
         P.fan.fork(ls, n);
@@ -919,7 +920,7 @@ struct DeviceEnv::Impl
                     th[at] = t.outcome_thresholds(a)[j];
                 }
             }
-            from[t.num_actions()] = at;
+            std::fill(from + t.num_actions(), from + width + 1, at);  // a row past the actions has no outcomes
         }
         for (u32 g = 0; g < I; ++g)
             domain[g] = suite->ref(g).domain;

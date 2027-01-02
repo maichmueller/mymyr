@@ -686,14 +686,16 @@ PyContextPtr task_context(PyTaskCore& core, nb::handle ctx, int device)
     return slot_context(core.cuda_mutex, core.cuda, ctx, device);
 }
 
-/// The context of a device operation on a table. `probabilistic`: the operation runs probabilistic tasks (the
-/// environments, action masks, goals and state encodings); every other one refuses their tables.
-PyContextPtr table_context(const SuiteRef& ref, nb::handle ctx, int device, bool probabilistic = false)
+/// The context of a device operation on a table. `refusing`: the name of a call that does not run probabilistic tasks
+/// and refuses their tables; null for those that do (the environments, action masks, goals and state encodings).
+PyContextPtr table_context(const SuiteRef& ref, nb::handle ctx, int device, const char* refusing)
 {
-    if (ref.suite->probabilistic() && !probabilistic)
-        throw nb::value_error("mymyr: the task is probabilistic and this CUDA operation plans or enumerates over "
-                              "successors: use task.determinized(), whose rows rl.outcomes gives their actions and "
-                              "probabilities");
+    if (refusing && ref.suite->probabilistic())
+        throw nb::value_error((std::string("mymyr: ") + refusing +
+                               ": the task is probabilistic (its actions have several outcomes). Use a table of "
+                               "task.determinized(), in which each outcome is an action of its own (rl.outcomes gives "
+                               "the rows of an expansion their actions and probabilities)")
+                                  .c_str());
     return slot_context(ref.cuda_mutex(), ref.cuda(), ctx, device);
 }
 
@@ -1057,7 +1059,7 @@ nb::object device_expand(const ExpandArgs& a)
     SuiteRef ref = suite_of(a.table);
     const rl::TaskSuite& tt = *ref.suite;
     const dl::Device dev = dl::dlpack_device(a.states);
-    PyContextPtr c = table_context(ref, a.ctx, dev.device_id);
+    PyContextPtr c = table_context(ref, a.ctx, dev.device_id, "rl.expand");
     c->drain();
     const OpStream os = c->stream_of(a.stream);
     DeviceInput in = import_device(a.states, *c, os, "states");
@@ -1166,7 +1168,7 @@ nb::dict device_expand_into(const ExpandIntoArgs& a)
         throw nb::type_error("mymyr: expand_into: device destinations need device states (CUDA arrays on the same "
                              "device); host states take host destinations");
     const dl::Device dev = dl::dlpack_device(a.states);
-    PyContextPtr c = table_context(ref, a.ctx, dev.device_id);
+    PyContextPtr c = table_context(ref, a.ctx, dev.device_id, "rl.expand_into");
     const OpStream os = c->stream_of(a.stream);
     cudaStreamCaptureStatus capture;
     {
@@ -1606,7 +1608,7 @@ nb::object device_action_masks(const MaskArgs& a)
     const cuda::WaitScope scope(mask_call(a.kind), "the errors; the ops of mymyr.rl.torch report them in a status");
     SuiteRef ref = suite_of(a.table);
     const rl::TaskSuite& tt = *ref.suite;
-    PyContextPtr c = table_context(ref, nb::none(), dl::dlpack_device(a.states).device_id, true);
+    PyContextPtr c = table_context(ref, nb::none(), dl::dlpack_device(a.states).device_id, nullptr);
     c->drain();
     const OpStream os = c->stream_of(nb::none());
     ImportSync sync;
@@ -1681,7 +1683,7 @@ std::shared_ptr<const cuda::RowGoals> table_goals(const SuiteRef& ref, int devic
     if (capture != cudaStreamCaptureStatusNone)
         throw std::invalid_argument(std::string("mymyr: ") + call + ": the first call on a device uploads tables: make "
                                     "one before the CUDA graph capture");
-    const PyContextPtr c = table_context(ref, nb::none(), device, true);
+    const PyContextPtr c = table_context(ref, nb::none(), device, nullptr);
     std::lock_guard lock(ref.cuda_mutex());
     std::shared_ptr<const cuda::RowGoals>& g = slot_cuda(ref.cuda()).goals[device];
     if (!g)
@@ -1704,7 +1706,7 @@ std::shared_ptr<const cuda::RowHeuristics> row_heuristics_on(const PyRowHeuristi
         throw std::invalid_argument("mymyr: RowHeuristic: the first call on a device uploads tables: make one before "
                                     "the CUDA graph capture");
     const SuiteRef ref = suite_of(self.table);
-    const PyContextPtr c = table_context(ref, nb::none(), device);
+    const PyContextPtr c = table_context(ref, nb::none(), device, "RowHeuristic");
     auto made = std::make_shared<const cuda::RowHeuristics>(c->ctx, self.h);
     d.objects.emplace(device, made);
     d.device_bytes += made->device_bytes();
@@ -2057,16 +2059,16 @@ void bind_cuda_heuristics(nb::module_& m, cuda::ContextPtr (*lookup)(PyTaskCore&
 
 /// The device context of an operation on a table or suite (the device environments of rl_torch_bindings.cpp and
 /// rl_jax_bindings.cpp, the table searches and state spaces): `ctx` (a mymyr.cuda.Context), or the table's (suite's)
-/// default context on `device`.
-cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device)
+/// default context on `device`. A probabilistic table is refused in the name of `call`.
+cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device, const char* call)
 {
-    return table_context(suite_of(table), ctx, device)->ctx;
+    return table_context(suite_of(table), ctx, device, call)->ctx;
 }
 
 /// table_device_context of an operation that runs probabilistic tasks (environments, state encodings).
 cuda::ContextPtr any_table_device_context(nb::handle table, nb::handle ctx, int device)
 {
-    return table_context(suite_of(table), ctx, device, true)->ctx;
+    return table_context(suite_of(table), ctx, device, nullptr)->ctx;
 }
 
 /// The device context of what belongs to no table: the rules of encoding_wl_device_bindings.cpp.
@@ -2581,8 +2583,8 @@ void bind_cuda(nb::module_& parent)
         [](SuiteArg table, int device) {
             const SuiteRef ref = suite_of(table);
             std::string why;
-            const auto dm = table_masks(ref, table_context(ref, nb::none(), device, true), &why);
-            return std::make_tuple(dm ? dm->view_words() : u64{0}, why, ref.suite->max_schemas(),
+            const auto dm = table_masks(ref, table_context(ref, nb::none(), device, nullptr), &why);
+            return std::make_tuple(dm ? dm->view_words() : u64{0}, why, ref.suite->max_actions(),
                                    ref.suite->max_objects(), dm ? dm->applicable_view_words() : u64{0});
         },
         "table"_a, "device"_a,
@@ -2617,7 +2619,7 @@ void bind_cuda(nb::module_& parent)
             m.views = reinterpret_cast<u64*>(views);
             m.status = reinterpret_cast<u32*>(status);
             std::string why;
-            const auto dm = table_masks(ref, table_context(ref, nb::none(), device, true), &why);
+            const auto dm = table_masks(ref, table_context(ref, nb::none(), device, nullptr), &why);
             nb::gil_scoped_release release;
             cuda::DeviceGuard g(device);
             run_masks(tt, dm.get(), why, m, cuda_stream(stream), false);
@@ -2675,7 +2677,8 @@ void bind_cuda(nb::module_& parent)
             if (row_words < NN)
                 throw nb::value_error("mymyr: numeric states have no numeric block");
             const cudaStream_t s = cuda_stream(stream);
-            const auto priced = table_costs(ref, table_context(ref, nb::none(), device), s, "rl.action_costs");
+            const PyContextPtr c = table_context(ref, nb::none(), device, "rl.action_costs");
+            const auto priced = table_costs(ref, c, s, "rl.action_costs");
             nb::gil_scoped_release release;
             cuda::DeviceGuard g(device);
             priced->run({reinterpret_cast<const u64*>(states), rows, row_words - NN, row_words, NN},
@@ -2742,7 +2745,7 @@ void bind_cuda(nb::module_& parent)
           [](TableArg table, u64 rows, int device, std::intptr_t stream, bool witness)
           {
               const SuiteRef ref = suite_of(table);
-              PyContextPtr c = table_context(ref, nb::none(), device);
+              PyContextPtr c = table_context(ref, nb::none(), device, "rl.expand");
               const auto s = cuda_stream(stream);
               rl::ExpandOptions options;
               options.witness_pruning = witness;

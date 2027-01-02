@@ -105,6 +105,8 @@ public:
     /// Validates the batch (device rows; task_ids [rows] device, null only for a table of one instance) and counts its
     /// successors: returns the total. Throws std::invalid_argument like rl::expand for malformed batches, task ids
     /// outside the table or rows with unassigned atom slots (validate), std::length_error beyond 2^31 - 1 successors.
+    /// count(), write() and offsets() are the parts that the device environments are made of: over a probabilistic
+    /// table they list one successor per outcome of each action, which expand() refuses to give out.
     u64 count(rl::StateBatchView in, const i32* task_ids, const rl::ExpandOptions& options = {});
     /// Writes the expansion of the counted batch (count() first; the batch and its task ids must still hold the same
     /// values) into `out` and sets out.total, out.generated and out.words_needed as rl::expand does (generated equals

@@ -2,11 +2,13 @@
 test_probabilistic_env.py compares with the task: over successor indices, labels, the random policy, goals, paths,
 rollouts (eager, captured and under jit), suites and two GPUs, without waiting for the device."""
 
+import random
+
 import numpy as np
 import pytest
 
 from conftest import cuda_graph, no_host_waits
-from probabilistic_steps import CASE_RUNS, ENVS, SEED, load, options_of, trajectory
+from probabilistic_steps import CASE_RUNS, DATA, ENVS, SEED, load, options_of, trajectory
 from test_rl_table import gpu_device
 from test_rl_torch_obs import assert_same, host
 
@@ -206,16 +208,273 @@ def test_the_planning_env():
             assert torch.equal(tds[0][name], tds[1][name].cpu()), name
 
 
-def test_masks():
+# ------------------------------------------------------------------------- instances of different sizes
+
+# Many parameters over dynamic atoms (forward checking, sorted segments) and a parameter that only some outcomes name.
+HAUL = """(define (domain haul) (:requirements :typing :negative-preconditions :probabilistic-effects :equality)
+ (:types box place cart)
+ (:predicates (on ?b - box ?p - place) (near ?a ?b - place) (docked ?c - cart ?p - place) (in ?b - box ?c - cart)
+              (hot ?b - box) (dented ?c - cart) (link ?x ?y - box))
+ (:action tie :parameters (?x ?y ?z - box ?p ?q - place)
+   :precondition (and (on ?x ?p) (on ?y ?p) (on ?z ?q) (near ?p ?q) (not (= ?x ?y)) (not (hot ?z)))
+   :effect (probabilistic 1/5 (link ?x ?y) 1/5 (and (hot ?z) (not (link ?x ?y))) 1/5 (link ?y ?x) 1/10 (hot ?x)))
+ (:action pick :parameters (?b - box ?c - cart ?p - place) :precondition (and (on ?b ?p) (docked ?c ?p))
+   :effect (and (not (on ?b ?p)) (probabilistic 3/4 (in ?b ?c) 1/4 (and (on ?b ?p) (dented ?c)))))
+ (:action drop :parameters (?b - box ?c - cart ?p - place) :precondition (and (in ?b ?c) (docked ?c ?p))
+   :effect (and (not (in ?b ?c)) (on ?b ?p) (probabilistic 1/3 (not (hot ?b)))))
+ (:action go :parameters (?c - cart ?p ?q - place) :precondition (and (docked ?c ?p) (near ?p ?q))
+   :effect (and (not (docked ?c ?p)) (docked ?c ?q)))
+ (:action cool :parameters (?x ?y - box ?c ?d - cart) :precondition (and (link ?x ?y) (in ?x ?c) (in ?y ?d))
+   :effect (and (not (hot ?x)) (probabilistic 0.5 (not (link ?x ?y)) 0.25 (dented ?d)))))"""
+
+# Derived atoms and no schema the device leaves to the host.
+WIRE = """(define (domain wire)
+ (:requirements :typing :negative-preconditions :disjunctive-preconditions :existential-preconditions
+                :derived-predicates :probabilistic-effects)
+ (:types node)
+ (:predicates (link ?a ?b - node) (up ?a - node) (source ?a - node) (powered ?a - node) (broken ?a - node))
+ (:derived (powered ?a - node) (and (up ?a) (or (source ?a) (exists (?b - node) (and (link ?b ?a) (powered ?b))))))
+ (:action switch :parameters (?a - node) :precondition (and (not (up ?a)) (not (broken ?a)))
+   :effect (probabilistic 3/4 (up ?a) 1/8 (broken ?a)))
+ (:action cut :parameters (?a ?b - node) :precondition (and (powered ?a) (link ?a ?b))
+   :effect (probabilistic 0.5 (not (up ?a)))))"""
+
+
+def parsed(domain, problem):
+    return mymyr.Task(mymyr.Domain.from_string(domain).instantiate_string(problem))
+
+
+def tires(n):
+    r = random.Random(n)
+    o = [f"l{i}" for i in range(n)]
+    roads = {(o[i], o[(i + 1) % n]) for i in range(n)} | {tuple(r.sample(o, 2)) for _ in range(2 * n)}
+    init = " ".join([f"(at {o[0]})"] + [f"(road {a} {b})" for a, b in sorted(roads)]
+                    + [f"(spare {x})" for x in r.sample(o, n // 2)])
+    return parsed((DATA / "tires.pddl").read_text(),
+                  f"(define (problem t) (:domain tires) (:objects {' '.join(o)} - place) (:init {init}) "
+                  f"(:goal (at {o[-1]})))")
+
+
+def haul(n):
+    r = random.Random(n)
+    boxes = [f"b{i}" for i in range(n)]
+    places = [f"p{i}" for i in range(max(2, n // 2))]
+    carts = [f"c{i}" for i in range(max(1, n // 3))]
+    init = " ".join([f"(on {x} {r.choice(places)})" for x in boxes] + [f"(docked {x} {r.choice(places)})" for x in carts]
+                    + [f"(near {x} {y})" for x in places for y in places if x != y and r.random() < 0.7])
+    return parsed(HAUL, f"(define (problem t) (:domain haul) (:objects {' '.join(boxes)} - box "
+                        f"{' '.join(places)} - place {' '.join(carts)} - cart) (:init {init}) "
+                        f"(:goal (and (in b0 c0) (link b0 b1))))")
+
+
+def wire(n):
+    o = [f"n{i}" for i in range(n)]
+    links = " ".join(f"(link {o[i]} {o[i + 1]})" for i in range(n - 1))
+    return parsed(WIRE, f"(define (problem t) (:domain wire) (:objects {' '.join(o)} - node) "
+                        f"(:init (source n0) {links}) (:goal (powered {o[-1]})))")
+
+
+def sized(name):
+    """(table or suite, the instances of its rows) of several instances of different sizes."""
+    if name == "haul":
+        table = rl.TaskTable([haul(4), haul(7), haul(5)])
+    elif name == "fast":  # several domains, all on the fast path
+        table = rl.TaskSuite.group([tires(4), haul(4), tires(11), tires(5).determinized(), haul(6)])
+    else:
+        raise AssertionError(name)
+    return table, np.arange(N, dtype=np.int32) % len(table)
+
+
+def pair(table, ids, n=N, **options):
+    """The CPU and the CUDA environments of the same rows."""
     device = gpu_device()
-    table = rl.TaskTable([load("tires")])
-    suite = rl.TaskSuite.group([load("tires"), load("relay")])
-    states = np.array(rl.CpuEnvPool(table, 4).reset().states).astype(np.int64)
-    for masked, ids in ((table, None), (suite, np.zeros(4, np.int32))):
-        args = [torch.from_numpy(states), None if ids is None else torch.from_numpy(ids)]
-        on_device = [None if x is None else x.to(device) for x in args]
-        got = rl.applicable_schemas(masked, *on_device)
-        assert got.shape == (4, table.num_schemas) and torch.equal(got.cpu(), rl.applicable_schemas(masked, *args))
+    options = dict(seed=SEED, sampler=None, max_steps=LIMIT, **options)
+    envs = [rt.BatchedEnv(table, n, device=d, **options) for d in ("cpu", device)]
+    if "starts" not in options:  # a bank's entries name their instances
+        for env in envs:
+            env.reset(task_ids=torch.from_numpy(ids).to(env.device))
+    return envs
+
+
+def same_step(cpu, cuda, what=""):
+    for name, got in arrays_of(cuda).items():
+        want = getattr(cpu, name, None)
+        if got is not None:
+            np.testing.assert_array_equal(got, want.cpu().numpy(), err_msg=f"{what} {name}")
+
+
+@pytest.mark.parametrize("actions", ["index", "label"])
+@pytest.mark.parametrize("witness", [False, True])
+@pytest.mark.parametrize("name", ["haul", "fast"])
+def test_instances_of_different_sizes(name, witness, actions):
+    table, ids = sized(name)
+    cpu, cuda = pair(table, ids, actions=actions, witness_pruning=witness)
+    assert cuda.capturable  # the fast path
+    # label actions: those a random step of a copy of the rows takes
+    shadow = rt.BatchedEnv(table, N, device="cpu", seed=SEED, sampler=None, max_steps=LIMIT, witness_pruning=witness)
+    r = np.random.default_rng(1)
+    for t in range(STEPS):
+        if t % 5 == 4:  # refresh() over a cache that holds garbage
+            cuda.counts.fill_(7)
+            cuda.refresh()
+            assert torch.equal(cuda.count.cpu(), cpu.count), t
+        if actions == "label":
+            shadow.states.copy_(cpu.states)
+            shadow.task_ids.copy_(cpu.task_ids)
+            shadow.refresh()
+            walk = shadow.step(None)
+            label = (walk.schema.clone(), walk.binding.clone())
+            a, b = cpu.step(label), cuda.step(tuple(x.to(cuda.device) for x in label))
+        else:
+            given = torch.from_numpy(r.integers(0, np.maximum(cpu.count.numpy(), 1))) if t % 2 else None
+            a, b = cpu.step(given), cuda.step(None if given is None else given.to(cuda.device))
+        same_step(a, b, f"step {t}")
+        assert torch.equal(cuda.count.cpu(), cpu.count), t
+    cuda.check_errors()
+
+
+def test_visited_tables():
+    table, ids = sized("fast")
+    cpu, cuda = pair(table, ids, track_visited=16)
+    for t in range(STEPS):
+        a, b = cpu.step(None), cuda.step(None)
+        same_step(a, b, f"step {t}")
+        for name in ("visited", "visited_count", "visited_status"):
+            assert torch.equal(getattr(cuda, name).cpu(), getattr(cpu, name)), (name, t)
+        assert torch.equal(b.revisited.cpu(), a.revisited), t
+    cuda.check_errors()
+
+
+def test_a_bank_of_starts():
+    table, ids = sized("fast")
+    B = 2 * len(table)
+    cpu, cuda = pair(table, ids, goals=True, starts=B)
+    # the bank: states that a walk from the instances' own problems reaches, with their goals
+    walk = rt.BatchedEnv(table, B, device="cpu", seed=3, sampler=None, goals=True, autoreset=False)
+    walk.reset(task_ids=torch.arange(B, dtype=torch.int32) % len(table))
+    for _ in range(3):
+        walk.step(None)
+    starts = rl.Starts(walk.states.clone(), walk.task_ids.clone(), walk.goal_pos.clone(), walk.goal_neg.clone())
+    cpu.set_starts(starts)
+    cuda.set_starts(rl.Starts(*(None if x is None else x.to(cuda.device) for x in starts)))
+    for env in (cpu, cuda):
+        env.reset(start_ids=torch.arange(N, dtype=torch.int32, device=env.device) % B)
+    for t in range(STEPS):
+        same_step(cpu.step(None), cuda.step(None), f"step {t}")
+        assert torch.equal(cuda.start_ids.cpu(), cpu.start_ids), t
+        assert torch.equal(cuda.task_ids.cpu(), cpu.task_ids), t
+    cuda.check_errors()
+
+
+@pytest.mark.parametrize("bad", [7, -1, 0])
+def test_task_ids_changed_without_refresh(bad):
+    """A task id outside the suite, or of a domain with fewer actions, draws nothing past the tables of the outcomes."""
+    device = gpu_device()
+    one = parsed("""(define (domain one) (:requirements :strips :probabilistic-effects) (:predicates (p) (q))
+                   (:action a :parameters () :precondition (p) :effect (probabilistic 0.5 (q))))""",
+                 "(define (problem t) (:domain one) (:init (p)) (:goal (q)))")
+    suite = rl.TaskSuite.group([one, load("tires").determinized()])
+    n = 4096
+    env = rt.BatchedEnv(suite, n, device=device, seed=SEED, sampler=None, max_steps=50)
+    env.reset(task_ids=torch.ones(n, dtype=torch.int32, device=device))
+    env.step(None)
+    env.task_ids.fill_(bad)
+    for _ in range(40):
+        drawn = env.step(None).drawn
+        assert -1 <= int(drawn.min()) and int(drawn.max()) <= 1
+    if bad == 0:
+        # the other domain's id: its cached counts are not the row's, which check_errors() may say
+        try:
+            env.check_errors()
+        except RuntimeError as error:
+            assert "without refresh" in str(error)
+    else:
+        with pytest.raises(ValueError, match="mymyr: .*task id"):
+            env.check_errors()
+
+
+@pytest.mark.parametrize("determinized", [True, False])
+@pytest.mark.parametrize("other", ["tires", "wire"])
+def test_a_suite_of_numeric_and_propositional_domains(other, determinized):
+    """Two instances of a propositional domain beside a numeric one: their successors go into the suite's rows, which
+    hold numeric words behind the atom words."""
+    device = gpu_device()
+    make = {"tires": tires, "wire": wire}[other]
+    tasks = [make(4), load("pump"), make(9)]
+    if determinized:
+        tasks = [t.determinized() for t in tasks]
+    suite = rl.TaskSuite.group(tasks)
+    assert suite.numeric_words > 0
+    ids = np.arange(N, dtype=np.int32) % 3
+    cpu, cuda = pair(suite, ids)
+    for t in range(STEPS):
+        if determinized:
+            a, b = (rl.expand(suite, env.states, env.task_ids) for env in (cpu, cuda))
+            for name in ("offsets", "succ", "schema", "binding"):
+                x, y = getattr(a, name), getattr(b, name)
+                np.testing.assert_array_equal(y.cpu().numpy(), np.asarray(x), err_msg=f"step {t} {name}")
+        same_step(cpu.step(None, final=True), cuda.step(None, final=True), f"step {t}")
+        assert torch.equal(cuda.count.cpu(), cpu.count), t
+    cuda.check_errors()
+
+
+# ------------------------------------------------------------------------------------------------ masks
+
+
+def mask_rows(table, ids):
+    """Rows a few random steps from the instances' initial states."""
+    env = rt.BatchedEnv(table, len(ids), device="cpu", seed=2, sampler=None, autoreset=False)
+    env.reset(task_ids=torch.from_numpy(ids))
+    for _ in range(3):
+        env.step(None)
+    return env.states.clone()
+
+
+@pytest.mark.needs_gil
+@pytest.mark.parametrize("name", ["haul", "fast", "one"])
+def test_masks(name):
+    device = gpu_device()
+    table, ids = (rl.TaskTable([load("tires")]), np.zeros(N, np.int32)) if name == "one" else sized(name)
+    states, task_ids = mask_rows(table, ids), torch.from_numpy(ids)
+    on_device = [states.to(device), task_ids.to(device)]
+    n = len(ids)
+    schema = torch.zeros(n, dtype=torch.int32)  # a schema with parameters in every domain here
+    binding = torch.zeros((n, table.label_width), dtype=torch.int32)
+    handle = rt.register(table)
+    calls = [
+        ("schemas", lambda x, i, s, b: rt.applicable_schemas(handle, x, i),
+         lambda x, i, s, b: rl.applicable_schemas(table, x, i)),
+        ("objects", lambda x, i, s, b: rt.applicable_objects(handle, x, s, None, 0, i),
+         lambda x, i, s, b: rl.applicable_objects(table, x, s, None, 0, i)),
+        ("applicable", lambda x, i, s, b: rt.is_applicable(handle, x, s, b, i),
+         lambda x, i, s, b: rl.is_applicable(table, x, s, b, i)),
+    ]
+    for what, op, function in calls:
+        want = function(states, task_ids, schema, binding)
+        args = (*on_device, schema.to(device), binding.to(device))
+        got, status = op(*args)
+        assert int(status) == 0, what
+        assert got.shape == want.shape and torch.equal(got.cpu(), want), what
+        again = function(*args)
+        assert again.shape == want.shape and torch.equal(again.cpu(), want), what
+        compiled = torch.compile(lambda *a, op=op: op(*a)[0], backend="aot_eager")(*args)
+        assert compiled.shape == want.shape and torch.equal(compiled.cpu(), want), what
+
+
+def test_the_refusal_names_the_call():
+    device = gpu_device()
+    table = rl.TaskTable([load("courier")])
+    env = env_of(table, device)
+    step = env.step(None)
+    parent = torch.arange(N, dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match=r"mymyr: rl\.action_costs: .*probabilistic"):
+        rl.action_costs(table, env.states, step.schema, step.binding, parent=parent)
+    with pytest.raises(ValueError, match=r"mymyr: rl\.expand: .*probabilistic"):
+        rl.expand(table, env.states)
+    with pytest.raises(ValueError, match=r"mymyr: state_spaces: .*probabilistic"):
+        mymyr.cuda.state_spaces(table)
+    with pytest.raises(ValueError, match=r"mymyr: multi_iw: .*probabilistic"):
+        mymyr.cuda.multi_iw(table, env.states, task_ids=np.zeros(N, np.int32))
 
 
 def test_what_plans_refuses():

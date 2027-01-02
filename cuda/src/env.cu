@@ -793,10 +793,17 @@ __global__ void k_outcome_picks(Outcomes o, Draws r, u32* pick_schema, i32* out_
         i32 action = -1, outcome = -1;
         if (a != k_none)
         {
-            u32 j = 0;
-            pick_schema[i] = draw_outcome(o, r, key, i, domain_of(o, i), a, j);
-            action = static_cast<i32>(a);
-            outcome = static_cast<i32>(j);
+            // an action the row's domain does not have (a task id changed without refresh()) picks nothing;
+            // launch_finish reports the row
+            if (const u32 d = domain_of(o, i); a < o.actions[d])
+            {
+                u32 j = 0;
+                pick_schema[i] = draw_outcome(o, r, key, i, d, a, j);
+                action = static_cast<i32>(a);
+                outcome = static_cast<i32>(j);
+            }
+            else
+                pick_schema[i] = k_none;
         }
         if (out_schema)
             out_schema[i] = action;

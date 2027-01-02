@@ -204,7 +204,8 @@ struct DeviceStateSpaces
     DeviceStateSpaceStats stats;
 };
 
-/// Why the device cannot generate the state space of `task` (empty: it can): ChunkGenerator::search_unsupported.
+/// Why the device cannot generate the state space of `task` (empty: it can): a probabilistic task, or
+/// ChunkGenerator::search_unsupported.
 [[nodiscard]] std::string state_space_unsupported(const Task& task);
 
 /// The state space of one task. Throws std::invalid_argument for tasks the device cannot run, std::length_error beyond

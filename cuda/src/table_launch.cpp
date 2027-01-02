@@ -54,11 +54,13 @@ std::string multi_unsupported(const rl::TaskTable& table, bool device_axioms, bo
     return {};
 }
 
-lifted::SchemaSet TableLaunch::set(bool witness, bool canonical, bool fc) const
+lifted::SchemaSet TableLaunch::set(bool witness, bool canonical, bool fc, bool pick) const
 {
     const Kinds& k = w[witness ? 0 : 1][canonical ? 0 : 1];
-    const auto* base = static_cast<const u32*>(k.sets.data());
-    return lifted::SchemaSet{fc ? base + k.n_fixed : base, fc ? k.n_fc : k.n_fixed, num_schemas, witness ? 1u : 0u,
+    const bool picks = pick && k.picks.data();
+    const auto* base = static_cast<const u32*>(picks ? k.pick_sets.data() : k.sets.data());
+    const u32 fixed = picks ? k.pick_fixed : k.n_fixed, forward = picks ? k.pick_fc : k.n_fc;
+    return lifted::SchemaSet{fc ? base + fixed : base, fc ? forward : fixed, num_schemas, witness ? 1u : 0u,
                              canonical ? 1u : 0u, fc ? 1u : 0u};
 }
 
@@ -84,7 +86,10 @@ void TableLaunch::record_stream(cudaStream_t s)
             k.kinds.record_stream(s);
             k.sets.record_stream(s);
             if (k.picks.data())
+            {
                 k.picks.record_stream(s);
+                k.pick_sets.record_stream(s);
+            }
         }
 }
 
@@ -153,7 +158,6 @@ TableLaunch plan_launches(const ContextPtr& ctx, const DeviceTaskTable& dt, cuda
                                           : wi == 0 ? rl::dev::MatchOrder::Witness
                                                     : rl::dev::MatchOrder::Free;
         std::vector<u8> kinds(u64{I} * S, 2);
-        std::vector<u8> any_fixed(S, 0), any_fc(S, 0);
         bool sorts = false;
         for (u32 i = 0; i < I; ++i)
         {
@@ -168,35 +172,45 @@ TableLaunch plan_launches(const ContextPtr& ctx, const DeviceTaskTable& dt, cuda
                 sorts = sorts || (ci == 0 && task.compiled().schemas[x].arity > 1 && rl::dev::device_sorts(flags, fc));
             }
         }
-        for (u32 i = 0; i < I; ++i)
-            for (u32 x = 0; x < S; ++x)
-                (kinds[u64{i} * S + x] == 1 ? any_fc : any_fixed)[x] = 1;
-        std::vector<u32> sets;
-        for (u32 x = 0; x < S; ++x)
-            if (any_fixed[x])
-                sets.push_back(x);
-        const auto n_fixed = static_cast<u32>(sets.size());
-        for (u32 x = 0; x < S; ++x)
-            if (any_fc[x])
-                sets.push_back(x);
         TableLaunch::Kinds& kd = p.w[wi][ci];
+        // the union sets of `of`: the schemas some instance runs with each matcher (a schema of kind 2 is in the fixed
+        // set, whose launch writes its zero count)
+        auto union_sets = [&](const std::vector<u8>& of, u32& n_fixed, u32& n_fc)
+        {
+            std::vector<u8> any_fixed(S, 0), any_fc(S, 0);
+            for (u32 i = 0; i < I; ++i)
+                for (u32 x = 0; x < S; ++x)
+                    (of[u64{i} * S + x] == 1 ? any_fc : any_fixed)[x] = 1;
+            std::vector<u32> sets;
+            for (u32 x = 0; x < S; ++x)
+                if (any_fixed[x])
+                    sets.push_back(x);
+            n_fixed = static_cast<u32>(sets.size());
+            for (u32 x = 0; x < S; ++x)
+                if (any_fc[x])
+                    sets.push_back(x);
+            n_fc = static_cast<u32>(sets.size()) - n_fixed;
+            return sets;
+        };
         std::vector<u8> picks;
+        std::vector<u32> pick_sets;
         if (actions_only && table.probabilistic())
         {
             picks = kinds;
+            pick_sets = union_sets(picks, kd.pick_fixed, kd.pick_fc);
             for (u32 i = 0; i < I; ++i)
                 for (u32 x = table.num_actions(); x < S; ++x)
                     kinds[u64{i} * S + x] = 2;  // an outcome past its action's first: no count
         }
+        const std::vector<u32> sets = union_sets(kinds, kd.n_fixed, kd.n_fc);
         kd.kinds = upload(ctx, kinds, s);
+        kd.sets = upload(ctx, sets, s);
         if (!picks.empty())
         {
             kd.picks = upload(ctx, picks, s);
-            wait(s, "the launch plan's upload");  // the pageable source goes
+            kd.pick_sets = upload(ctx, pick_sets, s);
+            wait(s, "the launch plan's upload");  // the pageable sources go
         }
-        kd.sets = upload(ctx, sets, s);
-        kd.n_fixed = n_fixed;
-        kd.n_fc = static_cast<u32>(sets.size()) - n_fixed;
         kd.sorts = sorts;
     }
     wait(s, "the launch plan's upload");  // the pageable sources above

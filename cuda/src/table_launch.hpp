@@ -55,7 +55,9 @@ struct TableLaunch
         // of a plan that counts actions only: `kinds` is what the counts read (the other outcomes of an action are
         // 2, count 0) and this is what the picks read (every outcome's matcher); else empty: `kinds` for both
         DeviceBuffer picks;
+        DeviceBuffer pick_sets;  // `sets` of the picks, with `picks`
         u32 n_fixed = 0, n_fc = 0;
+        u32 pick_fixed = 0, pick_fc = 0;
         bool sorts = false;  // some instance sorts segments under canonical order
     };
     Kinds w[2][2];  // [witness pruning ? 0 : 1][canonical order ? 0 : 1]
@@ -66,8 +68,8 @@ struct TableLaunch
     {
         return b == BucketLaunch::Widest ? widest : per_bucket;
     }
-    /// The union schema set of a kind (fc: forward checking).
-    [[nodiscard]] lifted::SchemaSet set(bool witness, bool canonical, bool fc) const;
+    /// The union schema set of a kind (fc: forward checking). `pick`: of a pick launch (Kinds::pick_sets).
+    [[nodiscard]] lifted::SchemaSet set(bool witness, bool canonical, bool fc, bool pick = false) const;
     /// The instances of a launch over rows with task ids `inst` (no order, every OW and bucket: set ow / words_lo /
     /// words_hi / order per launch). `pick`: of a pick launch (Kinds::picks).
     [[nodiscard]] lifted::Multi multi(const DeviceTaskTable& dt, bool witness, bool canonical, const i32* inst,

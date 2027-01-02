@@ -56,7 +56,7 @@ using ContextLookup = cuda::ContextPtr (*)(PyTaskCore& core, nb::handle ctx, int
 
 void bind_cuda_search(nb::module_& m, ContextLookup lookup);
 /// The device context of an operation on a table (cuda_bindings.cpp): `ctx`, or the table's default context on `device`.
-cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device);
+cuda::ContextPtr table_device_context(nb::handle table, nb::handle ctx, int device, const char* call);
 
 namespace
 {
@@ -587,7 +587,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
             {
                 // over a table: search i on instance task_ids[i]
                 const TableRef ref = table_of(task);
-                const cuda::ContextPtr c = table_device_context(ref.obj, ctx, 0);
+                const cuda::ContextPtr c = table_device_context(ref.obj, ctx, 0, "multi_iw");
                 for (u32 i = 0; i < ref.table->size(); ++i)
                     x.owners.push_back(ref.owner(i));
                 x.starts = table_starts(starts, *ref.table);
@@ -651,7 +651,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
             {
                 // over a table: search i on instance task_ids[i]
                 const TableRef ref = table_of(task);
-                const cuda::ContextPtr c = table_device_context(ref.obj, ctx, 0);
+                const cuda::ContextPtr c = table_device_context(ref.obj, ctx, 0, "liw");
                 for (u32 i = 0; i < ref.table->size(); ++i)
                     x.owners.push_back(ref.owner(i));
                 x.starts = table_starts(starts, *ref.table);
@@ -779,7 +779,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
                     x.owners.push_back(ref.owner(i));
                 if (!is_cuda_array(starts))
                 {
-                    const cuda::ContextPtr c = table_device_context(ref.obj, ctx, 0);
+                    const cuda::ContextPtr c = table_device_context(ref.obj, ctx, 0, "batched_iw1");
                     x.starts = table_starts(starts, *ref.table);
                     x.ids = search_task_ids(task_ids, x.starts.size(), *ref.table, c->stream(),
                                             reinterpret_cast<std::intptr_t>(c->stream()));
@@ -792,7 +792,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
                     return x;
                 }
                 const dl::Device d = dl::dlpack_device(starts);
-                const cuda::ContextPtr c = table_device_context(ref.obj, ctx, d.device_id);
+                const cuda::ContextPtr c = table_device_context(ref.obj, ctx, d.device_id, "batched_iw1");
                 if (d.device_id != c->device())
                     throw nb::value_error(("mymyr: 'starts' lives on cuda:" + std::to_string(d.device_id) +
                                            ", the context on cuda:" + std::to_string(c->device()))

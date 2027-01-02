@@ -1,7 +1,8 @@
 """Action masks as torch custom ops: ``mymyr::applicable_schemas``, ``mymyr::applicable_objects`` and
 ``mymyr::is_applicable``, the mymyr.rl functions of the same names on a table handle (:func:`register`).
 
-Each op returns ``(mask, status)``: the function's mask (bool [N, S], [N, O] or [N]) and an int32 status scalar. On a
+Each op returns ``(mask, status)``: the function's mask (bool [N, S], [N, O] or [N]; the S schema columns are the
+table's actions, also over a probabilistic table) and an int32 status scalar. On a
 CUDA device the ops run on torch's current stream, wait for nothing and allocate only their outputs and scratch (with
 torch's allocator), so they trace under ``torch.compile`` and capture into CUDA graphs (warm them once outside the
 capture: the first call uploads the table). Inputs the host functions reject set status bits instead of raising; the
