@@ -25,6 +25,9 @@ class ActionRows(NamedTuple):
     row's position in the environment's full successor order, the action it takes (None without the drop: the position
     is ``row - offsets[parent[row]]``).
 
+    Of probabilistic tasks the rows are the actions and hold their labels alone, as chance decides the state that an
+    action leads to: ``succ_hash`` and ``noop`` are None, and dropping no-op rows is refused.
+
     ``offsets`` has N + 1 entries (N the states; over a suite the entries past the graphs of a domain batch of an
     environment repeat its total), on the CPU and on a device alike. With capacities (``obs_capacities``,
     ``capacities``) the row arrays have, on the CPU and on a device alike, the rows that the most actions of the batch

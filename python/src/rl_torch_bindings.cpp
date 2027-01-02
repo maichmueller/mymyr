@@ -405,11 +405,11 @@ public:
         c.run([&] { run_copy_starts(o); });
     }
 
-    /// The distribution of the weights [I] into `thresholds` [I] (None: the Env's own, its sampler's).
     /// Per-row env ids in place of first_env + row for the draws of reset and step: the data pointer of uint32 (or
     /// int32) [num_rows] on the env's device, which the caller keeps alive (0: none).
     void set_env_ids_ptr(std::uintptr_t ids) { m_env_ids = reinterpret_cast<const u32*>(ids); }
 
+    /// The distribution of the weights [I] into `thresholds` [I] (None: the Env's own, its sampler's).
     void set_instance_weights(nb::handle weights, nb::handle thresholds, nb::handle stream)
     {
         Call c(*this, "Env.set_instance_weights", stream);

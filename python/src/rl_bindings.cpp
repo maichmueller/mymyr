@@ -3223,7 +3223,8 @@ void bind_rl(nb::module_& parent)
              "restore() of checked columns; index int64 [n] or None.")
         .def(
             "_set_env_ids",
-            [](PyCpuPool& p, TaskIdsArg env_ids, nb::ndarray<const u32, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids) {
+            [](PyCpuPool& p, TaskIdsArg env_ids,
+               nb::ndarray<const u32, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids) {
                 p.set_env_ids(env_ids, std::span<const u32>(ids.data(), ids.shape(0)));
             },
             "env_ids"_a.none(), "ids"_a,

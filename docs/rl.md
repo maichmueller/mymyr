@@ -3603,13 +3603,13 @@ assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_a
 
 ## Probabilistic tasks
 
-`mymyr.Task.from_pddl` and `Domain.from_file` read PPDDL: actions with
-[probabilistic effects](parsing-and-tasks.md#probabilistic-effects), whose outcomes the task knows with their
-probabilities. A `TaskTable` or `TaskSuite` takes such tasks, and the environments step them: `CpuEnvPool` and the Gymnasium environments on the CPU, `mymyr.rl.torch.BatchedEnv` and
-`PlanningEnv` and `mymyr.rl.jax.Env` on the CPU and on CUDA. A policy chooses an **action** of the task; chance chooses
-its outcome. On CUDA a step draws on the device, on the fast and on the general path, and the same seed and actions give
-the CPU's arrays bit for bit; captures and jitted steps hold it as they hold a deterministic step. Action masks and
-encoders take the rows in device memory too.
+`mymyr.Task.from_pddl` and `Domain.from_file` read PPDDL: actions with [probabilistic
+effects](parsing-and-tasks.md#probabilistic-effects), whose outcomes the task knows with their probabilities. A
+`TaskTable` or `TaskSuite` takes such tasks, and the environments step them: `CpuEnvPool` and the Gymnasium environments
+on the CPU, `mymyr.rl.torch.BatchedEnv` and `PlanningEnv` and `mymyr.rl.jax.Env` on the CPU and on CUDA. A policy
+chooses an **action** of the task; chance chooses its outcome. On CUDA a step draws on the device, on the fast and on
+the general path, and the same seed and actions give the CPU's arrays bit for bit; captures and jitted steps hold it as
+they hold a deterministic step. Action masks and encoders take the rows in device memory too.
 
 ```python
 import numpy as np
@@ -3661,18 +3661,20 @@ assert set(np.unique(batch.drawn)) <= {0, 1}          # which of its outcomes th
   goals favour states that luck reached.
 - **Refused**, with a `ValueError`: what plans or enumerates (`rl.expand`, `rl.random_walks`, `BatchSearch`,
   `TreeSearch` and the mctx adapter, `IwLookahead`, `action_costs`, heuristics of rows, the state spaces and searches of
-  `mymyr.cuda`), `canonical_order=False`, and what is listed under *Encodings of actions*. Where the expected value of an
-  action is wanted, expand the determinization (next section).
+  `mymyr.cuda`), `canonical_order=False`, and what is listed under *Encodings of actions*. Where the expected value of
+  an action is wanted, expand the determinization (next section).
 
 ### Evaluating a policy
 
-[`rl.evaluate`](#evaluating-a-policy), `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` run a probabilistic task
-as they run any other; every pair (instance, episode) is then one sample of the run with chance. The environment of a
-pair has the env id `first_env` plus the pair's number and counts its draws from 0, so a seed fixes the outcomes of every
+[`rl.evaluate`](#evaluating-a-policy), `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` run a probabilistic task as
+they run any other; every pair (instance, episode) is then one sample of the run with chance. The environment of a pair
+has the env id `first_env` plus the pair's number and counts its draws from 0, so a seed fixes the outcomes of every
 pair: the result does not depend on `num_envs`, on the parts (`part=(r, R)`, one per GPU or process) or on the backend,
 for a policy without randomness. `coverage` estimates the probability of reaching the goal, and `costs` those of the
 solved runs. `Evaluation.plan` holds the actions of a run and `Evaluation.drawn` their outcomes; `validate()` replays
-them in the determinization with the outcomes drawn. The actions alone are not a plan of the task.
+them in the determinization with the outcomes drawn. The actions alone are not a plan of the task. Give every part the
+same `first_env`, as it decides the draws (`merge` refuses others); `num_envs` may differ between the parts, also for
+the random policy.
 
 ```python
 from mymyr import encoding
@@ -3698,8 +3700,9 @@ coverage with the optimal probability of reaching the goal.
 - [`RandomWalks`](#random-walks) draw the outcome of every move (with the walker's seed), on every backend the same.
   Their goals were reached by one run; the `length` of a walk is no bound of the distance, since chance has to draw the
   outcomes again.
-- For training targets that weigh all outcomes there are [`rl.outcomes` and `rl.outcome_mean`](#expected-values-over-outcomes),
-  the [improved policy](#improved-policies) from them with `segment_improve`, and exact values of whole state spaces with
+- For training targets that weigh all outcomes there are [`rl.outcomes` and
+  `rl.outcome_mean`](#expected-values-over-outcomes), the [improved policy](#improved-policies) from them with
+  `segment_improve`, and exact values of whole state spaces with
   [`datasets.action_values`](datasets.md#values-over-outcomes), also as teacher values.
 - The planners take `task.determinized()`, in which each outcome is an action of its own. It is a task in which one
   chooses the outcomes: its plans, distances and heuristic values are **optimistic**. They bound the cost of the best

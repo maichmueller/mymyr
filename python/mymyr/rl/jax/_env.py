@@ -312,7 +312,8 @@ class Env:
     Probabilistic tasks (``env.probabilistic``): actions are the task's, and every move draws the outcome of
     its action from the same (seed, env id, draw counter), so the key of a step matters with actions given too;
     ``info["drawn"]`` and ``Rollout.drawn`` report the outcome (-1: no move). A state stepped twice under one key draws
-    the same outcome.
+    the same outcome. With ``obs_actions`` the action rows hold labels only (``succ_hash``, ``noop`` and
+    ``action_visited`` are None), and ``obs_drop_noops`` is refused.
 
     ``device``: None (JAX's default device: that of ``jax.default_device``, else the first device of this process), a
     ``jax.Device``, ``"cpu"``, ``"cuda[:i]"`` or a CUDA index, which count the devices of this process; the arrays of a

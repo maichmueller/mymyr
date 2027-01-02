@@ -90,8 +90,8 @@ def check_action_rows(encoder: Any, table: Any, drop_noops: bool = False) -> Non
     # (a definition that reads the successors has the operand "action_succ"; the device's layout does not exist for
     # every encoder)
     if encoder.custom and any(op["name"] == "action_succ" for op in encoder.signature["operands"]):
-        raise ValueError("mymyr: encoding: a definition reads the states that the actions lead to, which chance decides "
-                         "in a probabilistic task: leave those relations out, or encode task.determinized(), whose "
+        raise ValueError("mymyr: encoding: a definition reads the states that the actions lead to, which chance "
+                         "decides in a probabilistic task: leave those relations out, or encode task.determinized(), whose "
                          "actions are the outcomes")
 
 
@@ -211,15 +211,16 @@ def encode(self: FlatRelationEncoder, states: Any = None, task_ids: Any = None, 
 encode.__qualname__ = "FlatRelationEncoder.encode"
 encode.__doc__ = (_native.__doc__ or "") + """
 
-actions=True expands the rows here, `rl.expand` over the encoder's table with `drop_noops` and `witness_pruning` (as
-the environment that takes the actions expands them), and encodes their actions; the result equals the encoding of that
+actions=True expands the rows here, `rl.expand` over the encoder's table with `drop_noops` and `witness_pruning` (as the
+environment that takes the actions expands them), and encodes their actions; the result equals the encoding of that
 expansion. Of probabilistic tasks the actions are the task's, one row each however many outcomes it has: `drop_noops`
-and definitions that read the states the actions lead to are refused, as chance decides those. With `capacities` the expansion is bounded too, on the CPU as on a device: the kept rows by the rows that
-the most actions of the batch can stand for ('entities' action entities, or for actions without nodes as many as 'args'
-has arguments for), the successors before `drop_noops` drops the no-op ones by the optional key 'successors' (default:
-the same rows); a batch whose expansion exceeds them overflows (sizes['capacity_overflow'], all arrays zero). The batch
-keeps the labels of its expansion as `batch.action_rows` (mymyr.rl.ActionRows), without the successor rows. For rows on
-a CUDA device a call with capacities waits for nothing: it runs in CUDA graph capture after one call on the capture
-stream. actions=False is None."""
+and definitions that read the states the actions lead to are refused, as chance decides those. With `capacities` the
+expansion is bounded too, on the CPU as on a device: the kept rows by the rows that the most actions of the batch can
+stand for ('entities' action entities, or for actions without nodes as many as 'args' has arguments for), the successors
+before `drop_noops` drops the no-op ones by the optional key 'successors' (default: the same rows); a batch whose
+expansion exceeds them overflows (sizes['capacity_overflow'], all arrays zero). The batch keeps the labels of its
+expansion as `batch.action_rows` (mymyr.rl.ActionRows), without the successor rows. For rows on a CUDA device a call
+with capacities waits for nothing: it runs in CUDA graph capture after one call on the capture stream. actions=False is
+None."""
 
 FlatRelationEncoder.encode = encode

@@ -205,7 +205,8 @@ def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, pre
             pick = rng.below(low, high, jnp.maximum(state.count, 1).astype(jnp.uint32)).astype(jnp.int32)
             action = jnp.where((s < moves) & (state.count > 0), pick, -1)
             # the step's key draws the outcomes of a probabilistic task (other tasks read none)
-            state, _, _, _, _, info = env._step(seed[::-1] if env.probabilistic else 0, state, action, None, None, None, False, encode=False,
+            key = seed[::-1] if env.probabilistic else 0
+            state, _, _, _, _, info = env._step(key, state, action, None, None, None, False, encode=False,
                                                 encode_final=False, observe=False)
             return (state, made + (info["schema"] >= 0).astype(jnp.int32)), None
 

@@ -174,8 +174,8 @@ class RandomWalks:
     towards the goal (fewer than asked for when the walk meets a dead end), and ``valid``: the goal is not empty and
     does not hold in the start. ``set_starts`` leaves the entries of invalid rows as they are.
 
-    In a probabilistic task every move draws the outcome of its action (with the walker's seed), so the walks are runs of
-    the task, and ``length`` moves bound no distance: chance has to draw the same outcomes again.
+    In a probabilistic task every move draws the outcome of its action (with the walker's seed), so the walks are runs
+    of the task, and ``length`` moves bound no distance: chance has to draw the same outcomes again.
 
     A plan of ``length`` moves reaches the goal of a valid row from its start. That is an upper bound of the distance
     and often a loose one: walks undo their own moves and a goal of few atoms holds in many states, so the shortest plan
