@@ -2185,10 +2185,10 @@ void bind_rl(nb::module_& parent)
                      "outcome of each action, and what plans or enumerates refuses the table.")
         .def_prop_ro(
             "_action_table",
-            [](nb::handle self) -> nb::object {
+            [](nb::handle self) -> Arg<ann::Any> {
                 PyTable& t = *nb::inst_ptr<PyTable>(self);
                 if (!t.table->probabilistic())
-                    return nb::borrow(self);
+                    return Arg<ann::Any>(nb::borrow(self));
                 nb::ft_lock_guard lock(t.actions_mutex);
                 if (!t.actions.is_valid())
                 {
@@ -2208,7 +2208,7 @@ void bind_rl(nb::module_& parent)
                     }
                     t.actions = new_table(std::move(view), std::move(cores), std::move(objs));
                 }
-                return t.actions;
+                return Arg<ann::Any>(t.actions);
             },
             "The table whose expansion lists the actions of this table's states (rl::TaskTable::actions_table): the "
             "table itself unless it is probabilistic.")
