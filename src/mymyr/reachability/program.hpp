@@ -6,6 +6,7 @@
 
 #include "mymyr/reachability/relaxed_reachability.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -61,6 +62,29 @@ struct Anchor
     std::vector<u32> free_vars;  // the anchor-only variables (tested against their domain before the dedup)
 };
 
+/// The anchors of one predicate (a list in Program::anchors), found by a constant of their literal: an atom is only
+/// unified with the anchors that have no constant in the literal (`open`) and those whose first constant it has, which
+/// are the only ones that can unify with it. All are indices into the list, which stays the order of trying them.
+struct AnchorKeys
+{
+    std::vector<u32> open;
+    struct Bucket
+    {
+        u32 object;
+        std::vector<u32> anchors;  // ascending
+    };
+    std::vector<u32> positions;  // the argument positions that some anchor's first constant is at
+    std::vector<std::vector<Bucket>> at;  // per position: the buckets by ascending object
+
+    /// The anchors with `object` at the position `q` (an index of `positions`), or none.
+    [[nodiscard]] const std::vector<u32>* find(usize q, u32 object) const noexcept
+    {
+        const std::vector<Bucket>& b = at[q];
+        const auto it = std::ranges::lower_bound(b, object, {}, &Bucket::object);
+        return it != b.end() && it->object == object ? &it->anchors : nullptr;
+    }
+};
+
 struct Program
 {
     u64 id = 0;  // process-unique (keys the per-thread fixpoint scratch)
@@ -72,6 +96,8 @@ struct Program
     std::vector<Rule> rules;
     std::vector<std::vector<Anchor>> anchors;  // per predicate
     std::vector<std::vector<Anchor>> seed_anchors;  // per predicate: rules seeded from its initial atoms (Rule::seed_slot)
+    std::vector<AnchorKeys> anchor_keys, seed_keys;  // of anchors and seed_anchors, per predicate
+    bool keyed = false;                              // some anchor has a constant in its literal
     std::vector<u32> seed_rules;               // rules without relation literals (round 0 only)
     std::vector<u64> initial;                  // canonical ids of the initial fluent atoms
     bool static_goal = true;

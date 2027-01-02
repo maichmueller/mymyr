@@ -392,21 +392,56 @@ PPDDL's rewards (`(increase (reward) r)`, `(:goal-reward r)`, `(:metric maximize
 `:rewards` and `:mdp`) are refused, because mymyr's environments set their own rewards. `rewards="ignore"` on
 `Task.from_pddl`, `Domain.from_file` and `Domain.from_string` drops them.
 
-The PDDL itself is read as strictly as that of any other domain, and many published PPDDL files, competition files
-among them, need changes before they load:
+A domain with probabilistic effects (a `probabilistic` in an effect, or `:probabilistic-effects` among its
+requirements), and the problems read for it, are read as they are published:
 
-- every construct in use has its requirement declared in `:requirements` (often missing: `:action-costs`,
-  `:numeric-fluents`, `:negative-preconditions`, `:typing`, `:equality`; `:probabilistic-effects` itself may be left
-  out);
-- the sections of the domain stand in the order `:requirements`, `:types`, `:constants`, `:predicates`, `:functions`,
-  then the actions;
-- every action has `:parameters`, `()` if it takes none.
+```python
+import mymyr
+
+published = mymyr.Domain.from_string("""(define (domain tires)
+  (:requirements :probabilistic-effects)
+  (:predicates (at ?p - place) (road ?a ?b - place) (flat))
+  (:types place)
+  (:action fix :precondition (flat) :effect (not (flat)))
+  (:action drive :parameters (?a ?b - place) :precondition (and (at ?a) (road ?a ?b) (not (flat)))
+    :effect (and (not (at ?a)) (at ?b) (probabilistic 2/5 (flat)))))""")
+written = mymyr.Task(published.instantiate_string("""(define (problem p) (:domain tires) (:objects a b - place)
+  (:init (at a) (road a b)) (:goal (at b)))"""))
+assert written.schemas == ["fix", "drive"] and written.is_probabilistic
+assert "negative-preconditions" in [r.lstrip(":") for r in written.formalism.requirements]
+```
+
+Before loki reads such a file, mymyr
+
+- declares the requirements that the file uses and does not declare: `:typing`, `:negative-preconditions`,
+  `:equality`, `:disjunctive-preconditions`, `:existential-preconditions`, `:universal-preconditions`,
+  `:conditional-effects`, `:derived-predicates`, `:action-costs` (for `total-cost`) and `:numeric-fluents`. The
+  task lists them, and is in everything the task of the file with them declared. In a problem, `:equality` is the
+  domain's to declare;
+- gives an action without `:parameters` an empty list;
+- reads the sections of the domain in the order `:requirements`, `:types`, `:constants`, `:predicates`, `:functions`,
+  then the actions, wherever they stand, unless a section occurs twice;
+- declares `(total-cost) - number` if the actions increase, decrease or assign `(total-cost)` and neither a
+  `:functions` section nor a predicate declares that name;
+- closes the domain's `(define ...)` if its last parenthesis is missing, the last section is an action with an
+  `:effect`, and every section in it is closed (a problem, and a domain that ends in a `:derived`, stay syntax errors).
+
+Errors keep the file, the line and the action of the file as written. Everything else is read as strictly as the PDDL of
+any other domain, and raises a `PddlError`: a type, object, predicate or function that is not declared (other than
+`total-cost`), a syntax error, an unsupported requirement, and the [refused constructs](#probabilistic-effects) above.
+A domain without probabilistic effects is read as strictly as ever. A file of such a domain may also hold its problem
+behind the domain, as the files of the planning competitions do: `Task.from_pddl(path, path)` and
+`Domain.instantiate_string(text)` read the problem that follows the domain. Of any other domain, a text that starts
+with a domain is refused as a problem.
 
 ## The text format
 
 `task.to_text()` writes the normalized task as plain text and `Task.from_text(path)` reads it back. The text names the
 predicates, functions, action schemas and the constants of the domain; the other objects become `o<i>` (`i` their
-index) and the parameters `x<i>`. The constants are a section of their own, `K <k> <name>...`: the first `k` objects of
+index) and the parameters `x<i>`. An action with parameters that are not its own, ones that a disjunction of its
+precondition added or that normalization collapsed, writes behind its arity how many of the parameters are its own
+(`go 2 1`: the second was added by a disjunct); an effect may not use the added ones.
+The constants are a section of their own, `K <k> <name>...`: the first `k` objects of
 the task. A text without that section does not say which objects are constants: `task.formalism.constants_recorded` is
 then `False`, `Object.is_constant` is `False` for every object, and what tells constants apart (`constant_labels=True`
 of the [encodings](encoding.md)) refuses the task. `NormalizedTask.to_text(constants=False)` leaves the section out.

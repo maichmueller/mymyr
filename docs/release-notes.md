@@ -138,6 +138,14 @@ the library as it is.
   `jax.distributed`. `EpisodeStats.sum(axis_name)` adds the statistics of devices, and `reset(first_env=)` takes a
   scalar array, so that each device's rows get env ids of their own.
 
+- PPDDL files are read as published: a domain with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects)
+  and its problems no longer need the requirements they use, and the domain no longer needs `:parameters` on every
+  action, its sections in the order of the grammar, `total-cost` declared, or its last parenthesis (a problem needs its
+  last parenthesis). What is read and what is refused is listed there. Errors name the lines of the file as written.
+  The task lists the requirements the reading declared
+  (it equals the task of the file with them declared, so goal templates see `:equality`), and the file of such a
+  domain may hold the problem behind the domain.
+
 ### What is fixed
 
 - A conjunction with two disjunctions, such as `(and (or (a) (b)) (or (c) (e)))`, lost one of them: actions applied,
@@ -146,6 +154,22 @@ the library as it is.
   plans, heuristic values and state spaces of such domains are to be computed again.
 - A conditional numeric effect, such as an increase of `total-cost`, was added once per disjunct or witness of its
   condition that held; it is added once.
+- `write_pddl` raised "they are no split action" for an action whose precondition has a disjunct with a variable of its
+  own, such as `(or (= k u) (exists (?v - s) ...))`, when the copies of the action listed the literals of an effect in
+  another order. A task read with `Task.from_text` and `collapse_unused_parameters=False` raised it too, because the
+  text did not say which parameters such a disjunct added; the text of an action split like that now does.
+- `write_pddl` wrote PDDL that mymyr refuses for a probabilistic action with a numeric effect on a fluent other than
+  the total cost ("only total-cost may differ between outcomes"): such an effect is written around the choice, as the
+  action declared it. Outcomes that differ in one cannot be written in PDDL, and `write_pddl` says so.
+- `write_pddl` wrote a domain that does not read back for an action with unused parameters collapsed and a variable
+  of a disjunct of its precondition; the text format now writes the number of own parameters of every action that has
+  others.
+- A `:derived` rule whose head has another number of arguments than the predicate's declaration crashed the process;
+  it raises a `PddlError` with the line. So does a variable in the rule's body that nothing declares, which was read as
+  "some object".
+- `mymyr.Task(...)` took time with the fifth power of the side of a grid for domains with tens of thousands of
+  schemas that name constants (the 24 x 24 room of the IPC-2006 set took 27 s); the relaxed reachability now tries an
+  atom only on the rules that can match it (0.04 s, and 0.17 s at 44 x 44). Tasks are the same.
 - PDDL with a goal atom or a constant in an action of a wrong type raised `vector::_M_range_check`; the
   `PddlError` now names the object, the predicate and the line.
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path

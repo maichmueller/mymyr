@@ -6,6 +6,7 @@
 #include "mymyr/task/task.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -309,6 +310,41 @@ std::shared_ptr<Program> build_program(const Task& task, const Options& o, Stati
         if (r.seed_slot != k_none && !r.plans.back().never && !r.rel[r.seed_slot].never)
             p->seed_anchors[r.rel[r.seed_slot].pred].push_back(make_anchor(r, ri, r.seed_slot, k_none));
     }
+    const auto keyed = [&](const std::vector<std::vector<detail::Anchor>>& lists, std::vector<detail::AnchorKeys>& out)
+    {
+        out.resize(lists.size());
+        for (u32 pred = 0; pred < lists.size(); ++pred)
+        {
+            detail::AnchorKeys& k = out[pred];
+            std::vector<std::array<u32, 3>> entries;  // (position, object, anchor) of each anchor's first constant
+            for (u32 i = 0; i < lists[pred].size(); ++i)
+            {
+                const std::vector<i32>& terms = p->rules[lists[pred][i].rule].body[lists[pred][i].lit].terms;
+                const auto c = std::ranges::find_if(terms, [](i32 t) { return !reach::is_var(t); });
+                if (c == terms.end())
+                    k.open.push_back(i);
+                else
+                    entries.push_back({static_cast<u32>(c - terms.begin()), reach::term_obj(*c), i});
+            }
+            std::ranges::sort(entries);
+            for (usize e = 0; e < entries.size(); ++e)
+            {
+                if (e == 0 || entries[e][0] != entries[e - 1][0])
+                {
+                    k.positions.push_back(entries[e][0]);
+                    k.at.emplace_back();
+                }
+                if (e == 0 || entries[e][0] != entries[e - 1][0] || entries[e][1] != entries[e - 1][1])
+                    k.at.back().push_back({entries[e][1], {}});
+                k.at.back().back().anchors.push_back(entries[e][2]);
+            }
+        }
+    };
+    keyed(p->anchors, p->anchor_keys);
+    keyed(p->seed_anchors, p->seed_keys);
+    for (const auto* keys : {&p->anchor_keys, &p->seed_keys})
+        for (const detail::AnchorKeys& k : *keys)
+            p->keyed |= !k.positions.empty();
     // the dedup keys: obj_bits per key variable, then the anchor id in the low id_bits
     p->id_bits = static_cast<u32>(std::bit_width(std::max<u32>(anchor_ids, 1)));
     for (auto& per_pred : p->anchors)
@@ -475,13 +511,16 @@ public:
                     if (m_halt)
                         break;
                     const u32* args = m_delta_args.data() + a.args;
+                    if (P.keyed && !P.seed_keys[a.pred].positions.empty())
+                    {
+                        anchored(P.seed_anchors[a.pred], P.seed_keys[a.pred], args,
+                                 [&](const detail::Anchor& an) { return seed_plan(an, args); });
+                        continue;
+                    }
                     for (const detail::Anchor& an : P.seed_anchors[a.pred])
                     {
                         m_exec.charge(1);
-                        const Rule& r = P.rules[an.rule];
-                        if (!unify(r.body[an.lit], args))
-                            continue;
-                        if (!run_plan(an.rule, static_cast<u32>(r.plans.size() - 1)))
+                        if (!seed_plan(an, args))
                             break;
                     }
                 }
@@ -492,16 +531,16 @@ public:
                 for (const Pending& a : m_delta)
                 {
                     const u32* args = m_delta_args.data() + a.args;
-                    for (const detail::Anchor& an : P.anchors[a.pred])
-                    {
-                        m_exec.charge(1);
-                        if (!unify(P.rules[an.rule].body[an.lit], args))
-                            continue;
-                        if (an.dedup && !first_run(an))
-                            continue;
-                        if (!run_plan(an.rule, 1 + an.slot))
-                            break;
-                    }
+                    if (P.keyed && !P.anchor_keys[a.pred].positions.empty())
+                        anchored(P.anchors[a.pred], P.anchor_keys[a.pred], args,
+                                 [&](const detail::Anchor& an) { return anchor_plan(an, args); });
+                    else
+                        for (const detail::Anchor& an : P.anchors[a.pred])
+                        {
+                            m_exec.charge(1);
+                            if (!anchor_plan(an, args))
+                                break;
+                        }
                     if (m_halt)
                         break;
                 }
@@ -597,6 +636,63 @@ private:
         }
     }
 
+    /// Runs the seed plan of an anchor over the atom `args` if it unifies: false iff the fixpoint must stop.
+    bool seed_plan(const detail::Anchor& an, const u32* args)
+    {
+        const Rule& r = P.rules[an.rule];
+        return !unify(r.body[an.lit], args) || run_plan(an.rule, static_cast<u32>(r.plans.size() - 1));
+    }
+
+    /// Runs the plan anchored at `an` over the atom `args` if it unifies (once per key of the anchor's projection).
+    bool anchor_plan(const detail::Anchor& an, const u32* args)
+    {
+        return !unify(P.rules[an.rule].body[an.lit], args) || (an.dedup && !first_run(an)) ||
+               run_plan(an.rule, 1 + an.slot);
+    }
+
+    /// Calls `f` on the anchors of `list` that can unify with the atom `args`, in the order of the list, until it
+    /// returns false. Every anchor of the list is charged as a step, as when each is tried, and the bound of steps is
+    /// reached at the same anchor.
+    template<class F>
+    [[gnu::noinline]] void anchored(const std::vector<detail::Anchor>& list, const detail::AnchorKeys& keys,
+                                    const u32* args, F&& f)
+    {
+        // the anchors that can match, ascending: a single run is used where it is, several are merged
+        const std::vector<u32>* run = keys.open.empty() ? nullptr : &keys.open;
+        usize runs = run ? 1 : 0;
+        for (usize q = 0; q < keys.positions.size(); ++q)
+            if (const std::vector<u32>* bucket = keys.find(q, args[keys.positions[q]]))
+            {
+                if (runs++ == 0)
+                    run = bucket;
+                else
+                {
+                    if (runs == 2)
+                        m_candidates.assign(run->begin(), run->end());
+                    m_candidates.insert(m_candidates.end(), bucket->begin(), bucket->end());
+                }
+            }
+        if (runs > 1)
+        {
+            std::ranges::sort(m_candidates);
+            run = &m_candidates;
+        }
+        if (!run)
+        {
+            m_exec.charge(list.size());
+            return;
+        }
+        i64 done = -1;  // the last anchor charged
+        for (const u32 i : *run)
+        {
+            m_exec.charge(static_cast<u64>(i - done));
+            done = i;
+            if (!f(list[i]))
+                return;
+        }
+        m_exec.charge(static_cast<u64>(static_cast<i64>(list.size()) - 1 - done));
+    }
+
     /// Whether this round has not yet run the anchored plan for the anchor variables' values (Anchor::dedup), after
     /// testing the anchor-only variables against their domain (the plan would stop there).
     bool first_run(const detail::Anchor& an)
@@ -651,10 +747,12 @@ private:
     }
     u32 m_max_vars()
     {
-        if (!m_maxv)
+        if (!m_maxv)  // 0: not yet computed; the result is at least 1, also for rules without variables
             for (const Rule& r : P.rules)
                 m_maxv = std::max(m_maxv, r.num_vars);
-        return std::max<u32>(m_maxv, 1);
+        if (!m_maxv)
+            m_maxv = 1;
+        return m_maxv;
     }
 
     bool run_plan(u32 ri, u32 plan)
@@ -679,6 +777,7 @@ private:
     bool m_used = false;
     reach::View m_old;
     reach::Executor m_exec;
+    std::vector<u32> m_candidates;  // anchored(): the anchors to try
     reach::KeyMap<u8> m_seen;  // this round's dedup keys (Anchor::dedup)
     std::vector<Pending> m_pending, m_delta;
     std::vector<u32> m_pending_args, m_delta_args, m_args;

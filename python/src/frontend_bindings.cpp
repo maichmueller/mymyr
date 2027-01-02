@@ -73,6 +73,8 @@ void expect_pddl(std::string_view text, std::string_view kind, const std::string
     if (!open() || word() != "define" || !open())
         return;
     const std::string w = word();
+    if (w == "domain" && kind == "problem")
+        return;  // Domain::instantiate refuses it, or reads the problem behind the domain of a PPDDL file
     if ((w == "domain" || w == "problem") && w != kind)
         throw frontend::PddlError("this is a PDDL " + w + ", where a " + std::string(kind) +
                                       " belongs (the domain comes first, then the problem)",
