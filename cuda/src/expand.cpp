@@ -634,6 +634,9 @@ struct DeviceExpander::Impl
         u32* d = dctl();
         check(cudaMemsetAsync(d + k_words_needed, 0, 2 * sizeof(u32), s), "cudaMemsetAsync");
         const u32 W = out.words, S = plan.num_schemas;
+        // the successor rows' stride: a mapped write goes into a larger batch's rows, which in a suite with numeric
+        // domains hold numeric words behind the atom words (zero here: this table has none)
+        const u32 row_words = W + out.numeric_words;
         // mapped: the labels in scratch at the table's label width (the put widens them at the batch rows)
         const u32 L = map ? std::max<u32>(1, table->label_width()) : label_columns(out);
         u64 widest = 0;
@@ -661,10 +664,10 @@ struct DeviceExpander::Impl
             // the rows labeled here: the chunk's below the capacity at its first successor, or (mapped) all of them
             const u64 cap = map ? c.total : base < out.capacity ? std::min(out.capacity - base, c.total) : 0;
             lifted::SuccessorRows rows;
-            rows.words = out.succ && cap ? (map ? out.succ : out.succ + base * W) : nullptr;
+            rows.words = out.succ && cap ? (map ? out.succ : out.succ + base * row_words) : nullptr;
             rows.hash = out.succ_hash && cap ? (map ? out.succ_hash : out.succ_hash + base) : nullptr;
             rows.noop = out.noop && cap ? (map ? out.noop : out.noop + base) : nullptr;
-            rows.out_words = W;
+            rows.out_words = row_words;
             rows.words_needed = d + k_words_needed;
             // the successors after the labels, by launch_put_multi: the widest instance's long segments do not
             // bound the launch; the labels it reads are the caller's or scratch
@@ -746,12 +749,13 @@ struct DeviceExpander::Impl
         const i32* sid = successor_instances(map, n);
         const u32 dw = out.derived ? out.derived_words : closure.words;
         u64* der = out.derived ? out.derived : scratch_of<u64>(succ_derived, ctx, n * dw, s);
-        close_successors(out.succ, W, W, sid, n, der, dw);
+        const u32 row_words = W + out.numeric_words;
+        close_successors(out.succ, row_words, W, sid, n, der, dw);
         if (!out.goal)
             return;
         if (!map)
             check(cudaMemsetAsync(out.goal, 0, n, s), "cudaMemsetAsync");
-        check(detail::launch_goal_rows_derived_multi(dt->device_views(), plan.instances, sid, out.succ, W,
+        check(detail::launch_goal_rows_derived_multi(dt->device_views(), plan.instances, sid, out.succ, row_words,
             W, n, der, dw,
                                                      out.goal, s),
               "launch_goal_rows_derived_multi");

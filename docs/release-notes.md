@@ -146,6 +146,9 @@ the library as it is.
   `PddlError` now names the object, the predicate and the line.
 - The JAX `Env` reads successor indices in int8 and int16 JAX arrays as the indices they hold, and `step_path` path
   lengths in them; steps flagged such indices `invalid`.
+- On CUDA, a suite of numeric and propositional domains with two or more instances of a propositional one gave wrong
+  successors for that domain's rows, in `rl.expand` and in the environments, without an error. Results computed with
+  such a suite are to be computed again.
 - `rl.jax.expand` and `expand_flat` take task ids in unsigned NumPy arrays, which raised an `OverflowError`.
 - A `BatchSearch` whose observations of shared statics do not fit `static_instances` or `static_args` names the capacity
   and the size it needs, on every backend.
