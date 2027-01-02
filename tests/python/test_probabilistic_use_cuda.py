@@ -7,7 +7,8 @@ import pytest
 
 from conftest import assert_same, cuda_graph, no_host_waits
 from probabilistic_steps import load
-from probabilistic_use import check_rows, labels_of, same_evaluation, same_starts
+from probabilistic_use import (check_mixed, check_mixed_actions, check_rows, collate, labels_of, mixed_suite,
+                               reached_states, same_evaluation, same_starts)
 from test_rl_table import gpu_device
 
 torch = pytest.importorskip("torch")
@@ -122,6 +123,57 @@ def test_a_suite(bounded):
         for env in envs:
             env.step(env.random_actions())
     envs[1].check_errors()
+
+
+def test_evaluate_a_mixed_suite():
+    device = gpu_device()
+    suite = mixed_suite()
+    got = rt.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED, device=device)
+    same_evaluation(got, rl.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED))
+    check_mixed(got, suite)
+
+    def policy(env, obs):
+        check_mixed_actions(obs.actions)
+        return torch.zeros(len(obs.count), dtype=torch.int64, device=device)
+
+    rt.evaluate(suite, policy, episodes=2, max_steps=5, seed=SEED, device=device,
+                observation=encoding.SuiteEncoder(suite), obs_actions=True).validate()
+    jax, rj, gpu = jax_of()
+    got = rj.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED, device=gpu)
+    same_evaluation(got, rl.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED))
+    check_mixed(got, suite)
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["exact", "capacities"])
+def test_collate_actions(bounded):
+    device = gpu_device()
+    task = load("tires")
+    table = rl.TaskTable([task])
+    encoder = encoding.FlatRelationEncoder(table)
+    rows = reached_states("tires")
+    capacities = encoder.capacity_bounds(table, len(rows)) if bounded else None
+    there = torch.from_numpy(rows.astype(np.int64)).to(device)
+    got = collate(encoder, there, capacities)
+    check_rows(got.actions, labels_of(task, table, rows))
+    assert_same(got.graphs, collate(encoder, rows, capacities).graphs)
+    with pytest.raises(ValueError, match="mymyr: FlatTransitionEncoder.encode: the task is probabilistic"):
+        encoding.FlatTransitionEncoder(table).encode(there)
+
+
+def test_device_planners_are_refused_by_name():
+    device = gpu_device()
+    from mymyr import cuda
+
+    task = load("tires")
+    table = rl.TaskTable([task])
+    for call, made in (("TreeSearch", lambda: rt.TreeSearch(table, device=device)),
+                       ("IwLookahead", lambda: rt.IwLookahead(table, device=device)),
+                       ("rollouts", lambda: cuda.rollouts(task, [1, 2])),
+                       ("batched_iw1", lambda: cuda.batched_iw1(task, [task.initial_state])),
+                       ("batched_iw1", lambda: cuda.batched_iw1(table, [task.initial_state])),
+                       ("liw", lambda: cuda.liw(table, [task.initial_state], landmarks=None))):
+        with pytest.raises(ValueError, match=f"mymyr: {call}: the task is probabilistic"):
+            made()
 
 
 @pytest.mark.parametrize("name", ["tires", "courier", "pump"])

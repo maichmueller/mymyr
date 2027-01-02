@@ -461,7 +461,7 @@ class Pairs:
             from mymyr import search
 
             # the empty plan's cost is the objective's value in the initial state
-            initial[:] = [search.validate_plan(task.determinized() if self.chance else task, []).cost
+            initial[:] = [search.validate_plan(task.determinized() if task.is_probabilistic else task, []).cost
                           for task in self.table.tasks]
         return Evaluation(self.table, placed(self.outcome, 0), placed(self.steps, 0), placed(self.returns, 0),
                           placed(self.cost.astype(np.float32), np.nan), initial, placed(self.magnitude, 0), offsets,
@@ -522,10 +522,14 @@ def _suite_expansions(observation: Any, states: np.ndarray, task_ids: np.ndarray
     from mymyr.encoding._flat import listed
 
     suite = observation.suite
-    return {d: listed(suite.tables[d], rl.expand(suite.tables[d]._action_table,
-                                                 _take(states, idx, suite.tables[d].words, "states"),
-                                                 local.astype(np.int32), **options))
-            for d, idx, local in _Split(suite, task_ids, len(states)).parts}
+    out = {}
+    for d, idx, local in _Split(suite, task_ids, len(states)).parts:
+        table = suite.tables[d]
+        # probabilistic: the actions' labels alone, as chance decides the states they lead to
+        known = not table.probabilistic
+        out[d] = listed(table, rl.expand(table._action_table, _take(states, idx, table.words, "states"),
+                                         local.astype(np.int32), hashes=known, noops=known, **options))
+    return out
 
 
 def _targets_visited(batch: Any, rows: Any, tables: Any, owner: Optional[np.ndarray]) -> np.ndarray:
@@ -644,15 +648,14 @@ def evaluate(table: Any, policy: Optional[Callable[[CpuEnvPool, PoolObservation]
             if goal_relations:
                 given["goals"] = (obs["goal_pos"], obs["goal_neg"])
             if obs_actions:
-                # probabilistic: the actions' labels alone, as chance decides the states they lead to
-                known = not pairs.chance
-                expand_options = dict(hashes=known, noops=known, drop_noops=obs_drop_noops,
+                expand_options = dict(drop_noops=obs_drop_noops,
                                       witness_pruning=pool.witness_pruning and not labelled)
                 if hasattr(observation, "encoders"):
                     given["actions"] = _suite_expansions(observation, obs["states"], obs["task_ids"], expand_options)
                 else:
-                    view = table._action_table
-                    expansion = listed(table, rl.expand(view, obs["states"], obs["task_ids"], **expand_options))
+                    known = not pairs.chance  # (probabilistic: the actions' labels alone)
+                    expansion = listed(table, rl.expand(table._action_table, obs["states"], obs["task_ids"],
+                                                        hashes=known, noops=known, **expand_options))
                     given["actions"] = expansion
             encoding = observation.encode(obs["states"], obs["task_ids"], **given)
             if obs_actions and hasattr(observation, "encoders"):  # one expansion per domain, None without rows

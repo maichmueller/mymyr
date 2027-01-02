@@ -2968,6 +2968,9 @@ Arg<ann::EncodingBatch> encode_transitions(Py& self, StatesLike state_arg, TaskI
             .attr("encode_transitions")(nb::find(&self), state_arg, task_ids, derived_arg, goals_arg, actions_arg,
                                         subgoals_arg, framework, threads_in, pool_in,
                                         capacities_in ? nb::object(*capacities_in) : nb::none()));
+    if (actions_arg.is_none()) // expanded here
+        self.encoder->table().require_deterministic(
+            nb::cast<std::string>(nb::find(&self).type().attr("__name__")) + ".encode");
     const u32 threads = threads_arg(threads_in);
     const std::optional<Capacities> capacities =
         capacities_in ? std::optional(capacities_of(*capacities_in, self.encoder->schema()))

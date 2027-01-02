@@ -7,8 +7,8 @@ import pytest
 
 from conftest import assert_same
 from probabilistic_steps import NAMES, actions_of, load
-from probabilistic_use import (check_evaluation, check_rows, labels_of, reached_states, run_of, same_evaluation,
-                               same_starts, walk_start)
+from probabilistic_use import (check_evaluation, check_mixed, check_mixed_actions, check_rows, collate, labels_of,
+                               mixed_suite, reached_states, run_of, same_evaluation, same_starts, walk_start)
 
 mymyr = pytest.importorskip("mymyr")
 from mymyr import encoding, rl  # noqa: E402
@@ -146,6 +146,47 @@ def test_evaluate_a_suite():
     rl.evaluate(suite, policy, episodes=2, max_steps=5, seed=SEED, observation=encoding.SuiteEncoder(suite),
                 obs_actions=True).validate()
     assert all(getattr(a, "succ", None) is None and a.succ_hash is None for step in seen for a in step if a is not None)
+
+
+def test_evaluate_a_mixed_suite():
+    suite = mixed_suite()
+    result = rl.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED)
+    check_mixed(result, suite)
+
+    def policy(pool, obs):
+        check_mixed_actions(obs.actions)
+        return np.zeros(len(obs.task_ids), np.int64)
+
+    rl.evaluate(suite, policy, episodes=2, max_steps=5, seed=SEED, observation=encoding.SuiteEncoder(suite),
+                obs_actions=True).validate()
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["exact", "capacities"])
+def test_collate_actions(bounded):
+    task = load("tires")
+    table = rl.TaskTable([task])
+    encoder = encoding.FlatRelationEncoder(table)
+    rows = reached_states("tires")
+    capacities = encoder.capacity_bounds(table, len(rows)) if bounded else None
+    got = collate(encoder, rows, capacities)
+    check_rows(got.actions, labels_of(task, table, rows))
+    assert_same(got.graphs, encoder.encode(rows, actions=True, capacities=capacities))
+    with pytest.raises(ValueError, match="mymyr: encoding: drop_noops"):
+        collate(encoder, rows, capacities, drop_noops=True)
+    with pytest.raises(ValueError, match="mymyr: FlatTransitionEncoder.encode: the task is probabilistic"):
+        collate(encoding.FlatTransitionEncoder(table), rows, None)
+
+
+def test_planners_are_refused_by_name():
+    table = rl.TaskTable([load("tires")])
+    rows = reached_states("tires")
+    for call, made in (("TreeSearch", lambda: rl.TreeSearch(table)), ("IwLookahead", lambda: rl.IwLookahead(table)),
+                       ("IwLookahead", lambda: rl.IwLookahead(mixed_suite()))):
+        with pytest.raises(ValueError, match=rf"mymyr: {call}: the task is probabilistic .*determinized\(\)"):
+            made()
+    for kind in (encoding.FlatTransitionEncoder, encoding.FlatTransitionEffectsEncoder):
+        with pytest.raises(ValueError, match=rf"mymyr: {kind.__name__}.encode: the task is probabilistic"):
+            kind(table).encode(rows)
 
 
 def test_evaluate_a_deterministic_task_draws_nothing():

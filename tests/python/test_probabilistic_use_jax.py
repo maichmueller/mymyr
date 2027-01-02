@@ -6,7 +6,8 @@ import pytest
 
 from conftest import assert_same
 from probabilistic_steps import load
-from probabilistic_use import check_evaluation, check_rows, labels_of, same_evaluation, same_starts
+from probabilistic_use import (check_evaluation, check_mixed, check_mixed_actions, check_rows, labels_of, mixed_suite,
+                               same_evaluation, same_starts)
 
 jax = pytest.importorskip("jax")
 mymyr = pytest.importorskip("mymyr")
@@ -76,6 +77,27 @@ def test_evaluate(name):
     parts = [rj.evaluate(task, None, episodes=8, max_steps=LIMIT, seed=SEED, device=None, part=(r, 3))
              for r in range(3)]
     same_evaluation(rl.Evaluation.merge(parts), want)
+
+
+def test_planners_are_refused_by_name():
+    table = rl.TaskTable([load("tires")])
+    for call, made in (("TreeSearch", lambda: rj.TreeSearch(table, device=None)),
+                       ("IwLookahead", lambda: rj.IwLookahead(table, device=None))):
+        with pytest.raises(ValueError, match=f"mymyr: {call}: the task is probabilistic"):
+            made()
+
+
+def test_evaluate_a_mixed_suite():
+    suite = mixed_suite()
+    got = rj.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED, device=None)
+    same_evaluation(got, rl.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED))
+    check_mixed(got, suite)
+    encoder = encoding.SuiteEncoder(suite)
+    capacities = [e.capacity_bounds(t, 4) for e, t in zip(encoder.encoders, suite.tables)]
+    env = rj.Env(suite, device=None, sampler=None, max_steps=LIMIT, observation=encoder, obs_capacities=capacities,
+                 obs_actions=True)
+    _, observation = env.reset(SEED, np.arange(4, dtype=np.int32) % 2)
+    check_mixed_actions(observation.actions)
 
 
 @pytest.mark.parametrize("name", ["tires", "arms", "courier"])

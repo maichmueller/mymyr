@@ -11,6 +11,7 @@ import numpy as np
 
 from mymyr._core import _rl_search
 from mymyr._core._rl import TaskSuite, ThreadPool
+from mymyr.rl._ops import require_deterministic
 from mymyr.rl._search import (_LEAST_SUCCESSORS, _MOST, _NEGATIVE_COST, _NOT_INT32, _NOT_INT32_MESSAGE,
                               _SUCCESSORS_PER_PARENT, BatchPaths, BatchSearch, BatchSearchResult, SearchBatch, _Part,
                               _whole)
@@ -108,6 +109,7 @@ class _Engine(BatchSearch):
             max_depth = _number(max_depth, "max_depth", 1)
         if not isinstance(table, (rl.TaskSuite, rl.TaskTable)):
             table = rl.as_table(table)
+        require_deterministic(table, "TreeSearch")
         if max_edges is None:
             nodes = simulations + 1
             wanted = max(_EDGES_PER_NODE * nodes, _LEAST_EDGES, _widest_start(table) * nodes)

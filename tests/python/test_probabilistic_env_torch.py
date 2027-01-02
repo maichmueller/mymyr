@@ -163,7 +163,7 @@ def test_a_suite():
 
 
 @pytest.mark.needs_gil
-def test_action_observations_are_refused():
+def test_observations_of_states():
     from mymyr import encoding
 
     table = rl.TaskTable([load("tires")])
@@ -194,3 +194,10 @@ def test_refusals():
     table = rl.TaskTable([load("tires")])
     env = env_of(table)
     env.reset()
+    for call, made in (("expand", lambda: rl.expand(table, env.states, framework="torch")),
+                       ("batch and tree searches", lambda: rl.BatchSearch(table, "gbfs")),
+                       ("TreeSearch", lambda: rt.TreeSearch(table, device="cpu"))):
+        with pytest.raises(ValueError, match=f"mymyr: {call}.*probabilistic"):
+            made()
+    with pytest.raises(ValueError, match="mymyr: .*canonical_order"):
+        env_of(table, canonical_order=False).reset()

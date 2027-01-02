@@ -102,6 +102,15 @@ def is_probabilistic(table: Any) -> bool:
     return getattr(table, "task", table).is_probabilistic
 
 
+def require_deterministic(table: Any, call: str) -> None:
+    """ValueError in the name of ``call`` if the tasks of ``table`` (what :func:`is_probabilistic` takes) are
+    probabilistic."""
+    if is_probabilistic(table):
+        raise ValueError(f"mymyr: {call}: the task is probabilistic (its actions have several outcomes). Use "
+                         "task.determinized(), in which each outcome is an action of its own; plans, costs and "
+                         "values found there are optimistic")
+
+
 def host_array(x: Any, name: str, dtype: Any = None, *, call: Optional[str] = None) -> np.ndarray:
     """The argument ``name``, an array in host memory (of any framework) or a sequence, as a NumPy array of ``dtype``;
     TypeError for a tensor without memory, whose elements NumPy would read all the same (one without elements is an

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from mymyr._waits import as_tensor, to_device
-from mymyr.rl._ops import host_array, require_memory
+from mymyr.rl._ops import host_array, is_probabilistic, require_deterministic, require_memory
 
 if TYPE_CHECKING:
     from mymyr._core._datasets import KnowledgeBase, StateSpace
@@ -429,7 +429,10 @@ class EncodingCollate:
         if isinstance(encoder, SuiteEncoder):
             return EncodedRows(encoder.encode(rows, task_ids, actions=True, **inputs, **options), task_ids, labels)
         relational = isinstance(encoder, FlatRelationEncoder)  # else an encoder of transitions: it reads the successors
-        if _on_device(rows):
+        if not relational:
+            require_deterministic(encoder.table, f"{type(encoder).__name__}.encode")
+        # probabilistic: the encoder lists the actions itself, as rl.expand refuses these tasks
+        if _on_device(rows) or (relational and is_probabilistic(encoder.table)):
             if relational:
                 graphs = encoder.encode(rows, task_ids, actions=True, **inputs, **options)
                 return EncodedRows(graphs, task_ids, labels, graphs.action_rows)

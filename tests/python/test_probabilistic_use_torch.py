@@ -6,7 +6,8 @@ import pytest
 
 from conftest import assert_same
 from probabilistic_steps import load
-from probabilistic_use import check_evaluation, check_rows, labels_of, same_evaluation, same_starts
+from probabilistic_use import (check_evaluation, check_mixed, check_mixed_actions, check_rows, labels_of, mixed_suite,
+                               same_evaluation, same_starts)
 
 torch = pytest.importorskip("torch")
 mymyr = pytest.importorskip("mymyr")
@@ -59,8 +60,26 @@ def test_what_chance_decides_is_refused():
         rt.BatchedEnv(table, N, device="cpu", observation=encoder, obs_actions=True, obs_drop_noops=True)
     env = rt.BatchedEnv(table, N, device="cpu")
     env.reset()
-    with pytest.raises(ValueError, match=r"mymyr: expand .*probabilistic"):
+    with pytest.raises(ValueError, match="mymyr: encode_transitions: the task is probabilistic"):
         env.encode_transitions(encoding.FlatTransitionEncoder(table))
+    for call, made in (("TreeSearch", lambda: rt.TreeSearch(table, device="cpu")),
+                       ("IwLookahead", lambda: rt.IwLookahead(table, device="cpu"))):
+        with pytest.raises(ValueError, match=f"mymyr: {call}: the task is probabilistic"):
+            made()
+
+
+def test_evaluate_a_mixed_suite():
+    suite = mixed_suite()
+    got = rt.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED, device="cpu")
+    same_evaluation(got, rl.evaluate(suite, None, episodes=4, max_steps=LIMIT, seed=SEED))
+    check_mixed(got, suite)
+
+    def policy(env, obs):
+        check_mixed_actions(obs.actions)
+        return torch.zeros(len(obs.count), dtype=torch.int64)
+
+    rt.evaluate(suite, policy, episodes=2, max_steps=5, seed=SEED, device="cpu",
+                observation=encoding.SuiteEncoder(suite), obs_actions=True).validate()
 
 
 @pytest.mark.parametrize("name", ["tires", "courier", "pump"])

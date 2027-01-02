@@ -5,6 +5,7 @@ from typing import Any, Optional
 import numpy as np
 
 from mymyr._core._rl import TaskSuite, ThreadPool
+from mymyr.rl._ops import require_deterministic
 from mymyr.rl._search import (_LEAST_SUCCESSORS, _MOST, _NOT_INT32, _NOT_INT32_MESSAGE, _PARENTS,
                               _SUCCESSORS_PER_PARENT, BatchPaths, BatchSearch, BatchSearchResult, _Part, _readonly,
                               _whole)
@@ -57,6 +58,7 @@ class _Engine(BatchSearch):
             max_depth = _number(max_depth, "max_depth", 0)
         if not isinstance(table, (rl.TaskSuite, rl.TaskTable)):
             table = rl.as_table(table)
+        require_deterministic(table, "IwLookahead")
         options = (1.0, True, None, max_depth, True, bool(root_successors), bool(stop_at_goal))
         most = min(_WIDEST, max_nodes)  # the parents of one tree in one step
 

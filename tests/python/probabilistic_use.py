@@ -19,8 +19,8 @@ def reached_states(name, envs=6, steps=12, seed=2):
 
 
 def labels_of(task, table, rows):
-    """The actions of the states ``rows`` as (schema, binding, offsets): the rows of the determinization's expansion that
-    are actions, which are the first outcomes."""
+    """The actions of the states ``rows`` as (schema, binding, offsets): the rows of the determinization's expansion
+    that are actions, which are the first outcomes."""
     det = task.determinized()
     x = rl.expand(rl.TaskTable([det]), np.ascontiguousarray(rows))
     keep = np.asarray(x.schema) < len(task.schemas)
@@ -40,8 +40,8 @@ def check_rows(rows, want):
 
 
 def run_of(task, seed, env, limit):
-    """The run of the random policy with the draws of env ``env``: its actions, their outcomes and whether it ends in the
-    goal."""
+    """The run of the random policy with the draws of env ``env``: its actions, their outcomes and whether it ends in
+    the goal."""
     state, actions, outcomes = task.initial_state, [], []
     for draw in range(limit):
         if task.is_goal(state):
@@ -55,6 +55,41 @@ def run_of(task, seed, env, limit):
         actions.append(action)
         outcomes.append(outcome)
     return actions, outcomes, task.is_goal(state)
+
+
+def mixed_suite():
+    """A probabilistic domain and a deterministic one."""
+    return rl.TaskSuite([rl.TaskTable([load("tires")]), rl.TaskTable([load("courier").determinized()])])
+
+
+def check_mixed(result, suite):
+    """An evaluation of the mixed suite with costs: both instances' initial costs, valid plans, and parts that merge."""
+    result.validate()
+    np.testing.assert_array_equal(result.initial_cost, [0, 0])
+    assert not np.isnan(result.cost).any()
+    assert result.drawn(1, 0) == [0] * len(result.plan(1, 0))
+    parts = [rl.evaluate(suite, None, episodes=result.episodes, max_steps=30, seed=3, part=(r, 2)) for r in range(2)]
+    merged = rl.Evaluation.merge(parts)
+    merged.validate()
+    np.testing.assert_array_equal(merged.initial_cost, result.initial_cost)
+
+
+def check_mixed_actions(actions):
+    """The actions of the mixed suite's observation: labels alone for the probabilistic domain, successor digests and
+    no-op flags for the deterministic one (None for a domain without rows)."""
+    chance, det = actions
+    if chance is not None:
+        assert chance.succ_hash is None and chance.noop is None
+    if det is not None:
+        assert det.succ_hash is not None and det.noop is not None
+
+
+def collate(encoder, rows, capacities, **options):
+    """EncodingCollate with actions of the state rows ``rows`` of instance 0."""
+    from mymyr.datasets import EncodingCollate, StateRows
+
+    items = StateRows(rows)
+    return EncodingCollate(encoder, actions=True, capacities=capacities, **options)(items)
 
 
 def check_evaluation(result, task, seed, limit, first_env=0, pairs=None):

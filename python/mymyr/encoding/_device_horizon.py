@@ -12,7 +12,7 @@ import numpy as np
 from mymyr._waits import capturing_on, to_device
 from mymyr.encoding import _device as d
 from mymyr.rl import as_table
-from mymyr.rl._ops import require_memory
+from mymyr.rl._ops import require_deterministic, require_memory
 
 
 _COLUMNS = ("schema", "binding", "offsets", "parent", "succ", "derived", "index")
@@ -302,6 +302,8 @@ def encode_transitions(encoder: Any, states: Any, task_ids: Any, derived: Any, g
     if pool is not None or framework not in (None, "torch", "pytorch"):
         raise d._error("device transitions need torch output and no host thread pool")
     torch = d._torch()
+    if actions is None:
+        require_deterministic(encoder.table, f"{type(encoder).__name__}.encode")
     if actions is None and capturing_on(states.device if isinstance(states, torch.Tensor) else None):
         raise d._error("transitions expand their successors outside CUDA graph capture: to capture an encode, pass "
                        "actions= (an expansion made before the capture)")

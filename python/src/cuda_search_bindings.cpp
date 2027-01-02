@@ -651,6 +651,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
             {
                 // over a table: search i on instance task_ids[i]
                 const TableRef ref = table_of(task);
+                ref.table->require_deterministic("liw");
                 const cuda::ContextPtr c = table_device_context(ref.obj, ctx, 0, "liw");
                 for (u32 i = 0; i < ref.table->size(); ++i)
                     x.owners.push_back(ref.owner(i));
@@ -708,6 +709,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
             const u32 max_width = int_arg<u32>(max_width_in, "max_width");
             const Owner o = owner_of(task);
             const TaskPtr& t = o.core->task;
+            t->require_deterministic("rollouts");
             const cuda::ContextPtr c = g_lookup(*o.core, ctx, 0);
             cuda::MultiIwOptions opts = options_of(max_width, width_zero, optimize_iw1, witness_pruning, canonical_order,
                                                    exact, max_states, max_expanded, max_expanded_local, max_depth,
@@ -775,6 +777,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
             if (nb::isinstance<PyTable>(task))
             {
                 const TableRef ref = table_of(task);
+                ref.table->require_deterministic("batched_iw1");
                 for (u32 i = 0; i < ref.table->size(); ++i)
                     x.owners.push_back(ref.owner(i));
                 if (!is_cuda_array(starts))
@@ -827,6 +830,7 @@ void bind_cuda_search(nb::module_& m, ContextLookup lookup)
                 throw nb::value_error("mymyr: task_ids go with a TaskTable (a task runs every search itself)");
             const Owner o = owner_of(task);
             const TaskPtr& t = o.core->task;
+            t->require_deterministic("batched_iw1");
             x.owners.push_back(o);
             if (!is_cuda_array(starts))
             {

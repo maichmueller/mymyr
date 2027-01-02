@@ -12,6 +12,7 @@ from torch import Tensor
 from mymyr import rl
 from mymyr._core import _rl, _rl_torch
 from mymyr._waits import as_tensor, first_upload, passive_waits, to_device, to_numpy, wait_scope
+from mymyr.rl._ops import require_deterministic
 from mymyr.rl._paths import PathStep
 from mymyr.rl._starts import Starts
 from mymyr.rl._sampling import InstanceSampler, _device_weights, _env_range, _instance_sampler, _num_instances
@@ -236,7 +237,9 @@ class BatchedEnv:
     env id ``first_env + i``, draw counter), the same on the CPU and on any device and batch split.
 
     Probabilistic tasks (``probabilistic``): actions are the task's, and every move draws the outcome of its
-    action from (seed, env id, draw counter), reported as ``StepResult.drawn`` (-1: no move).
+    action from (seed, env id, draw counter), reported as ``StepResult.drawn`` (-1: no move). With ``obs_actions`` the
+    action rows hold labels only (``succ_hash``, ``noop`` and ``action_visited`` are None), and ``obs_drop_noops`` is
+    refused.
 
     ``actions="label"`` takes ``step((schema, binding))`` with int32 tensors [N] and [N, L] on the environments'
     device, where L is at least the largest schema arity. It validates and applies the label directly, without
@@ -582,6 +585,7 @@ class BatchedEnv:
 
         if not isinstance(encoder, (encoding.FlatTransitionEncoder, encoding.FlatTransitionEffectsEncoder)):
             raise ValueError("mymyr: encoding: encode_transitions needs a transition encoder")
+        require_deterministic(self.core.table, "encode_transitions")
         if as_table(encoder.table).fingerprint != as_table(self.core.table).fingerprint:
             raise ValueError("mymyr: encoding: the transition encoder belongs to another table")
         order = self._expansion_order()
