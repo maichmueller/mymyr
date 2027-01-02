@@ -569,6 +569,7 @@ public:
         out.zero_unused = zero_unused;
         bind_spec(in, out, spec_inputs, &spec_collections);
         nb::gil_scoped_release release;
+        cuda::DeviceGuard guard(m_device);
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure_context(*slot, cuda_stream(stream));
@@ -580,6 +581,7 @@ public:
     void reserve(std::intptr_t stream, u64 graphs)
     {
         nb::gil_scoped_release release;
+        cuda::DeviceGuard guard(m_device);
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure(*slot, cuda_stream(stream), graphs, {});
@@ -638,6 +640,7 @@ public:
         const cuda::DeviceLiteralInput in{count, width, ptr<const i32>(inputs[0]), ptr<const i32>(inputs[1]),
                                           ptr<const i32>(inputs[2])};
         nb::gil_scoped_release release;
+        cuda::DeviceGuard guard(m_device);
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure_context(*slot, cuda_stream(stream));
@@ -656,6 +659,7 @@ public:
                                           ptr<u64>(outputs[3]), ptr<u32>(outputs[4]), ptr<u64>(outputs[5]),
                                           m_encoder->table().words(), m_encoder->table().derived_words()};
         nb::gil_scoped_release release;
+        cuda::DeviceGuard guard(m_device);
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure_context(*slot, cuda_stream(stream));
@@ -675,6 +679,7 @@ public:
             links = links_of(rows_of(row_fields), spec_inputs);
         }
         nb::gil_scoped_release release;
+        cuda::DeviceGuard guard(m_device);
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);
         ensure_context(*slot, cuda_stream(stream));
@@ -704,6 +709,7 @@ public:
             spec_collections_of(collections, std::vector<u64>(capacities.begin() + 8, capacities.end()));
         bind_spec(in, out, spec_inputs, &spec_collections);
         nb::gil_scoped_release release;
+        cuda::DeviceGuard guard(m_device);
         const cuda::CallScope scope("encode");
         const auto slot = slot_of(stream);
         std::lock_guard lock(slot->mutex);

@@ -161,6 +161,7 @@ Programs build(const ContextPtr& ctx, std::span<const Task* const> tasks,
     Programs out;
     if (tasks.empty() || tasks.size() != costs.size())
         throw std::invalid_argument("mymyr: device action costs: one ActionCosts per task");
+    const DeviceGuard guard(ctx->device());
     const u32 S = static_cast<u32>(tasks.front()->data().schemas.size());
     u32 F = 0;
     for (const Task* t : tasks)

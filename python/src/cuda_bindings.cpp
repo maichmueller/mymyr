@@ -463,11 +463,12 @@ k::DeviceLabels labels_of(PyDeviceTask& t, SmokeInputs& in, nb::handle state_ind
 /// A smoke operation names itself; over a numeric task it waits for the labels' overflows.
 struct SmokeScope
 {
-    SmokeScope(const PyDeviceTask& t, const char* call) : name(call)
+    SmokeScope(const PyDeviceTask& t, const char* call) : device(t.ctx->ctx->device()), name(call)
     {
         if (t.task->numeric_slots())
             waits.emplace(call, "the overflows of numeric labels");
     }
+    cuda::DeviceGuard device;
     cuda::CallScope name;
     std::optional<cuda::WaitScope> waits;
 };
@@ -2271,6 +2272,7 @@ void bind_cuda(nb::module_& parent)
             "validate",
             [](PyDeviceTask& t, StreamArg stream) {
                 const cuda::WaitScope scope("DeviceTask.validate", "the result");
+                const cuda::DeviceGuard guard(t.ctx->ctx->device());
                 const OpStream os = t.ctx->stream_of(stream);
                 const rl::dev::TaskView& v = t.dt->acquire(os.s);
                 auto out = device_output(*t.ctx, 8, os);
@@ -2360,6 +2362,7 @@ void bind_cuda(nb::module_& parent)
             "goal",
             [](PyDeviceTask& t, ArrayArg states, ArrayArg derived, StreamArg stream, FrameworkArg framework) -> ArrayOut {
                 const cuda::CallScope scope("DeviceTask.goal");
+                const cuda::DeviceGuard guard(t.ctx->ctx->device());
                 SmokeInputs in = smoke_inputs(t, states, derived, stream);
                 const rl::dev::TaskView& v = t.dt->acquire(in.os.s);
                 auto out = device_output(*t.ctx, in.w.rows, in.os);
@@ -2504,6 +2507,7 @@ void bind_cuda(nb::module_& parent)
             if (!dl::import_ndarray(array, arr, true))
                 throw nb::type_error("mymyr: to_memory takes a C-contiguous CPU array");
             PyContextPtr c = context_of(ctx);
+            const cuda::DeviceGuard guard(c->ctx->device());
             const MemoryKind kind = parse_memory(memory);
             const rl::DType dtype = dtype_of(arr.dtype());
             const u64 bytes = arr.nbytes();
@@ -2548,6 +2552,7 @@ void bind_cuda(nb::module_& parent)
         "_delayed_iota",
         [](u64 n, u64 value, u64 cycles, ContextArg ctx, StreamArg stream, FrameworkArg framework) -> ArrayOut {
             PyContextPtr c = context_of(ctx);
+            const cuda::DeviceGuard guard(c->ctx->device());
             const OpStream os = c->stream_of(stream);
             auto buf = device_output(*c, checked_mul({n, 8}, "_delayed_iota"), os);
             cuda::check(k::launch_delayed_iota(static_cast<u64*>(buf->data()), n, value, cycles, os.s), "delayed_iota");

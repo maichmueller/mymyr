@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mymyr::cuda
@@ -95,12 +96,14 @@ private:
     bool m_changed = false;
 };
 
+/// A CUDA event, created by its first record() on the device that is current there (that of the stream), so that an
+/// object can have one as a member wherever it is constructed. One that was never recorded is done.
 class Event
 {
 public:
-    explicit Event(bool timing = false);
+    explicit Event(bool timing = false) noexcept : m_timing(timing) {}
     ~Event();
-    Event(Event&& o) noexcept : m_e(o.m_e) { o.m_e = nullptr; }
+    Event(Event&& o) noexcept : m_e(std::exchange(o.m_e, nullptr)), m_timing(o.m_timing) {}
     Event& operator=(Event&& o) noexcept;
     Event(const Event&) = delete;
     Event& operator=(const Event&) = delete;
@@ -117,6 +120,7 @@ public:
 
 private:
     cudaEvent_t m_e = nullptr;
+    bool m_timing = false;
 };
 
 /// Makes `consumer` wait for the work enqueued so far on `producer` (an event handoff; nothing if they are equal).

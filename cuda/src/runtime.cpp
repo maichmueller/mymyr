@@ -150,11 +150,6 @@ DeviceGuard::~DeviceGuard()
 
 // ------------------------------------------------------------------------------------------------ events
 
-Event::Event(bool timing)
-{
-    check(cudaEventCreateWithFlags(&m_e, timing ? cudaEventDefault : cudaEventDisableTiming), "cudaEventCreate");
-}
-
 Event::~Event()
 {
     if (m_e)
@@ -168,14 +163,28 @@ Event& Event::operator=(Event&& o) noexcept
         if (m_e)
             (void)cudaEventDestroy(m_e);
         m_e = std::exchange(o.m_e, nullptr);
+        m_timing = o.m_timing;
     }
     return *this;
 }
 
-void Event::record(cudaStream_t s) { check(cudaEventRecord(m_e, s), "cudaEventRecord"); }
-void Event::wait_on(cudaStream_t s) const { check(cudaStreamWaitEvent(s, m_e, 0), "cudaStreamWaitEvent"); }
+void Event::record(cudaStream_t s)
+{
+    if (!m_e)
+        check(cudaEventCreateWithFlags(&m_e, m_timing ? cudaEventDefault : cudaEventDisableTiming), "cudaEventCreate");
+    check(cudaEventRecord(m_e, s), "cudaEventRecord");
+}
+
+void Event::wait_on(cudaStream_t s) const
+{
+    if (m_e)
+        check(cudaStreamWaitEvent(s, m_e, 0), "cudaStreamWaitEvent");
+}
+
 void Event::synchronize(const char* why) const
 {
+    if (!m_e)
+        return;
     const HostWait wait(why);
     detail::RelaxedCaptureScope capture_mode;
     wait.event(*this);
@@ -183,6 +192,8 @@ void Event::synchronize(const char* why) const
 
 bool Event::done() const
 {
+    if (!m_e)
+        return true;
     const cudaError_t e = cudaEventQuery(m_e);
     if (e == cudaErrorNotReady)
         return false;

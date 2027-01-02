@@ -38,6 +38,7 @@ MultiIwBatch DeviceRollouts::run(std::span<const u64> seeds, const State* start,
         throw std::invalid_argument("mymyr: device rollouts: " + std::to_string(goals.size()) + " goals for " +
                                     std::to_string(seeds.size()) + " seeds (pass none, or one per seed)");
     const WaitScope scope("DeviceRollouts::run", "the searches' progress");
+    const DeviceGuard guard(m_ctx->device());
     const State s = start ? *start : m_task->initial_state();
     // one start row, broadcast to every rollout (stride 0)
     const u32 w = std::max<u32>({1, m_task->words(), s.size_words()}) + m_task->numeric_slots();

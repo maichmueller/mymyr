@@ -686,8 +686,12 @@ private:
             nb::gil_scoped_release release;
             std::lock_guard lock(m_env.m_mutex);
 #if defined(MYMYR_HAS_CUDA)
+            std::optional<cuda::DeviceGuard> device;  // the legacy stream is the one of the current device
             if (m_env.m_dev)
+            {
+                device.emplace(m_env.m_device);
                 m_env.m_dev->set_stream(reinterpret_cast<cudaStream_t>(m_dl));  // DLPack 1, 2: legacy, per-thread
+            }
 #endif
             f();
         }

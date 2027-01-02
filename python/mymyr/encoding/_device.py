@@ -1288,14 +1288,13 @@ def _retain(torch: Any, keep: list, device: Any) -> None:
     event = torch.cuda.Event()
     event.record(torch.cuda.current_stream(device))
     with _pending_lock:
-        _pending.append((event, keep))
+        _pending.append((event, keep, device))
 
 
 def _drain(torch: Any) -> None:
     """Drops the wrappers whose work has completed (not during a capture: querying an event would invalidate it)."""
     with _pending_lock:
-        if _pending and not torch.cuda.is_current_stream_capturing():
-            _pending[:] = [item for item in _pending if not item[0].query()]
+        _pending[:] = [item for item in _pending if capturing_on(item[2]) or not item[0].query()]
 
 
 # ------------------------------------------------------------------------------------------------ encoding

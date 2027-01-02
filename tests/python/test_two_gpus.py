@@ -23,6 +23,7 @@ if not hasattr(mymyr, "Domain"):
 import mymyr.rl.torch as rt  # noqa: E402
 from mymyr.encoding import wl  # noqa: E402
 from test_rl_lookahead_torch import TREES, VIEW  # noqa: E402
+from test_rl_previous import PARTS  # noqa: E402
 
 N = 48
 RESULT = ("status", "cost", "expanded", "generated", "evaluations", "reopened", "states", "goal_node")
@@ -84,6 +85,26 @@ def state_of(env):
 
 def modulo_policy(env, obs):
     return (obs.states[:, 0] % 7) % obs.count.clamp(min=1)
+
+
+@pytest.mark.parametrize("capacities", [None, dict(entities=1 << 12, args=1 << 15, targets=1 << 12)])
+def test_environments_of_a_suite(table, capacities):
+    """The general path, and observations whose encoders read the previous states."""
+    data = ROOT / "tests/data/probabilistic"
+    other = mymyr.Task.from_pddl(data / "tires.pddl", data / "tires-p1.pddl").determinized()
+    suite = rl.TaskSuite([table, rl.as_table(other)])
+    encoders = [encoding.FlatRelationEncoder(x, **PARTS) for x in suite.tables]
+
+    def work(device):
+        env = rt.BatchedEnv(suite, N, device=device, seed=3, max_steps=9, track_visited=32, observation=encoders,
+                            obs_capacities=capacities and [capacities, capacities])
+        out = env.rollout(7)
+        env.check_errors()
+        seen = env.observation()
+        return dict(state_of(env), action=out.action, reward=out.reward, previous=seen.inputs["previous"],
+                    obs=seen.encoding.batches)
+
+    on_both(work)
 
 
 @pytest.mark.parametrize("numeric", [False, True])

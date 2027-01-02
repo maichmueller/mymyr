@@ -383,6 +383,7 @@ bool retain_if_capturing(const PyDeviceSearch& self, std::intptr_t stream)
 {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     cudaGraph_t graph = nullptr;
+    const cuda::DeviceGuard guard(self.engine->context()->device());
     cuda::check(cudaStreamGetCaptureInfo(cuda_stream(stream), &status, nullptr, &graph), "cudaStreamGetCaptureInfo");
     if (status != cudaStreamCaptureStatusActive)
         return false;

@@ -191,6 +191,12 @@ the library as it is.
 - The CUDA targets of JAX set their call's device before every CUDA call, and the initialize stage makes a device's
   environment, so that no first call on a second GPU makes it inside a command buffer.
 - Torch tensors on a GPU other than torch's current device raised a `BufferError`; the calls take them on any GPU.
+- Torch environments on a GPU other than torch's current device gave wrong inputs without an error where a step
+  updates them: `PreviousObservation`, which the encoders that compare the goals with the previous state use, and
+  `TransitionRecorder`. These calls ran on the current device. Observations stored from such environments are to be
+  computed again. Environments, expansions and observations of a suite, state spaces with action costs,
+  `cuda.rollouts`, `cuda.to_memory` and the calls of `DeviceTask` raised an error there. All of them run on the device
+  of their objects.
 - `BatchedEnv`, `RandomWalks` and `EpisodeStats` of `mymyr.rl.torch` made under `torch.inference_mode()` run outside of
   it as well.
 - `landmarks=` of a wrong type in `cuda.liw` and `cuda.rollouts` raises a `TypeError` that names what it takes
