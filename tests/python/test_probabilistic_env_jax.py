@@ -138,31 +138,22 @@ def test_a_suite():
         same(reward, terminated, truncated, info, pool.step(), state.states)
 
 
-def test_action_observations_are_refused():
+def test_observations_of_states():
     from mymyr import encoding
-    from mymyr.encoding import jax as encoding_jax
 
     table = rl.TaskTable([load("tires")])
     encoder = encoding.FlatRelationEncoder(table)
-    with pytest.raises(ValueError, match="mymyr: obs_actions=True is not available for probabilistic tasks"):
-        rj.Env(table, device=None, observation=encoder, obs_actions=True)
     env = rj.Env(table, device=None, observation=encoder, obs_capacities=encoder.capacity_bounds(table, N))
     state = env.reset(SEED, np.zeros(N, np.int32))[0]
     for _ in range(STEPS):
         state, obs, *_ = env.step(SEED, state)
         assert not int(obs.encoding.sizes["capacity_overflow"])
-    with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
-        encoding_jax.encode(encoder, state.states, state.task_ids, actions=True)
 
 
 def test_refusals():
     table = rl.TaskTable([load("tires")])
     with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
         rj.expand(table, env_of(table)[1].states, 4, capacity=64)
-    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
-        rj.RandomWalks(table, 1, 1)
-    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
-        rj.evaluate(table, None, max_steps=3)
     with pytest.raises(ValueError, match="canonical_order"):
         rj.Env(table, device=None, canonical_order=False)
     pytest.importorskip("mctx")

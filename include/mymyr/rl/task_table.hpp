@@ -38,6 +38,7 @@
 #include "mymyr/task/task.hpp"
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -122,6 +123,10 @@ public:
     /// Throws std::invalid_argument for a table of probabilistic tasks. `caller` names what was called. Everything that
     /// plans or enumerates calls this.
     void require_deterministic(std::string_view caller) const;
+    /// For a probabilistic table: the cached table of its instances' Task::actions_only(), whose expansion lists the
+    /// actions of each state (rows of the same layout, schema ids those of the actions). Its successors are those of
+    /// the first outcomes only: it serves labels. The table itself if it is not probabilistic.
+    [[nodiscard]] TaskTablePtr actions_table() const;
     [[nodiscard]] u32 label_width() const noexcept { return m_label_width; }
     [[nodiscard]] u32 max_objects() const noexcept { return m_max_objects; }
     /// Whether some instance has numeric fluents.
@@ -159,6 +164,8 @@ private:
     void outcome_table(const formalism::TaskData& data);
 
     std::vector<Instance> m_inst;
+    mutable std::mutex m_actions_mutex;
+    mutable TaskTablePtr m_actions;
     u32 m_words = 1, m_numeric_words = 0, m_derived_words = 0, m_label_width = 0, m_max_objects = 0;
     u32 m_num_actions = 0;
     std::vector<u32> m_outcome_offsets, m_outcome_schemas;  // [num_actions + 1], [num_schemas]; probabilistic only

@@ -15,6 +15,7 @@ from mymyr._core._encoding import FlatRelationEncoder
 from mymyr._waits import as_tensor, first_upload, host_wait, to_device
 from mymyr.encoding import _device
 from mymyr.encoding._actions import _ACTION_ROLE
+from mymyr.encoding._flat import check_action_rows, listed
 from mymyr.encoding._metadata import _node_items
 from mymyr.rl._actions import ActionRows
 
@@ -181,9 +182,16 @@ class Observer:
             raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
         if not self.actions and any(s is not None for s in self.successors):
             raise ValueError("mymyr: obs_capacities['successors'] bounds the expansion of obs_actions=True")
+        # probabilistic: the actions are listed without the states they lead to, which chance decides
+        self.chance = [bool(t.probabilistic) for t in tables]
+        if self.actions:
+            for e, t in zip(encoders, tables, strict=True):
+                check_action_rows(e, t, self.drop_noops)
+            self.sources = [rl.as_table(source)._action_table if chance else source
+                            for source, chance in zip(self.sources, self.chance, strict=True)]
         self.goals = [e.reads_goals for e in encoders]
         # the observations list targets (and so carry action_visited with visited tables)
-        self.has_targets = self.actions and all(e.has_targets for e in encoders)
+        self.has_targets = self.actions and not any(self.chance) and all(e.has_targets for e in encoders)
         self._implicit = [bool(e.schema.implicit_entities) for e in encoders]
         if self.actions:
             for e in encoders:
@@ -238,8 +246,8 @@ class Observer:
                     # the expansion of a traced observation runs on the encoder's own table (one device context for
                     # every call and replay), which needs asynchronous expansion
                     for e in encoders:
-                        _cuda._check_async_expansion(table_of(e), n, self.device.index, _ops._stream(self.device),
-                                                     self.witness)
+                        _cuda._check_async_expansion(table_of(e)._action_table, n, self.device.index,
+                                                     _ops._stream(self.device), self.witness)
             if self.suite is not None and self.capacities is not None:
                 self._suite_buffers(env)
         if self.suite is not None:
@@ -304,15 +312,26 @@ class Observer:
         environment row (None or empty: the encoders' definitions have no inputs, and no encoder compares the goals
         with a previous state)."""
         if self.suite is None:
-            return self._encode(0, states, task_ids, goals, inputs)
+            batch, rows = self._encode(0, states, task_ids, goals, inputs)
+            return batch, self._listed(0, rows)
         if self.device.type == "cuda" and self.capacities is not None:
-            return self._encode_suite_device(states, task_ids, goals, inputs)
-        return self._encode_suite_split(states, task_ids, goals, inputs)
+            batch, rows = self._encode_suite_device(states, task_ids, goals, inputs)
+        else:
+            batch, rows = self._encode_suite_split(states, task_ids, goals, inputs)
+        return batch, None if rows is None else tuple(self._listed(k, r) for k, r in enumerate(rows))
+
+    def _listed(self, k: int, rows: Any) -> Any:
+        """Domain k's action rows as the observation holds them: without successor digests for probabilistic tasks,
+        whose actions a traced op digests with their first outcomes."""
+        if rows is None or not self.chance[k]:
+            return rows
+        return rows._replace(succ_hash=None, noop=None)
 
     def _expand(self, k: int, states: Tensor, task_ids: Tensor, caps: Optional[dict], live: Any = None) -> Any:
         """The expansion of the rows that the observation's action entities stand for: digests and the environment's
         action index of every row, the no-op rows dropped with ``obs_drop_noops``."""
-        options = dict(hashes=True, noops=True, drop_noops=self.drop_noops, witness_pruning=self.witness)
+        known = not self.chance[k]
+        options = dict(hashes=known, noops=known, drop_noops=self.drop_noops, witness_pruning=self.witness)
         if self.device.type != "cuda":
             return rl.expand(self.sources[k], states, task_ids, **options)
         if caps is None:
@@ -337,13 +356,16 @@ class Observer:
             return self._encode_op(k, states, task_ids, goals, caps, None if not inputs else inputs.get(PREVIOUS))
         extra = encode_inputs(encoder, inputs)
         actions = self._expand(k, states, task_ids, caps) if self.actions else None
+        given = actions  # what the encoder takes of them
+        if self.chance[k] and actions is not None:
+            given = listed(self.suite.tables[k] if self.suite is not None else encoder.table, actions)
         if self.device.type == "cuda" and not self.custom[k]:
             rows = None if actions is None else _action_rows(actions, self.device, self.drop_noops)
             arrays = _device.encode_arrays(encoder, states, task_ids, None, goals,
                                            None if caps is None else _device._capacities(caps, _device.layout_of(encoder)),
-                                           actions=actions, **extra)
+                                           actions=given, **extra)
             return _device.DeviceFlatBatch(encoder, arrays, exact=caps is None), rows
-        batch = encoder.encode(states, task_ids, goals=goals, actions=actions, capacities=caps, **extra)
+        batch = encoder.encode(states, task_ids, goals=goals, actions=given, capacities=caps, **extra)
         if actions is None:
             return batch, None
         if caps is None:

@@ -24,15 +24,6 @@ def walk_table(table: Any) -> Any:
     return table if isinstance(table, TaskSuite) else as_table(table)
 
 
-def walker_table(table: Any) -> Any:
-    """:func:`walk_table` of a walker: ValueError for probabilistic tasks, whose walks the walkers do not make."""
-    table = walk_table(table)
-    if table.probabilistic:
-        raise ValueError("mymyr: RandomWalks: the tasks are probabilistic: walk in task.determinized(), whose states "
-                         "are those that some outcomes reach, or step the environments with their random policy")
-    return table
-
-
 def predicate_atoms(table: Any, predicates: Any, task_ids: Optional[Any] = None) -> np.ndarray:
     """The atoms of the named fluent ``predicates`` as masks over the state words: uint64 [n, words], row i those of
     instance ``task_ids[i]`` (None: of every instance of ``table``, row g instance g). ``table``: a TaskTable, a
@@ -183,6 +174,9 @@ class RandomWalks:
     towards the goal (fewer than asked for when the walk meets a dead end), and ``valid``: the goal is not empty and
     does not hold in the start. ``set_starts`` leaves the entries of invalid rows as they are.
 
+    In a probabilistic task every move draws the outcome of its action (with the walker's seed), so the walks are runs of
+    the task, and ``length`` moves bound no distance: chance has to draw the same outcomes again.
+
     A plan of ``length`` moves reaches the goal of a valid row from its start. That is an upper bound of the distance
     and often a loose one: walks undo their own moves and a goal of few atoms holds in many states, so the shortest plan
     is often much shorter. :class:`RowHeuristic` gives a closer value.
@@ -199,7 +193,7 @@ class RandomWalks:
 
     def __init__(self, table: Any, rows: int, max_prefix: int, max_length: int, seed: int = 7, *,
                  threads: int = 1, first_row: Optional[int] = None, total_rows: Optional[int] = None) -> None:
-        self.table = walker_table(table)
+        self.table = walk_table(table)
         self.rows, self.max_prefix, self.max_length = walk_sizes(rows, max_prefix, max_length)
         self.first_row, self.total_rows = walk_part(first_row, total_rows, self.rows)
         self.seed = operator.index(seed)
@@ -208,7 +202,8 @@ class RandomWalks:
         # no episode of the walkers ends: no autoreset, a dead end is only a state without moves, and the goal (the same
         # bit set in both masks) holds nowhere
         self._pool = CpuEnvPool(self.table, self.rows, goals=True, seed=self.seed, words=self.table.words,
-                                autoreset=False, dead_end="none", sampler=None, threads=threads)
+                                autoreset=False, dead_end="none", sampler=None, threads=threads,
+                                first_env=self.first_row)  # (a probabilistic task's outcomes are drawn per env id)
         self._never = np.zeros((self.rows, self.table.words), np.uint64)
         self._never[:, 0] = 1
 

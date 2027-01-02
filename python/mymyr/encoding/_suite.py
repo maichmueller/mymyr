@@ -10,7 +10,7 @@ import numpy as np
 from mymyr._core import _encoding as _core
 from mymyr._core._rl import TaskSuite, TaskTable
 from mymyr._suite import _Split, _take
-from mymyr.encoding._flat import (bounded_batch, on_cuda, own_states, refuse_probabilistic_actions,
+from mymyr.encoding._flat import (bounded_batch, check_action_rows, listed, on_cuda, own_states, state_rows,
                                   split_successors)
 from mymyr.encoding._literals import _Masks
 from mymyr.encoding._spec import call_inputs
@@ -268,7 +268,8 @@ class SuiteEncoder:
             if any(isinstance(key, str) and any(name.startswith(f"{key}.") for name in names) for key in inputs):
                 states, task_ids, inputs = call_inputs(states, task_ids, inputs, names)
         if actions is True:
-            refuse_probabilistic_actions(self.suite, "encode(actions=True)")
+            for d, encoder in enumerate(self.encoders):
+                check_action_rows(encoder, self.suite.tables[d], drop_noops)
         if task_ids is None:
             raise ValueError("mymyr: encoding: a suite needs task_ids, one per row")
         if not isinstance(states, (list, tuple)) and not hasattr(states, "shape"):
@@ -317,8 +318,10 @@ class SuiteEncoder:
             if exp is None and actions is True:
                 from mymyr import rl
 
-                exp = rl.expand(table, own_states(encoder, part, local), local.astype(np.int32), drop_noops=drop_noops,
-                                witness_pruning=witness_pruning, threads=threads, pool=pool)
+                view = table._action_table
+                exp = listed(table, rl.expand(view, state_rows(view, own_states(encoder, part, local)),
+                                              local.astype(np.int32), drop_noops=drop_noops,
+                                              witness_pruning=witness_pruning, threads=threads, pool=pool))
             if exp is not None:
                 expansions[d] = exp
             caps, successors = None, None

@@ -105,7 +105,7 @@ def bounded_actions(encoder: Any, states: Any, ids: Any, capacity: int, *, succe
     from mymyr.rl.torch._ops import _stream
 
     torch = d._torch()
-    table, device = table_of(encoder), states.device
+    table, device = table_of(encoder)._action_table, states.device  # (probabilistic: the actions alone)
     states = action_states(encoder, states, ids)
     rows = action_capacity(encoder, capacity)
     work = expansion_rows(encoder, capacity, successors, drop_noops)

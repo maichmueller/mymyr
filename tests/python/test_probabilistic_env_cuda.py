@@ -481,9 +481,7 @@ def test_what_plans_refuses():
     device = gpu_device()
     table = rl.TaskTable([load("tires")])
     env = env_of(table, device)
-    for refused in (lambda: rt.RandomWalks(table, 2, 1, 1, device=device),
-                    lambda: rt.evaluate(table, None, max_steps=3, device=device),
-                    lambda: rt.BatchSearch(table, "gbfs", searches=2, device=device),
+    for refused in (lambda: rt.BatchSearch(table, "gbfs", searches=2, device=device),
                     lambda: rt.TreeSearch(table, searches=2, simulations=4, device=device),
                     lambda: rl.expand(table, env.states)):
         with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
@@ -600,8 +598,6 @@ def test_jax_masks_and_refusals():
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     states = jax.device_put(rows, gpu)
     for refused in (lambda: rj.expand(table, states, 4, capacity=64),
-                    lambda: rj.RandomWalks(table, 1, 1, device="cuda"),
-                    lambda: rj.evaluate(table, None, max_steps=3, device="cuda"),
                     lambda: rj.BatchSearch(table, "gbfs", searches=2, device="cuda")):
         with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
             refused()

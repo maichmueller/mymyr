@@ -167,7 +167,7 @@ public:
     static std::shared_ptr<const Task> create(formalism::TaskData data, const TaskOptions& options = {});
     static std::shared_ptr<const Task> from_text_file(const std::string& path, const TaskOptions& options = {});
 
-    Task(Private, formalism::TaskData data, const TaskOptions& options);
+    Task(Private, formalism::TaskData data, const TaskOptions& options, u32 keep_schemas = ~u32{0});
     Task(const Task&) = delete;
     Task& operator=(const Task&) = delete;
     ~Task();
@@ -183,6 +183,12 @@ public:
     [[nodiscard]] const AtomIndex& atoms() const noexcept { return m_atoms; }
     /// Cached task over the same normalized problem and options with fixed atom slots. Lazy is not a frozen mode.
     [[nodiscard]] std::shared_ptr<const Task> frozen(TaskOptions::Atoms atoms = TaskOptions::Atoms::Auto) const;
+    /// For a probabilistic task: a cached deterministic task whose schemas are the actions alone, each with its first
+    /// outcome, in this task's atom slots and state layout. What expands it lists the actions of a state, with their
+    /// labels and in their order (the outcomes of an action have its precondition and parameters, so they are
+    /// applicable together). The successors it reaches are those of the first outcomes only: it is for labels, as the
+    /// encodings of actions read them, not for planning. The task itself if it is not probabilistic.
+    [[nodiscard]] std::shared_ptr<const Task> actions_only() const;
     /// Cached map to a fixed-slot task with the same problem fingerprint and numeric layout, or null if incompatible.
     /// The target must outlive every use of the returned map.
     [[nodiscard]] std::shared_ptr<SlotMap> slot_map_to(const Task& target) const;
@@ -282,6 +288,7 @@ private:
     AtomIndex m_atoms;
     State m_initial;
     mutable std::mutex m_frozen_mutex;
+    mutable std::shared_ptr<const Task> m_actions_only;  // under m_frozen_mutex
     mutable std::array<std::shared_ptr<const Task>, 3> m_frozen;
     mutable std::array<std::shared_ptr<SlotMap>, 3> m_slot_maps;
     /// Name-based maps by target uid. Entries hold their targets weakly; each insertion drops the expired ones.

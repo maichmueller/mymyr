@@ -18,7 +18,7 @@ from mymyr.rl._walks import (
     walk_moves,
     walk_part,
     walk_sizes,
-    walker_table,
+    walk_table,
 )
 
 from ._batched import BatchedEnv
@@ -68,7 +68,7 @@ class RandomWalks:
         first_row: Optional[int] = None,
         total_rows: Optional[int] = None,
     ) -> None:
-        self.table = walker_table(table)
+        self.table = walk_table(table)
         self.rows, self.max_prefix, self.max_length = walk_sizes(rows, max_prefix, max_length)
         self.first_row, self.total_rows = walk_part(first_row, total_rows, self.rows)
         self.seed = operator.index(seed)

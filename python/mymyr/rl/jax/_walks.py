@@ -16,7 +16,7 @@ from mymyr.rl._walks import (
     walk_moves,
     walk_part,
     walk_sizes,
-    walker_table,
+    walk_table,
 )
 
 from . import rng
@@ -66,7 +66,7 @@ class RandomWalks:
 
     def __init__(self, table: Any, max_prefix: int = 32, max_length: int = 16, device: Any = None, *,
                  path: str = "auto", ctx: Any = None) -> None:
-        self.table = walker_table(table)
+        self.table = walk_table(table)
         _, self.max_prefix, self.max_length = walk_sizes(1, max_prefix, max_length)
         check_atom_slots(self.table)
         # no episode of the walkers ends: no autoreset, a dead end is only a state without moves, and the goal (the same
@@ -204,7 +204,8 @@ def _walked(env: Env, max_prefix: int, max_length: int, seed: Any, ids: Any, pre
             low, high = rng.bits64(seed, state.env_ids, state.draws, rng.PURPOSE_SUCCESSOR, unroll=unroll)
             pick = rng.below(low, high, jnp.maximum(state.count, 1).astype(jnp.uint32)).astype(jnp.int32)
             action = jnp.where((s < moves) & (state.count > 0), pick, -1)
-            state, _, _, _, _, info = env._step(0, state, action, None, None, None, False, encode=False,
+            # the step's key draws the outcomes of a probabilistic task (other tasks read none)
+            state, _, _, _, _, info = env._step(seed[::-1] if env.probabilistic else 0, state, action, None, None, None, False, encode=False,
                                                 encode_final=False, observe=False)
             return (state, made + (info["schema"] >= 0).astype(jnp.int32)), None
 

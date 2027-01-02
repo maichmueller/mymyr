@@ -8,10 +8,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
+
 from mymyr._core import State
 from mymyr._core._encoding import FlatRelationEncoder
 from mymyr._core._rl import TaskTable
 from mymyr.encoding._spec import call_inputs
+from mymyr.rl._actions import ActionRows
 from mymyr.rl._ops import host_array, is_probabilistic
 
 _native = FlatRelationEncoder.encode
@@ -76,12 +79,41 @@ def own_states(encoder: Any, states: Any, task_ids: Any = None) -> Any:
     return out
 
 
-def refuse_probabilistic_actions(table: Any, what: str) -> None:
-    """An observation's actions are listed by an expansion, which has one row per outcome of a probabilistic task."""
-    if is_probabilistic(table):
-        raise ValueError(f"mymyr: {what} is not available for probabilistic tasks: the expansion of a state has one row "
-                         "per outcome, not per action: leave it out, or encode task.determinized(), whose actions are "
-                         "the outcomes")
+def check_action_rows(encoder: Any, table: Any, drop_noops: bool = False) -> None:
+    """Refuses what the actions of a state of a probabilistic task cannot give: they are listed with their labels
+    (``table._action_table``), and the state that an action leads to is decided by chance."""
+    if not is_probabilistic(table):
+        return
+    if drop_noops:
+        raise ValueError("mymyr: encoding: drop_noops is not available for probabilistic tasks, in which an action "
+                         "changes nothing only if none of its outcomes does: leave it out")
+    # (a definition that reads the successors has the operand "action_succ"; the device's layout does not exist for
+    # every encoder)
+    if encoder.custom and any(op["name"] == "action_succ" for op in encoder.signature["operands"]):
+        raise ValueError("mymyr: encoding: a definition reads the states that the actions lead to, which chance decides "
+                         "in a probabilistic task: leave those relations out, or encode task.determinized(), whose "
+                         "actions are the outcomes")
+
+
+def listed(table: Any, expansion: Any) -> Any:
+    """What the encoding of actions takes of an expansion over ``table._action_table``: of a probabilistic table its
+    labels alone (the states it reaches are those of the first outcomes, and that table is not the encoder's), else the
+    expansion itself."""
+    if not is_probabilistic(table):
+        return expansion
+    return ActionRows(expansion.parent, expansion.schema, expansion.binding, expansion.offsets)
+
+
+def state_rows(table: Any, states: Any) -> Any:
+    """States of the instances of ``table`` (``own_states``) as rows [N, row_words] of uint64 words, which every table
+    of the same layout takes; rows of words are returned as they are."""
+    if not isinstance(states, (list, tuple)) or not all(isinstance(state, State) for state in states):
+        return states
+    rows = np.zeros((len(states), table.row_words), np.uint64)
+    for row, state in zip(rows, states):
+        row[: len(state.words)] = state.words  # (trimmed: no trailing zero words)
+        row[table.words : table.words + len(state.numeric_words)] = state.numeric_words
+    return rows
 
 
 def encode_expanded(encoder: Any, states: Any, task_ids: Any = None, *, drop_noops: bool = False,
@@ -93,16 +125,23 @@ def encode_expanded(encoder: Any, states: Any, task_ids: Any = None, *, drop_noo
         raise ValueError("mymyr: encoding: actions are given, but the schema has no action relations")
     if into is not None:
         raise ValueError("mymyr: encoding: into takes the actions of an expansion, actions=rl.expand(...)")
+    check_action_rows(encoder, encoder.table, drop_noops)
     capacities, successors = split_successors(capacities)
     if on_cuda(states, task_ids):
         return _expanded_on_device(encoder, states, task_ids, capacities, successors, drop_noops, witness_pruning,
                                    threads=threads, pool=pool, **inputs)
     from mymyr import rl
 
-    expansion = rl.expand(encoder.table, own_states(encoder, states, task_ids), task_ids, drop_noops=drop_noops,
-                          witness_pruning=witness_pruning, threads=threads, pool=pool)
-    batch = _native(encoder, states, task_ids, actions=expansion, capacities=capacities, threads=threads, pool=pool,
-                    **inputs)
+    table, rows = encoder.table, own_states(encoder, states, task_ids)
+    if is_probabilistic(table):
+        from mymyr.encoding._device_actions import table_of
+
+        table = table_of(encoder)._action_table
+        rows = state_rows(table, rows)
+    expansion = rl.expand(table, rows, task_ids, drop_noops=drop_noops, witness_pruning=witness_pruning,
+                          threads=threads, pool=pool)
+    batch = _native(encoder, states, task_ids, actions=listed(encoder.table, expansion), capacities=capacities,
+                    threads=threads, pool=pool, **inputs)
     return bounded_batch(encoder, batch, expansion, capacities, successors, drop_noops)
 
 
@@ -144,12 +183,13 @@ def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: di
         from mymyr import rl
         from mymyr.rl.torch._ops import _stream
 
-        actions = rl.expand(table_of(encoder), action_states(encoder, words, ids), ids, framework="torch",
+        actions = rl.expand(table_of(encoder)._action_table, action_states(encoder, words, ids), ids, framework="torch",
                             stream=_stream(words), drop_noops=drop_noops, witness_pruning=witness_pruning)
     else:
         d._capacities(capacities, d.layout_of(encoder))  # refuses malformed ones
         actions = bounded_actions(encoder, words, ids, actions_bound(encoder, capacities), successors=successors,
                                   drop_noops=drop_noops, witness_pruning=witness_pruning)
+    actions = listed(encoder.table, actions)
     batch = _native(encoder, words, ids, actions=actions, capacities=capacities, **inputs)
     batch._action_rows = _action_rows(actions, words.device, drop_noops)
     d._retain(torch, keep, words.device)
@@ -159,7 +199,6 @@ def _expanded_on_device(encoder: Any, states: Any, task_ids: Any, capacities: di
 def encode(self: FlatRelationEncoder, states: Any = None, task_ids: Any = None, *, actions: Any = None,
            drop_noops: bool = False, witness_pruning: bool = False, **inputs: Any) -> Any:
     if actions is True:
-        refuse_probabilistic_actions(self.table, "encode(actions=True)")
         if states is None and inputs.get("inputs") and self.signature:  # the states are those of the call's tree
             names = [given["name"] for given in self.signature["inputs"]]
             states, task_ids, inputs["inputs"] = call_inputs(states, task_ids, inputs["inputs"], names)
@@ -174,7 +213,8 @@ encode.__doc__ = (_native.__doc__ or "") + """
 
 actions=True expands the rows here, `rl.expand` over the encoder's table with `drop_noops` and `witness_pruning` (as
 the environment that takes the actions expands them), and encodes their actions; the result equals the encoding of that
-expansion. With `capacities` the expansion is bounded too, on the CPU as on a device: the kept rows by the rows that
+expansion. Of probabilistic tasks the actions are the task's, one row each however many outcomes it has: `drop_noops`
+and definitions that read the states the actions lead to are refused, as chance decides those. With `capacities` the expansion is bounded too, on the CPU as on a device: the kept rows by the rows that
 the most actions of the batch can stand for ('entities' action entities, or for actions without nodes as many as 'args'
 has arguments for), the successors before `drop_noops` drops the no-op ones by the optional key 'successors' (default:
 the same rows); a batch whose expansion exceeds them overflows (sizes['capacity_overflow'], all arrays zero). The batch

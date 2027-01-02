@@ -258,6 +258,7 @@ public:
         const i64 n = static_cast<i64>(b.rows);
         b.reset_counts = c.in.get<u32>(reset_counts, "reset_counts", {u32t, i32t}, {n}, true);
         b.first_env = first_env;
+        b.env_ids = m_env_ids;
         b.instance_thresholds = thresholds_in(c.in, instance_thresholds, false);
         record(c.in, b, episode_return, episode_cost, episode_over);
         const u8* m = c.in.get<const u8>(mask, "mask", {boolt, u8t}, {n}, false);
@@ -305,6 +306,7 @@ public:
         rl::EnvBatch b = batch(c.in, states, task_ids, steps, draws, counts, views, goal_pos, goal_neg, at_goal);
         track(c.in, b, visited, visited_count, visited_status);
         b.first_env = first_env;
+        b.env_ids = m_env_ids;
         const i64 n = static_cast<i64>(b.rows);
         b.reset_counts = c.in.get<u32>(reset_counts, "reset_counts", {u32t, i32t}, {n}, true);
         b.instance_thresholds = thresholds_in(c.in, instance_thresholds, false);
@@ -404,6 +406,10 @@ public:
     }
 
     /// The distribution of the weights [I] into `thresholds` [I] (None: the Env's own, its sampler's).
+    /// Per-row env ids in place of first_env + row for the draws of reset and step: the data pointer of uint32 (or
+    /// int32) [num_rows] on the env's device, which the caller keeps alive (0: none).
+    void set_env_ids_ptr(std::uintptr_t ids) { m_env_ids = reinterpret_cast<const u32*>(ids); }
+
     void set_instance_weights(nb::handle weights, nb::handle thresholds, nb::handle stream)
     {
         Call c(*this, "Env.set_instance_weights", stream);
@@ -456,6 +462,7 @@ public:
         b.start_ids = ptr<i32>(p[18]);
         b.start_length = ptr<i32>(p[19]);
         b.first_env = first_env;
+        b.env_ids = m_env_ids;
         c.run([&] { run_reset(b, ptr<const u8>(p[8]), ptr<i32>(p[7]), keep_goals, sample); });
     }
 
@@ -487,6 +494,7 @@ public:
         b.episode_cost = ptr<f32>(p[29]);
         b.episode_over = ptr<u8>(p[30]);
         b.first_env = first_env;
+        b.env_ids = m_env_ids;
         const i64* act = ptr<const i64>(p[8]);
         if (config().actions == rl::ActionSpace::Index && !act && !b.draws && rows > 0)
             throw nb::value_error("mymyr: step: the random policy (action=None) needs the draw counters 'draws'");
@@ -1044,6 +1052,7 @@ private:
     std::optional<rl::Inputs> m_inputs;  // set_inputs (each step fills in the pointers)
     std::vector<bool> m_input_present;   // which arrays of each_input() the steps get
     std::unique_ptr<rl::HostEnv> m_host;
+    const u32* m_env_ids = nullptr;  // _set_env_ids: the caller's per-row env ids (null: first_env + row)
     std::unique_ptr<ThreadPool> m_pool;
     std::mutex m_mutex;  // one call at a time (the Env's scratch); held only while detached from Python
     int m_device = -1;
@@ -1344,6 +1353,9 @@ void bind_rl_torch(nb::module_& parent)
              "head, executed, final_count, final_head, clock, age, timestamp, words, schema, binding, added and "
              "removed.")
         .def("_clear_inputs", &PyEnv::clear_inputs, "Unregisters the rollout inputs (_set_inputs).")
+        .def("_set_env_ids", &PyEnv::set_env_ids_ptr, "ids"_a,
+             "The data pointer of per-row env ids (int32 [N] on the device, kept alive by the caller; 0: none) that "
+             "reset and step draw with in place of first_env + i, for rl.torch.evaluate.")
         .def("_random_actions_ptrs", &PyEnv::random_actions_ptrs, "rows"_a, "ptrs"_a, "first_env"_a = 0,
              "max_actions"_a = nb::none(), "stream"_a = nb::none(),
              "random_actions() on data pointers (draws, count, out) of checked tensors.")

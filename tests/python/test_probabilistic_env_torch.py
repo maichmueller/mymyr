@@ -168,15 +168,11 @@ def test_action_observations_are_refused():
 
     table = rl.TaskTable([load("tires")])
     encoder = encoding.FlatRelationEncoder(table)
-    with pytest.raises(ValueError, match="mymyr: obs_actions=True is not available for probabilistic tasks"):
-        rt.BatchedEnv(table, 2, device="cpu", observation=encoder, obs_actions=True)
     env = env_of(table, observation=encoder, obs_capacities=encoder.capacity_bounds(table, N))
     env.reset()
     for _ in range(STEPS):
         env.step(None)
         assert not env.observation().encoding.sizes["capacity_overflow"]
-    with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
-        encoder.encode(env.states, env.task_ids, actions=True)
 
 
 def test_the_purpose_of_the_outcome_draws():
@@ -198,7 +194,3 @@ def test_refusals():
     table = rl.TaskTable([load("tires")])
     env = env_of(table)
     env.reset()
-    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
-        rt.RandomWalks(table, 2, 1, 1, device="cpu")
-    with pytest.raises(ValueError, match="mymyr: .*probabilistic"):
-        rt.evaluate(table, None, max_steps=3, device="cpu")

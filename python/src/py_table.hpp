@@ -39,6 +39,8 @@ struct PyTable
     u64 meta_key = ~u64{0};
     std::mutex encoding_mutex;  // the encoding context of the table with the default options, as PyTaskCore's
     std::shared_ptr<const void> encoding_context;
+    nb::ft_mutex actions_mutex;
+    nb::object actions;  // of a probabilistic table: the TaskTable of rl::TaskTable::actions_table (_action_table)
 };
 
 struct PySuite

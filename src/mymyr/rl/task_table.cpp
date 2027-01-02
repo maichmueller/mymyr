@@ -281,6 +281,22 @@ void TaskTable::outcome_table(const formalism::TaskData& D)
     }
 }
 
+TaskTablePtr TaskTable::actions_table() const
+{
+    if (!probabilistic())
+        return shared_from_this();
+    std::lock_guard lock(m_actions_mutex);
+    if (!m_actions)
+    {
+        std::vector<TaskPtr> tasks;
+        tasks.reserve(m_inst.size());
+        for (const Instance& in : m_inst)
+            tasks.push_back(in.task->actions_only());
+        m_actions = create(std::move(tasks));
+    }
+    return m_actions;
+}
+
 void TaskTable::require_deterministic(std::string_view caller) const
 {
     if (probabilistic())

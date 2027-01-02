@@ -25,7 +25,8 @@ std::shared_ptr<const Task> Task::from_text_file(const std::string& path, const 
     return create(formalism::read_task_text_file(path), options);
 }
 
-Task::Task(Private, formalism::TaskData data, const TaskOptions& options) : m_data(std::move(data)), m_options(options)
+Task::Task(Private, formalism::TaskData data, const TaskOptions& options, u32 keep_schemas)
+    : m_data(std::move(data)), m_options(options)
 {
     const auto t0 = std::chrono::steady_clock::now();
     if (!m_data.encoding_goal_recorded)
@@ -36,6 +37,13 @@ Task::Task(Private, formalism::TaskData data, const TaskOptions& options) : m_da
     m_info.dense_fluent = m_compiled.layout.fluent_count;
     m_info.dense_derived = m_compiled.layout.total - m_compiled.layout.fluent_count;
     choose_atom_mode();
+    // dropped only now: the atom slots are those of all schemas (actions_only)
+    if (keep_schemas < m_compiled.schemas.size())
+    {
+        m_compiled.schemas.erase(m_compiled.schemas.begin() + keep_schemas, m_compiled.schemas.end());
+        m_data.schemas.erase(m_data.schemas.begin() + keep_schemas, m_data.schemas.end());
+        m_data.outcomes.clear();
+    }
     m_info.build_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -48,6 +56,22 @@ void Task::require_deterministic(std::string_view caller) const
                                     ": the task is probabilistic (its actions have several outcomes). Use "
                                     "task.determinized(), in which each outcome is an action of its own; plans, costs "
                                     "and values found there are optimistic");
+}
+
+std::shared_ptr<const Task> Task::actions_only() const
+{
+    if (!is_probabilistic())
+        return shared_from_this();
+    {
+        std::lock_guard lock(m_frozen_mutex);
+        if (m_actions_only)
+            return m_actions_only;
+    }
+    auto view = std::make_shared<const Task>(Private{}, m_data, m_options, num_actions());
+    std::lock_guard lock(m_frozen_mutex);
+    if (!m_actions_only)
+        m_actions_only = std::move(view);
+    return m_actions_only;
 }
 
 std::shared_ptr<const Task> Task::frozen(TaskOptions::Atoms atoms) const

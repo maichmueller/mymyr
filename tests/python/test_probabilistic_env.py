@@ -243,8 +243,6 @@ def test_what_takes_the_table_and_what_refuses():
         lambda: rl.expand(table, state),
         lambda: rl.action_costs(table, state, np.zeros(1, np.int32), binding),
         lambda: rl.BatchSearch(table, "beam", searches=1, width=2),
-        lambda: rl.evaluate(table, None, max_steps=3),
-        lambda: rl.RandomWalks(table, 2, 1, 1),
     ]
     for call in calls:
         with pytest.raises(ValueError, match=r"mymyr: .*probabilistic"):
@@ -297,22 +295,6 @@ def test_capacity_bounds_of_a_suite_of_domains():
             encoded = encoder_of.encode(rows, capacities=capacities)
             assert not encoded.sizes["overflow"] and not encoded.sizes["capacity_overflow"]
         batch = pool.step()
-
-
-def test_observations_hold_no_actions():
-    from mymyr import encoding
-
-    table = rl.TaskTable([load("tires")])
-    encoder = encoding.FlatRelationEncoder(table)
-    rows = np.array(rl.CpuEnvPool(table, 2).reset().states)
-    for of in (encoder, encoding.FlatRelationEncoder(load("tires"))):
-        with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic"):
-            of.encode(rows, actions=True)
-    assert encoding.FlatRelationEncoder(load("tires").determinized()).encode(rows, actions=True) is not None
-    suite = rl.TaskSuite.group([load("tires"), load("relay")])
-    of_suite = encoding.SuiteEncoder(suite)
-    with pytest.raises(ValueError, match=r"mymyr: encode\(actions=True\) is not available for probabilistic tasks"):
-        of_suite.encode(rows, np.zeros(2, np.int32), actions=True)
 
 
 def test_encoders_name_the_actions():

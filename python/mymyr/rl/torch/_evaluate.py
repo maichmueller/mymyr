@@ -44,6 +44,11 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
     env = BatchedEnv(pairs.table, n, task_ids=pairs.first_ids, sampler=None, autoreset=False, max_steps=max_steps,
                      seed=seed, observation=observation, costs=costs, **options)
     device, observer = env.device, env._observer
+    streams = None
+    if pairs.chance:  # probabilistic: every pair's own env id and draws (core.Pairs.streams)
+        streams = first_upload(pairs.streams(pairs.first).view("int32"), device).clone()
+        env.core._set_env_ids(streams.data_ptr())
+        env.env_ids.copy_(streams.to(torch.int64) & 0xFFFFFFFF)
     waits: Any = contextlib.nullcontext()
     if device.type == "cuda":
         waits = wait_scope("rl.torch.evaluate", "whether every episode has ended, once per chunk of steps")
@@ -55,7 +60,7 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
             # the next pair that waits for an environment
             waiting = torch.full((), min(n, pairs.count), dtype=torch.int64, device=device)
             obs = env.observation()
-            width = core.COLUMNS + env.label_width
+            width = core.COLUMNS + env.label_width + int(pairs.chance)
             while not pairs.done:
                 records = torch.zeros((chunk, n, width), dtype=torch.int32, device=device)
                 for k in range(chunk):
@@ -73,13 +78,20 @@ def evaluate(table: Any, policy: Optional[Callable[[BatchedEnv, "Observation"], 
                     record[:, core.RETURN] = step.final_return.view(torch.int32)
                     if costs:
                         record[:, core.COST] = step.cost.view(torch.int32)
-                    record[:, core.COLUMNS:] = step.binding
+                    record[:, core.COLUMNS:core.COLUMNS + env.label_width] = step.binding
+                    if streams is not None:
+                        record[:, -1] = step.drawn
                     # ended environments take the next pairs, in environment order
                     ended = (step.outcome != 0) & (pair >= 0)
                     number = waiting + ended.cumsum(0) - 1
                     fresh = ended & (number < pairs.count)
                     pair = torch.where(fresh, number, torch.where(ended, -1, pair))
                     waiting = waiting + ended.sum()
+                    if streams is not None:
+                        ids = (pairs.base + pairs.part[0] + pair * pairs.part[1]).to(torch.int32)
+                        streams.copy_(torch.where(fresh, ids, streams))
+                        env.env_ids.copy_(streams.to(torch.int64) & 0xFFFFFFFF)
+                        env.draws.copy_(torch.where(fresh, 0, env.draws))
                     env.reset(fresh, task_ids=instance_of[pair.clamp(min=0)])
                     obs = env.observation()
                 pairs.add(to_numpy("rl.torch.evaluate", "whether every episode has ended", records))

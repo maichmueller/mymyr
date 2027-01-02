@@ -10,6 +10,7 @@ from typing import Any
 from mymyr._waits import capturing_on, first_upload, host_wait
 from mymyr.encoding import _device as d
 from mymyr.encoding._device_actions import action_states, actions_bound, bounded_actions
+from mymyr.encoding._flat import listed
 
 _metadata: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _lock = threading.Lock()
@@ -276,9 +277,11 @@ def encode(encoder: Any, states: Any, task_ids: Any, *, derived: Any, goals: Any
             if live is None:
                 from mymyr._core import _cuda
 
-                _cuda._check_async_expansion(table, part.shape[0], device.index, _stream(device), witness_pruning)
-                exp = rl.expand(table, action_states(part_encoder, part, part_ids), part_ids, framework="torch",
-                                stream=_stream(device), drop_noops=drop_noops, witness_pruning=witness_pruning)
+                _cuda._check_async_expansion(table._action_table, part.shape[0], device.index, _stream(device),
+                                             witness_pruning)
+                exp = listed(table, rl.expand(table._action_table, action_states(part_encoder, part, part_ids),
+                                              part_ids, framework="torch", stream=_stream(device),
+                                              drop_noops=drop_noops, witness_pruning=witness_pruning))
             else:
                 exp = bounded_actions(part_encoder, part, part_ids, actions_bound(part_encoder, given_caps),
                                       successors=successors, live=live, drop_noops=drop_noops,

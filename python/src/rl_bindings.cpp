@@ -1396,13 +1396,12 @@ public:
     /// JAX, which has no int64 arrays by default.
     [[nodiscard]] nb::object env_ids() const
     {
-        const u64 first = m_pool->first_env();
         const u32 n = m_pool->num_envs();
         const auto exported = [&]<class T>(rl::DType dtype)
         {
             auto ids = std::make_shared<std::vector<T>>(n);
             for (u32 e = 0; e < n; ++e)
-                (*ids)[e] = static_cast<T>(first + e);
+                (*ids)[e] = static_cast<T>(m_pool->stream_of(e));
             ArraySpec s;
             s.data = ids->data();
             s.shape = {static_cast<i64>(n)};
@@ -1504,6 +1503,17 @@ public:
         column("bank_length", s.length, rl::DType::I32, {B});
         rl::HostEnv::copy_starts(bank->view(), s);
         return out;
+    }
+
+    /// CpuEnvPool._set_env_ids: rl::CpuEnvPool::set_env_ids.
+    void set_env_ids(nb::handle env_ids, std::span<const u32> ids)
+    {
+        PoolArgs a;
+        const u32* envs = a.env_ids(env_ids, m_pool->num_envs());
+        if (ids.size() != a.n)
+            throw nb::value_error("mymyr: 'ids' needs one id per env of the call");
+        nb::gil_scoped_release release;
+        m_pool->set_env_ids(envs, a.n, ids.data());
     }
 
     /// CpuEnvPool._seed_envs: rl::CpuEnvPool::set_env_seeds.
@@ -2173,6 +2183,35 @@ void bind_rl(nb::module_& parent)
         .def_prop_ro("probabilistic", [](const PyTable& t) { return t.table->probabilistic(); },
                      "Whether the instances are probabilistic tasks (Task.is_probabilistic): the environments draw the "
                      "outcome of each action, and what plans or enumerates refuses the table.")
+        .def_prop_ro(
+            "_action_table",
+            [](nb::handle self) -> nb::object {
+                PyTable& t = *nb::inst_ptr<PyTable>(self);
+                if (!t.table->probabilistic())
+                    return nb::borrow(self);
+                nb::ft_lock_guard lock(t.actions_mutex);
+                if (!t.actions.is_valid())
+                {
+                    rl::TaskTablePtr view;
+                    {
+                        nb::gil_scoped_release release;
+                        view = t.table->actions_table();
+                    }
+                    std::vector<CorePtr> cores;
+                    std::vector<nb::object> objs;
+                    for (u32 i = 0; i < view->size(); ++i)
+                    {
+                        auto data = std::make_shared<const formalism::TaskData>(view->task(i)->data());
+                        cores.push_back(
+                            std::make_shared<PyTaskCore>(view->task(i), std::move(data), t.cores[i]->source));
+                        objs.push_back(nb::cast(PyTask{cores.back()}));
+                    }
+                    t.actions = new_table(std::move(view), std::move(cores), std::move(objs));
+                }
+                return t.actions;
+            },
+            "The table whose expansion lists the actions of this table's states (rl::TaskTable::actions_table): the "
+            "table itself unless it is probabilistic.")
         .def_prop_ro("max_objects", [](const PyTable& t) { return t.table->max_objects(); },
                      "The most objects of an instance (the columns of rl.prefix_masks over the table).")
         .def_prop_ro("numeric_storage", [](const PyTable& t) -> Arg<std::optional<std::string>> {
@@ -3182,6 +3221,14 @@ void bind_rl(nb::module_& parent)
             return p.restore(columns, env_ids, index, rng);
         }, "columns"_a, "env_ids"_a.none(), "index"_a.none(), "rng"_a,
              "restore() of checked columns; index int64 [n] or None.")
+        .def(
+            "_set_env_ids",
+            [](PyCpuPool& p, TaskIdsArg env_ids, nb::ndarray<const u32, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids) {
+                p.set_env_ids(env_ids, std::span<const u32>(ids.data(), ids.shape(0)));
+            },
+            "env_ids"_a.none(), "ids"_a,
+            "RNG streams of their own for envs env_ids, their draws restarted (rl::CpuEnvPool::set_env_ids), for "
+            "rl.evaluate.")
         .def(
             "_seed_envs",
             [](PyCpuPool& p, TaskIdsArg env_ids, nb::ndarray<const u64, nb::ndim<1>, nb::c_contig, nb::device::cpu> seeds,

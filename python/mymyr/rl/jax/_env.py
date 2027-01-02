@@ -680,7 +680,7 @@ class Env:
         encoding, actions = (self._encode(state.states, state.task_ids, state.goal_pos, state.goal_neg, arrays)
                              if encode else (None, None))
         visited = None
-        if actions is not None and self.visited_capacity and all(
+        if actions is not None and self.visited_capacity and not self.probabilistic and all(
                 e.has_targets for e in self.observation_encoders):
             visited = self._action_visited(encoding, actions, state)
         return Observation(state.states, state.count, state.task_ids, state.goal_pos, state.goal_neg, state.at_goal,
@@ -731,9 +731,11 @@ class Env:
         ``obs_actions``."""
         if not self.obs_actions:
             return None, None
+        # (probabilistic: chance decides the state an action leads to, so its rows have no successor digests)
+        known = not self._tables[d].probabilistic
         return encoding_jax.observed_actions(
             self.observation_encoders[d], self._tables[d], states, task_ids, caps, self._obs_successors[d], live=live,
-            hashes=True, noops=True, drop_noops=self.obs_drop_noops,
+            hashes=known, noops=known, drop_noops=self.obs_drop_noops,
             witness_pruning=self._order()["witness_pruning"], device=self.device)
 
     def _action_visited(self, encoding: Any, actions: Any, state: EnvState) -> Any:
@@ -1420,7 +1422,7 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
     from mymyr import rl
     from mymyr._core._encoding import FlatRelationEncoder
     from mymyr.encoding import jax as encoding_jax
-    from mymyr.encoding._flat import refuse_probabilistic_actions
+    from mymyr.encoding._flat import check_action_rows
 
     suite = isinstance(table, _rl.TaskSuite) and table.num_domains > 1
     tables = list(table.tables) if suite else [table.tables[0] if isinstance(table, _rl.TaskSuite) else rl.as_table(table)]
@@ -1442,8 +1444,8 @@ def _observation(table: Any, observation: Any, capacities: Any, actions: bool, d
         raise ValueError("mymyr: obs_actions lists the actions in canonical order, which is not the index order of "
                          "environments with canonical_order=False: leave canonical_order=True")
     if actions:
-        for t in tables:
-            refuse_probabilistic_actions(t, "obs_actions=True")
+        for encoder, t in zip(encoders, tables):
+            check_action_rows(encoder, t, drop_noops)
     if drop_noops and not actions:
         raise ValueError("mymyr: obs_drop_noops needs obs_actions=True")
     if actions and not all(e.reads_actions for e in encoders):

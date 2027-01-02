@@ -53,14 +53,16 @@ class Evaluator:
         pairs = core.Pairs(table, episodes, max_steps, num_envs, costs, options, part)
         n, count = pairs.num_envs, pairs.count
         r, parts = pairs.part
+        given = dict(options)  # (with first_env, which the calls' pairs take too)
         options.pop("first_env", None)  # an argument of the reset
         env = Env(pairs.table, sampler=None, autoreset=False, max_steps=max_steps, observation=observation,
                   costs=costs, **options)
         if env.observation_encoders is not None and env.obs_capacities is None:
             raise ValueError("mymyr: evaluate: encoded observations need obs_capacities (the steps are compiled)")
         self._env, self._first_env, self._chunk = env, pairs.first_env, chunk
+        chance, base = pairs.chance, pairs.base
         # the records of one call
-        self._pairs = functools.partial(core.Pairs, pairs.table, episodes, max_steps, n, costs, options, part)
+        self._pairs = functools.partial(core.Pairs, pairs.table, episodes, max_steps, n, costs, given, part)
         with env._dev():
             instance_of = jax.device_put(pairs.instance_of, env.device)
 
@@ -82,13 +84,17 @@ class Evaluator:
                 jax.lax.bitcast_convert_type(info["cost"], jnp.int32) if costs else jnp.zeros(n, jnp.int32),
                 jnp.broadcast_to(overflow, (n,)),
             ], axis=1)
-            record = jnp.concatenate((record, info["binding"]), axis=1)
+            record = jnp.concatenate((record, info["binding"]) + ((info["drawn"][:, None],) if chance else ()), axis=1)
             # ended environments take the next pairs, in environment order
             ended = (info["outcome"] != 0) & (pair >= 0)
             number = waiting + jnp.cumsum(ended.astype(jnp.int32)) - 1
             fresh = ended & (number < count)
             pair = jnp.where(fresh, number, jnp.where(ended, -1, pair))
             waiting = waiting + ended.sum(dtype=jnp.int32)
+            if chance:  # the new pairs' own env ids (core.Pairs.streams), their draws from 0
+                ids = jnp.uint32(base + r) + pair.astype(jnp.uint32) * jnp.uint32(parts)
+                state = state._replace(env_ids=jnp.where(fresh, ids, state.env_ids),
+                                       draws=jnp.where(fresh[:, None], 0, state.draws))
             state, obs = env.reset_where(state, fresh, instance_of[jnp.maximum(pair, 0)], inputs=given)
             return (state, obs, pair, waiting), record
 
@@ -114,6 +120,9 @@ class Evaluator:
             key = _policy_key(seed)  # the steps' seed too: the key's seed is `seed`
             params = jax.device_put(params, env.device)
             state, obs = env.reset(key, pairs.first_ids, first_env=self._first_env, inputs=inputs)
+            if pairs.chance:
+                ids = jax.device_put(pairs.streams(pairs.first), env.device)
+                state = state._replace(env_ids=ids)
             carry = (state, obs, jax.device_put(pairs.first.astype("int32"), env.device),
                      jax.device_put(jnp.int32(min(pairs.num_envs, pairs.count)), env.device))
             start = 0

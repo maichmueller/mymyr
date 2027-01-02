@@ -222,6 +222,12 @@ public:
     /// `restart` their draw counters begin at 0 again. Instance draws go on with the config's seed. The keys stay
     /// through resets, restores and loads. Throws for an env with a step in flight.
     void set_env_seeds(const u32* env_ids, u64 n, const u64* seeds, bool restart);
+    /// Gives envs env_ids [n] (null: every env) RNG streams (env ids) of their own, ids [n], in place of first_env + e,
+    /// and starts their draw counters at 0 again. For the successor, outcome and instance draws of their steps; the
+    /// others keep theirs. Throws for an env with a step in flight.
+    void set_env_ids(const u32* env_ids, u64 n, const u32* ids);
+    /// The RNG stream (env id) of env e: first_env + e unless set_env_ids gave it another.
+    [[nodiscard]] u64 stream_of(u32 e) const noexcept;
 
     /// Resets envs `env_ids` [n] (null: every env, n ignored) into instances `task_ids` [n] (with a bank of starts:
     /// into its entries `task_ids`; null: sampled ones with a distribution, else their current ones) with goal masks

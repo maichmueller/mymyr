@@ -146,6 +146,7 @@ struct CpuEnvPool::Impl
     bool goals = false;
     std::vector<u64> states, draws, gpos, gneg;
     std::vector<u64> env_seeds;  // per env: its RNG key (set_env_seeds; empty: every env has the config's seed)
+    std::vector<u32> streams;    // per env: its env id (set_env_ids; empty: first_env + e)
     std::vector<i32> task_ids, steps;
     std::vector<i32> start_ids, start_length;  // per env (empty without a bank of starts)
     std::vector<i32> count;   // per env: the successors of its state
@@ -801,6 +802,31 @@ void CpuEnvPool::set_env_seeds(const u32* env_ids, u64 n, const u64* seeds, bool
         if (restart)
             I.draws[ids[p]] = 0;
     }
+}
+
+void CpuEnvPool::set_env_ids(const u32* env_ids, u64 n, const u32* ids)
+{
+    Impl& I = *m_impl;
+    const std::vector<u32> envs = I.env_list(env_ids, n);
+    std::lock_guard lock(I.mu);
+    I.check_envs(envs, env_ids == nullptr, "set_env_ids");
+    if (I.streams.empty())
+    {
+        I.streams.resize(I.N);
+        for (u32 e = 0; e < I.N; ++e)
+            I.streams[e] = static_cast<u32>(I.batch.first_env + e);
+        I.batch.env_ids = I.streams.data();
+    }
+    for (u64 p = 0; p < envs.size(); ++p)
+    {
+        I.streams[envs[p]] = ids[p];
+        I.draws[envs[p]] = 0;
+    }
+}
+
+u64 CpuEnvPool::stream_of(u32 e) const noexcept
+{
+    return m_impl->streams.empty() ? m_impl->batch.first_env + e : m_impl->streams[e];
 }
 
 PoolBatch CpuEnvPool::reset(const u32* env_ids, u64 n, const i32* task_ids, const u64* goal_pos, const u64* goal_neg,
