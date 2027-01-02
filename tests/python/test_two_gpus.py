@@ -4,6 +4,8 @@ two processes with a GPU each train as one process does. Skipped with fewer than
 (``CUDA_VISIBLE_DEVICES=0,1``); the programs of jax_shard_cases.py run over two GPUs in test_rl_jax_shards.py."""
 
 import dataclasses
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -292,3 +294,57 @@ def test_jax_environments_on_the_second_gpu(table):
     assert len(results[0]) == len(results[1])
     for k, (got, want) in enumerate(zip(*results)):
         assert got.dtype == want.dtype and got.shape == want.shape and got.tobytes() == want.tobytes(), k
+
+
+SECOND_ONLY = """
+import sys, threading
+import numpy as np, torch, mymyr, mymyr.cuda
+import mymyr.rl.torch as rt
+from mymyr import encoding, rl
+
+task = mymyr.Task.from_pddl(*sys.argv[1:3])
+table = rl.TaskTable([task])
+x = rl.initial_states(table, np.zeros(3, np.int32)).view(np.int64)
+want = rl.expand(table, x, np.zeros(3, np.int32))
+t, ids = torch.from_numpy(x.copy()).to("cuda:1"), torch.zeros(3, dtype=torch.int32, device="cuda:1")
+
+
+def calls():
+    for stream in (None, torch.cuda.Stream(device=1)):
+        got = rl.expand(table, t, ids, stream=stream)
+        assert np.array_equal(got.succ.cpu().numpy().view(np.int64), np.asarray(want.succ).view(np.int64))
+        torch.cuda.synchronize(1)
+    device = mymyr.cuda.DeviceTask(task, mymyr.cuda.Context(1))
+    assert not device.goal(t).any()
+    encoding.FlatRelationEncoder(table).encode(t, ids)
+    env = rt.BatchedEnv(table, 4, device="cuda:1", seed=1, max_steps=5)
+    env.rollout(3)
+    env.check_errors()
+
+
+def checked():
+    try:
+        calls()
+    except BaseException as e:
+        errors.append(e)
+
+
+errors = []
+calls()
+threads = [threading.Thread(target=checked) for _ in range(2)]
+for th in threads:
+    th.start()
+for th in threads:
+    th.join()
+if errors:
+    raise errors[0]
+assert torch.cuda.current_device() == 0 and torch.cuda.memory_reserved(0) == 0
+"""
+
+
+def test_a_process_that_uses_the_second_gpu_only():
+    """torch then selects a GPU in a variable of its own until something uses it."""
+    domain = ROOT / "tests/data/benchmarks/small/gripper"
+    paths = [str(domain / "domain.pddl"), str(domain / "test_problem.pddl")]
+    done = subprocess.run([sys.executable, "-c", SECOND_ONLY, *paths], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-3000:]

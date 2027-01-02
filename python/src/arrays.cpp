@@ -460,6 +460,47 @@ void refuse_fake_tensor(nb::handle obj)
         throw_no_memory();
 }
 
+#if defined(MYMYR_HAS_CUDA)
+namespace
+{
+/// torch.cuda.device of a torch tensor's GPU if torch takes another one for the current device, else an invalid object.
+/// torch selects a GPU that the process has not used yet in a variable of its own, which a DeviceGuard does not change.
+nb::object other_torch_device(nb::handle obj)
+{
+    const nb::object torch = nb::module_::import_("sys").attr("modules").attr("get")("torch");
+    if (torch.is_none() || !nb::isinstance(obj, torch.attr("Tensor")))
+        return {};
+    const nb::object device = obj.attr("device").attr("index");
+    const nb::object cuda = torch.attr("cuda");
+    if (device.is_none() || device.equal(cuda.attr("current_device")()))
+        return {};
+    return cuda.attr("device")(device);
+}
+
+/// Selects the GPU of a torch.cuda.device for torch.
+class TorchDevice
+{
+public:
+    explicit TorchDevice(nb::object device) : m_device(std::move(device)) { m_device.attr("__enter__")(); }
+    ~TorchDevice()
+    {
+        try
+        {
+            m_device.attr("__exit__")(nb::none(), nb::none(), nb::none());
+        }
+        catch (...)
+        {
+        }
+    }
+    TorchDevice(const TorchDevice&) = delete;
+    TorchDevice& operator=(const TorchDevice&) = delete;
+
+private:
+    nb::object m_device;
+};
+}  // namespace
+#endif
+
 Imported import_dlpack(nb::handle obj, std::intptr_t stream)
 {
     refuse_fake_tensor(obj);
@@ -473,18 +514,37 @@ Imported import_dlpack(nb::handle obj, std::intptr_t stream)
         if (const Device d = dlpack_device(obj); d.device_type == k_cuda)
             guard.emplace(d.device_id);
 #endif
-    nb::object cap;
     const nb::object st = stream == k_stream_default ? nb::none() : nb::object(nb::int_(stream));
+    const auto call = [&]() -> nb::object
+    {
+        try
+        {
+            return f("stream"_a = st, "max_version"_a = nb::make_tuple(k_major, k_minor));
+        }
+        catch (nb::python_error& e)
+        {
+            if (!e.matches(PyExc_TypeError))
+                throw;
+        }
+        return f("stream"_a = st);  // producers predating max_version (array API < 2023.12)
+    };
+    nb::object cap;
+#if defined(MYMYR_HAS_CUDA)
     try
     {
-        cap = f("stream"_a = st, "max_version"_a = nb::make_tuple(k_major, k_minor));
+        cap = call();
     }
     catch (nb::python_error& e)
     {
-        if (!e.matches(PyExc_TypeError))
+        const nb::object device = guard && e.matches(PyExc_BufferError) ? other_torch_device(obj) : nb::object();
+        if (!device.is_valid())
             throw;
-        cap = f("stream"_a = st);  // producers predating max_version (array API < 2023.12)
+        const TorchDevice selected(device);
+        cap = call();
     }
+#else
+    cap = call();
+#endif
     Imported im;
     Tensor* t = nullptr;
     PyObject* c = cap.ptr();
