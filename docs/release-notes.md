@@ -13,6 +13,10 @@ the library as it is.
 - [Environments of probabilistic tasks](rl.md#probabilistic-tasks): `CpuEnvPool` and the torch, TorchRL, JAX and
   Gymnasium environments step them, drawing the outcome of each action and reporting it as `drawn`. The torch and JAX
   environments do so on the CPU and on CUDA, with the same arrays.
+- Policies over the actions of [probabilistic tasks](rl.md#probabilistic-tasks): `obs_actions`,
+  `encode(actions=True)` and the encoders list a state's actions, without the states that chance decides;
+  `rl.evaluate` (NumPy, torch and JAX, also in parts) samples every pair's outcomes in a stream of its own and reports
+  them as `Evaluation.drawn`; `RandomWalks` draw the outcomes. An example, `examples/rl_probabilistic.py`.
 - [Expected values over outcomes](rl.md#expected-values-over-outcomes): `rl.outcomes` gives each row of an expansion of
   a determinized task its action and its probability, and `rl.outcome_mean` the expected value of each action, for NumPy,
   torch and JAX arrays, on the CPU and on CUDA, captured, compiled and jitted.

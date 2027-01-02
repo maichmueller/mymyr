@@ -122,7 +122,8 @@ limits. Reference-comparison tests need the separate data described in [tests/pa
 ## Documentation
 
 Start with the [user guides](docs/README.md), [API conventions](docs/conventions.md) and runnable
-[examples](examples/). See [parsing and task options](docs/parsing-and-tasks.md), [search](docs/search.md), [RL and
+[examples](examples/). Tasks with probabilistic effects (PPDDL) train and evaluate too:
+[probabilistic tasks](docs/rl.md#probabilistic-tasks). See [parsing and task options](docs/parsing-and-tasks.md), [search](docs/search.md), [RL and
 Gymnasium](docs/rl.md), [relational encodings](docs/encoding.md), [the Weisfeiler-Leman hierarchy](docs/wl.md) of an
 encoding, [the CLI](docs/cli.md), [the C API](docs/c-api.md) and [the C++ SDK](docs/cpp-package.md). The [release
 notes](docs/release-notes.md) say what is new and what changes for code and stored models.

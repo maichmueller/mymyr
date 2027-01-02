@@ -14,7 +14,8 @@ These pages describe the Python package, optional CUDA backend, plain-C API and 
 - [Heuristics](heuristics.md): relaxation heuristics, h², set-additive and perfect heuristics, and batches of rows.
 - [Datasets](datasets.md): state spaces, generalized state spaces, samplers, knowledge bases, tuple graphs and training rows (also from plans, for behaviour cloning).
 - [Reinforcement learning](rl.md): batched expansion, environments on the CPU and on CUDA, captured rollouts, JAX and
-  PyTorch, policy helpers over action sets and Gymnasium environments.
+  PyTorch, policy helpers over action sets and Gymnasium environments, also for
+  [probabilistic tasks](rl.md#probabilistic-tasks) (PPDDL).
 - [Native encoding](encoding.md): relational graphs of states as flat arrays, and the relation catalog.
 - [The Weisfeiler-Leman hierarchy of an encoding](wl.md): which states, actions and facts an encoding lets a network
   tell apart, after how many layers, and at which level.

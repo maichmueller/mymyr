@@ -3603,8 +3603,9 @@ assert padded.shape == (4, 16) and np.array_equal(padded.argmax(1), rl.segment_a
 
 ## Probabilistic tasks
 
-A `TaskTable` or `TaskSuite` takes tasks with [probabilistic effects](parsing-and-tasks.md#probabilistic-effects), and
-the environments step them: `CpuEnvPool` and the Gymnasium environments on the CPU, `mymyr.rl.torch.BatchedEnv` and
+`mymyr.Task.from_pddl` and `Domain.from_file` read PPDDL: actions with
+[probabilistic effects](parsing-and-tasks.md#probabilistic-effects), whose outcomes the task knows with their
+probabilities. A `TaskTable` or `TaskSuite` takes such tasks, and the environments step them: `CpuEnvPool` and the Gymnasium environments on the CPU, `mymyr.rl.torch.BatchedEnv` and
 `PlanningEnv` and `mymyr.rl.jax.Env` on the CPU and on CUDA. A policy chooses an **action** of the task; chance chooses
 its outcome. On CUDA a step draws on the device, on the fast and on the general path, and the same seed and actions give
 the CPU's arrays bit for bit; captures and jitted steps hold it as they hold a deterministic step. Action masks and
@@ -3630,9 +3631,14 @@ assert set(np.unique(batch.drawn)) <= {0, 1}          # which of its outcomes th
 
 - **Actions.** Successor indices, counts, labels, action masks, `applicable_objects` and `is_applicable` are about the
   actions, in the order of `task.applicable_actions`; `table.num_schemas` and `schema_names` name the actions, and a
-  label of another schema is `invalid`. `successor_bounds` bounds the actions of a state. Encoders take the table too:
-  their action relations are the actions. An observation of states holds no action tuples: an expansion would list a
-  row per outcome (see *Refused*).
+  label of another schema is `invalid`. `successor_bounds` bounds the actions of a state.
+- **Encodings of actions.** Encoders take the table, and their action relations are the actions. `obs_actions=True` and
+  `encode(actions=True)` list the actions of each state, one row each however many outcomes it has, on the CPU and on
+  CUDA, over suites too; the action index of an environment is the position of an action among them, and the WL colours
+  and `action_rows` of a batch are over them. The rows hold labels alone: which state an action leads to is decided by
+  chance, so `succ_hash`, `noop` and `action_visited` are None, and `drop_noops` (`obs_drop_noops`), definitions that
+  read `spec.actions.after`, and the transition and horizon encodings of successors are refused. `rl.expand` itself
+  stays refused: its rows are states.
 - **The draw.** A move draws the outcome with the probabilities of `task.outcomes`, from Philox of (seed, env id, draw
   counter), the counter of the random policy. It is reported as `drawn`: int32, the index of the outcome within the
   action, -1 for no move (`PoolBatch.drawn`, `StepResult.drawn`, `Rollout.drawn`, `PathStep.drawn`, `info["drawn"]` in
@@ -3653,10 +3659,58 @@ assert set(np.unique(batch.drawn)) <= {0, 1}          # which of its outcomes th
   2**32 for these tasks.
 - **Goals** are per instance or per environment as for other tasks. With hindsight relabelling, note that relabelled
   goals favour states that luck reached.
-- **Refused**, with a `ValueError`: what plans or enumerates (`rl.expand`, `BatchSearch`, `TreeSearch` and the mctx
-  adapter, `action_costs`, heuristics of rows, the state spaces and searches of `mymyr.cuda`), `rl.evaluate`,
-  `RandomWalks`, `canonical_order=False`, and the action relations of an observation, `obs_actions=True` and
-  `encode(actions=True)`. Where the expected value of an action is wanted, expand the determinization (next section).
+- **Refused**, with a `ValueError`: what plans or enumerates (`rl.expand`, `rl.random_walks`, `BatchSearch`,
+  `TreeSearch` and the mctx adapter, `IwLookahead`, `action_costs`, heuristics of rows, the state spaces and searches of
+  `mymyr.cuda`), `canonical_order=False`, and what is listed under *Encodings of actions*. Where the expected value of an
+  action is wanted, expand the determinization (next section).
+
+### Evaluating a policy
+
+[`rl.evaluate`](#evaluating-a-policy), `mymyr.rl.torch.evaluate` and `mymyr.rl.jax.evaluate` run a probabilistic task
+as they run any other; every pair (instance, episode) is then one sample of the run with chance. The environment of a
+pair has the env id `first_env` plus the pair's number and counts its draws from 0, so a seed fixes the outcomes of every
+pair: the result does not depend on `num_envs`, on the parts (`part=(r, R)`, one per GPU or process) or on the backend,
+for a policy without randomness. `coverage` estimates the probability of reaching the goal, and `costs` those of the
+solved runs. `Evaluation.plan` holds the actions of a run and `Evaluation.drawn` their outcomes; `validate()` replays
+them in the determinization with the outcomes drawn. The actions alone are not a plan of the task.
+
+```python
+from mymyr import encoding
+
+encoder = encoding.FlatRelationEncoder(table)
+
+
+def first_action(pool, obs):
+    assert obs.actions.succ_hash is None          # the actions' labels, without the states they reach
+    return np.zeros(len(obs.task_ids), np.int64)
+
+
+result = rl.evaluate(table, first_action, episodes=100, max_steps=20, seed=0, observation=encoder, obs_actions=True)
+result.validate()
+print(result.coverage, result.plan(0, 0), result.drawn(0, 0))
+```
+
+[`examples/rl_probabilistic.py`](../examples/rl_probabilistic.py) learns a policy on such a task and compares its
+coverage with the optimal probability of reaching the goal.
+
+### Walks, training targets and planning
+
+- [`RandomWalks`](#random-walks) draw the outcome of every move (with the walker's seed), on every backend the same.
+  Their goals were reached by one run; the `length` of a walk is no bound of the distance, since chance has to draw the
+  outcomes again.
+- For training targets that weigh all outcomes there are [`rl.outcomes` and `rl.outcome_mean`](#expected-values-over-outcomes),
+  the [improved policy](#improved-policies) from them with `segment_improve`, and exact values of whole state spaces with
+  [`datasets.action_values`](datasets.md#values-over-outcomes), also as teacher values.
+- The planners take `task.determinized()`, in which each outcome is an action of its own. It is a task in which one
+  chooses the outcomes: its plans, distances and heuristic values are **optimistic**. They bound the cost of the best
+  run and say nothing about the probability of it; a plan of it may drive into a state that no policy leaves.
+
+### Limits
+
+At most 256 outcomes of one action; choices inside `forall`, `oneof`, a probabilistic initial state, and numeric effects
+inside a choice other than `total-cost` amounts that depend on no fluent are refused; PPDDL's rewards are refused unless
+`rewards="ignore"` drops them ([reading PPDDL](parsing-and-tasks.md#probabilistic-effects)). Tasks with conditional
+effects step on the general path of a CUDA device, not on its fast path.
 
 ## Expected values over outcomes
 
