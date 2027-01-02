@@ -3,7 +3,7 @@
 What a release adds, and what changes for code and stored data that worked with an earlier one. The other pages describe
 the library as it is.
 
-## After 0.5.1
+## 0.6.0
 
 ### What is new
 
@@ -203,6 +203,20 @@ the library as it is.
   (`std::bad_cast` before), and `IwTrees.paths` takes a node past the range of int32 as one outside the tree.
 - The torch `BatchedEnv` reports task ids in 64-bit device tensors that int32 cannot hold as ids outside the table; it
   reset such rows into the instance of the low 32 bits.
+
+### Before you upgrade
+
+- **Task texts of domains with disjunctions** (`Task.to_text`) that an earlier version wrote can lack a disjunction
+  that it [lost](#what-is-fixed) when it read the PDDL: they load without an error and stay wrong. Write them again
+  from the PDDL. Pickled tasks and saved datasets of such domains raise a "content fingerprint mismatch"; those of other
+  domains load as before.
+- **Stored results** to compute again: plans, heuristic values and state spaces of such domains, successors on CUDA over
+  suites that mix numeric and propositional domains, and observations with previous states or recorded transitions of
+  torch environments on a GPU other than torch's current device.
+- **Invalid PDDL** that was read before is refused: a variable in the body of a `:derived` rule that nothing declares.
+- **The JAX `Env` of a numeric table** is on JAX's default device, as that of a classical table. Pass `device=` to
+  keep it on the CPU.
+- **C++ programs** that use `mymyr::cuda` need `libmymyr_cuda_kernels.so` at run time.
 
 ## 0.5.1
 
